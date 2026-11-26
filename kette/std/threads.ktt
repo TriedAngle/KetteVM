@@ -1,4 +1,6 @@
 let Thread = KetteTools.primitives.thread
+let platformSleep = Thread.sleep
+let platformParkNanos = Thread.parkNanos
 
 let wake = |thread| { 
     if thread.unpark() {
@@ -14,14 +16,46 @@ let parkNanos = |nanos| {
     let scheduler = me.scheduler
     if scheduler != null {
         scheduler.parkNanos(nanos)
-        false
     } else {
-        me.parkNanos(nanos)
+        platformParkNanos(nanos)
     }
 }
+
+let sleep = |millis| {
+    let scheduler = Thread.current().scheduler
+    if scheduler != null {
+        scheduler.sleep(millis * 1000000)
+    } else {
+        platformSleep(millis)
+    }
+}
+
+let interrupt = |thread| {
+    let woke = thread.interruptNow()
+    let scheduler = thread.scheduler
+    if woke and scheduler != null {
+        scheduler.enqueue(thread)
+    }
+}
+
+// Suspend through the owning scheduler so a waiting virtual thread frees its
+// carrier. Platform threads and unscheduled threads keep the native path.
+Thread.prototype.sleep = sleep
+Thread.prototype.parkNanos = parkNanos
+
+let waker = Thread.newPlatform("kette-waker", {
+    while true {
+        let threads = Thread.drainWake()
+        threads.forEach(|thread| {
+            wake(thread)
+        })
+    }
+})
+waker.start()
 
 mod threads {
     export Thread = Thread
     export wake = wake
+    export interrupt = interrupt
     export parkNanos = parkNanos
 }

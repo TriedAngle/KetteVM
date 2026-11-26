@@ -1538,14 +1538,16 @@ impl<'a> FunctionGen<'a> {
                     return self.err_node(send.syntax().id(), "missing arguments");
                 };
                 let args: Vec<_> = args.args().collect();
-                self.expr(receiver_expr)?;
-                let receiver = self.b.stage_acc(&temps);
-                let name = self.b.name(name.text().as_bytes());
-                let feedback = self.b.new_feedback();
-                self.b.load_named_property(receiver, name, feedback);
-                let callee = self.b.stage_acc(&temps);
-                self.call_args_with_prefix(&temps, callee, Some(receiver), prefix, &args)?;
-                Ok(())
+                self.pipe_method(&temps, receiver_expr, name, &args, prefix)
+            }
+            Expr::Get(get) => {
+                let Some(receiver_expr) = get.receiver() else {
+                    return self.err_node(get.syntax().id(), "missing receiver");
+                };
+                let Some(name) = get.name() else {
+                    return self.err_node(get.syntax().id(), "missing property name");
+                };
+                self.pipe_method(&temps, receiver_expr, name, &[], prefix)
             }
             rhs => {
                 self.expr(rhs)?;
@@ -1554,6 +1556,24 @@ impl<'a> FunctionGen<'a> {
                 Ok(())
             }
         }
+    }
+
+    fn pipe_method(
+        &mut self,
+        temps: &TempScope,
+        receiver_expr: Expr<'a>,
+        name: SyntaxToken<'a>,
+        args: &[Expr<'a>],
+        prefix: Reg,
+    ) -> Result<(), CompileError> {
+        self.expr(receiver_expr)?;
+        let receiver = self.b.stage_acc(temps);
+        let name = self.b.name(name.text().as_bytes());
+        let feedback = self.b.new_feedback();
+        self.b.load_named_property(receiver, name, feedback);
+        let callee = self.b.stage_acc(temps);
+        self.call_args_with_prefix(temps, callee, Some(receiver), prefix, args)?;
+        Ok(())
     }
 
     fn call_args_with_prefix(

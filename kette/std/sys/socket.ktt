@@ -8,12 +8,12 @@ let unavailable = |method| {
 let windowsSocket = {
     TcpStream: {
         fromFd: |fd| { unavailable("TcpStream.fromFd") }
-        fromFds: |readFd, writeFd, owned| { unavailable("TcpStream.fromFds") }
+        fromFds: |readFd, writeFd, owned, ownerPoller| { unavailable("TcpStream.fromFds") }
         readInto: |buffer, max| { unavailable("TcpStream.readInto") }
         writeSome: |text, offset, count| { unavailable("TcpStream.writeSome") }
     }
     TcpListener: {
-        bind: |host, port| { unavailable("TcpListener.bind") }
+        bind: |host, port, ownerPoller| { unavailable("TcpListener.bind") }
         tryAccept: { unavailable("TcpListener.tryAccept") }
     }
 }
@@ -87,9 +87,9 @@ let TcpStreamTraits = {
         stream
     }
 
-    fromFds: |readFd, writeFd, owned| {
+    fromFds: |readFd, writeFd, owned, ownerPoller| {
         let stream = self.clone()
-        stream.inner = backend.TcpStream.fromFds(readFd, writeFd, owned)
+        stream.inner = backend.TcpStream.fromFds(readFd, writeFd, owned, ownerPoller)
         stream
     }
 
@@ -117,9 +117,9 @@ let TcpStream = {
 let TcpListenerTraits = {
     disposable*: Disposable
 
-    bind: |host, port| {
+    bind: |host, port, ownerPoller| {
         let listener = self.clone()
-        listener.inner = backend.TcpListener.bind(host, port)
+        listener.inner = backend.TcpListener.bind(host, port, ownerPoller)
         listener
     }
 

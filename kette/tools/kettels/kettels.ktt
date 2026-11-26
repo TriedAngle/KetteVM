@@ -61,7 +61,7 @@ let connection = null
 if tcpPort > 0 {
     let listener = null
     try {
-        listener = TcpListener.bind("127.0.0.1", tcpPort)
+        listener = TcpListener.bind("127.0.0.1", tcpPort, kls.pool.ensurePoller())
     } catch (error) {
         kls.log("kettels: " + kls.errorText(error))
         sys.exit(1)
@@ -87,7 +87,7 @@ if tcpPort > 0 {
         listener.dispose()
     })
 } else {
-    connection = kls.Connection.new(TcpStream.fromFds(0, 1, false), "stdio", true)
+    connection = kls.Connection.new(TcpStream.fromFds(0, 1, false, kls.pool.ensurePoller()), "stdio", true)
     kls.startConnection(connection)
 }
 

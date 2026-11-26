@@ -1,28 +1,17 @@
-use ffi { self, i16, i32, u8 }
+use ffi { self, i32, u8 }
+use poller { self, READABLE, WRITABLE }
 use sys.libc { raw }
+use threads { Thread }
 
 let AF_INET = 2
 let SOCK_STREAM = 1
-let POLLIN = 1
-let POLLOUT = 4
 
 let EINTR = 4
 let EAGAIN = if KetteTools.primitives.os.name == "macos" { 35 } else { 11 }
+let native = KetteTools.primitives.poller
 
 let errno = {
     raw.errno_location().cast(i32).get(0)
-}
-
-let wouldBlock = {
-    errno() == EAGAIN or errno() == EINTR
-}
-
-let ready = |pollFd, fd, events| {
-    pollFd.set(0, fd &&& 65535)
-    pollFd.set(1, (fd >>> 16) &&& 65535)
-    pollFd.set(2, events)
-    pollFd.set(3, 0)
-    raw.poll(pollFd, 1, 0) > 0
 }
 
 let parseIpv4 = |host| {
@@ -93,16 +82,28 @@ let TcpStreamTraits = {
     disposable*: Disposable
 
     fromFd: |fd| {
-        self.fromFds(fd, fd, true)
+        self.fromFds(fd, fd, true, null)
     }
-    fromFds: |readFd, writeFd, owned| {
+    fromFds: |readFd, writeFd, owned, ownerPoller| {
         let stream = self.clone()
         stream.readFd = readFd
         stream.writeFd = writeFd
         stream.owned = owned
         stream.disposed = false
-        stream.readPoll = ffi.array(i16, 4).new()
-        stream.writePoll = ffi.array(i16, 4).new()
+        if readFd >= 0 {
+            native.setNonBlocking(readFd)
+        }
+        if writeFd >= 0 and writeFd != readFd {
+            native.setNonBlocking(writeFd)
+        }
+        stream.poller = if ownerPoller == undefined or ownerPoller == null { poller.current() } else { ownerPoller }
+        if readFd == writeFd {
+            stream.readWaiter = stream.poller.open(readFd, READABLE ||| WRITABLE)
+            stream.writeWaiter = stream.readWaiter
+        } else {
+            stream.readWaiter = stream.poller.open(readFd, READABLE)
+            stream.writeWaiter = stream.poller.open(writeFd, WRITABLE)
+        }
         stream
     }
 
@@ -111,40 +112,46 @@ let TcpStreamTraits = {
             throw "socket is closed"
         }
         buffer.ensure(buffer.length + max)
-        if !ready(self.readPoll, self.readFd, POLLIN) {
-            return null
-        }
-        let count = raw.read(self.readFd, buffer.data.add(buffer.length), max)
-        if count == 0 {
-            return 0
-        }
-        if count < 0 {
-            if wouldBlock() {
+        while true {
+            if Thread.current().isInterrupted() {
                 return null
             }
-            throw "socket read failed with errno " + errno()
+            let count = raw.read(self.readFd, buffer.data.add(buffer.length), max)
+            if count >= 0 {
+                buffer.length = buffer.length + count
+                return count
+            }
+            let code = errno()
+            if code == EINTR {
+                continue
+            }
+            if code != EAGAIN {
+                throw "socket read failed with errno " + code
+            }
+            self.readWaiter.wait(READABLE)
         }
-        buffer.length = buffer.length + count
-        count
     }
 
     writeSome: |text, offset, count| {
         if self.disposed {
             throw "socket is closed"
         }
-        if !ready(self.writePoll, self.writeFd, POLLOUT) {
-            return null
-        }
-        let data = ffi.cstring(text)
-        let written = raw.write(self.writeFd, data.add(offset), count)
-        data.free()
-        if written < 0 {
-            if wouldBlock() {
-                return null
+        while true {
+            let data = ffi.cstring(text)
+            let written = raw.write(self.writeFd, data.add(offset), count)
+            data.free()
+            if written >= 0 {
+                return written
             }
-            throw "socket write failed with errno " + errno()
+            let code = errno()
+            if code == EINTR {
+                continue
+            }
+            if code != EAGAIN {
+                throw "socket write failed with errno " + code
+            }
+            self.writeWaiter.wait(WRITABLE)
         }
-        written
     }
 
     dispose: {
@@ -152,8 +159,16 @@ let TcpStreamTraits = {
             return 0
         }
         self.disposed = true
-        self.readPoll.free()
-        self.writePoll.free()
+        let readWaiter = self.readWaiter
+        let writeWaiter = self.writeWaiter
+        self.readWaiter = null
+        self.writeWaiter = null
+        if readWaiter != null {
+            self.poller.release(readWaiter)
+        }
+        if writeWaiter != null and writeWaiter != readWaiter {
+            self.poller.release(writeWaiter)
+        }
         if self.owned {
             let status = raw.close(self.readFd)
             self.readFd = -1
@@ -171,22 +186,25 @@ let TcpStream = {
     readFd: -1
     writeFd: -1
     owned: false
-    readPoll: null
-    writePoll: null
     disposed: false
+    poller: null
+    readWaiter: null
+    writeWaiter: null
 }
 
 let TcpListenerTraits = {
     disposable*: Disposable
 
-    bind: |host, port| {
+    bind: |host, port, ownerPoller| {
         let listener = self.clone()
         listener.fd = raw.socket(AF_INET, SOCK_STREAM, 0)
         if listener.fd < 0 {
             throw "socket creation failed"
         }
         listener.disposed = false
-        listener.poll = ffi.array(i16, 4).new()
+        native.setNonBlocking(listener.fd)
+        listener.poller = if ownerPoller == undefined or ownerPoller == null { poller.current() } else { ownerPoller }
+        listener.waiter = listener.poller.open(listener.fd, READABLE)
         let address = makeAddress(host, port)
         if raw.bind(listener.fd, address, 16) != 0 {
             address.free()
@@ -205,17 +223,21 @@ let TcpListenerTraits = {
         if self.disposed {
             throw "socket is closed"
         }
-        if !ready(self.poll, self.fd, POLLIN) {
-            return null
-        }
-        let client = raw.accept(self.fd, null, null)
-        if client < 0 {
-            if wouldBlock() {
-                return null
+        while true {
+            let client = raw.accept(self.fd, null, null)
+            if client >= 0 {
+                native.setNonBlocking(client)
+                return TcpStream.fromFd(client)
             }
-            throw "socket accept failed with errno " + errno()
+            let code = errno()
+            if code == EINTR {
+                continue
+            }
+            if code != EAGAIN {
+                throw "socket accept failed with errno " + code
+            }
+            self.waiter.wait(READABLE)
         }
-        TcpStream.fromFd(client)
     }
 
     dispose: {
@@ -223,7 +245,10 @@ let TcpListenerTraits = {
             return 0
         }
         self.disposed = true
-        self.poll.free()
+        if self.waiter != null {
+            self.poller.release(self.waiter)
+            self.waiter = null
+        }
         let status = raw.close(self.fd)
         self.fd = -1
         if status != 0 {
@@ -236,8 +261,9 @@ let TcpListenerTraits = {
 let TcpListener = {
     traits*: TcpListenerTraits
     fd: -1
-    poll: null
     disposed: false
+    poller: null
+    waiter: null
 }
 
 mod sys.libc.socket {

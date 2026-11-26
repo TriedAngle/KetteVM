@@ -1,5 +1,7 @@
 use atomic { AtomicI64 }
 use collections.delay_scheduler { DelayScheduler }
+use poller { Poller }
+use sync { Mutex }
 use threads { Thread }
 
 let WorkQueueTraits = {
@@ -59,20 +61,26 @@ let WorkQueueTraits = {
         self.wakeOne()
         true
     }
+    tryTake: {
+        self.lock()
+        if self.count > 0 {
+            let thread = self.items[self.head]
+            self.items[self.head] = null
+            self.head = (self.head + 1) % self.capacity
+            self.count = self.count - 1
+            self.unlock()
+            return thread
+        }
+        self.unlock()
+        null
+    }
     take: {
         while true {
-            self.lock()
-            if self.count > 0 {
-                let thread = self.items[self.head]
-                self.items[self.head] = null
-                self.head = (self.head + 1) % self.capacity
-                self.count = self.count - 1
-                self.unlock()
+            let thread = self.tryTake()
+            if thread != null {
                 return thread
             }
-            let closed = self.closed.load() != 0
-            self.unlock()
-            if closed {
+            if self.closed.load() != 0 {
                 return null
             }
             Thread.park()
@@ -97,12 +105,20 @@ let WorkQueue = {
 let ThreadPoolTraits = {
     disposable*: Disposable
     new: { self.newWithSize(Thread.availableProcessors()) }
-    newWithSize: |workers| {
+    newWithSize: |workers| { self.newWithSizeAndDriver(workers, :reactor) }
+    newInline: { self.newInlineWithSize(Thread.availableProcessors()) }
+    newInlineWithSize: |workers| { self.newWithSizeAndDriver(workers, :inline) }
+    newWithSizeAndDriver: |workers, driver| {
         let pool = self.clone()
         pool.size = if workers < 1 { 1 } else { workers }
+        pool.driver = driver
         pool.workQueue = WorkQueue.new()
         pool.scheduler = DelayScheduler.new()
         pool.threads = []
+        pool.poller = null
+        pool.pollerLock = Mutex.new()
+        pool.pollerReady = AtomicI64.new(0)
+        pool.polling = AtomicI64.new(0)
         pool.workQueue.workers = pool.threads
         pool.closed = false
         let startWorker = |name| {
@@ -130,13 +146,45 @@ let ThreadPoolTraits = {
         thread
     }
     enqueue: |thread| {
-        self.workQueue.push(thread)
+        let pushed = self.workQueue.push(thread)
+        if pushed and self.driver == :inline and self.polling.load() != 0 and self.poller != null {
+            self.poller.wake()
+        }
     }
     work: {
         while true {
-            let thread = self.workQueue.take()
+            let thread = self.workQueue.tryTake()
             if thread == null {
-                return 0
+                if self.closed {
+                    return 0
+                }
+                if self.driver == :inline {
+                    let poller = self.ensurePoller()
+                    if poller.failed.load() != 0 {
+                        thread = self.workQueue.take()
+                    } else if self.polling.compareExchange(0, 1) == 0 {
+                        thread = self.workQueue.tryTake()
+                        if thread == null and !self.closed {
+                            poller.poll(0)
+                            thread = self.workQueue.tryTake()
+                            if thread == null and !self.closed {
+                                poller.poll(-1)
+                                thread = self.workQueue.tryTake()
+                            }
+                        }
+                        self.polling.store(0)
+                    } else {
+                        thread = self.workQueue.take()
+                    }
+                } else {
+                    thread = self.workQueue.take()
+                }
+            }
+            if thread == null {
+                if self.closed {
+                    return 0
+                }
+                continue
             }
             if thread.isReady() and thread.mount() {
                 self.enqueue(thread)
@@ -149,17 +197,38 @@ let ThreadPoolTraits = {
     sleep: |nanos| {
         self.scheduler.sleep(nanos)
     }
+    ensurePoller: {
+        if self.pollerReady.load() != 0 {
+            return self.poller
+        }
+        self.pollerLock.lock()
+        if self.poller == null {
+            self.poller = if self.driver == :inline { Poller.newInline() } else { Poller.new() }
+            self.pollerReady.store(1)
+        }
+        let poller = self.poller
+        self.pollerLock.unlock()
+        poller
+    }
     isClosed: { self.closed }
     shutdown: {
         if !self.closed {
             self.closed = true
             self.workQueue.close()
+            if self.poller != null {
+                self.poller.wake()
+            }
             self.scheduler.shutdown()
         }
         let index = 0
         while index < self.threads.length {
             self.threads[index].join()
             index = index + 1
+        }
+        if self.poller != null {
+            self.poller.close()
+            self.poller = null
+            self.pollerReady.store(0)
         }
         self
     }
@@ -168,7 +237,7 @@ let ThreadPoolTraits = {
 
 let ThreadPool = {
     traits*: ThreadPoolTraits
-    size, workQueue, scheduler, threads, closed: undefined
+    size, driver, workQueue, scheduler, threads, poller, pollerLock, pollerReady, polling, closed: undefined
 }
 
 mod collections.pool {

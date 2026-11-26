@@ -939,11 +939,11 @@ impl Heap {
         self.local().take_cancel()
     }
 
-    /// Run a host wait without blocking a collection: the mutator becomes
-    /// safepoint-safe for the duration, so the GC does not wait for it.
-    /// The closure must not touch the heap; only rooted handles, atomics,
-    /// and host state may cross the wait.
-    pub fn block_on<R>(&mut self, f: impl FnOnce() -> R) -> R {
+    /// Mark the current mutator as being in a host syscall for the duration
+    /// of `f`: the GC does not wait for it at a safepoint. The closure must
+    /// not touch the heap; only rooted handles, atomics and host state may
+    /// cross the call.
+    pub fn enter_syscall<R>(&mut self, f: impl FnOnce() -> R) -> R {
         struct Unblock<'a>(&'a dyn LocalHeap);
 
         impl Drop for Unblock<'_> {

@@ -4,6 +4,7 @@
 
 use crate::ffi::bindings;
 use crate::json;
+use crate::poller;
 use crate::{
     AccessorInfo, Args, CallInfo, CallableInfoInit, CallableInfoObject, ContextObject, Convert,
     EdgeVisitable, FixedArray, FunctionKind, Handle, HandleScope, Heap, HostCtx, INFO_GLOBAL,
@@ -266,6 +267,7 @@ impl Runtime for VmCore {
         drop(thread);
         bindings::install(vm)?;
         threading::install(vm)?;
+        poller::install(vm)?;
         Ok(())
     }
 }

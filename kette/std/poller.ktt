@@ -1,0 +1,308 @@
+use atomic { AtomicI64, AtomicRef }
+use sync { Mutex }
+use threads { Thread, wake }
+
+let native = KetteTools.primitives.poller
+let READABLE = native.readable
+let WRITABLE = native.writable
+let SLOT_BLOCK = 256
+let TAG_BASE = 4294967296
+
+let PollWaiterTraits = {
+    new: |id, generation, tag, fd, events| {
+        let waiter = self.clone()
+        waiter.id = id
+        waiter.generation = generation
+        waiter.tag = tag
+        waiter.fd = fd
+        waiter.events = events
+        waiter.readState = AtomicRef.new(0)
+        waiter.writeState = AtomicRef.new(0)
+        waiter.released = AtomicI64.new(0)
+        waiter
+    }
+
+    signal: |mask| {
+        if (mask &&& READABLE) != 0 {
+            let old = self.readState.swap(1)
+            if old != 0 and old != 1 and old != 2 {
+                wake(old)
+            }
+        }
+        if (mask &&& WRITABLE) != 0 {
+            let old = self.writeState.swap(1)
+            if old != 0 and old != 1 and old != 2 {
+                wake(old)
+            }
+        }
+    }
+
+    waitRead: {
+        let state = self.readState
+        while true {
+            if state.compareExchange(1, 0) == 1 {
+                return true
+            }
+            if state.compareExchange(0, 2) == 0 {
+                break
+            }
+            throw "poller: concurrent wait"
+        }
+        let me = Thread.current()
+        if state.compareExchange(2, me) == 2 {
+            Thread.park()
+        }
+        state.swap(0) == 1
+    }
+
+    waitWrite: {
+        let state = self.writeState
+        while true {
+            if state.compareExchange(1, 0) == 1 {
+                return true
+            }
+            if state.compareExchange(0, 2) == 0 {
+                break
+            }
+            throw "poller: concurrent wait"
+        }
+        let me = Thread.current()
+        if state.compareExchange(2, me) == 2 {
+            Thread.park()
+        }
+        state.swap(0) == 1
+    }
+
+    wait: |mask| {
+        if (mask &&& READABLE) != 0 {
+            self.waitRead()
+        } else {
+            self.waitWrite()
+        }
+    }
+}
+
+let PollWaiter = {
+    traits*: PollWaiterTraits
+    id, generation, tag, fd, events, readState, writeState, released: undefined
+}
+
+let PollerTraits = {
+    setup: {
+        let poller = self.clone()
+        let created = native.create()
+        poller.fd = created[0]
+        poller.wakeFd = created[1]
+        poller.blocks = AtomicRef.new([])
+        poller.next = AtomicI64.new(1)
+        poller.generation = AtomicI64.new(0)
+        poller.free = []
+        poller.openLock = Mutex.new()
+        poller.closed = AtomicI64.new(0)
+        poller.failed = AtomicI64.new(0)
+        poller.thread = null
+        poller
+    }
+
+    new: {
+        let poller = self.setup()
+        poller.thread = Thread.newPlatform("kette-poller", {
+            poller.run()
+        })
+        poller.thread.start()
+        poller
+    }
+
+    newInline: {
+        self.setup()
+    }
+
+    blockFor: |id| {
+        let blocks = self.blocks.load()
+        let index = Math.floor(id / SLOT_BLOCK)
+        if index >= blocks.length {
+            return null
+        }
+        blocks[index]
+    }
+
+    open: |fd, events| {
+        self.openLock.lock()
+        if self.closed.load() != 0 or self.failed.load() != 0 {
+            self.openLock.unlock()
+            throw "poller is closed"
+        }
+        let id = 0
+        if self.free.length > 0 {
+            id = self.free.pop()
+        } else {
+            id = self.next.load()
+            self.next.store(id + 1)
+        }
+        let blockIndex = Math.floor(id / SLOT_BLOCK)
+        let blocks = self.blocks.load()
+        if blockIndex >= blocks.length {
+            let grown = []
+            blocks.forEach(|block| {
+                grown.push(block)
+            })
+            while grown.length <= blockIndex {
+                let block = {
+                    base: grown.length * SLOT_BLOCK
+                    slots: []
+                }
+                let index = 0
+                while index < SLOT_BLOCK {
+                    block.slots.push(AtomicRef.new(0))
+                    index = index + 1
+                }
+                grown.push(block)
+            }
+            self.blocks.store(grown)
+            blocks = grown
+        }
+        let block = blocks[blockIndex]
+        let offset = id - block.base
+        let generation = self.generation.add(1) &&& 65535
+        let tag = generation * TAG_BASE + id
+        let waiter = PollWaiter.new(id, generation, tag, fd, events)
+        block.slots[offset].store(waiter)
+        self.openLock.unlock()
+
+        let status = native.ctl(self.fd, native.add, fd, events, tag)
+        if status != 0 {
+            block.slots[offset].store(0)
+            self.openLock.lock()
+            self.free.push(id)
+            self.openLock.unlock()
+            throw "poller: cannot register fd " + fd
+        }
+        native.wake(self.fd, self.wakeFd)
+        waiter
+    }
+
+    release: |waiter| {
+        if waiter == null {
+            return 0
+        }
+        if waiter.released.compareExchange(0, 1) != 0 {
+            return 0
+        }
+        let block = self.blockFor(waiter.id)
+        if block != null {
+            block.slots[waiter.id - block.base].store(0)
+        }
+        native.ctl(self.fd, native.del, waiter.fd, 0, waiter.tag)
+        waiter.signal(READABLE ||| WRITABLE)
+        self.openLock.lock()
+        self.free.push(waiter.id)
+        self.openLock.unlock()
+        0
+    }
+
+    fail: |error| {
+        if self.failed.compareExchange(0, 1) == 0 {
+            if Modules.sys != undefined and Modules.sys.writeStderr != undefined {
+                Modules.sys.writeStderr("poller: " + error + "\n")
+            }
+        }
+    }
+
+    poll: |timeout| {
+        if self.failed.load() != 0 {
+            return 0
+        }
+        let events = null
+        try {
+            events = native.wait(self.fd, self.wakeFd, timeout)
+        } catch (error) {
+            self.fail(error)
+            return 0
+        }
+        let index = 0
+        while index < events.length {
+            let id = events[index]
+            let mask = events[index + 1]
+            if id != 0 {
+                let generation = Math.floor(id / TAG_BASE)
+                let slot = id - generation * TAG_BASE
+                let block = self.blockFor(slot)
+                if block != null {
+                    let waiter = block.slots[slot - block.base].load()
+                    if waiter != null and waiter.generation == generation {
+                        waiter.signal(mask)
+                    }
+                }
+            }
+            index = index + 2
+        }
+    }
+
+    run: {
+        while self.closed.load() == 0 and self.failed.load() == 0 {
+            self.poll(-1)
+        }
+    }
+
+    wake: {
+        native.wake(self.fd, self.wakeFd)
+    }
+
+    close: {
+        if self.closed.compareExchange(0, 1) == 0 {
+            native.wake(self.fd, self.wakeFd)
+            if self.thread != null {
+                self.thread.join()
+                self.thread = null
+            }
+            let blocks = self.blocks.load()
+            let blockIndex = 0
+            while blockIndex < blocks.length {
+                let block = blocks[blockIndex]
+                let offset = 0
+                while offset < SLOT_BLOCK {
+                    let waiter = block.slots[offset].swap(0)
+                    if waiter != null and waiter != 0 {
+                        waiter.signal(READABLE ||| WRITABLE)
+                    }
+                    offset = offset + 1
+                }
+                blockIndex = blockIndex + 1
+            }
+            native.close(self.fd, self.wakeFd)
+        }
+    }
+}
+
+let Poller = {
+    traits*: PollerTraits
+    fd, wakeFd, blocks, next, generation, free, openLock, closed, failed, thread: undefined
+}
+
+let sharedPoller = null
+let shared = {
+    if sharedPoller == null {
+        sharedPoller = Poller.new()
+    }
+    sharedPoller
+}
+
+let current = {
+    let scheduler = Thread.current().scheduler
+    if scheduler != null and scheduler.ensurePoller != undefined {
+        scheduler.ensurePoller()
+    } else {
+        shared()
+    }
+}
+
+mod poller {
+    export Poller = Poller
+    export PollerTraits = PollerTraits
+    export PollWaiter = PollWaiter
+    export PollWaiterTraits = PollWaiterTraits
+    export READABLE = READABLE
+    export WRITABLE = WRITABLE
+    export current = current
+    export shared = shared
+}

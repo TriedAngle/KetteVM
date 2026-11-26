@@ -7,11 +7,11 @@ use sys.file { File }
 use sys.socket { Bytes, TcpListener, TcpStream }
 use atomic { AtomicI64 }
 use kette.syntax
-use threads { Thread }
+use threads { Thread, interrupt }
 use kettels as kls
 
 
-let pool = ThreadPool.new()
+let pool = ThreadPool.newInline()
 let inbox = Queue.new()
 let logLock = Mutex.new()
 let POLL_MIN_NANOS = 1000000
@@ -235,7 +235,7 @@ let ConnectionTraits = {
         self.io.outbox.close()
         let reader = self.io.reader
         if reader != null {
-            reader.interrupt()
+            interrupt(reader)
         }
         self
     }

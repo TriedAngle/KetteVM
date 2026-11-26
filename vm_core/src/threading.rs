@@ -1,15 +1,15 @@
 use crate::{
-    Args, AtomicI64Object, AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit, CallInfo,
-    Convert, DenseString, EdgeVisitable, Float, Handle, HandleScope, HandleSlice, Heap, HostCtx,
-    KetteTools, Map, MapInit, MapKind, Object, PropertyDescriptor, RuntimeId, SetupError, Smi,
-    Tagged, TaskStart, Termination, ThreadKind, ThreadObject, ThreadObjectInit, ThreadState,
-    ThreadStatus, Thrown, VM, Value, Visitor, VmError, extend_lifetime, prepare_task, raise,
-    raise_runtime, release_task_run, task_outcome,
+    Args, AtomicI64Object, AtomicI64ObjectInit, AtomicOptionGcSlot, AtomicRefObject,
+    AtomicRefObjectInit, CallInfo, Convert, DenseString, EdgeVisitable, Float, Handle, HandleScope,
+    HandleSlice, Heap, HostCtx, KetteTools, Map, MapInit, MapKind, Object, PropertyDescriptor,
+    RuntimeId, SetupError, Smi, Tagged, TaskStart, Termination, ThreadKind, ThreadObject,
+    ThreadObjectInit, ThreadState, ThreadStatus, Thrown, VM, Value, Visitor, VmError,
+    extend_lifetime, prepare_task, raise, raise_runtime, release_task_run, task_outcome,
 };
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -37,6 +37,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
     let thread_sleep_index = vm.register_native(thread_sleep);
     let thread_yield_index = vm.register_native(thread_yield);
     let thread_available_processors_index = vm.register_native(thread_available_processors);
+    let thread_drain_wake_index = vm.register_native(thread_drain_wake);
     let atomic_i64_new_index = vm.register_native(atomic_i64_new);
     let atomic_i64_load_index = vm.register_native(atomic_i64_load);
     let atomic_i64_store_index = vm.register_native(atomic_i64_store);
@@ -211,7 +212,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             heap,
             &scope,
             thread_prototype,
-            "interrupt",
+            "interruptNow",
             thread_interrupt_index,
             0,
         );
@@ -249,6 +250,15 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_prototype,
             "availableProcessors",
             thread_available_processors_index,
+            0,
+        );
+        Object::add_method(
+            thread_vm,
+            heap,
+            &scope,
+            thread_prototype,
+            "drainWake",
+            thread_drain_wake_index,
             0,
         );
 
@@ -374,6 +384,16 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
         let main_object = scope
             .cast::<Object>(heap, main.as_tagged(heap).erase())
             .expect("main thread object");
+        let prototype_name = thread_vm.interner().intern_str(heap, &scope, "prototype");
+        let prototype_name = scope.handle(prototype_name.as_tagged(heap));
+        Object::define_own_property_ordinary(
+            heap,
+            &scope,
+            main_object,
+            prototype_name,
+            PropertyDescriptor::data(thread_prototype.erase()),
+        )
+        .expect("install Thread.prototype");
         let main = main.as_tagged(heap);
         state.set_thread_object(main);
         let atomic_i64 = make_prototype(heap);
@@ -462,6 +482,8 @@ pub struct ThreadRegistry {
     states: Mutex<HashMap<u64, Arc<ThreadState>>>,
     next_id: AtomicUsize,
     attached: Mutex<HashMap<std::thread::ThreadId, Arc<ThreadState>>>,
+    wake_queue: Mutex<Vec<AtomicOptionGcSlot<ThreadObject>>>,
+    wake_event: Condvar,
 }
 
 impl ThreadRegistry {
@@ -506,9 +528,28 @@ impl ThreadRegistry {
             .remove(&std::thread::current().id());
     }
 
+    pub fn push_wake(&self, heap: &Heap, thread: Tagged<'_, ThreadObject>) {
+        let slot = unsafe { AtomicOptionGcSlot::from_value(heap.known().the_hole.raw()) };
+        slot.store(thread);
+        let mut queue = self.wake_queue.lock().unwrap();
+        queue.push(slot);
+        self.wake_event.notify_all();
+    }
+
+    pub fn drain_wake(&self) -> Vec<AtomicOptionGcSlot<ThreadObject>> {
+        let mut queue = self.wake_queue.lock().unwrap();
+        while queue.is_empty() {
+            queue = self.wake_event.wait(queue).unwrap();
+        }
+        core::mem::take(&mut *queue)
+    }
+
     pub fn visit_edges(&self, visitor: &mut dyn Visitor) {
         for state in self.states.lock().unwrap().values() {
             state.visit_edges(visitor);
+        }
+        for slot in self.wake_queue.lock().unwrap().iter() {
+            visitor.visit(slot.as_raw());
         }
     }
 }
@@ -718,9 +759,10 @@ fn run_thread(vm: VM, task_state: Arc<ThreadState>, runtime: RuntimeId) {
                 object.as_ref().set_exception(heap, exception);
             }
         }
-        let (_, _, state) = thread.split();
-        state.mark_finished();
+        let (_, heap, state) = thread.split();
+        let waiters = state.finish();
         vm.remove_thread_state(state.id());
+        vm.wake_waiters(heap, waiters);
         vm.notify_thread_event();
     });
 }
@@ -736,21 +778,31 @@ fn thread_join<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<
         let Some(object) = scope.cast::<ThreadObject>(heap, call.receiver.as_tagged(heap)) else {
             raise!(vm, heap, state, VmError::InvalidOperandType);
         };
-        if object.as_tagged(heap).is_virtual(heap) {
-            if object.as_tagged(heap).state(heap) != ThreadStatus::Terminated {
-                raise!(vm, heap, state, VmError::InvalidOperandType);
-            }
-            if let Some(exception) = object.as_tagged(heap).exception(heap) {
-                let exception = scope.handle(exception);
-                state.set_pending_exception(exception.as_tagged(heap).erase());
-                return raise_runtime(heap, Thrown);
-            }
-            return vm.known().undefined.get(heap).erase();
-        }
         if object.as_tagged(heap).state(heap) == ThreadStatus::New {
             return vm.known().undefined.get(heap).erase();
         }
-        if object.as_tagged(heap).state(heap) != ThreadStatus::Terminated
+        let current = state
+            .thread_object(heap)
+            .and_then(|object| object.erase().get_as::<ThreadObject>(heap));
+        let current_virtual = current.is_some_and(|thread| thread.is_virtual(heap));
+        let current = current.map(|thread| scope.handle(thread));
+        if current_virtual {
+            while object.as_tagged(heap).state(heap) != ThreadStatus::Terminated {
+                let Some(wait_state) = state_for(vm, heap, object.as_tagged(heap)) else {
+                    break;
+                };
+                let Some(current) = current else {
+                    raise!(vm, heap, state, VmError::InvalidOperandType);
+                };
+                if !wait_state.try_add_waiter(heap, current.as_tagged(heap)) {
+                    break;
+                }
+                state.park(&mut heap);
+                if current.as_tagged(heap).is_interrupted(heap) {
+                    break;
+                }
+            }
+        } else if object.as_tagged(heap).state(heap) != ThreadStatus::Terminated
             && let Some(wait_state) = state_for(vm, heap, object.as_tagged(heap))
         {
             wait_state.wait_finished(&mut heap);
@@ -758,9 +810,12 @@ fn thread_join<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<
         if vm.is_shutdown() {
             return shutdown_now(vm, heap, state);
         }
-        if let Some(exception) = object.as_tagged(heap).exception(heap) {
+        let target = object.as_tagged(heap);
+        if let Some(exception) = target.exception(heap) {
             let exception = scope.handle(exception);
-            object.as_tagged(heap).clear_exception(heap);
+            if !target.is_virtual(heap) {
+                target.clear_exception(heap);
+            }
             state.set_pending_exception(exception.as_tagged(heap).erase());
             return raise_runtime(heap, Thrown);
         }
@@ -852,6 +907,23 @@ fn thread_nano_time<'a>(_ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> 
     Smi::new(origin.elapsed().as_nanos().max(1) as i64).into_tagged()
 }
 
+fn thread_drain_wake<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
+    let waiters = heap.enter_syscall(|| vm.drain_wake());
+    state.handle_scope(|scope| {
+        let mut values: Vec<Tagged<Value>> = Vec::with_capacity(waiters.len());
+        for slot in &waiters {
+            if let Some(thread) = slot.load(heap) {
+                values.push(thread.erase());
+            }
+        }
+        let staged = scope.stage(&values);
+        heap.new_array(&scope, staged).erase()
+    })
+}
+
 fn thread_available_processors<'a>(
     _ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
@@ -869,7 +941,7 @@ fn thread_unpark<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagge
         raise!(vm, heap, state, VmError::InvalidOperandType);
     };
     let Some(task) = state_for(vm, heap, target) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        return Convert::boolean(heap, false);
     };
     let woke = task.unpark();
     if woke {
@@ -984,11 +1056,8 @@ fn thread_mount<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged
             }
             target.as_tagged(heap).set_state(ThreadStatus::Terminated);
             release_task_run(&target_state);
-            for slot in target_state.take_waiter_slots() {
-                if let Some(waiter) = slot.load(heap) {
-                    waiter.set_state(ThreadStatus::Ready);
-                }
-            }
+            let waiters = target_state.finish();
+            vm.wake_waiters(heap, waiters);
         }
         Convert::boolean(heap, resubmit)
     })
@@ -1002,12 +1071,11 @@ fn thread_interrupt<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Ta
         raise!(vm, heap, state, VmError::InvalidOperandType);
     };
     object.as_ref().set_interrupted(true);
-    if let Some(task) = state_for(vm, heap, object)
-        && task.unpark()
-    {
+    let woke = state_for(vm, heap, object).is_some_and(|task| task.unpark());
+    if woke {
         object.as_ref().set_state(ThreadStatus::Ready);
     }
-    vm.known().undefined.get(heap).erase()
+    Convert::boolean(heap, woke)
 }
 
 fn thread_is_interrupted<'a>(
@@ -1077,7 +1145,7 @@ fn thread_sleep<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged
             break;
         }
         let wait = (total - elapsed).min(Duration::from_millis(50));
-        heap.block_on(|| vm.wait_thread_event(wait));
+        heap.enter_syscall(|| vm.wait_thread_event(wait));
     }
     vm.known().undefined.get(heap).erase()
 }
@@ -1246,7 +1314,7 @@ fn atomic_ref_new<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagg
             heap.known().null.get_handle(heap, &scope).erase()
         };
         let raw = value.as_tagged(heap).raw();
-        if !raw.is_ptr() || raw.is_weak_ptr() {
+        if raw.is_weak_ptr() {
             raise!(vm, heap, state, VmError::InvalidOperandType);
         }
         let object = heap.allocate_handle::<AtomicRefObject>(
@@ -1287,7 +1355,7 @@ fn atomic_ref_store<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tag
         raise!(vm, heap, state, VmError::InvalidOperandType);
     };
     let value = args.get_handle(heap, 0).as_tagged(heap);
-    if !value.raw().is_ptr() || value.raw().is_weak_ptr() {
+    if value.raw().is_weak_ptr() {
         raise!(vm, heap, state, VmError::InvalidOperandType);
     }
     object
@@ -1308,7 +1376,7 @@ fn atomic_ref_swap<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagg
         raise!(vm, heap, state, VmError::InvalidOperandType);
     };
     let value = args.get_handle(heap, 0).as_tagged(heap);
-    if !value.raw().is_ptr() || value.raw().is_weak_ptr() {
+    if value.raw().is_weak_ptr() {
         raise!(vm, heap, state, VmError::InvalidOperandType);
     }
     object
@@ -1333,11 +1401,7 @@ fn atomic_ref_compare_exchange<'a>(
     };
     let expected = args.get_handle(heap, 0).as_tagged(heap);
     let value = args.get_handle(heap, 1).as_tagged(heap);
-    if !expected.raw().is_ptr()
-        || expected.raw().is_weak_ptr()
-        || !value.raw().is_ptr()
-        || value.raw().is_weak_ptr()
-    {
+    if expected.raw().is_weak_ptr() || value.raw().is_weak_ptr() {
         raise!(vm, heap, state, VmError::InvalidOperandType);
     }
     object.as_ref().compare_exchange(

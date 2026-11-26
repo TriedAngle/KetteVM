@@ -220,11 +220,15 @@ let DelaySchedulerTraits = {
     }
     parkNanos: |nanos| {
         let me = Thread.current()
+        let fired = AtomicI64.new(0)
         let task = self.schedule(nanos, {
+            fired.store(1)
             wake(me)
         })
         Thread.park()
+        let timedOut = fired.load() != 0
         self.cancel(task)
+        timedOut
     }
     sleep: |nanos| {
         let me = Thread.current()

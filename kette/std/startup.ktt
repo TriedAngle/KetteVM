@@ -1,6 +1,7 @@
 let ATOMIC_PATH = "kette/std/atomic.ktt"
 let SYNC_PATH = "kette/std/sync.ktt"
 let THREADS_PATH = "kette/std/threads.ktt"
+let POLLER_PATH = "kette/std/poller.ktt"
 let COLLECTIONS_TRAITS_PATH = "kette/std/collections/collections.ktt"
 let COLLECTIONS_SEQUENCE_PATH = "kette/std/collections/sequence.ktt"
 let COLLECTIONS_CHANNEL_PATH = "kette/std/collections/channel.ktt"
@@ -444,6 +445,9 @@ if !Modules.threads {
 }
 if !Modules.sync {
     KetteTools.evalFile(SYNC_PATH)
+}
+if !Modules.poller {
+    KetteTools.evalFile(POLLER_PATH)
 }
 if !Modules.collections or !Modules.collections.traits {
     KetteTools.evalFile(COLLECTIONS_TRAITS_PATH)

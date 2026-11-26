@@ -273,9 +273,9 @@ while window.isOpen() {
         gpu.recorderDraw({
             recorder: recorder
             firstVertex: 0
-            vertexCount: count
+            vertexCount: 6
             firstInstance: 0
-            instanceCount: 1
+            instanceCount: count
         })
     })
     gpu.recorderTransitionFrame({

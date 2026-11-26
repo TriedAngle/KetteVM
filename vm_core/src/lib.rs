@@ -37,6 +37,7 @@ pub mod lookup;
 pub mod materialize;
 pub mod native;
 pub mod objects;
+pub mod poller;
 pub mod prototype;
 pub mod source;
 pub mod stack;
@@ -445,7 +446,7 @@ impl ThreadState {
     pub fn wait_finished(&self, heap: &mut Heap) {
         let mut finished = self.sync.finished.lock().unwrap();
         while !*finished {
-            finished = heap.block_on(|| self.sync.finished_event.wait(finished).unwrap());
+            finished = heap.enter_syscall(|| self.sync.finished_event.wait(finished).unwrap());
         }
     }
 
@@ -657,9 +658,9 @@ impl ThreadState {
             park.parked = true;
             thread.as_ref().set_state(ThreadStatus::Blocked);
         }
-        // No park-state lock may be held across `block_on`: the safepoint park
+        // No park-state lock may be held across `enter_syscall`: the safepoint park
         // can wait for a collection, while an unparker needs the same lock.
-        heap.block_on(|| {
+        heap.enter_syscall(|| {
             let mut park = self.sync.park_state.lock().unwrap();
             let timed_out = match timeout {
                 Some(duration) => {
@@ -729,6 +730,26 @@ impl ThreadState {
 
     pub fn take_waiter_slots(&self) -> Vec<AtomicOptionGcSlot<ThreadObject>> {
         core::mem::take(&mut *self.sync.waiters.lock().unwrap())
+    }
+
+    /// Mark finished and hand off the joiners atomically with respect to
+    /// `try_add_waiter`, so a joiner never misses the notification.
+    pub fn finish(&self) -> Vec<AtomicOptionGcSlot<ThreadObject>> {
+        let mut finished = self.sync.finished.lock().unwrap();
+        *finished = true;
+        self.sync.finished_event.notify_all();
+        core::mem::take(&mut *self.sync.waiters.lock().unwrap())
+    }
+
+    pub fn try_add_waiter(&self, heap: &Heap, waiter: Tagged<'_, ThreadObject>) -> bool {
+        let finished = self.sync.finished.lock().unwrap();
+        if *finished {
+            return false;
+        }
+        let slot = unsafe { AtomicOptionGcSlot::from_value(heap.known().the_hole.raw()) };
+        slot.store(waiter);
+        self.sync.waiters.lock().unwrap().push(slot);
+        true
     }
 
     pub fn remove_waiter(&self, heap: &Heap, waiter: Tagged<'_, ThreadObject>) {
@@ -1240,15 +1261,11 @@ impl Thread {
             thread.set_exception(&self.heap, exception);
         }
         thread.set_state(ThreadStatus::Terminated);
-        state.mark_finished();
+        let waiters = state.finish();
         if thread.is_virtual(&self.heap) {
             self.vm.remove_thread_state(state.id());
         }
-        for slot in state.take_waiter_slots() {
-            if let Some(waiter) = slot.load(&self.heap) {
-                waiter.set_state(ThreadStatus::Ready);
-            }
-        }
+        self.vm.wake_waiters(&self.heap, waiters);
         Self::release_task(state);
     }
 
@@ -1429,7 +1446,7 @@ impl VM {
     }
 
     /// Wait up to `timeout` for a lifecycle event. The caller loops on its
-    /// own predicate. Must run inside [`Heap::block_on`] so the safepoint
+    /// own predicate. Must run inside [`Heap::enter_syscall`] so the safepoint
     /// does not wait on this thread.
     pub fn wait_thread_event(&self, timeout: Duration) {
         let guard = self.shared.thread_event_lock.lock().unwrap();
@@ -1569,6 +1586,19 @@ impl VM {
 
     pub fn thread_state(&self, id: u64) -> Option<Arc<ThreadState>> {
         self.shared.threads.get(id)
+    }
+
+    pub fn wake_waiters(&self, heap: &Heap, waiters: Vec<AtomicOptionGcSlot<ThreadObject>>) {
+        for slot in waiters {
+            if let Some(waiter) = slot.load(heap) {
+                waiter.as_ref().set_state(ThreadStatus::Ready);
+                self.shared.threads.push_wake(heap, waiter);
+            }
+        }
+    }
+
+    pub fn drain_wake(&self) -> Vec<AtomicOptionGcSlot<ThreadObject>> {
+        self.shared.threads.drain_wake()
     }
 
     pub fn remove_thread_state(&self, id: u64) -> Option<Arc<ThreadState>> {
