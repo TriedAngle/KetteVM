@@ -31,10 +31,13 @@
   ```
 
 - `ui/window.ktt`: renders the UI paint list in a GLFW window through tgpu.
+  Press `R` to hot-reload `ui/scene.ktt`, `N` to add a third window.
 
   ```sh
   cargo run -- kette/examples/ui/window.ktt
   ```
+
+- `ui/scene.ktt`: the reloadable UI scene used by `window.ktt` and the live image.
 
 - `tgpu/particles.ktt`: renders 10,000 GPU particles with tgpu.
 
@@ -61,3 +64,17 @@
   ```
 
 `modules/live_math.ktt` and `modules/live_stats.ktt` are support files loaded by `modules_live.ktt`.
+
+## Live UI image
+
+`kette/tools/kettels/live.ktt` runs the LSP server and the UI in one image:
+
+- the LSP loop runs on a platform thread,
+- GLFW/GPU/UI stay on the main thread,
+- saving `kette/examples/ui/scene.ktt` reloads the scene,
+- `KetteUi.addWindow("Third")` and `KetteUi.close()` can be evaluated from the REPL.
+
+In VS Code:
+
+- `Kette: Start UI Image` uses `kette.uiScript` (default `live.ktt`).
+- `Kette: Start Headless Image` goes back to `kette.serverScript` (default `kettels.ktt`).

@@ -9,7 +9,9 @@ let ClientApi = ffi.enum({
     none: 1,
 })
 let Key = ffi.enum({
-    escape: 256,
+    escape: 256
+    r: 82
+    n: 78
 })
 let Action = ffi.enum({
     release: 0,

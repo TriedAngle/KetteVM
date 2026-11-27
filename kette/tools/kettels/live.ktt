@@ -1,0 +1,66 @@
+// Live Kette image: LSP server + UI on the main thread.
+// Run: kettevm kette/tools/kettels/live.ktt -- --stdio
+
+KetteTools.evalFile("kette/tools/kettels/boot.ktt")
+
+use sys
+use sys.socket { TcpStream }
+use threads { Thread }
+use kettels as kls
+
+KetteTools.evalFile("kette/vendor/tgpu.ktt")
+KetteTools.evalFile("kette/vendor/glfw.ktt")
+KetteTools.evalFile("kette/examples/ui/app.ktt")
+
+use main_thread { MainThread }
+use ui_app { run }
+
+let connection = kls.Connection.new(TcpStream.fromFds(0, 1, false, kls.pool.ensurePoller()), "stdio", true)
+kls.startConnection(connection)
+
+let lsp = null
+
+let onReady = |api| {
+    kls.hooks.onSave = |uri, text| {
+        if kls.findSubstring(uri, "scene.ktt", 0) >= 0 {
+            MainThread.run(|| {
+                api.reload()
+            })
+        }
+    }
+    globalThis.KetteUi = {
+        reload: {
+            MainThread.run(|| {
+                api.reload()
+            })
+        }
+        addWindow: |title| {
+            MainThread.run(|| {
+                api.addWindow(title, 420, 320, 300, 180)
+            })
+        }
+        close: {
+            MainThread.run(|| {
+                api.window.setShouldClose(true)
+            })
+        }
+    }
+    lsp = Thread.newPlatform("kettels-lsp", {
+        kls.serve(connection)
+    })
+    lsp.start()
+}
+
+let onClose = {
+    kls.hooks.onSave = null
+    kls.inbox.close()
+    connection.close()
+    if lsp != null {
+        lsp.join()
+    }
+}
+
+run({
+    onReady: onReady
+    onClose: onClose
+})

@@ -14,6 +14,9 @@ use kettels as kls
 let pool = ThreadPool.newInline()
 let inbox = Queue.new()
 let logLock = Mutex.new()
+let hooks = {
+    onSave: null
+}
 let POLL_MIN_NANOS = 1000000
 let POLL_MAX_NANOS = 50000000
 let pause = |connection| {
@@ -472,6 +475,13 @@ let handleRequest = |connection, message| {
             if connection.documents[uri] != null {
                 kls.publishDiagnostics(connection, uri, connection.documents[uri])
             }
+            if hooks.onSave != null {
+                try {
+                    hooks.onSave(uri, connection.documents[uri])
+                } catch (error) {
+                    log("kettels: onSave failed: " + errorText(error))
+                }
+            }
         }
         :didClose => {
             let uri = textDocument(params).uri
@@ -902,7 +912,63 @@ let handleRequest = |connection, message| {
     true
 }
 
+let serve = |connection| {
+    log("kettels: image ready")
+    while true {
+        let item = inbox.take()
+        if item == null {
+            break
+        }
+        if item.accept != null {
+            try {
+                let accepted = Connection.new(item.accept, "tcp", false)
+                startConnection(accepted)
+                log("kettels: client connected")
+            } catch (error) {
+                log("kettels: accept failed: " + errorText(error))
+            }
+        } else if item.diagnostics != null {
+            let pending = item.diagnostics
+            pending.connection.diagnosticsTask = null
+            if pending.connection.documents[pending.uri] == pending.text {
+                try {
+                    kls.publishDiagnostics(pending.connection, pending.uri, pending.text)
+                } catch (error) {
+                    log("kettels: diagnostics failed: " + errorText(error))
+                }
+            }
+        } else {
+            let keepGoing = true
+            try {
+                keepGoing = handleRequest(item.connection, item.message)
+            } catch (error) {
+                let message = item.message
+                log("kettels: request failed: " + errorText(error))
+                if message.id != null {
+                    item.connection.respondError(message.id, -32603, errorText(error))
+                }
+            }
+            if !keepGoing {
+                break
+            }
+        }
+    }
+    if connection != null {
+        connection.close()
+        let reader = connection.io.reader
+        let writer = connection.io.writer
+        while (reader != null and reader.isAlive()) or (writer != null and writer.isAlive()) {
+            Thread.sleep(1)
+        }
+    }
+    inbox.close()
+    log("kettels: image stopped")
+    pool.shutdown()
+}
+
 mod kettels extend server {
+    export hooks = hooks
+    export serve = serve
     export pool = pool
     export inbox = inbox
     export logLock = logLock

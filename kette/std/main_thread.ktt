@@ -1,0 +1,78 @@
+use collections.queue { Queue }
+use sync { Condition, Mutex }
+use threads { Thread }
+
+let tasks = Queue.new()
+let owner = null
+let installed = 0
+
+let install = {
+    owner = Thread.current()
+    installed = 1
+}
+
+let isMain = {
+    installed == 1 and Thread.current() == owner
+}
+
+let run = |task| {
+    tasks.push(task)
+}
+
+let runSync = |task| {
+    if isMain() {
+        return task()
+    }
+    let lock = Mutex.new()
+    let condition = Condition.new()
+    let finished = false
+    let result = null
+    let failure = null
+    tasks.push({
+        try {
+            result = task()
+        } catch (error) {
+            failure = error
+        }
+        lock.lock()
+        finished = true
+        condition.signal()
+        lock.unlock()
+    })
+    lock.lock()
+    while !finished {
+        condition.await(lock)
+    }
+    lock.unlock()
+    if failure != null {
+        throw failure
+    }
+    result
+}
+
+let pump = {
+    let task = tasks.tryTake()
+    while task != null {
+        try {
+            task()
+        } catch (error) {
+            if Modules.sys != undefined and Modules.sys.writeStderr != undefined {
+                let message = if error.message != null { error.message } else { error }
+                Modules.sys.writeStderr("main: " + message + "\n")
+            }
+        }
+        task = tasks.tryTake()
+    }
+}
+
+let MainThread = {
+    install: install
+    isMain: isMain
+    run: run
+    runSync: runSync
+    pump: pump
+}
+
+mod main_thread {
+    export MainThread = MainThread
+}

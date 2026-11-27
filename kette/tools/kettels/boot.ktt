@@ -1,0 +1,36 @@
+// Loads the std library, kettels modules, and source tracking.
+let env = KetteTools.primitives.env
+let loadedFiles = []
+
+KetteTools.setSourceInfo("complete")
+
+let noteLoaded = |path| {
+    if !loadedFiles.includes(path) {
+        loadedFiles.push(path)
+    }
+}
+
+let evalFile = KetteTools.evalFile
+KetteTools.evalFile = |path| {
+    noteLoaded(path)
+    evalFile(path)
+}
+if env.script != null {
+    noteLoaded(env.script)
+}
+
+if globalThis.Modules == undefined {
+    KetteTools.evalFile("kette/std/startup.ktt")
+}
+globalThis.KETTEFMT_LIBRARY = true
+KetteTools.evalFile("kette/tools/kettefmt.ktt")
+
+mod kettels {
+    export env = env
+    export loadedFiles = loadedFiles
+    export noteLoaded = noteLoaded
+}
+
+KetteTools.evalFile("kette/tools/kettels/utils.ktt")
+KetteTools.evalFile("kette/tools/kettels/semantics.ktt")
+KetteTools.evalFile("kette/tools/kettels/server.ktt")

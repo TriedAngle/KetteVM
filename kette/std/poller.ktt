@@ -203,7 +203,8 @@ let PollerTraits = {
     fail: |error| {
         if self.failed.compareExchange(0, 1) == 0 {
             if Modules.sys != undefined and Modules.sys.writeStderr != undefined {
-                Modules.sys.writeStderr("poller: " + error + "\n")
+                let message = if error.message != null { error.message } else { error }
+                Modules.sys.writeStderr("poller: " + message + "\n")
             }
         }
     }

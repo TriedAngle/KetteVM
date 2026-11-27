@@ -14,7 +14,9 @@
     "onLanguage:kette",
     "onView:kette.commands",
     "onView:kette.repl",
-    "onView:kette.loadedFiles"
+    "onView:kette.loadedFiles",
+    "onCommand:kette.startUiImage",
+    "onCommand:kette.startHeadlessImage"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -99,6 +101,14 @@
         "title": "Kette: Restart Image"
       },
       {
+        "command": "kette.startUiImage",
+        "title": "Kette: Start UI Image"
+      },
+      {
+        "command": "kette.startHeadlessImage",
+        "title": "Kette: Start Headless Image"
+      },
+      {
         "command": "kette.openRepl",
         "title": "Kette: REPL"
       },
@@ -180,7 +190,12 @@
         "kette.serverScript": {
           "type": "string",
           "default": "kette/tools/kettels/kettels.ktt",
-          "description": "Image LSP script, relative to the workspace root."
+          "description": "Headless image LSP script, relative to the workspace root."
+        },
+        "kette.uiScript": {
+          "type": "string",
+          "default": "kette/tools/kettels/live.ktt",
+          "description": "UI image LSP script, relative to the workspace root."
         },
         "kette.root": {
           "type": "string",

@@ -86,6 +86,8 @@ class CommandsViewProvider {
   <button data-command="kette.openRepl" class="secondary">Open REPL</button>
   <button data-command="kette.showTranscript" class="secondary">Show Transcript</button>
   <button data-command="kette.imageInfo" class="secondary">Image Info</button>
+  <button data-command="kette.startUiImage" class="secondary">Start UI Image</button>
+  <button data-command="kette.startHeadlessImage" class="secondary">Start Headless Image</button>
   <button data-command="kette.restart" class="secondary">Restart Image</button>
 
   <p class="hint">Eval sends text to the running image. It does not re-evaluate on every keystroke.</p>
@@ -617,8 +619,12 @@ async function start(context) {
   status.show();
 
   const root = findRoot();
-  const command = vscode.workspace.getConfiguration("kette").get("serverCommand") || "kettevm";
-  const script = vscode.workspace.getConfiguration("kette").get("serverScript") || "kette/tools/kettels/kettels.ktt";
+  const config = vscode.workspace.getConfiguration("kette");
+  const command = config.get("serverCommand") || "kettevm";
+  const useUi = context.globalState.get("kette.useUi", false);
+  const script = useUi
+    ? (config.get("uiScript") || "kette/tools/kettels/live.ktt")
+    : (config.get("serverScript") || "kette/tools/kettels/kettels.ktt");
   const scriptPath = path.isAbsolute(script) ? script : path.join(root, script);
   if (!fs.existsSync(scriptPath)) {
     output.appendLine(`cannot find ${scriptPath}`);
@@ -814,6 +820,16 @@ async function start(context) {
     }),
     vscode.commands.registerCommand("kette.restart", async () => {
       vscode.window.showInformationMessage("Kette: restarting image");
+      await vscode.commands.executeCommand("workbench.action.reloadWindow");
+    }),
+    vscode.commands.registerCommand("kette.startUiImage", async () => {
+      await context.globalState.update("kette.useUi", true);
+      vscode.window.showInformationMessage("Kette: starting UI image");
+      await vscode.commands.executeCommand("workbench.action.reloadWindow");
+    }),
+    vscode.commands.registerCommand("kette.startHeadlessImage", async () => {
+      await context.globalState.update("kette.useUi", false);
+      vscode.window.showInformationMessage("Kette: starting headless image");
       await vscode.commands.executeCommand("workbench.action.reloadWindow");
     })
   );
