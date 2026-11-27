@@ -24,6 +24,7 @@ pub struct LoopMatchInterpreter;
 #[cfg(not(debug_assertions))]
 impl Interpreter for LoopMatchInterpreter {
     const EXECUTE: EntryFn = execute;
+    const RESUME: vm_core::ResumeFn = resume;
 }
 
 #[inline(always)]
@@ -113,6 +114,12 @@ macro_rules! reenter {
         if raw == sentinel {
             $ctx.set_throw_pc($pc);
             throw_ptr()
+        } else if $ctx.state().park_requested() {
+            let _ = $ctx.state().take_park_request();
+            $ctx.state().set_resume_pc($next_pc);
+            $ctx.state().acc_slot().store(acc!($acc, $ctx));
+            $ctx.state().set_park_pending(true);
+            core::ptr::null()
         } else {
             offset($ctx, $next_pc)
         }
@@ -152,6 +159,41 @@ pub fn execute<'a>(
     )
 }
 
+/// Continue a parked task at `resume_pc` on its live frame.
+#[cfg(not(debug_assertions))]
+pub fn resume<'a>(
+    vm: &'a VM,
+    heap: &'a mut Heap,
+    state: &'a ThreadState,
+) -> Result<Tagged<'a, Value>> {
+    let stack = state.stack();
+    state.enter_execute();
+    let result = state.handle_scope(|scope| {
+        let mut ctx = Ctx::new(vm, state, heap, state.task_base());
+        if state.frame_base() != state.task_base() {
+            ctx.switch_frame(state.frame_base());
+        }
+        ctx.reload_code();
+        let ip = offset(&ctx, state.resume_pc());
+        let acc = Acc::set(state.acc_slot().get(ctx.heap()));
+        let result = run_dispatch(&mut ctx, ip, acc)?;
+        drop(ctx);
+        let rooted = scope.handle(result.get(heap));
+        if state.park_pending() {
+            return Ok(rooted.as_tagged(heap));
+        }
+        stack.set_top(0);
+        state.set_frame_active(false);
+        if rooted.as_tagged(heap) == heap.known().exception.get(heap) {
+            Err(Thrown)
+        } else {
+            Ok(rooted.as_tagged(heap))
+        }
+    });
+    state.leave_execute();
+    result
+}
+
 pub fn execute_with<'a>(
     vm: &VM,
     runtime: &dyn ErasedRuntimeState,
@@ -171,10 +213,15 @@ pub fn execute_with<'a>(
     let was_active = state.is_frame_active();
     let outer = was_active.then(|| state.frame_base());
 
-    state.handle_scope(|scope| {
+    state.enter_execute();
+    let result = state.handle_scope(|scope| {
         let result = start(
             vm, runtime, heap, state, callable, args, new_target, dispatch,
         )?;
+        if state.park_pending() {
+            let rooted = scope.handle(result);
+            return Ok(rooted.as_tagged(heap));
+        }
         let rooted = scope.handle(result);
         let threw = rooted.as_tagged(heap) == heap.known().exception.get(heap);
 
@@ -189,7 +236,9 @@ pub fn execute_with<'a>(
         } else {
             Ok(rooted.as_tagged(heap))
         }
-    })
+    });
+    state.leave_execute();
+    result
 }
 
 fn start<'b>(
@@ -249,6 +298,9 @@ fn start<'b>(
                     bail!(vm, heap, state, VmError::StackOverflow);
                 }
             };
+            if !state.is_frame_active() {
+                state.set_task_base(frame.base);
+            }
             state.set_frame_base(frame.base);
             state.set_frame_active(true);
 
@@ -261,10 +313,15 @@ fn start<'b>(
 
 #[cfg(not(debug_assertions))]
 fn match_dispatch<'h>(ctx: &mut Ctx<'h>) -> Result<Acc> {
-    let mut ip = ctx.code_ptr();
-    let mut regs = unsafe { Regs::new(ctx.regs_ptr()) };
     let roots = RootsArg::new(ctx.vm().known());
-    let mut acc = Acc::set(roots.undefined.get(ctx.heap()).erase());
+    let acc = Acc::set(roots.undefined.get(ctx.heap()).erase());
+    run_dispatch(ctx, ctx.code_ptr(), acc)
+}
+
+#[cfg(not(debug_assertions))]
+fn run_dispatch<'h>(ctx: &mut Ctx<'h>, mut ip: *const u8, mut acc: Acc) -> Result<Acc> {
+    let mut regs = ctx.regs();
+    let roots = RootsArg::new(ctx.vm().known());
     let mut frame_base = ctx.frame_base();
 
     loop {
@@ -283,7 +340,7 @@ fn match_dispatch<'h>(ctx: &mut Ctx<'h>) -> Result<Acc> {
                 Unwind::Caught { pc, ex } => {
                     acc = Acc::set(ex);
                     frame_base = ctx.frame_base();
-                    regs = unsafe { Regs::new(ctx.regs_ptr()) };
+                    regs = ctx.regs();
                     ctx.reload_code();
                     ip = offset(ctx, pc);
                 }
@@ -429,7 +486,6 @@ pub fn call_enter<'h>(
     staged: Result<StagedCall, CallFault>,
     pc: usize,
     next_pc: usize,
-    regs: Regs,
     acc: &mut Acc,
     ctx: &mut Ctx<'h>,
     roots: RootsArg<'h>,
@@ -449,19 +505,19 @@ pub fn call_enter<'h>(
             reenter!(ctx, acc, pc, next_pc, v)
         }
         Ok(StagedCall::Proxy { callee_reg, staged }) => {
-            let v = proxy_apply_staged(ctx, roots, regs, callee_reg, staged);
+            let v = proxy_apply_staged(ctx, callee_reg, staged);
             reenter!(ctx, acc, pc, next_pc, v.get(ctx.heap()))
         }
         Ok(StagedCall::Bound { callee_reg, staged }) => {
-            let v = bound_apply_staged(ctx, roots, regs, callee_reg, staged);
+            let v = bound_apply_staged(ctx, callee_reg, staged);
             reenter!(ctx, acc, pc, next_pc, v.get(ctx.heap()))
         }
     }
 }
 
 macro_rules! call_enter {
-    ($ctx:expr, $regs:expr, $acc:expr, $pc:expr, $next_pc:expr, $roots:expr, $staged:expr) => {
-        return call_enter($staged, $pc, $next_pc, $regs, $acc, $ctx, $roots)
+    ($ctx:expr, $acc:expr, $pc:expr, $next_pc:expr, $roots:expr, $staged:expr) => {
+        return call_enter($staged, $pc, $next_pc, $acc, $ctx, $roots)
     };
 }
 
@@ -515,7 +571,7 @@ pub fn op_call<'h, const STRIDE: usize>(
         ops.signed::<1>(),
         ops.unsigned::<2>(),
     );
-    call_enter!(ctx, regs, acc, pc, next_pc, roots, staged)
+    call_enter!(ctx, acc, pc, next_pc, roots, staged)
 }
 
 #[inline(always)]
@@ -541,7 +597,7 @@ pub fn op_call_no_feedback<'h, const STRIDE: usize>(
         callee.call_target(ctx.heap()),
         staged,
     );
-    call_enter!(ctx, regs, acc, pc, next_pc, roots, result)
+    call_enter!(ctx, acc, pc, next_pc, roots, result)
 }
 #[inline(always)]
 pub fn op_call_function<'h, const STRIDE: usize, const ARGC: usize>(
@@ -565,7 +621,7 @@ pub fn op_call_function<'h, const STRIDE: usize, const ARGC: usize>(
                 roots.undefined.get(ctx.heap()).erase(),
                 &[],
             );
-            call_enter!(ctx, regs, acc, pc, next_pc, roots, staged)
+            call_enter!(ctx, acc, pc, next_pc, roots, staged)
         }
         1 => {
             decode!(CallFunction1, ip, ctx, ops, _next, pc, next_pc);
@@ -581,7 +637,7 @@ pub fn op_call_function<'h, const STRIDE: usize, const ARGC: usize>(
                 roots.undefined.get(ctx.heap()).erase(),
                 &[arg0][..1],
             );
-            call_enter!(ctx, regs, acc, pc, next_pc, roots, staged)
+            call_enter!(ctx, acc, pc, next_pc, roots, staged)
         }
         _ => {
             decode!(CallFunction2, ip, ctx, ops, _next, pc, next_pc);
@@ -598,7 +654,7 @@ pub fn op_call_function<'h, const STRIDE: usize, const ARGC: usize>(
                 roots.undefined.get(ctx.heap()).erase(),
                 &[arg0, arg1][..2],
             );
-            call_enter!(ctx, regs, acc, pc, next_pc, roots, staged)
+            call_enter!(ctx, acc, pc, next_pc, roots, staged)
         }
     }
 }
@@ -626,7 +682,7 @@ pub fn op_call_method<'h, const STRIDE: usize, const ARGC: usize>(
                 recv,
                 &[],
             );
-            call_enter!(ctx, regs, acc, pc, next_pc, roots, staged)
+            call_enter!(ctx, acc, pc, next_pc, roots, staged)
         }
         1 => {
             decode!(CallMethod1, ip, ctx, ops, _next, pc, next_pc);
@@ -643,7 +699,7 @@ pub fn op_call_method<'h, const STRIDE: usize, const ARGC: usize>(
                 recv,
                 &[arg0][..1],
             );
-            call_enter!(ctx, regs, acc, pc, next_pc, roots, staged)
+            call_enter!(ctx, acc, pc, next_pc, roots, staged)
         }
         _ => {
             decode!(CallMethod2, ip, ctx, ops, _next, pc, next_pc);
@@ -661,7 +717,7 @@ pub fn op_call_method<'h, const STRIDE: usize, const ARGC: usize>(
                 recv,
                 &[arg0, arg1][..2],
             );
-            call_enter!(ctx, regs, acc, pc, next_pc, roots, staged)
+            call_enter!(ctx, acc, pc, next_pc, roots, staged)
         }
     }
 }
@@ -813,6 +869,8 @@ pub fn step_binary_op<'h, const STRIDE: usize>(
         callee_reg,
     )
     .and_then(|()| {
+        // The operator lookup may have re-entered and moved the stack.
+        let regs = ctx.regs();
         let heap = ctx.heap();
         let callee = regs.get(callee_reg, heap);
         let recv = regs.get(recv_reg, heap);
@@ -829,7 +887,7 @@ pub fn step_binary_op<'h, const STRIDE: usize>(
             &[arg],
         )
     });
-    call_enter!(ctx, regs, acc, pc, next_pc, roots, staged)
+    call_enter!(ctx, acc, pc, next_pc, roots, staged)
 }
 
 #[inline(always)]
@@ -852,6 +910,8 @@ pub fn step_unary_op<'h, const STRIDE: usize>(
         callee_reg,
     )
     .and_then(|()| {
+        // The operator lookup may have re-entered and moved the stack.
+        let regs = ctx.regs();
         let heap = ctx.heap();
         let callee = regs.get(callee_reg, heap);
         let recv = regs.get(recv_reg, heap);
@@ -867,7 +927,7 @@ pub fn step_unary_op<'h, const STRIDE: usize>(
             &[],
         )
     });
-    call_enter!(ctx, regs, acc, pc, next_pc, roots, staged)
+    call_enter!(ctx, acc, pc, next_pc, roots, staged)
 }
 
 #[inline(always)]

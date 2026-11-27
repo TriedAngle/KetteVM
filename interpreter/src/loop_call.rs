@@ -9,7 +9,7 @@ use bytecode::Opcode;
 use handler_derive::loop_call_table;
 use vm_core::{
     Acc, Ctx, EntryFn, ErasedRuntimeState, Handle, HandleSlice, Heap, Interpreter, Object, Regs,
-    Result, Tagged, ThreadState, Unwind, VM, Value, interpreter::unwind,
+    Result, Tagged, ThreadState, Thrown, Unwind, VM, Value, interpreter::unwind,
 };
 
 type DebugHandler = for<'h> fn(*const u8, Regs, &mut Acc, &mut Ctx<'h>, RootsArg<'h>) -> *const u8;
@@ -157,6 +157,7 @@ pub struct LoopCallInterpreter;
 
 impl Interpreter for LoopCallInterpreter {
     const EXECUTE: EntryFn = execute;
+    const RESUME: vm_core::ResumeFn = resume;
 }
 
 pub fn execute<'a>(
@@ -173,16 +174,54 @@ pub fn execute<'a>(
     )
 }
 
+/// Continue a parked task at `resume_pc` on its live frame.
+pub fn resume<'a>(
+    vm: &'a VM,
+    heap: &'a mut Heap,
+    state: &'a ThreadState,
+) -> Result<Tagged<'a, Value>> {
+    let stack = state.stack();
+    state.enter_execute();
+    let result = state.handle_scope(|scope| {
+        let mut ctx = Ctx::new(vm, state, heap, state.task_base());
+        if state.frame_base() != state.task_base() {
+            ctx.switch_frame(state.frame_base());
+        }
+        ctx.reload_code();
+        let ip = unsafe { ctx.code_ptr().add(state.resume_pc()) };
+        let acc = Acc::set(state.acc_slot().get(ctx.heap()));
+        let result = dispatch_at(&mut ctx, ip, acc)?;
+        drop(ctx);
+        let rooted = scope.handle(result.get(heap));
+        if state.park_pending() {
+            return Ok(rooted.as_tagged(heap));
+        }
+        stack.set_top(0);
+        state.set_frame_active(false);
+        if rooted.as_tagged(heap) == heap.known().exception.get(heap) {
+            Err(Thrown)
+        } else {
+            Ok(rooted.as_tagged(heap))
+        }
+    });
+    state.leave_execute();
+    result
+}
+
 pub fn dispatch<'h>(ctx: &mut Ctx<'h>) -> Result<Acc> {
-    let mut ip = ctx.code_ptr();
-    let mut regs = unsafe { Regs::new(ctx.regs_ptr()) };
     let roots = RootsArg::new(ctx.vm().known());
-    let mut acc = Acc::set(roots.undefined.get(ctx.heap()).erase());
+    let acc = Acc::set(roots.undefined.get(ctx.heap()).erase());
+    dispatch_at(ctx, ctx.code_ptr(), acc)
+}
+
+pub fn dispatch_at<'h>(ctx: &mut Ctx<'h>, mut ip: *const u8, mut acc: Acc) -> Result<Acc> {
+    let mut regs = ctx.regs();
+    let roots = RootsArg::new(ctx.vm().known());
 
     loop {
         let op = unsafe { *ip };
         ip = NARROW[op as usize](ip, regs, &mut acc, ctx, roots);
-        regs = unsafe { Regs::new(ctx.regs_ptr()) };
+        regs = ctx.regs();
 
         if ip.is_null() {
             return Ok(acc);
@@ -191,7 +230,7 @@ pub fn dispatch<'h>(ctx: &mut Ctx<'h>) -> Result<Acc> {
             match unwind(ctx, ctx.throw_pc()) {
                 Unwind::Caught { pc, ex } => {
                     acc = Acc::set(ex);
-                    regs = unsafe { Regs::new(ctx.regs_ptr()) };
+                    regs = ctx.regs();
                     ctx.reload_code();
                     ip = offset(ctx, pc);
                 }

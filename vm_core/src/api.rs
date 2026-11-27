@@ -22,8 +22,15 @@ pub type EntryFn = for<'a, 'v, 's, 'c, 'r, 'n, 't> fn(
     new_target: Option<Handle<'n, Value>>,
 ) -> Result<Tagged<'a, Value>>;
 
+/// Re-enter the interpreter loop at `ThreadState::resume_pc` on the
+/// already-live frame: used when a parked task is resumed.
+pub type ResumeFn =
+    for<'a> fn(vm: &'a VM, heap: &'a mut Heap, state: &'a ThreadState) -> Result<Tagged<'a, Value>>;
+
 pub trait Interpreter {
     const EXECUTE: EntryFn;
+    /// Re-enter a parked task on its live frame.
+    const RESUME: ResumeFn;
 }
 
 /// Index of an installed runtime in the VM's runtime list. Every callable

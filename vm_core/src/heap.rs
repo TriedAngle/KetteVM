@@ -843,7 +843,7 @@ impl EdgeVisitable for () {
 
 /// Type-erased per-thread heap.
 pub struct Heap {
-    /// The carrier's allocator. A suspended task's stable view has `None` until a carrier swaps its allocator in.
+    /// The carrier's allocator.
     local: Option<Box<dyn LocalHeap>>,
     tlab: Tlab,
     known: *const WellKnown,
@@ -857,27 +857,7 @@ unsafe impl Send for Heap {}
 impl Heap {
     #[inline(always)]
     fn local(&self) -> &dyn LocalHeap {
-        self.local
-            .as_deref()
-            .expect("heap used while its task is suspended")
-    }
-
-    /// A stable per-task view: same known objects, no allocator yet.
-    pub fn task_view(&self) -> Heap {
-        Heap {
-            local: None,
-            tlab: Tlab::empty(),
-            known: self.known,
-            prototype_registry: self.prototype_registry,
-            #[cfg(feature = "stress-minor-gc")]
-            stress_armed: std::sync::Arc::clone(&self.stress_armed),
-        }
-    }
-
-    /// Move the allocator between a carrier and a task view.
-    pub fn swap_allocator(&mut self, other: &mut Heap) {
-        std::mem::swap(&mut self.local, &mut other.local);
-        std::mem::swap(&mut self.tlab, &mut other.tlab);
+        self.local.as_deref().expect("heap used while detached")
     }
 
     #[inline]

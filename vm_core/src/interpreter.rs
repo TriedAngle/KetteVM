@@ -18,16 +18,45 @@ pub const SAFEPOINT_INTERVAL: u32 = 1 << 12;
 /// slot offsets (negative = locals below the frame header, positive =
 /// parameters above it, receiver = 0).
 #[derive(Clone, Copy)]
-pub struct Regs(*mut Register);
+pub struct Regs {
+    ptr: *mut Register,
+    #[cfg(debug_assertions)]
+    stamp: Option<crate::stack::StackStamp>,
+}
 
 impl Regs {
-    /// # Safety
-    /// `base` is a rooted window of the running frame; no GC before the
-    /// last use of this handle or anything loaded through it.
+    /// A stamped window over `base` on `stack` (debug builds reject use
+    /// after the buffer moved).
     #[inline(always)]
-    pub unsafe fn new(base: *mut Register) -> Regs {
-        Regs(base)
+    pub fn on_stack(stack: &Stack, base: usize) -> Regs {
+        #[cfg(debug_assertions)]
+        {
+            Regs {
+                // Safety: `base` is a live frame anchor.
+                ptr: unsafe { stack.slots_ptr().add(base) },
+                stamp: Some(stack.stamp()),
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            Regs {
+                // Safety: `base` is a live frame anchor.
+                ptr: unsafe { stack.slots_ptr().add(base) },
+            }
+        }
     }
+
+    #[cfg(debug_assertions)]
+    #[inline(always)]
+    fn check(&self) {
+        if let Some(stamp) = self.stamp {
+            stamp.check();
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[inline(always)]
+    fn check(&self) {}
 
     /// Safe by the register-file invariant: slots hold strong, valid
     /// values from frame setup until the frame pops (the collector
@@ -35,16 +64,18 @@ impl Regs {
     /// value to the GC epoch, like `Register::get(heap)`.
     #[inline(always)]
     pub fn get<'h>(&self, i: i32, heap: &'h Heap) -> Tagged<'h, Value> {
+        self.check();
         let _ = heap;
         // Safety: the invariant above.
-        unsafe { Tagged::from_value_unchecked((*self.0.offset(i as isize)).raw()) }
+        unsafe { Tagged::from_value_unchecked((*self.ptr.offset(i as isize)).raw()) }
     }
 
     #[inline(always)]
     pub fn set(&self, i: i32, v: Tagged<'_, Value>) {
+        self.check();
         // Safety: the window invariant covers this slot.
         unsafe {
-            (*self.0.offset(i as isize)).store(v);
+            (*self.ptr.offset(i as isize)).store(v);
         }
     }
 }
@@ -323,9 +354,10 @@ impl<'s> Ctx<'s> {
         self.stack().frame_header(self.frame_base()).constants(heap)
     }
 
+    /// The current frame's register window, stamped against a move.
     #[inline(always)]
-    pub fn regs_ptr(&self) -> *mut Register {
-        unsafe { self.stack().slots_ptr().add(self.frame_base()) }
+    pub fn regs(&self) -> Regs {
+        Regs::on_stack(self.stack(), self.frame_base())
     }
 
     #[inline(always)]
@@ -396,24 +428,31 @@ impl<'s> Ctx<'s> {
     ) -> Tagged<'_, Value> {
         let (vm, state) = (self.vm, self.state);
         let f = vm.native(rt);
-        let stack = state.stack();
-        let saved = stack.top();
-        let bump = stack.rooting_top(args);
-        if let Some(top) = bump {
-            stack.set_top(top);
-        }
-        let nctx = HostCtx::new(vm, state.runtime(vm, self.heap()), self.heap_mut(), state);
-        let v = f(
-            nctx,
-            CallInfo {
-                callee,
-                receiver,
-                new_target: None,
-            },
-            args,
-        );
-        if bump.is_some() {
-            stack.set_top(saved);
+        // Native frames may re-enter the interpreter and grow (move) the
+        // stack; stage every handle they can see in the handle block,
+        // which never moves.
+        let v = state.handle_scope(|scope| {
+            let heap = self.heap_mut();
+            let receiver = scope.handle(receiver.as_tagged(heap));
+            let callee = callee.map(|callee| scope.handle(callee.as_tagged(heap)));
+            let args = scope.stage_args(args);
+            let nctx = HostCtx::new(vm, state.runtime(vm, heap), heap, state);
+            f(
+                nctx,
+                CallInfo {
+                    callee,
+                    receiver,
+                    new_target: None,
+                },
+                args,
+            )
+        });
+        // A park below the task's top interpreter entry (a nested
+        // interpreter call or native callback) has Rust frames below it
+        // and must pin; a top-level park returns to the carrier.
+        let nested = state.execute_depth() > 1;
+        if nested && let Some(request) = state.take_park_request() {
+            state.pin_park(request);
         }
         v
     }

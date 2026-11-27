@@ -272,7 +272,7 @@ pub fn call_scatter_start_sized<'a, const STRIDE: usize, const METHOD: bool, con
             )
         }
         CallProbe::Native(rt) => {
-            let Some(staged) = x.stack().stage_slice(values) else {
+            let Some(staged) = x.stack().stage_slice(x.heap(), values) else {
                 return Err(CallFault::Raise(VmError::StackOverflow));
             };
             Ok(StagedCall::Native {
@@ -282,7 +282,7 @@ pub fn call_scatter_start_sized<'a, const STRIDE: usize, const METHOD: bool, con
             })
         }
         CallProbe::Miss => {
-            let Some(staged) = x.stack().stage_slice(values) else {
+            let Some(staged) = x.stack().stage_slice(x.heap(), values) else {
                 return Err(CallFault::Raise(VmError::StackOverflow));
             };
             resolve_target(
@@ -384,6 +384,7 @@ fn resolve_operator(
                     return Err(CallFault::Threw);
                 }
             };
+        let regs = Regs::on_stack(state.stack(), base);
         regs.set(callee_reg, value.as_tagged(heap));
         InlineCache::update_load(
             heap,
@@ -458,69 +459,45 @@ pub fn call_window_start<'a, const STRIDE: usize>(
     }
 }
 
-/// Apply a callable proxy over a staged window: root the window for
-/// the call, re-read the callee register, restore the stack top.
+/// Apply a callable proxy over a staged window. The window is copied to
+/// the handle block first: the proxy trap may re-enter and grow the stack.
 #[cold]
 #[inline(never)]
-pub fn proxy_apply_staged(
-    x: &mut Ctx<'_>,
-    roots: RootsArg<'_>,
-    regs: Regs,
-    callee_reg: i32,
-    staged: Args,
-) -> Acc {
+pub fn proxy_apply_staged(x: &mut Ctx<'_>, callee_reg: i32, staged: Args) -> Acc {
     let vm = x.vm();
     let state = x.state();
     let stack = state.stack();
-    let saved_top = stack.top();
-    if let Some(top) = stack.rooting_top(staged) {
-        stack.set_top(top);
-    }
-    let v = state.handle_scope(|scope| {
-        let callee = scope.handle(regs.get(callee_reg, x.heap()));
-        match Proxy::apply(vm, x.heap_mut(), state, callee, staged) {
+    let base = x.frame_base();
+    let runtime = x.runtime();
+    state.handle_scope(|scope| {
+        let heap = x.heap_mut();
+        let callee = scope.handle(stack.reg(heap, base, callee_reg));
+        let args = scope.stage_args(staged);
+        match Proxy::apply(vm, heap, state, callee, args) {
             Ok(v) => Acc::set(v),
-            Err(err) => Acc::set(raise_runtime(x.heap_mut(), err)),
+            Err(err) => Acc::set(raise_runtime(heap, err)),
         }
-    });
-    stack.set_top(saved_top);
-    v
+    })
 }
 
-pub fn bound_apply_staged(
-    x: &mut Ctx<'_>,
-    roots: RootsArg<'_>,
-    regs: Regs,
-    callee_reg: i32,
-    staged: Args,
-) -> Acc {
+pub fn bound_apply_staged(x: &mut Ctx<'_>, callee_reg: i32, staged: Args) -> Acc {
     let vm = x.vm();
     let state = x.state();
     let stack = state.stack();
-    let saved_top = stack.top();
-    if let Some(top) = stack.rooting_top(staged) {
-        stack.set_top(top);
-    }
-    let v = state.handle_scope(|scope| {
-        let callee = scope.handle(regs.get(callee_reg, x.heap()));
+    let base = x.frame_base();
+    let runtime = x.runtime();
+    state.handle_scope(|scope| {
+        let heap = x.heap_mut();
+        let callee = scope.handle(stack.reg(heap, base, callee_reg));
+        let staged = scope.stage_args(staged);
         let forwarded: Vec<Handle<'_, Value>> = (1..staged.len())
-            .map(|index| staged.get_handle(x.heap(), index))
+            .map(|index| staged.get_handle(heap, index))
             .collect();
-        match HostCtx::enter_bound(
-            vm,
-            x.runtime(),
-            x.heap_mut(),
-            state,
-            callee,
-            &forwarded,
-            None,
-        ) {
+        match HostCtx::enter_bound(vm, runtime, heap, state, callee, &forwarded, None) {
             Ok(value) => Acc::set(value),
-            Err(err) => Acc::set(raise_runtime(x.heap_mut(), err)),
+            Err(err) => Acc::set(raise_runtime(heap, err)),
         }
-    });
-    stack.set_top(saved_top);
-    v
+    })
 }
 
 /// Cache the synthesized-receiver map for a closure (identity-keyed),
@@ -635,11 +612,13 @@ fn construct_receiver_args(
                 scope.handle(obj.as_tagged(heap).erase())
             }
         };
-        let Some(staged) =
-            state
-                .stack()
-                .stage_construct(base, receiver.as_tagged(heap).erase(), args_base, count)
-        else {
+        let Some(staged) = state.stack().stage_construct(
+            heap,
+            base,
+            receiver.as_tagged(heap).erase(),
+            args_base,
+            count,
+        ) else {
             return Err(CallFault::Raise(VmError::StackOverflow));
         };
         Ok(staged)
@@ -678,9 +657,9 @@ pub fn construct_start(
     }
     let base = x.frame_base();
     let staged = construct_receiver_args(x, base, args_base, count, derived, regs, callee_reg)?;
-    // The receiver synthesis may have collected: re-read the callee from
-    // the rooted register window and walk its target again.
-    let callee_word = regs.get(callee_reg, x.heap());
+    // The receiver synthesis may have collected or moved the stack: re-read
+    // the callee from the current register window and walk its target again.
+    let callee_word = x.stack().reg(x.heap(), base, callee_reg);
     let Some(CallTarget::Bytecode {
         target,
         info,
@@ -729,27 +708,25 @@ pub fn construct_native<'a>(
     let stack = state.stack();
     let staged = {
         let heap = x.heap();
-        stack.stage_construct(base, stack.undefined_word(heap), args_base, count)
+        stack.stage_construct(heap, base, stack.undefined_word(heap), args_base, count)
     };
     let Some(args) = staged else {
         raise!(vm, x.heap_mut(), state, VmError::StackOverflow);
     };
-    let saved = stack.top();
-    let bump = stack.rooting_top(args);
-    if let Some(top) = bump {
-        stack.set_top(top);
-    }
-    let callee = stack.reg_handle(base, callee_reg);
-    let receiver = args.get_handle(x.heap(), 0);
-    let info = CallInfo {
-        callee: Some(callee),
-        receiver,
-        new_target: Some(callee),
-    };
-    let nctx = HostCtx::new(x.vm(), x.runtime(), x.heap_mut(), state);
-    let v = f(nctx, info, args.slice_from(1));
-    if bump.is_some() {
-        stack.set_top(saved);
-    }
-    v
+    // The constructor may re-enter and move the stack: keep its handles
+    // in the handle block.
+    let runtime = x.runtime();
+    state.handle_scope(|scope| {
+        let heap = x.heap_mut();
+        let staged = scope.stage_args(args);
+        let callee = scope.handle(stack.reg_handle(base, callee_reg).as_tagged(heap));
+        let receiver = staged.get_handle(heap, 0);
+        let info = CallInfo {
+            callee: Some(callee),
+            receiver,
+            new_target: Some(callee),
+        };
+        let nctx = HostCtx::new(vm, runtime, heap, state);
+        f(nctx, info, staged.slice_from(1))
+    })
 }

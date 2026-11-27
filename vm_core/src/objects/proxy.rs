@@ -1189,8 +1189,9 @@ impl Proxy {
         args: Args,
     ) -> Result<Tagged<'a, Value>> {
         state.handle_scope(|scope| {
-            let args: Vec<Handle<'_, Value>> =
-                (0..args.len()).map(|i| args.get_handle(heap, i)).collect();
+            let args: Vec<Handle<'_, Value>> = (0..args.len())
+                .map(|i| scope.handle(args.get_handle(heap, i).as_tagged(heap)))
+                .collect();
             apply_h(vm, heap, state, &scope, &proxy, &args)
         })
     }
@@ -1207,8 +1208,9 @@ impl Proxy {
         new_target: Handle<'_, Value>,
     ) -> Result<Tagged<'a, Value>> {
         state.handle_scope(|scope| {
-            let args: Vec<Handle<'_, Value>> =
-                (0..args.len()).map(|i| args.get_handle(heap, i)).collect();
+            let args: Vec<Handle<'_, Value>> = (0..args.len())
+                .map(|i| scope.handle(args.get_handle(heap, i).as_tagged(heap)))
+                .collect();
             construct_h(vm, heap, state, &scope, &proxy, &args, &new_target)
         })
     }

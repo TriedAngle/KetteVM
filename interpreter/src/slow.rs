@@ -687,7 +687,7 @@ pub fn slow_compare_jump(frame: Frame) {
             code.add(next_pc)
         }
     };
-    let regs = unsafe { Regs::new(frame.ctx().regs_ptr()) };
+    let regs = frame.ctx().regs();
     dispatch!(dest)
 }
 

@@ -2,18 +2,46 @@ use crate::{
     Args, AtomicI64Object, AtomicI64ObjectInit, AtomicOptionGcSlot, AtomicRefObject,
     AtomicRefObjectInit, CallInfo, Convert, DenseString, EdgeVisitable, Float, Handle, HandleScope,
     HandleSlice, Heap, HostCtx, KetteTools, Map, MapInit, MapKind, Object, PropertyDescriptor,
-    RuntimeId, SetupError, Smi, Tagged, TaskStart, Termination, ThreadKind, ThreadObject,
-    ThreadObjectInit, ThreadState, ThreadStatus, Thrown, VM, Value, Visitor, VmError,
-    extend_lifetime, prepare_task, raise, raise_runtime, release_task_run, task_outcome,
+    RuntimeId, SetupError, Smi, Tagged, Termination, ThreadKind, ThreadObject, ThreadObjectInit,
+    ThreadState, ThreadStatus, Thrown, VM, Value, Visitor, VmError, extend_lifetime, raise,
+    raise_runtime,
 };
 use std::{
     collections::HashMap,
+    hash::{BuildHasherDefault, Hasher},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
+
+/// Fx-style hash for the dense u64 thread ids (internal, not
+/// attacker-controlled).
+#[derive(Default)]
+struct FxU64Hasher {
+    hash: u64,
+}
+
+impl Hasher for FxU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(byte as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type StateMap = HashMap<u64, Arc<ThreadState>, BuildHasherDefault<FxU64Hasher>>;
 
 static NANO_TIME_ORIGIN: OnceLock<Instant> = OnceLock::new();
 
@@ -479,7 +507,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
 
 #[derive(Default)]
 pub struct ThreadRegistry {
-    states: Mutex<HashMap<u64, Arc<ThreadState>>>,
+    states: Mutex<StateMap>,
     next_id: AtomicUsize,
     attached: Mutex<HashMap<std::thread::ThreadId, Arc<ThreadState>>>,
     wake_queue: Mutex<Vec<AtomicOptionGcSlot<ThreadObject>>>,
@@ -885,7 +913,7 @@ fn thread_park<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<
         .thread_object(heap)
         .and_then(|object| object.erase().get_as::<ThreadObject>(heap))
         .is_some_and(|object| state_for(vm, heap, object).is_some());
-    if !has_task || !state.is_continuation_started() {
+    if !has_task {
         raise!(vm, heap, state, VmError::InvalidOperandType);
     }
     if args.is_empty() {
@@ -984,12 +1012,11 @@ fn thread_mount<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged
             raise!(vm, heap, state, VmError::InvalidOperandType);
         };
         let status = target.as_tagged(heap).state(heap);
-        let mounted = target_state.is_mounted_by_task();
-        let current_task = state
-            .thread_object(heap)
-            .and_then(|object| object.erase().get_as::<ThreadObject>(heap))
-            .is_some_and(|object| state_for(vm, heap, object).is_some());
-        if !current_task || !state.is_continuation_started() {
+        // The caller is the executing carrier: it has a thread object
+        // exactly when it is a registered task. Avoid a second registry
+        // lookup here.
+        let current_task = state.thread_object(heap).is_some();
+        if !current_task {
             raise!(vm, heap, state, VmError::InvalidOperandType);
         }
         match status {
@@ -1008,7 +1035,9 @@ fn thread_mount<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged
                     return Convert::boolean(heap, false);
                 }
             }
-            ThreadStatus::Running if mounted => {}
+            // A duplicate submission while the task is already running is
+            // ignored; its owner will resubmit it if needed.
+            ThreadStatus::Running => return Convert::boolean(heap, false),
             _ => raise!(vm, heap, state, VmError::InvalidOperandType),
         }
 
@@ -1022,40 +1051,44 @@ fn thread_mount<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged
             }
         }
         let _mount_guard = MountGuard(&target_state);
-        if !target_state.is_continuation_started() {
-            let start = TaskStart {
-                callable: target.as_tagged(heap).target(heap).raw(),
-                args: Vec::new(),
-                runtime: target.as_tagged(heap).runtime().unwrap_or(RuntimeId(0)),
-            };
-            prepare_task(&target_state, vm, start);
-        }
 
-        target_state.set_resume_target(state.continuation_ptr(), true);
-        target_state.set_resume_fiber(crate::tsan::current_fiber());
-        target_state.run_on_heap(
-            heap,
-            state.continuation_ptr(),
-            target_state.continuation_ptr(),
-        );
-
-        // The continuation has yielded: publish the park, and report whether
-        // this mount owns resubmission (yield or a permit that arrived while
-        // still parking). A fully parked task is owned by its waker.
-        let mut resubmit = target_state.after_mount();
-        if resubmit {
-            target.as_tagged(heap).set_state(ThreadStatus::Ready);
-        }
-
-        if let Some(outcome) = task_outcome(&target_state) {
-            resubmit = false;
-            if outcome.is_err()
+        let result = if target_state.is_frame_active() {
+            vm.resume(heap, &target_state)
+        } else {
+            let runtime_id = target.as_tagged(heap).runtime().unwrap_or(RuntimeId(0));
+            let runtime = vm.runtime_by_id(runtime_id);
+            target_state.handle_scope(|scope| {
+                let value = target.as_tagged(heap).target(heap);
+                let Some(callable) = scope.cast::<Object>(heap, value) else {
+                    return Err(Thrown);
+                };
+                vm.execute(
+                    runtime,
+                    heap,
+                    &target_state,
+                    callable,
+                    HandleSlice::EMPTY,
+                    None,
+                )
+            })
+        };
+        let mut resubmit = false;
+        if target_state.take_park_pending() {
+            resubmit = target_state.after_mount();
+            if resubmit {
+                target.as_tagged(heap).set_state(ThreadStatus::Ready);
+            } else {
+                // Fully parked: no Rust frame holds a stack window, so this
+                // is the safe point to release the high-water mark.
+                target_state.stack().shrink(heap);
+            }
+        } else {
+            if result.is_err()
                 && let Some(exception) = target_state.take_pending_exception_tagged(heap)
             {
                 target.as_tagged(heap).set_exception(heap, exception);
             }
             target.as_tagged(heap).set_state(ThreadStatus::Terminated);
-            release_task_run(&target_state);
             let waiters = target_state.finish();
             vm.wake_waiters(heap, waiters);
         }
@@ -1160,7 +1193,7 @@ fn thread_yield<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> Tagge
             .and_then(|object| object.erase().get_as::<ThreadObject>(heap));
         if let Some(current) = current
             && current.as_ref().is_virtual(heap)
-            && state.is_mounted_by_task()
+            && state.is_frame_active()
         {
             current.as_ref().set_state(ThreadStatus::Ready);
             true
@@ -1169,7 +1202,7 @@ fn thread_yield<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> Tagge
         }
     };
     if suspended {
-        state.suspend();
+        state.request_yield();
         return vm.known().undefined.get(heap).erase();
     }
     if heap.safepoint_poll() {

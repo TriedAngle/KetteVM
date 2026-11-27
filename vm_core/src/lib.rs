@@ -1,9 +1,5 @@
-use crate::continuation::Continuation;
 use crate::threading::{ThreadRegistry, create_thread_object};
-use core::{
-    cell::{Cell as StdCell, UnsafeCell},
-    ptr::NonNull,
-};
+use core::{cell::Cell as StdCell, ptr::NonNull};
 use std::time::{Duration, Instant};
 use std::{
     sync::Arc, sync::Condvar, sync::Mutex, sync::Weak, sync::atomic::AtomicBool,
@@ -13,15 +9,9 @@ use std::{
 
 pub mod access;
 pub mod api;
+pub mod bit_program;
 pub mod bootstrap;
 pub mod compare;
-pub mod continuation;
-pub mod tsan;
-
-/// Native stack reserved for one task.
-/// TODO: make this dynamic
-pub const TASK_STACK_SIZE: usize = 2 * 1024 * 1024;
-pub mod bit_program;
 pub mod convert;
 pub mod errors;
 pub mod ffi;
@@ -54,7 +44,7 @@ pub use objects::string;
 pub use ffi::FfiState;
 
 pub use access::{OwnProperty, OwnPropertyLocation, ShouldThrow, StoreSemantics};
-pub use api::{EntryFn, ErasedRuntimeState, Interpreter, Runtime, RuntimeId};
+pub use api::{EntryFn, ErasedRuntimeState, Interpreter, ResumeFn, Runtime, RuntimeId};
 pub use bootstrap::{
     WellKnown, WellKnownStrings, bootstrap_basics, bootstrap_well_known, intern_well_known_strings,
     smi_slot,
@@ -116,7 +106,7 @@ pub use objects::{
 };
 pub use prototype::{Prototype, PrototypeRegistry, ShapeChange};
 pub use source::{SourceFunction, SourceUnit, hash_source};
-pub use stack::{Args, Callee, FrameMeta, RUST_STACK_BUDGET, STACK_SLOTS, Stack};
+pub use stack::{Args, Callee, FrameMeta, MAX_STACK_SLOTS, RUST_STACK_BUDGET, Stack};
 pub use tools::{KetteTools, Termination, request_shutdown};
 pub use transition::{Change, PartialDescriptor, PropertyDescriptor, SiblingChange, Transition};
 pub use value::{
@@ -161,6 +151,9 @@ pub struct EvalLanguage {
 
 /// Number of slots per handle block.
 pub const HANDLE_BLOCK_SIZE: usize = 1024;
+
+/// The first block is small: most tasks use only a few roots.
+pub const FIRST_HANDLE_BLOCK_SIZE: usize = 64;
 
 const _: () = {
     use core::mem::size_of;
@@ -214,119 +207,28 @@ pub struct SharedVM {
     /// Interpreter entry ([[Call]]/[[Construct]] on bytecode callables);
     /// set once at construction from the `I: Interpreter` type parameter.
     execute: EntryFn,
+    /// Resume a parked task on its live frame.
+    resume: ResumeFn,
 }
 
 pub struct VM {
     shared: Arc<SharedVM>,
 }
 
-/// First-run data carried into a task's stack.
-pub struct TaskRun {
-    vm: VM,
-    state: *const ThreadState,
-    callable: Value,
-    args: Vec<Value>,
-    runtime: RuntimeId,
-    outcome: Option<Result<Value, Thrown>>,
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum ParkRequest {
+    Park,
+    Yield,
 }
 
 #[derive(Default)]
 struct ParkState {
     permit: bool,
     blocked: bool,
-    /// Set by the carrier once the continuation has actually suspended.
     parked: bool,
     timed_out: bool,
-}
-
-pub struct TaskStart {
-    callable: Value,
-    args: Vec<Value>,
-    runtime: RuntimeId,
-}
-
-pub enum ResumeOutcome {
-    Suspended,
-    Finished(Result<Value, Thrown>),
-}
-
-pub fn prepare_task(state: &ThreadState, vm: &VM, start: TaskStart) -> *mut TaskRun {
-    if state.is_continuation_started() {
-        return state.task_run();
-    }
-    let run = Box::new(TaskRun {
-        vm: vm.clone(),
-        state: state as *const ThreadState,
-        callable: start.callable,
-        args: start.args,
-        runtime: start.runtime,
-        outcome: None,
-    });
-    let run = Box::into_raw(run);
-    state.set_task_run(run);
-    state.start_continuation(run as *mut ());
-    run
-}
-
-pub fn task_outcome(state: &ThreadState) -> Option<Result<Value, Thrown>> {
-    let run = state.task_run();
-    if run.is_null() {
-        return None;
-    }
-    // Safety: the run is alive while the task is started.
-    unsafe { (*run).outcome.take() }
-}
-
-pub fn release_task_run(state: &ThreadState) {
-    let run = state.take_task_run();
-    if !run.is_null() {
-        // Safety: the task is finished and will not resume.
-        unsafe { drop(Box::from_raw(run)) };
-    }
-    state.release_continuation();
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn kette_task_entry(arg: *mut ()) -> ! {
-    let run = unsafe { &mut *(arg as *mut TaskRun) };
-    let state = unsafe { &*run.state };
-    // The mounter swapped the carrier's allocator into our stable view.
-    let heap = state.task_heap();
-    let outcome = state.handle_scope(|scope| {
-        // Safety: the callable and arguments are rooted by the caller or
-        // by the task's thread object; no collection ran since they were
-        // copied.
-        let callable = unsafe { Tagged::<Value>::from_value_unchecked(run.callable) };
-        let Some(callable) = callable.get_as::<Object>(heap) else {
-            return Err(Thrown);
-        };
-        let callable = scope.handle(callable);
-        let args = scope.stage(
-            &run.args
-                .iter()
-                .map(|value| unsafe { Tagged::<Value>::from_value_unchecked(*value) })
-                .collect::<Vec<_>>(),
-        );
-        let runtime = run.vm.runtime_by_id(run.runtime);
-        run.vm
-            .execute(runtime, heap, state, callable, args, None)
-            .map(|value| value.raw())
-    });
-    run.outcome = Some(if state.termination().is_some() {
-        Ok(run.vm.known().undefined.get(heap).raw())
-    } else {
-        outcome
-    });
-    // Safety: the carrier continuation is the active target; the switch
-    // is one uninstrumented step.
-    unsafe {
-        tsan::switch_fiber(
-            state.resume_fiber(),
-            state.continuation_ptr(),
-            state.resume_target(),
-        )
-    };
-    unreachable!()
+    /// A nested park waiting on the carrier's own stack.
+    pinned: bool,
 }
 
 /// Parking, join and waiter synchronization for one task.
@@ -341,24 +243,9 @@ struct SyncState {
     park_event: Condvar,
 }
 
-impl Drop for ThreadState {
-    fn drop(&mut self) {
-        tsan::destroy_fiber(self.fiber);
-    }
-}
-
 pub struct ThreadState {
     handles: HandleData,
     stack: Stack,
-    /// Saved registers and stack of this task.
-    continuation: UnsafeCell<continuation::Continuation>,
-    continuation_started: StdCell<bool>,
-    /// Continuation resumed by `suspend`.
-    resume_target: StdCell<*const continuation::Continuation>,
-    /// Whether the resume target is another task (guest mounter).
-    mounted_by_task: StdCell<bool>,
-    /// First-run data while the task is alive.
-    task_run: StdCell<*mut TaskRun>,
     /// The current (innermost) interpreter frame's anchor. Frames are
     /// self-describing (see [`Stack`]): this cell is the only shadow
     /// state, written by push/pop/unwind frame switches.
@@ -388,18 +275,22 @@ pub struct ThreadState {
     construct_cache: Register,
     /// The guest `Thread` object mounted on this execution context.
     thread_object: Register,
-    /// Stable heap view for this task. Its allocator is swapped with the
-    /// running carrier around every mount, so captured `&mut Heap` values
-    /// stay valid across migration.
-    task_heap: UnsafeCell<Heap>,
-    /// TSan logical-stack token for this task (null without `tsan`).
-    fiber: *mut core::ffi::c_void,
-    /// TSan fiber to return to when the task suspends or finishes.
-    resume_fiber: StdCell<*mut core::ffi::c_void>,
     /// Debug guard: a task may be mounted by at most one carrier.
     mounting: AtomicBool,
     id: u64,
     sync: SyncState,
+    /// A park/yield requested by a native, settled at the interpreter
+    /// boundary once the native frame is gone.
+    park_request: StdCell<Option<ParkRequest>>,
+    /// Where a resumable interpreter re-enters after a park.
+    resume_pc: StdCell<usize>,
+    /// A resumable interpreter returned from `execute` because of a park.
+    park_pending: StdCell<bool>,
+    /// Number of interpreter entries on the Rust stack. A park at depth 1
+    /// can return to the carrier; deeper parks pin the carrier.
+    execute_depth: StdCell<usize>,
+    /// Base of the task's root frame (the interpreter's `base_anchor`).
+    task_base: StdCell<usize>,
 }
 
 impl ThreadState {
@@ -411,12 +302,8 @@ impl ThreadState {
             id,
             sync: SyncState::default(),
             handles: HandleData::new(the_hole),
-            stack: Stack::new(STACK_SLOTS, undefined),
-            continuation: UnsafeCell::new(continuation::Continuation::zeroed()),
-            continuation_started: StdCell::new(false),
-            resume_target: StdCell::new(core::ptr::null()),
-            mounted_by_task: StdCell::new(false),
-            task_run: StdCell::new(core::ptr::null_mut()),
+            stack: Stack::new(undefined),
+            park_request: StdCell::new(None),
             frame_base: StdCell::new(0),
             frame_active: StdCell::new(false),
             acc: unsafe { Register::from_value(undefined) },
@@ -425,11 +312,12 @@ impl ThreadState {
             callback_threw: StdCell::new(false),
             termination: StdCell::new(None),
             rust_stack_base: StdCell::new(0),
+            resume_pc: StdCell::new(0),
+            park_pending: StdCell::new(false),
+            execute_depth: StdCell::new(0),
+            task_base: StdCell::new(0),
             construct_cache: unsafe { Register::from_value(the_hole) },
             thread_object: unsafe { Register::from_value(the_hole) },
-            task_heap: UnsafeCell::new(heap.task_view()),
-            fiber: tsan::create_fiber(),
-            resume_fiber: StdCell::new(core::ptr::null_mut()),
             mounting: AtomicBool::new(false),
         }
     }
@@ -453,98 +341,6 @@ impl ThreadState {
     #[inline(always)]
     pub fn stack(&self) -> &Stack {
         &self.stack
-    }
-
-    #[inline(always)]
-    pub fn continuation_ptr(&self) -> *mut continuation::Continuation {
-        self.continuation.get()
-    }
-
-    #[inline(always)]
-    pub fn is_continuation_started(&self) -> bool {
-        self.continuation_started.get()
-    }
-
-    pub fn start_continuation(&self, arg: *mut ()) {
-        let continuation = unsafe { &mut *self.continuation.get() };
-        if continuation.stack_size() == 0 {
-            let Some((base, size)) = continuation::allocate_stack(TASK_STACK_SIZE) else {
-                panic!("cannot allocate task stack");
-            };
-            continuation.prepare(base, size, arg);
-            self.rust_stack_base.set(base as usize + size);
-        } else {
-            continuation.prepare(continuation.stack_base(), continuation.stack_size(), arg);
-        }
-        self.continuation_started.set(true);
-    }
-
-    pub fn release_continuation(&self) {
-        let continuation = unsafe { &mut *self.continuation.get() };
-        continuation::free_stack(continuation.stack_base(), continuation.stack_size());
-        continuation.reset();
-        self.continuation_started.set(false);
-        self.rust_stack_base.set(0);
-    }
-
-    #[inline(always)]
-    pub fn set_resume_target(&self, target: *const continuation::Continuation, by_task: bool) {
-        self.resume_target.set(target);
-        self.mounted_by_task.set(by_task);
-    }
-
-    #[inline(always)]
-    pub fn resume_target(&self) -> *const continuation::Continuation {
-        self.resume_target.get()
-    }
-
-    #[inline(always)]
-    pub fn is_mounted_by_task(&self) -> bool {
-        self.mounted_by_task.get()
-    }
-
-    /// The task's stable heap view. Only the carrier currently running the
-    /// task may touch it.
-    #[inline(always)]
-    pub fn task_heap(&self) -> &mut Heap {
-        // Safety: the task runs on one carrier at a time (`mounting`).
-        unsafe { &mut *self.task_heap.get() }
-    }
-
-    /// Run the raw continuation switch with this task's allocator installed,
-    /// then give the allocator back to the carrier.
-    pub fn run_on_heap(
-        &self,
-        carrier: &mut Heap,
-        from: *mut Continuation,
-        to: *const Continuation,
-    ) {
-        {
-            let task_heap = self.task_heap();
-            carrier.swap_allocator(task_heap);
-        }
-        // Safety: `from` is the carrier's continuation and `to` the task's;
-        // the switch is a single uninstrumented boundary.
-        unsafe { tsan::switch_fiber(self.fiber(), from, to) };
-        {
-            let task_heap = self.task_heap();
-            carrier.swap_allocator(task_heap);
-        }
-    }
-
-    #[inline(always)]
-    pub fn fiber(&self) -> *mut core::ffi::c_void {
-        self.fiber
-    }
-
-    #[inline(always)]
-    pub fn resume_fiber(&self) -> *mut core::ffi::c_void {
-        self.resume_fiber.get()
-    }
-
-    #[inline(always)]
-    pub fn set_resume_fiber(&self, fiber: *mut core::ffi::c_void) {
-        self.resume_fiber.set(fiber);
     }
 
     /// Claim the single mount slot. Returns false on a concurrent mount.
@@ -589,7 +385,7 @@ impl ThreadState {
         else {
             return;
         };
-        if !self.is_continuation_started() {
+        if !self.is_frame_active() {
             return;
         }
         if !thread.as_ref().is_virtual(heap) {
@@ -608,12 +404,95 @@ impl ThreadState {
             park.blocked = true;
             thread.as_ref().set_state(ThreadStatus::Blocked);
         }
-        self.suspend();
+        self.park_request.set(Some(ParkRequest::Park));
+    }
+
+    /// Park a task whose Rust frames cannot be unwound (a nested
+    /// interpreter entry). The carrier blocks until unpark.
+    pub fn pin_park(&self, request: ParkRequest) {
+        if request != ParkRequest::Park {
+            return;
+        }
         let mut park = self.sync.park_state.lock().unwrap();
-        park.blocked = false;
-        park.parked = false;
-        park.permit = false;
-        park.timed_out = false;
+        if !park.blocked {
+            return;
+        }
+        park.pinned = true;
+        while park.blocked {
+            if park.permit {
+                park.permit = false;
+                park.blocked = false;
+                break;
+            }
+            park = self.sync.park_event.wait(park).unwrap();
+        }
+        park.pinned = false;
+    }
+
+    #[inline(always)]
+    pub fn request_yield(&self) {
+        self.park_request.set(Some(ParkRequest::Yield));
+    }
+
+    #[inline(always)]
+    pub fn take_park_request(&self) -> Option<ParkRequest> {
+        self.park_request.take()
+    }
+
+    #[inline(always)]
+    pub fn resume_pc(&self) -> usize {
+        self.resume_pc.get()
+    }
+
+    #[inline(always)]
+    pub fn set_resume_pc(&self, pc: usize) {
+        self.resume_pc.set(pc);
+    }
+
+    #[inline(always)]
+    pub fn park_pending(&self) -> bool {
+        self.park_pending.get()
+    }
+
+    #[inline(always)]
+    pub fn park_requested(&self) -> bool {
+        self.park_request.get().is_some()
+    }
+
+    #[inline(always)]
+    pub fn set_park_pending(&self, pending: bool) {
+        self.park_pending.set(pending);
+    }
+
+    #[inline(always)]
+    pub fn take_park_pending(&self) -> bool {
+        self.park_pending.replace(false)
+    }
+
+    #[inline(always)]
+    pub fn enter_execute(&self) {
+        self.execute_depth.set(self.execute_depth.get() + 1);
+    }
+
+    #[inline(always)]
+    pub fn leave_execute(&self) {
+        self.execute_depth
+            .set(self.execute_depth.get().saturating_sub(1));
+    }
+
+    #[inline(always)]
+    pub fn execute_depth(&self) -> usize {
+        self.execute_depth.get()
+    }
+
+    #[inline(always)]
+    pub fn task_base(&self) -> usize {
+        self.task_base.get()
+    }
+
+    #[inline(always)]
+    pub fn set_task_base(&self, base: usize) {
+        self.task_base.set(base);
     }
 
     pub fn park_timed(&self, heap: &mut Heap, duration: Duration) -> bool {
@@ -623,7 +502,7 @@ impl ThreadState {
         else {
             return false;
         };
-        if !self.is_continuation_started() {
+        if !self.is_frame_active() {
             return false;
         }
         if !thread.as_ref().is_virtual(heap) {
@@ -702,7 +581,13 @@ impl ThreadState {
     /// carrier resubmits it after the yield (see `after_mount`).
     pub fn unpark(&self) -> bool {
         let mut park = self.sync.park_state.lock().unwrap();
-        let woke = if park.blocked && park.parked {
+        let woke = if park.pinned {
+            park.blocked = false;
+            park.parked = false;
+            park.permit = false;
+            park.timed_out = false;
+            false
+        } else if park.blocked && park.parked {
             park.blocked = false;
             park.parked = false;
             park.timed_out = false;
@@ -763,31 +648,6 @@ impl ThreadState {
                 i += 1;
             }
         }
-    }
-
-    #[inline(always)]
-    pub fn task_run(&self) -> *mut TaskRun {
-        self.task_run.get()
-    }
-
-    #[inline(always)]
-    pub fn set_task_run(&self, run: *mut TaskRun) {
-        self.task_run.set(run);
-    }
-
-    #[inline(always)]
-    pub fn take_task_run(&self) -> *mut TaskRun {
-        self.task_run.replace(core::ptr::null_mut())
-    }
-
-    /// Suspend the current task until the carrier resumes it.
-    #[inline]
-    pub fn suspend(&self) {
-        let target = self.resume_target();
-        debug_assert!(!target.is_null(), "suspend without a resume target");
-        // Safety: the target is the active switch target and the task has
-        // a prepared continuation; the switch is one uninstrumented step.
-        unsafe { tsan::switch_fiber(self.resume_fiber(), self.continuation_ptr(), target) };
     }
 
     #[inline(always)]
@@ -1153,13 +1013,11 @@ impl Thread {
         let _ = self.state.take_pending_exception();
         self.state.clear_termination();
         let _ = self.heap.take_cancel();
-        Self::release_task(&self.state);
 
         let main_state = Arc::clone(&self.state);
         if main_state.thread_object(&self.heap).is_none() {
             create_thread_object(&self.vm, &mut self.heap, &main_state);
         }
-        let mut continuation = Continuation::zeroed();
         let result = main_state.handle_scope(|scope| {
             let object = main_state
                 .thread_object(&self.heap)
@@ -1185,70 +1043,37 @@ impl Thread {
             object
                 .as_tagged(&self.heap)
                 .set_state(ThreadStatus::Running);
-            let thread = object.as_tagged(&self.heap).raw();
-
-            let start = TaskStart {
-                callable: callable.raw(),
-                args: args.to_vec(),
-                runtime,
+            state.set_thread_object(object.as_tagged(&self.heap));
+            let outcome: Result<Value, Thrown> = {
+                let vm = &self.vm;
+                let heap = &mut self.heap;
+                let runtime_ref = vm.runtime_by_id(runtime);
+                state
+                    .handle_scope(|scope| {
+                        let callable = scope.handle(callable.as_tagged(heap));
+                        let args = scope.stage(
+                            &args
+                                .iter()
+                                .map(|value| unsafe {
+                                    Tagged::<Value>::from_value_unchecked(*value)
+                                })
+                                .collect::<Vec<_>>(),
+                        );
+                        vm.execute(runtime_ref, heap, &state, callable, args, None)
+                    })
+                    .map(|value| value.raw())
             };
-            match self.resume_task(thread, state, &mut continuation, Some(start)) {
-                ResumeOutcome::Finished(result) => {
-                    let keep_exception = result.is_err();
-                    self.finish_task(object.as_tagged(&self.heap), &main_state, !keep_exception);
-                    self.state = Arc::clone(&main_state);
-                    if self.state.termination().is_some() {
-                        let _ = self.state.take_pending_exception();
-                        let heap = &self.heap;
-                        return Ok(self.vm.known().undefined.get(heap).raw());
-                    }
-                    result
-                }
-                ResumeOutcome::Suspended => {
-                    self.state = Arc::clone(&main_state);
-                    let heap = &self.heap;
-                    Ok(self.vm.known().undefined.get(heap).raw())
-                }
+            let keep_exception = outcome.is_err();
+            self.finish_task(object.as_tagged(&self.heap), &state, !keep_exception);
+            self.state = Arc::clone(&main_state);
+            if self.state.termination().is_some() {
+                let _ = self.state.take_pending_exception();
+                let heap = &self.heap;
+                return Ok(self.vm.known().undefined.get(heap).raw());
             }
+            return outcome;
         });
         result
-    }
-
-    fn resume_task(
-        &mut self,
-        thread: Value,
-        state: Arc<ThreadState>,
-        continuation: &mut Continuation,
-        start: Option<TaskStart>,
-    ) -> ResumeOutcome {
-        // Safety: the caller holds the thread object's handle rooted; no
-        // collection runs before the task state is read.
-        let thread = unsafe { Tagged::<ThreadObject>::from_value_unchecked(thread) };
-        state.set_thread_object(thread);
-        self.state = Arc::clone(&state);
-        state.set_resume_target(continuation, false);
-        state.set_resume_fiber(tsan::current_fiber());
-
-        if !state.is_continuation_started() {
-            let start = start.expect("fresh task without start data");
-            prepare_task(&state, &self.vm, start);
-        }
-
-        // Safety: the continuation yields its heap borrow until the task
-        // suspends or finishes.
-        state.run_on_heap(&mut self.heap, continuation, state.continuation_ptr());
-
-        match task_outcome(&state) {
-            Some(result) => {
-                release_task_run(&state);
-                ResumeOutcome::Finished(result)
-            }
-            None => ResumeOutcome::Suspended,
-        }
-    }
-
-    fn release_task(state: &ThreadState) {
-        release_task_run(state);
     }
 
     fn finish_task(
@@ -1266,7 +1091,6 @@ impl Thread {
             self.vm.remove_thread_state(state.id());
         }
         self.vm.wake_waiters(&self.heap, waiters);
-        Self::release_task(state);
     }
 
     pub fn run_program(
@@ -1376,6 +1200,7 @@ impl VM {
             thread_event_lock: Mutex::new(()),
             thread_event: Condvar::new(),
             execute: I::EXECUTE,
+            resume: I::RESUME,
         });
         shared.heap.set_host(shared.gc_host());
         let mut local = shared
@@ -1505,6 +1330,15 @@ impl VM {
         new_target: Option<Handle<'_, Value>>,
     ) -> Result<Tagged<'h, Value>> {
         (self.shared.execute)(self, runtime, heap, state, callable, args, new_target)
+    }
+
+    /// Continue a parked execution on its live frame.
+    pub fn resume<'h>(
+        &'h self,
+        heap: &'h mut Heap,
+        state: &'h ThreadState,
+    ) -> Result<Tagged<'h, Value>> {
+        (self.shared.resume)(self, heap, state)
     }
 
     #[inline]

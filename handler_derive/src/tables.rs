@@ -98,7 +98,7 @@ pub fn match_step(input: TokenStream) -> TokenStream {
             StepKind::Regs(handler) => quote! {
                 Opcode::#op => {
                     let next = #handler(*ip, *regs, acc, ctx, roots);
-                    *regs = unsafe { Regs::new(ctx.regs_ptr()) };
+                    *regs = ctx.regs();
                     *frame_base = ctx.frame_base();
                     next
                 }

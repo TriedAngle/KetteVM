@@ -2,10 +2,13 @@ use crate::{
     CallableInfoObject, Code, EdgeVisitable, FeedbackVector, FixedArray, Handle, HandleSlice, Heap,
     Object, Register, Smi, Tagged, Value, Visitor,
 };
-use core::cell::Cell;
+use core::cell::{Cell, UnsafeCell};
 
-/// Number of slots in a thread's interpreter stack.
-pub const STACK_SLOTS: usize = 16 * 1024;
+/// Slots a fresh task's interpreter stack starts with; it grows on demand.
+pub const INITIAL_STACK_SLOTS: usize = 64;
+
+/// Upper bound for one task's interpreter stack.
+pub const MAX_STACK_SLOTS: usize = 16 * 1024;
 
 /// Rust stack reserved above the bottom-most `execute`: a native that calls
 /// back into the interpreter recurses on the native stack, where exhausting
@@ -30,6 +33,40 @@ pub struct Callee<'a> {
     pub context: Tagged<'a, Value>,
 }
 
+/// A stamped view into a moving stack buffer. Debug builds bump the
+/// stack's generation on every grow; a window used afterwards trips an
+/// assertion instead of silently reading the retired buffer.
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy)]
+pub struct StackStamp {
+    generation: *const Cell<u64>,
+    value: u64,
+}
+
+#[cfg(debug_assertions)]
+impl StackStamp {
+    #[inline(always)]
+    pub(crate) fn check(self) {
+        debug_assert_eq!(
+            unsafe { &*self.generation }.get(),
+            self.value,
+            "stale stack window used after the stack moved"
+        );
+    }
+}
+
+/// Release builds carry no stamp.
+#[cfg(not(debug_assertions))]
+#[derive(Clone, Copy)]
+pub struct StackStamp;
+
+#[cfg(not(debug_assertions))]
+impl StackStamp {
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn check(self) {}
+}
+
 /// A missing argument reads as `undefined` (ES clause 18); the actual
 /// count rides [`Args::len`] for algorithms that must distinguish
 /// "not present".
@@ -37,12 +74,16 @@ pub struct Callee<'a> {
 pub struct Args {
     ptr: core::ptr::NonNull<Value>,
     count: usize,
+    #[cfg(debug_assertions)]
+    stamp: Option<StackStamp>,
 }
 
 impl Args {
     pub const EMPTY: Args = Args {
         ptr: core::ptr::NonNull::dangling(),
         count: 0,
+        #[cfg(debug_assertions)]
+        stamp: None,
     };
 
     /// # Safety
@@ -53,7 +94,36 @@ impl Args {
     #[inline(always)]
     pub unsafe fn from_raw(ptr: core::ptr::NonNull<Value>, count: usize) -> Self {
         debug_assert!(ptr.as_ptr().align_offset(core::mem::align_of::<Value>()) == 0);
-        Self { ptr, count }
+        Self {
+            ptr,
+            count,
+            #[cfg(debug_assertions)]
+            stamp: None,
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[inline(always)]
+    pub(crate) fn check(&self) {
+        if let Some(stamp) = self.stamp {
+            stamp.check();
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[inline(always)]
+    pub(crate) fn check(&self) {}
+
+    #[inline(always)]
+    fn handle_stamp(&self) -> Option<StackStamp> {
+        #[cfg(debug_assertions)]
+        {
+            self.stamp
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            None
+        }
     }
 
     #[inline(always)]
@@ -66,11 +136,24 @@ impl Args {
         self.count == 0
     }
 
+    /// Copy the window into `dst` (a reserved block of at least `len`
+    /// rooted words); one memcpy over the whole window.
+    ///
+    /// # Safety
+    /// `dst` must have room for `len` words and be rooted for the copy.
+    #[inline(always)]
+    pub(crate) unsafe fn copy_to(&self, dst: *mut Value) {
+        if self.count > 0 {
+            unsafe { core::ptr::copy_nonoverlapping(self.ptr.as_ptr(), dst, self.count) };
+        }
+    }
+
     /// Element `i`; a missing argument reads as undefined. While the
     /// returned `Tagged` is alive the shared heap borrow holds, so no
     /// `&mut` — no safepoint — can intervene (the GcSlot rule).
     #[inline(always)]
     pub fn get<'h>(&self, heap: &'h Heap, i: usize) -> Tagged<'h, Value> {
+        self.check();
         if i >= self.count {
             return heap.known().undefined.get(heap).erase();
         }
@@ -86,24 +169,29 @@ impl Args {
     /// root handle.
     #[inline(always)]
     pub fn get_handle<'s>(&'s self, heap: &Heap, i: usize) -> Handle<'s, Value> {
+        self.check();
         if i >= self.count {
             return heap.known().undefined.root_handle().erase();
         }
         // Safety: the window slots are GC-visited for the call duration.
         unsafe {
-            Handle::from_location(core::ptr::NonNull::new_unchecked(self.ptr.as_ptr().add(i)))
+            let location = core::ptr::NonNull::new_unchecked(self.ptr.as_ptr().add(i));
+            Handle::from_location_stamped(location, self.handle_stamp())
         }
     }
 
     /// The same window minus its first `n` elements.
     #[inline]
     pub fn slice_from(&self, n: usize) -> Args {
+        self.check();
         if n >= self.count {
             return Args::EMPTY;
         }
         Args {
             ptr: unsafe { core::ptr::NonNull::new_unchecked(self.ptr.as_ptr().add(n)) },
             count: self.count - n,
+            #[cfg(debug_assertions)]
+            stamp: self.stamp,
         }
     }
 
@@ -226,6 +314,33 @@ impl FrameHeader {
     }
 }
 
+/// Where a frame push reads its parameters from.
+enum Params<'a, 'b> {
+    /// A rooted window on the stack or a handle scope.
+    Window(Args),
+    /// An external slice of rooted values.
+    Values(&'b [Tagged<'a, Value>]),
+}
+
+impl Params<'_, '_> {
+    fn to_values(&self, heap: &Heap) -> Vec<Value> {
+        match self {
+            Params::Window(args) => (0..args.count).map(|i| args.get(heap, i).raw()).collect(),
+            Params::Values(values) => values.iter().map(|value| value.raw()).collect(),
+        }
+    }
+
+    fn write_to(&self, stack: &Stack, anchor: usize) {
+        match self {
+            Params::Window(args) => {
+                args.check();
+                stack.copy_params(anchor, args.ptr, args.count)
+            }
+            Params::Values(values) => stack.write_params(anchor, values),
+        }
+    }
+}
+
 /// Frame layout
 /// index                     content
 /// base-HEADER-rc .. base-12 register file (r0 at base-12 = directly below
@@ -245,8 +360,11 @@ impl FrameHeader {
 /// address of the window, so `args` slices are element-ordered and frame
 /// pushes are forward memcpys.
 pub struct Stack {
-    slots: Box<[Register]>,
+    slots: UnsafeCell<Vec<Register>>,
     top: Cell<usize>,
+    /// Bumped whenever the buffer moves (debug window stamps).
+    #[cfg(debug_assertions)]
+    generation: Cell<u64>,
     /// Register files of fresh frames are initialized to undefined.
     /// Lexical bindings that need TDZ protection get the hole explicitly
     /// from the compiler.
@@ -254,14 +372,33 @@ pub struct Stack {
 }
 
 impl Stack {
-    pub fn new(capacity: usize, undefined: Tagged<'_, Value>) -> Self {
+    pub fn new(undefined: Tagged<'_, Value>) -> Self {
         Self {
-            slots: (0..capacity)
-                .map(|_| unsafe { Register::from_value(undefined) })
-                .collect(),
+            slots: UnsafeCell::new(
+                (0..INITIAL_STACK_SLOTS)
+                    .map(|_| unsafe { Register::from_value(undefined) })
+                    .collect(),
+            ),
             top: Cell::new(0),
+            #[cfg(debug_assertions)]
+            generation: Cell::new(0),
             undefined: unsafe { Register::from_value(undefined) },
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[inline(always)]
+    pub(crate) fn stamp(&self) -> StackStamp {
+        StackStamp {
+            generation: &self.generation,
+            value: self.generation.get(),
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[inline(always)]
+    pub(crate) fn stamp(&self) -> StackStamp {
+        StackStamp
     }
 
     pub fn top(&self) -> usize {
@@ -278,15 +415,85 @@ impl Stack {
         self.top.set(top);
     }
 
+    fn capacity(&self) -> usize {
+        // Safety: the store is only mutated by `grow`, which never runs
+        // while a slot reference is live.
+        unsafe { (*self.slots.get()).len() }
+    }
+
+    /// Ensure room for `needed` slots, growing geometrically up to the cap.
+    #[cold]
+    #[inline(never)]
+    fn grow(&self, heap: &Heap, needed: usize) -> bool {
+        // Safety: no slot reference may live across a frame push that grows.
+        let slots = unsafe { &mut *self.slots.get() };
+        if needed <= slots.len() {
+            return true;
+        }
+        let mut next = slots.len().max(INITIAL_STACK_SLOTS);
+        while next < needed {
+            next = next.saturating_mul(2);
+        }
+        if next > MAX_STACK_SLOTS {
+            next = MAX_STACK_SLOTS;
+        }
+        if needed > next {
+            return false;
+        }
+        let undefined = self.undefined.get(heap);
+        slots.resize_with(next, || unsafe { Register::from_value(undefined) });
+        #[cfg(debug_assertions)]
+        self.generation.set(self.generation.get() + 1);
+        true
+    }
+
+    /// Release spare capacity after a full park: a task that recursed once
+    /// should not keep the high-water mark while it sleeps.
+    pub fn shrink(&self, heap: &Heap) {
+        let top = self.top();
+        let capacity = self.capacity();
+        if capacity <= INITIAL_STACK_SLOTS || top * 2 > capacity {
+            return;
+        }
+        let mut next = capacity / 2;
+        while next / 2 >= top && next / 2 >= INITIAL_STACK_SLOTS {
+            next /= 2;
+        }
+        let next = next.max(INITIAL_STACK_SLOTS);
+        if next >= capacity {
+            return;
+        }
+        let undefined = self.undefined.get(heap);
+        let old = unsafe { &*self.slots.get() };
+        let mut slots: Vec<Register> = Vec::with_capacity(next);
+        // Safety: `[..top]` is initialized; the tail is filled with a
+        // rooted word so every slot of the new Vec is valid.
+        unsafe {
+            core::ptr::copy_nonoverlapping(old.as_ptr(), slots.as_mut_ptr(), top);
+            for i in top..next {
+                slots
+                    .as_mut_ptr()
+                    .add(i)
+                    .write(Register::from_value(undefined));
+            }
+            slots.set_len(next);
+            *self.slots.get() = slots;
+        }
+        #[cfg(debug_assertions)]
+        self.generation.set(self.generation.get() + 1);
+    }
+
     pub fn slot_unchecked(&self, index: usize) -> &Register {
-        debug_assert!(index < self.slots.len());
-        unsafe { &*self.slots.as_ptr().add(index) }
+        debug_assert!(index < self.capacity());
+        unsafe { &*self.slots_ptr().add(index) }
     }
 
     /// The register backing store (frame bases index into it; the pointer
     /// is invalidated by frame pushes that grow the store).
     pub fn slots_ptr(&self) -> *mut Register {
-        self.slots.as_ptr() as *mut Register
+        // Safety: `as_ptr` does not move or alias the store; writers only
+        // run while no reference into it is live.
+        unsafe { (*self.slots.get()).as_ptr() as *mut Register }
     }
 
     /// The frame header of the live frame anchored at `base`.
@@ -303,7 +510,7 @@ impl Stack {
     unsafe fn frame_header_ptr(&self, base: usize) -> *mut FrameHeader {
         debug_assert!(base >= HEADER_SLOTS);
         unsafe {
-            (self.slots.as_ptr() as *mut Register)
+            self.slots_ptr()
                 .add(base - HEADER_SLOTS)
                 .cast::<FrameHeader>()
         }
@@ -382,19 +589,13 @@ impl Stack {
         new_target: Tagged<'_, Value>,
         args: Args,
     ) -> Option<FrameMeta> {
-        let count = args.count;
         self.push_frame_with(
             heap,
             caller,
             callee,
             new_target,
-            count,
-            |stack, anchor, _| {
-                // params first: a staged source at the frame low would be
-                // clobbered by the register fill. Nothing allocates in
-                // between, so reading not-yet-rooted words here is sound.
-                stack.copy_params(anchor, args.ptr, count);
-            },
+            args.count,
+            Params::Window(args),
         )
     }
 
@@ -409,47 +610,55 @@ impl Stack {
         new_target: Tagged<'_, Value>,
         values: &[Tagged<'_, Value>],
     ) -> Option<FrameMeta> {
-        let count = values.len();
         self.push_frame_with(
             heap,
             caller,
             callee,
             new_target,
-            count,
-            |stack, anchor, _| {
-                stack.write_params(anchor, values);
-            },
+            values.len(),
+            Params::Values(values),
         )
     }
 
-    /// The frame-push core: `write` fills `[anchor, anchor+count)`
-    /// from the call site's shape; the pad, register fill and header
-    /// init are shared by every entry point.
+    /// The frame-push core: `params` fills `[anchor, anchor+count)` from
+    /// the call site's shape; the pad, register fill and header init are
+    /// shared by every entry point.
     #[inline(always)]
-    fn push_frame_with<P: FnOnce(&Self, usize, usize)>(
+    fn push_frame_with(
         &self,
         heap: &Heap,
         caller: FrameMeta,
         callee: Callee<'_>,
         new_target: Tagged<'_, Value>,
         count: usize,
-        write: P,
+        params: Params<'_, '_>,
     ) -> Option<FrameMeta> {
         let (register_count, formal_min) = callee.info.frame_facts();
         let padded = count.max(formal_min);
         let low = self.top();
-        if low + register_count + HEADER_SLOTS + padded > self.slots.len() {
-            return None;
-        }
+        let needed = low + register_count + HEADER_SLOTS + padded;
+        // A moving grow invalidates the source window, so copy it off
+        // the store first. Growth is rare; the copy only runs then.
+        let staged = if needed > self.capacity() {
+            let staged = params.to_values(heap);
+            if !self.grow(heap, needed) {
+                return None;
+            }
+            Some(staged)
+        } else {
+            None
+        };
         let anchor = low + register_count + HEADER_SLOTS;
-        write(self, anchor, caller.base);
+        match &staged {
+            Some(values) => self.write_raw(anchor, values),
+            None => params.write_to(self, anchor),
+        }
         let undefined = self.undefined.get(heap);
         for i in count..padded {
             self.slot_unchecked(anchor + i).store(undefined);
         }
-        let fill = self.undefined.get(heap);
         for i in 0..register_count {
-            self.slot_unchecked(low + i).store(fill);
+            self.slot_unchecked(low + i).store(undefined);
         }
         self.set_top(anchor + padded);
         Some(self.init_frame_header(
@@ -472,9 +681,21 @@ impl Stack {
         unsafe {
             core::ptr::copy_nonoverlapping(
                 values.as_ptr().cast::<Register>(),
-                (self.slots.as_ptr() as *mut Register).add(dst),
+                self.slots_ptr().add(dst),
                 values.len(),
             );
+        }
+    }
+
+    #[inline(always)]
+    fn write_raw(&self, dst: usize, values: &[Value]) {
+        for (index, value) in values.iter().enumerate() {
+            // Safety: Tagged<Value> and Register are whole-word layout
+            // twins; the destination is reserved frame space.
+            unsafe {
+                self.slot_unchecked(dst + index)
+                    .store(Tagged::<Value>::from_value_unchecked(*value));
+            }
         }
     }
 
@@ -483,7 +704,7 @@ impl Stack {
         unsafe {
             core::ptr::copy(
                 src.as_ptr().cast::<Register>(),
-                (self.slots.as_ptr() as *mut Register).add(dst),
+                self.slots_ptr().add(dst),
                 count,
             );
         }
@@ -493,13 +714,15 @@ impl Stack {
     fn args_at(&self, src: usize, count: usize) -> Args {
         // Safety: derived from this stack's own rooted arena.
         unsafe {
-            Args::from_raw(
-                core::ptr::NonNull::new(
-                    (self.slots.as_ptr() as *const Value).add(src) as *mut Value
+            Args {
+                ptr: core::ptr::NonNull::new(
+                    (self.slots_ptr() as *const Value).add(src) as *mut Value
                 )
                 .unwrap_unchecked(),
                 count,
-            )
+                #[cfg(debug_assertions)]
+                stamp: Some(self.stamp()),
+            }
         }
     }
 
@@ -508,29 +731,37 @@ impl Stack {
     #[inline]
     pub fn stage_construct(
         &self,
+        heap: &Heap,
         caller_base: usize,
         receiver: Tagged<'_, Value>,
         base: i32,
         count: usize,
     ) -> Option<Args> {
         let dst = self.top();
-        if dst + 1 + count > self.slots.len() {
+        if dst + 1 + count > self.capacity() && !self.grow(heap, dst + 1 + count) {
             return None;
         }
         self.slot_unchecked(dst).store(receiver);
         if count > 0 {
             let src = Self::slot_of(caller_base, base - count as i32 + 1);
-            self.copy_params(dst + 1, self.args_at(src, count).ptr, count);
+            let args = self.args_at(src, count);
+            args.check();
+            self.copy_params(dst + 1, args.ptr, count);
         }
         Some(self.args_at(dst, 1 + count))
     }
 
     /// Stage an external slice at the incoming top (execution entry).
     #[inline]
-    pub fn stage_slice(&self, values: &[Tagged<'_, Value>]) -> Option<Args> {
+    pub fn stage_slice(&self, heap: &Heap, values: &[Tagged<'_, Value>]) -> Option<Args> {
         let dst = self.top();
-        if dst + values.len() > self.slots.len() {
-            return None;
+        if dst + values.len() > self.capacity() {
+            let staged = Params::Values(values).to_values(heap);
+            if !self.grow(heap, dst + values.len()) {
+                return None;
+            }
+            self.write_raw(dst, &staged);
+            return Some(self.args_at(dst, staged.len()));
         }
         self.write_params(dst, values);
         Some(self.args_at(dst, values.len()))
@@ -545,7 +776,7 @@ impl Stack {
         // slot is a rooted, GC-visited word for `'s`.
         unsafe {
             let word: &Value = &*(slot as *const Register).cast::<Value>();
-            Handle::from_location(core::ptr::NonNull::from(word))
+            Handle::from_location_stamped(core::ptr::NonNull::from(word), Some(self.stamp()))
         }
     }
 
@@ -562,23 +793,14 @@ impl Stack {
         if args.count == 0 {
             return HandleSlice::EMPTY;
         }
+        args.check();
         // Safety: `args` covers rooted arena slots for the borrow.
         unsafe {
-            HandleSlice::from_slice(core::slice::from_raw_parts(args.ptr.as_ptr(), args.count))
+            HandleSlice::from_stack(
+                core::slice::from_raw_parts(args.ptr.as_ptr(), args.count),
+                self,
+            )
         }
-    }
-
-    /// The `top` the stack needs for `args` to sit inside the rooted
-    /// region; `None` when it already does (a window inside a frame).
-    #[inline]
-    pub fn rooting_top(&self, args: Args) -> Option<usize> {
-        if args.count == 0 {
-            return None;
-        }
-        let base = self.slots.as_ptr() as usize;
-        let end = args.ptr.as_ptr() as usize + args.count * core::mem::size_of::<Value>();
-        let needed = (end - base) / core::mem::size_of::<Register>();
-        (needed > self.top()).then_some(needed)
     }
 
     #[inline(always)]
@@ -647,7 +869,10 @@ impl Stack {
 impl EdgeVisitable for Stack {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
         visitor.visit(self.undefined.as_raw());
-        for slot in &self.slots[..self.top()] {
+        // Safety: slots below `top` are initialized (frame pushes fill
+        // the reserved region before advancing `top`).
+        let slots = unsafe { &*self.slots.get() };
+        for slot in &slots[..self.top()] {
             visitor.visit(slot.as_raw());
         }
     }

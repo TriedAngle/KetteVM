@@ -116,10 +116,17 @@ macro_rules! reenter {
         if $acc.get($ctx.heap()) == $roots.exception.get($ctx.heap()).erase() {
             become throw_dispatch::<STRIDE>(fault_ip, $regs, $acc, $ctx, $table, $roots, $float)
         }
-        let p = fault_ip.wrapping_add(
-            (if STRIDE == 2 { 2 } else { 1 }) + STRIDE * const { Opcode::$op.operands().len() },
-        );
-        let regs = unsafe { Regs::new($ctx.regs_ptr()) };
+        let size =
+            (if STRIDE == 2 { 2 } else { 1 }) + STRIDE * const { Opcode::$op.operands().len() };
+        if $ctx.state().park_requested() {
+            let _ = $ctx.state().take_park_request();
+            $ctx.state().set_resume_pc(pc + size);
+            $ctx.state().acc_slot().store($acc.get($ctx.heap()));
+            $ctx.state().set_park_pending(true);
+            return $acc;
+        }
+        let p = fault_ip.wrapping_add(size);
+        let regs = $ctx.regs();
         let h = $table.get(unsafe { *p });
         become h(p, regs, $acc, $ctx, $table, $roots, $float)
     }};
@@ -138,7 +145,7 @@ macro_rules! tail {
 #[macro_export]
 macro_rules! dispatch_frame {
     ($pc:expr, $a:expr, $x:expr, $t:ident, $k:ident, $f:ident) => {{
-        let regs = unsafe { Regs::new($x.regs_ptr()) };
+        let regs = $x.regs();
         let p = unsafe { $x.code_ptr().add($pc) };
         let h = $t.get(unsafe { *p });
         become h(p, regs, $a, $x, $t, $k, $f)
@@ -156,14 +163,12 @@ macro_rules! call_enter {
                 callee_reg,
                 staged,
             }) => (Acc::set($ctx.call_native(rt, callee_reg, staged)), true),
-            Ok(StagedCall::Proxy { callee_reg, staged }) => (
-                proxy_apply_staged($ctx, $roots, $regs, callee_reg, staged),
-                true,
-            ),
-            Ok(StagedCall::Bound { callee_reg, staged }) => (
-                bound_apply_staged($ctx, $roots, $regs, callee_reg, staged),
-                true,
-            ),
+            Ok(StagedCall::Proxy { callee_reg, staged }) => {
+                (proxy_apply_staged($ctx, callee_reg, staged), true)
+            }
+            Ok(StagedCall::Bound { callee_reg, staged }) => {
+                (bound_apply_staged($ctx, callee_reg, staged), true)
+            }
             Err(fault) => (Acc::set(raise_fault($ctx, fault)), true),
         };
         if value {
@@ -174,12 +179,19 @@ macro_rules! call_enter {
             }
             let size =
                 (if STRIDE == 2 { 2 } else { 1 }) + STRIDE * const { Opcode::$op.operands().len() };
+            if $ctx.state().park_requested() {
+                let _ = $ctx.state().take_park_request();
+                $ctx.state().set_resume_pc($pc + size);
+                $ctx.state().acc_slot().store(acc.get($ctx.heap()));
+                $ctx.state().set_park_pending(true);
+                return acc;
+            }
             let p = unsafe { fault_ip.add(size) };
-            let regs = unsafe { Regs::new($ctx.regs_ptr()) };
+            let regs = $ctx.regs();
             let h = $table.get(unsafe { *p });
             become h(p, regs, acc, $ctx, $table, $roots, $float)
         }
-        let regs = unsafe { Regs::new($ctx.regs_ptr()) };
+        let regs = $ctx.regs();
         let acc = Acc::set($roots.undefined.get($ctx.heap()).erase());
         let entry = $ctx.code_ptr();
         let h = $table.get(unsafe { *entry });
@@ -405,12 +417,15 @@ fn enter<'a, 't>(
                     bail!(vm, heap, state, VmError::StackOverflow);
                 }
             };
+            if !state.is_frame_active() {
+                state.set_task_base(frame.base);
+            }
             state.set_frame_base(frame.base);
             state.set_frame_active(true);
 
             let mut ctx = Ctx::new(vm, state, heap, frame.base);
             let ip = ctx.code_ptr();
-            let regs = unsafe { Regs::new(ctx.regs_ptr()) };
+            let regs = ctx.regs();
             let table = TableArg::new(&TABLE);
             let roots = RootsArg::new(vm.known());
 
@@ -447,8 +462,13 @@ pub fn execute<'a, 't>(
     let was_active = state.is_frame_active();
     let outer = was_active.then(|| state.frame_base());
 
-    state.handle_scope(|scope| {
+    state.enter_execute();
+    let result = state.handle_scope(|scope| {
         let acc = enter(vm, runtime, heap, state, callable, args, new_target)?;
+        if state.park_pending() {
+            let rooted = scope.handle(acc.get(heap));
+            return Ok(rooted.as_tagged(heap));
+        }
         let rooted = scope.handle(acc.get(heap));
         let threw = rooted.as_tagged(heap) == heap.known().exception.get(heap);
 
@@ -463,13 +483,62 @@ pub fn execute<'a, 't>(
         } else {
             Ok(rooted.as_tagged(heap))
         }
-    })
+    });
+    state.leave_execute();
+    result
+}
+
+/// Continue a parked task at `resume_pc` on its live frame.
+pub fn resume<'a>(
+    vm: &'a VM,
+    heap: &'a mut Heap,
+    state: &'a ThreadState,
+) -> Result<Tagged<'a, Value>> {
+    let stack = state.stack();
+    state.enter_execute();
+    let result = state.handle_scope(|scope| {
+        let mut ctx = Ctx::new(vm, state, heap, state.task_base());
+        if state.frame_base() != state.task_base() {
+            ctx.switch_frame(state.frame_base());
+        }
+        ctx.reload_code();
+        let pc = state.resume_pc();
+        let ip = unsafe { ctx.code_ptr().add(pc) };
+        let regs = ctx.regs();
+        let table = TableArg::new(&TABLE);
+        let roots = RootsArg::new(vm.known());
+        let acc = Acc::set(state.acc_slot().get(ctx.heap()));
+        let acc = table.get(unsafe { *ip })(
+            ip,
+            regs,
+            acc,
+            &mut ctx,
+            table,
+            roots,
+            FloatReg::new(f64::NAN),
+        );
+        drop(ctx);
+        let rooted = scope.handle(acc.get(heap));
+        if state.park_pending() {
+            return Ok(rooted.as_tagged(heap));
+        }
+        stack.set_top(0);
+        state.set_frame_active(false);
+        if rooted.as_tagged(heap) == heap.known().exception.get(heap) {
+            Err(Thrown)
+        } else {
+            Ok(rooted.as_tagged(heap))
+        }
+    });
+    state.leave_execute();
+    result
 }
 
 pub struct TailCallInterpreter;
 
 impl Interpreter for TailCallInterpreter {
     const EXECUTE: EntryFn = execute;
+    const RESUME: vm_core::ResumeFn = resume;
 }
 /// `Wide` prefix comes back through here. The table argument is
 /// narrow for the whole execution; only the handler stride varies.
@@ -557,7 +626,7 @@ fn op_jump_loop(frame: Frame) {
         }
         let acc = Acc::set(acc_slot.get(frame.ctx().heap()));
         let p = unsafe { frame.ctx().code_ptr().add(pc) };
-        let regs = unsafe { Regs::new(frame.ctx().regs_ptr()) };
+        let regs = frame.ctx().regs();
         dispatch!(p)
     }
     dispatch!(target)
@@ -592,9 +661,10 @@ fn op_return(frame: Frame) {
                 frame.ctx().switch_frame(caller.base);
                 let _ = frame.ctx().raise(VmError::UninitializedVariable);
                 let fault_ip = unsafe { frame.ctx().code_ptr().add(caller.pc) };
+                let regs = frame.ctx().regs();
                 become throw_dispatch::<STRIDE>(
                     fault_ip,
-                    unsafe { Regs::new(core::ptr::null_mut()) },
+                    regs,
                     acc,
                     frame.ctx(),
                     table,
@@ -727,10 +797,11 @@ fn op_binary_op(frame: Frame) {
         callee_reg,
     ) {
         Ok(()) => {
+            let regs = frame.ctx().regs();
             let heap = frame.ctx().heap();
-            let callee = frame.regs().get(callee_reg, heap);
-            let recv = frame.regs().get(recv_reg, heap);
-            let arg = frame.regs().get(arg_reg, heap);
+            let callee = regs.get(callee_reg, heap);
+            let recv = regs.get(recv_reg, heap);
+            let arg = regs.get(arg_reg, heap);
             call_scatter_start_sized::<STRIDE, true, false>(
                 frame.ctx_ref(),
                 roots,
@@ -763,9 +834,10 @@ fn op_unary_op(frame: Frame) {
         callee_reg,
     ) {
         Ok(()) => {
+            let regs = frame.ctx().regs();
             let heap = frame.ctx().heap();
-            let callee = frame.regs().get(callee_reg, heap);
-            let recv = frame.regs().get(recv_reg, heap);
+            let callee = regs.get(callee_reg, heap);
+            let recv = regs.get(recv_reg, heap);
             call_scatter_start_sized::<STRIDE, true, false>(
                 frame.ctx_ref(),
                 roots,
@@ -855,7 +927,7 @@ fn op_construct(frame: Frame) {
         count,
     ) {
         Ok(ConstructStart::Frame) => {
-            let regs = unsafe { Regs::new(frame.ctx().regs_ptr()) };
+            let regs = frame.ctx().regs();
             let acc = Acc::set(roots.undefined.get(frame.ctx().heap()).erase());
             let entry = frame.ctx().code_ptr();
             let h = table.get(unsafe { *entry });

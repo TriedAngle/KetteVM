@@ -1,6 +1,7 @@
+use crate::stack::StackStamp;
 use crate::{
-    EdgeVisitable, GcSlot, HANDLE_BLOCK_SIZE, Heap, HeapObject, Register, Tagged, Value, Visitor,
-    stack::Args,
+    EdgeVisitable, FIRST_HANDLE_BLOCK_SIZE, GcSlot, HANDLE_BLOCK_SIZE, Heap, HeapObject, Register,
+    Tagged, Value, Visitor, stack::Args,
 };
 use core::{cell::Cell, cell::UnsafeCell, marker::PhantomData, ptr::NonNull};
 
@@ -13,6 +14,8 @@ use core::{cell::Cell, cell::UnsafeCell, marker::PhantomData, ptr::NonNull};
 /// ([`Handle::as_tagged`]) so the snapshot cannot outlive the next GC.
 pub struct Handle<'scope, T> {
     location: NonNull<Value>,
+    #[cfg(debug_assertions)]
+    stamp: Option<StackStamp>,
     _phantom: PhantomData<(&'scope (), T)>,
 }
 
@@ -37,23 +40,57 @@ impl<'s, T> Handle<'s, T> {
     pub unsafe fn from_location(location: NonNull<Value>) -> Self {
         Handle {
             location,
+            #[cfg(debug_assertions)]
+            stamp: None,
             _phantom: PhantomData,
         }
     }
 
+    /// A handle whose slot lives on `stack`; debug builds reject use after
+    /// the stack moved.
+    #[inline(always)]
+    pub(crate) unsafe fn from_location_stamped(
+        location: NonNull<Value>,
+        stamp: Option<StackStamp>,
+    ) -> Self {
+        let _ = stamp;
+        Handle {
+            location,
+            #[cfg(debug_assertions)]
+            stamp,
+            _phantom: PhantomData,
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[inline(always)]
+    fn check(&self) {
+        if let Some(stamp) = self.stamp {
+            stamp.check();
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[inline(always)]
+    fn check(&self) {}
+
     pub fn as_tagged<'a>(self, _heap: &'a Heap) -> Tagged<'a, T> {
+        self.check();
         // Safety: handle slots only ever hold strong values, and the
         // anchor borrow proves no GC ran since the load.
         unsafe { Tagged::from_value_unchecked(*self.location.as_ptr()) }
     }
 
     pub fn raw(self) -> Value {
+        self.check();
         unsafe { *self.location.as_ptr() }
     }
 
     pub fn erase(self) -> Handle<'s, Value> {
         Handle {
             location: self.location,
+            #[cfg(debug_assertions)]
+            stamp: self.stamp,
             _phantom: PhantomData,
         }
     }
@@ -91,7 +128,12 @@ impl HandleDataImpl {
     }
 
     fn extend(&mut self) {
-        self.extend_sized(HANDLE_BLOCK_SIZE);
+        let size = if self.blocks.is_empty() {
+            FIRST_HANDLE_BLOCK_SIZE
+        } else {
+            HANDLE_BLOCK_SIZE
+        };
+        self.extend_sized(size);
     }
 
     fn extend_sized(&mut self, size: usize) {
@@ -218,6 +260,24 @@ impl<'d> HandleScope<'d> {
     pub fn stage<'x, T>(&self, values: &[Tagged<'x, T>]) -> HandleSlice<'_> {
         // SAFETY: a `Tagged` word is a strong, GC-valid reference.
         unsafe { self.stage_words(values.len(), |i| values[i].raw()) }
+    }
+
+    /// Copy an argument window into contiguous scope slots: native frames
+    /// then hold handles that survive a moving stack.
+    #[inline(always)]
+    pub fn stage_args(&self, args: Args) -> Args {
+        if args.is_empty() {
+            return Args::EMPTY;
+        }
+        args.check();
+        let inner = unsafe { &*self.data.as_ptr() }.inner();
+        let start = inner.allocate_block(args.len());
+        // SAFETY: the window covers rooted words; the destination is a
+        // freshly reserved block of the same length.
+        unsafe {
+            args.copy_to(start);
+            Args::from_raw(NonNull::new_unchecked(start), args.len())
+        }
     }
 
     /// Root copies of `handles` in contiguous scope slots: their own slots
@@ -349,19 +409,51 @@ impl Drop for EscapableHandleScope<'_, '_> {
 #[derive(Copy, Clone)]
 pub struct HandleSlice<'a> {
     raw: &'a [Value],
+    #[cfg(debug_assertions)]
+    stamp: Option<StackStamp>,
 }
 
 impl<'a> HandleSlice<'a> {
     /// The empty argument list.
-    pub const EMPTY: HandleSlice<'static> = HandleSlice { raw: &[] };
+    pub const EMPTY: HandleSlice<'static> = HandleSlice {
+        raw: &[],
+        #[cfg(debug_assertions)]
+        stamp: None,
+    };
+
+    #[cfg(debug_assertions)]
+    #[inline(always)]
+    fn check(&self) {
+        if let Some(stamp) = self.stamp {
+            stamp.check();
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[inline(always)]
+    fn check(&self) {}
+
+    #[inline(always)]
+    fn handle_stamp(&self) -> Option<StackStamp> {
+        #[cfg(debug_assertions)]
+        {
+            self.stamp
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            None
+        }
+    }
 
     pub fn as_tagged(&self) -> &[Tagged<'_, Value>] {
+        self.check();
         // Safety: Tagged<Value> is layout-identical to Value.
         unsafe { core::slice::from_raw_parts(self.raw.as_ptr().cast(), self.raw.len()) }
     }
 
     #[inline]
     pub fn as_args(&self) -> Args {
+        self.check();
         if self.raw.is_empty() {
             return Args::EMPTY;
         }
@@ -371,8 +463,11 @@ impl<'a> HandleSlice<'a> {
 
     /// The same rooted slots minus the first `n` elements.
     pub fn slice_from(&self, n: usize) -> Self {
+        self.check();
         Self {
             raw: &self.raw[n.min(self.raw.len())..],
+            #[cfg(debug_assertions)]
+            stamp: self.stamp,
         }
     }
 
@@ -381,26 +476,46 @@ impl<'a> HandleSlice<'a> {
     /// alive ([`HandleScope::stage`] slots or the register file), and the
     /// words must be strong (non-weak) values.
     pub unsafe fn from_slice(raw: &'a [Value]) -> Self {
-        Self { raw }
+        Self {
+            raw,
+            #[cfg(debug_assertions)]
+            stamp: None,
+        }
+    }
+
+    /// A slice over rooted slots on `stack`; debug builds reject use after
+    /// the stack moved.
+    #[inline(always)]
+    pub(crate) unsafe fn from_stack(raw: &'a [Value], stack: &crate::stack::Stack) -> Self {
+        let _ = stack;
+        Self {
+            raw,
+            #[cfg(debug_assertions)]
+            stamp: Some(stack.stamp()),
+        }
     }
 
     pub fn get(&self, index: usize) -> Option<Handle<'a, Value>> {
+        self.check();
         let raw: &'a [Value] = self.raw;
         let word = raw.get(index)?;
         // Safety: `from_slice` guarantees a GC-visited, strong slot.
-        Some(unsafe { Handle::from_location(NonNull::from(word)) })
+        Some(unsafe { Handle::from_location_stamped(NonNull::from(word), self.handle_stamp()) })
     }
 
     /// Free handles over every element (see [`Self::get`]).
     pub fn iter(&self) -> impl Iterator<Item = Handle<'a, Value>> + 'a {
+        self.check();
         let raw: &'a [Value] = self.raw;
+        let stamp = self.handle_stamp();
         raw.iter()
-            .map(|word| unsafe { Handle::from_location(NonNull::from(word)) })
+            .map(move |word| unsafe { Handle::from_location_stamped(NonNull::from(word), stamp) })
     }
 
     /// Raw words, for storage copies into fresh objects (no GC can run
     /// mid-`init`).
     pub fn raw(&self) -> &'a [Value] {
+        self.check();
         self.raw
     }
 
