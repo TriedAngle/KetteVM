@@ -506,6 +506,7 @@ fn every_object_kind_visits_its_entire_layout() {
             CallableInfoInit::Native {
                 index: NativeIndex(0),
                 mode: 0,
+                leaf: false,
             },
             &scope,
         );
@@ -521,7 +522,6 @@ fn every_object_kind_visits_its_entire_layout() {
                     raw.handlers,
                     raw.feedback,
                     raw.name,
-                    raw.descriptor,
                 ]
             );
         }

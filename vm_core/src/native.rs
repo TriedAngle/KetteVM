@@ -217,8 +217,15 @@ impl From<NativeIndex> for u32 {
     }
 }
 
+struct NativeEntry {
+    f: NativeFn,
+    /// The native cannot call back into the interpreter; its stack window
+    /// does not need handle staging.
+    leaf: bool,
+}
+
 pub struct NativeRegistry {
-    entries: Vec<NativeFn>,
+    entries: Vec<NativeEntry>,
 }
 
 impl NativeRegistry {
@@ -229,13 +236,25 @@ impl NativeRegistry {
     }
 
     pub fn insert(&mut self, f: NativeFn) -> NativeIndex {
+        self.insert_with(f, false)
+    }
+
+    pub fn insert_leaf(&mut self, f: NativeFn) -> NativeIndex {
+        self.insert_with(f, true)
+    }
+
+    fn insert_with(&mut self, f: NativeFn, leaf: bool) -> NativeIndex {
         let index = NativeIndex(self.entries.len());
-        self.entries.push(f);
+        self.entries.push(NativeEntry { f, leaf });
         index
     }
 
     pub fn get(&self, index: NativeIndex) -> Option<NativeFn> {
-        self.entries.get(index.0).copied()
+        self.entries.get(index.0).map(|entry| entry.f)
+    }
+
+    pub fn is_leaf(&self, index: NativeIndex) -> bool {
+        self.entries.get(index.0).is_some_and(|entry| entry.leaf)
     }
 
     pub fn len(&self) -> usize {

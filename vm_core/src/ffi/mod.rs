@@ -445,6 +445,40 @@ fn build_cif(lowered: Vec<Type>, fixed: usize, result: Type, variadic: bool) -> 
     }
 }
 
+/// Whether a call to this function type can invoke guest code (a callback
+/// passed directly or inside a pointer/aggregate). Variadic signatures are
+/// conservatively reentrant.
+pub fn signature_may_reenter(heap: &Heap, signature: Tagged<TypeInfo>) -> bool {
+    if signature.flags() & FLAG_VARIADIC != 0 {
+        return true;
+    }
+    let Some(params) = signature.params(heap) else {
+        return true;
+    };
+    (0..params.len()).any(|index| type_has_function(heap, params.at(heap, index)))
+}
+
+fn type_has_function(heap: &Heap, ty: Tagged<TypeInfo>) -> bool {
+    match ty.kind() {
+        TypeKind::Function => true,
+        TypeKind::Pointer => ty
+            .pointee(heap)
+            .is_some_and(|pointee| type_has_function(heap, pointee)),
+        TypeKind::Array => ty
+            .element(heap)
+            .is_some_and(|element| type_has_function(heap, element)),
+        TypeKind::Struct | TypeKind::Union => ty.fields(heap).is_some_and(|fields| {
+            (0..fields.len()).step_by(3).any(|index| {
+                fields
+                    .at(heap, index + 1)
+                    .get_as::<TypeInfo>(heap)
+                    .is_some_and(|field| type_has_function(heap, field))
+            })
+        }),
+        _ => false,
+    }
+}
+
 pub fn param_kind(heap: &Heap, ty: Tagged<TypeInfo>) -> FfiResult<ParamKind> {
     Ok(match ty.kind() {
         TypeKind::Pointer => {

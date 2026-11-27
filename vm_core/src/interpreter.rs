@@ -406,8 +406,23 @@ impl<'s> Ctx<'s> {
         window: Args,
     ) -> Tagged<'_, Value> {
         let callee = self.stack().reg_handle(self.frame_base(), callee_reg);
+        let leaf = {
+            let heap = self.heap();
+            callee
+                .as_tagged(heap)
+                .as_heap_object()
+                .and_then(|object| object.callable_info(heap))
+                .is_some_and(|info| info.is_leaf_native())
+        };
         let receiver = window.get_handle(self.heap(), 0);
-        self.call_native_inner(rt, Some(callee), receiver, window.slice_from(1))
+        self.call_native_inner(
+            rt,
+            Some(callee),
+            receiver,
+            window.slice_from(1),
+            leaf,
+            window,
+        )
     }
 
     /// Invoke a registry native in place: `args` are the declared
@@ -415,7 +430,9 @@ impl<'s> Ctx<'s> {
     #[inline(always)]
     pub fn call_native_direct(&mut self, rt: NativeIndex, args: Args) -> Tagged<'_, Value> {
         let receiver = self.heap().known().undefined.root_handle().erase();
-        self.call_native_inner(rt, None, receiver, args)
+        // `CallNative` has no callable object to carry the leaf bit; keep
+        // it on the safe (staged) path.
+        self.call_native_inner(rt, None, receiver, args, false, args)
     }
 
     #[inline(always)]
@@ -425,19 +442,22 @@ impl<'s> Ctx<'s> {
         callee: Option<Handle<'_, Value>>,
         receiver: Handle<'_, Value>,
         args: Args,
+        leaf: bool,
+        root: Args,
     ) -> Tagged<'_, Value> {
         let (vm, state) = (self.vm, self.state);
         let f = vm.native(rt);
-        // Native frames may re-enter the interpreter and grow (move) the
-        // stack; stage every handle they can see in the handle block,
-        // which never moves.
-        let v = state.handle_scope(|scope| {
-            let heap = self.heap_mut();
-            let receiver = scope.handle(receiver.as_tagged(heap));
-            let callee = callee.map(|callee| scope.handle(callee.as_tagged(heap)));
-            let args = scope.stage_args(args);
-            let nctx = HostCtx::new(vm, state.runtime(vm, heap), heap, state);
-            f(
+        let v = if leaf {
+            // The native cannot re-enter: its raw window is only at risk
+            // from GC, so root it above `top` for the call.
+            let stack = state.stack();
+            let saved = stack.top();
+            let bump = stack.rooting_top(root);
+            if let Some(top) = bump {
+                stack.set_top(top);
+            }
+            let nctx = HostCtx::new(vm, state.runtime(vm, self.heap()), self.heap_mut(), state);
+            let v = f(
                 nctx,
                 CallInfo {
                     callee,
@@ -445,8 +465,31 @@ impl<'s> Ctx<'s> {
                     new_target: None,
                 },
                 args,
-            )
-        });
+            );
+            if bump.is_some() {
+                stack.set_top(saved);
+            }
+            v
+        } else {
+            // The native may re-enter and grow (move) the stack; stage every
+            // handle it can see in the handle block, which never moves.
+            state.handle_scope(|scope| {
+                let heap = self.heap_mut();
+                let receiver = scope.handle(receiver.as_tagged(heap));
+                let callee = callee.map(|callee| scope.handle(callee.as_tagged(heap)));
+                let args = scope.stage_args(args);
+                let nctx = HostCtx::new(vm, state.runtime(vm, heap), heap, state);
+                f(
+                    nctx,
+                    CallInfo {
+                        callee,
+                        receiver,
+                        new_target: None,
+                    },
+                    args,
+                )
+            })
+        };
         // A park below the task's top interpreter entry (a nested
         // interpreter call or native callback) has Rust frames below it
         // and must pin; a top-level park returns to the carrier.

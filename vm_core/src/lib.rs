@@ -1356,6 +1356,17 @@ impl VM {
             .insert(f)
     }
 
+    pub fn register_leaf_native(&mut self, f: NativeFn) -> NativeIndex {
+        Arc::get_mut(&mut self.shared)
+            .expect("cannot register natives on a shared VM")
+            .natives
+            .insert_leaf(f)
+    }
+
+    pub fn native_is_leaf(&self, index: NativeIndex) -> bool {
+        self.shared.natives.is_leaf(index)
+    }
+
     pub fn visit_roots(&self, visitor: &mut dyn Visitor) {
         self.shared.visit_roots(visitor)
     }

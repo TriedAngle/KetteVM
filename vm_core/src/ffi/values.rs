@@ -1,5 +1,5 @@
 use crate::ffi::memory;
-use crate::ffi::{FfiError, FfiResult, FfiState, TypeId, TypeKind};
+use crate::ffi::{FfiError, FfiResult, FfiState, TypeId, TypeKind, signature_may_reenter};
 use crate::{
     CValue, CValueFlags, CValueInit, CallableInfoInit, CallableInfoObject, DenseString,
     FixedByteArray, ForeignLibrary, FunctionKind, Handle, HandleScope, Heap, NativeIndex, TypeInfo,
@@ -331,10 +331,12 @@ impl FfiState {
         }
         let params = info.params(heap).ok_or(FfiError::NotAFunction(info.id()))?;
         let arity = params.len();
+        let leaf = !signature_may_reenter(heap, info);
         let callable = heap.allocate_handle::<CallableInfoObject>(
             CallableInfoInit::Native {
                 index: trampoline,
                 mode: mode_from_strict(true),
+                leaf,
             },
             scope,
         );

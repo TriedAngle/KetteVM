@@ -2175,7 +2175,7 @@ impl InlineCache {
         };
         let info: Tagged<'a, CallableInfoObject> = unsafe { info_word.cast() };
         debug_assert!(info_word.get_as::<CallableInfoObject>(heap).is_some());
-        let (_, _, kind) = decode_descriptor(info.descriptor.to_smi_unchecked().value());
+        let (_, _, kind) = decode_descriptor(info.descriptor() as i64);
         let Some(target) = callee.as_heap_object() else {
             return CallProbe::Miss;
         };

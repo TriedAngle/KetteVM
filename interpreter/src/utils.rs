@@ -713,20 +713,53 @@ pub fn construct_native<'a>(
     let Some(args) = staged else {
         raise!(vm, x.heap_mut(), state, VmError::StackOverflow);
     };
-    // The constructor may re-enter and move the stack: keep its handles
-    // in the handle block.
     let runtime = x.runtime();
-    state.handle_scope(|scope| {
-        let heap = x.heap_mut();
-        let staged = scope.stage_args(args);
-        let callee = scope.handle(stack.reg_handle(base, callee_reg).as_tagged(heap));
-        let receiver = staged.get_handle(heap, 0);
-        let info = CallInfo {
-            callee: Some(callee),
-            receiver,
-            new_target: Some(callee),
+    let leaf = {
+        let heap = x.heap();
+        stack
+            .reg_handle(base, callee_reg)
+            .as_tagged(heap)
+            .as_heap_object()
+            .and_then(|object| object.callable_info(heap))
+            .is_some_and(|info| info.is_leaf_native())
+    };
+    if leaf {
+        let saved = stack.top();
+        let bump = stack.rooting_top(args);
+        if let Some(top) = bump {
+            stack.set_top(top);
+        }
+        let v = {
+            let heap = x.heap_mut();
+            let callee = stack.reg_handle(base, callee_reg);
+            let receiver = args.get_handle(heap, 0);
+            let info = CallInfo {
+                callee: Some(callee),
+                receiver,
+                new_target: Some(callee),
+            };
+            let nctx = HostCtx::new(vm, runtime, heap, state);
+            f(nctx, info, args.slice_from(1))
         };
-        let nctx = HostCtx::new(vm, runtime, heap, state);
-        f(nctx, info, staged.slice_from(1))
-    })
+        if bump.is_some() {
+            stack.set_top(saved);
+        }
+        v
+    } else {
+        // The constructor may re-enter and move the stack: keep its handles
+        // in the handle block.
+        state.handle_scope(|scope| {
+            let heap = x.heap_mut();
+            let staged = scope.stage_args(args);
+            let callee = scope.handle(stack.reg_handle(base, callee_reg).as_tagged(heap));
+            let receiver = staged.get_handle(heap, 0);
+            let info = CallInfo {
+                callee: Some(callee),
+                receiver,
+                new_target: Some(callee),
+            };
+            let nctx = HostCtx::new(vm, runtime, heap, state);
+            f(nctx, info, staged.slice_from(1))
+        })
+    }
 }

@@ -4,6 +4,32 @@ use crate::{
     Tagged, Value, Visitor,
 };
 use core::alloc::Layout;
+use core::cell::Cell;
+
+/// Frame facts and function flags.
+///
+/// `register_count (16) | formal_min (16) | kind (4) | mode (2) |
+/// tail_callable (1) | leaf (1)`. `formal_min` is
+/// `formal_parameter_count + 1`; the low 32 bits keep the old descriptor
+/// layout used by the inline cache.
+const FLAGS_REGISTER_COUNT_MASK: u64 = 0xffff;
+const FLAGS_FORMAL_MIN_SHIFT: u64 = 16;
+const FLAGS_FORMAL_MIN_MASK: u64 = 0xffff << FLAGS_FORMAL_MIN_SHIFT;
+const FLAGS_KIND_SHIFT: u64 = 32;
+const FLAGS_KIND_MASK: u64 = 0xf << FLAGS_KIND_SHIFT;
+const FLAGS_MODE_SHIFT: u64 = 36;
+const FLAGS_MODE_MASK: u64 = 0x3 << FLAGS_MODE_SHIFT;
+const FLAGS_TAIL_CALLABLE: u64 = 1 << 38;
+const FLAGS_LEAF: u64 = 1 << 39;
+
+/// `formal_length (16) | expected_slots (16) | source_unit (32)`.
+const META_FORMAL_LENGTH_MASK: u64 = 0xffff;
+const META_EXPECTED_SLOTS_SHIFT: u64 = 16;
+const META_EXPECTED_SLOTS_MASK: u64 = 0xffff << META_EXPECTED_SLOTS_SHIFT;
+const META_SOURCE_UNIT_SHIFT: u64 = 32;
+
+/// `source_start (32) | source_end (32)`.
+const SPAN_START_MASK: u64 = 0xffff_ffff;
 
 #[repr(C)]
 pub struct CallableInfoObject {
@@ -11,33 +37,23 @@ pub struct CallableInfoObject {
     /// `function_data`: a `Code` for bytecode functions or a `Smi`
     /// native-registry index for native functions.
     pub function_data: GcSlot<Value>,
-    /// Language-mode id (`MODE_SLOPPY`, `MODE_STRICT`, ...).
-    pub mode: GcSlot<Smi>,
     pub constants: GcSlot<FixedArray>,
-    pub register_count: GcSlot<Smi>,
     pub handlers: OptionGcSlot<HandlerTable>,
     /// Inline-cache state for this function's property-access sites;
     /// the hole while the function has no feedback slots.
     pub feedback: OptionGcSlot<FeedbackVector>,
     pub name: GcSlot,
-    pub formal_parameter_count: GcSlot<Smi>,
-    /// `register_count | formal_min << 16 | kind << 32`
-    pub descriptor: GcSlot<Smi>,
-    /// JS-visible `length` (differs from `formal_parameter_count` when the
-    /// parameter list has defaults / patterns / a rest parameter)
-    pub formal_length: GcSlot<Smi>,
-    /// Parser estimate: how many `this.<name> = ...` stores run in this
-    /// function's own body. Seeds the constructor slack preallocation.
-    pub expected_slots: GcSlot<Smi>,
-    pub kind: GcSlot<Smi>,
-    /// Whether a self tail call may reuse this callable's frame.
-    pub tail_callable: GcSlot<Smi>,
-    /// Compile unit this function came from, or 0.
-    pub source_unit: GcSlot<Smi>,
+    /// Frame facts, language mode, kind, tail-callability and the native
+    /// reentrancy flag. Plain words: immutable after publication, and never
+    /// visited by the collector.
+    pub flags: Cell<u64>,
+    /// JS-visible `length`, constructor slot estimate and source unit.
+    pub metadata: Cell<u64>,
     /// Definition range in the compile unit.
-    pub source_start: GcSlot<Smi>,
-    pub source_end: GcSlot<Smi>,
+    pub source_span: Cell<u64>,
 }
+
+const _: () = assert!(core::mem::size_of::<CallableInfoObject>() == 72);
 
 #[repr(i64)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -118,7 +134,13 @@ pub enum CallableInfoInit<'a> {
         source_span: bytecode::SourceSpan,
     },
     /// A native function backed by the VM's NativeRegistry.
-    Native { index: NativeIndex, mode: u8 },
+    Native {
+        index: NativeIndex,
+        mode: u8,
+        /// The native cannot re-enter guest code, so its stack window never
+        /// needs handle staging.
+        leaf: bool,
+    },
 }
 
 impl HeapObject for CallableInfoObject {
@@ -148,47 +170,46 @@ impl HeapObject for CallableInfoObject {
                 self.function_data
                     .set(heap, host, code.as_tagged(heap).erase());
                 self.constants.set(heap, host, constants.as_tagged(heap));
-                self.register_count
-                    .set(heap, host, Smi::new(*register_count as i64));
-                self.descriptor
-                    .set(heap, host, Smi::new(*register_count as i64 | (1 << 16)));
+                self.flags.set(
+                    (*register_count as u64 & FLAGS_REGISTER_COUNT_MASK)
+                        | (1 << FLAGS_FORMAL_MIN_SHIFT)
+                        | ((FunctionKind::Normal as u64) << FLAGS_KIND_SHIFT)
+                        | ((*mode as u64) << FLAGS_MODE_SHIFT)
+                        | if *tail_callable {
+                            FLAGS_TAIL_CALLABLE
+                        } else {
+                            0
+                        },
+                );
+                self.metadata.set(
+                    ((*expected_slots as u64 & 0xffff) << META_EXPECTED_SLOTS_SHIFT)
+                        | ((*source_unit as u64) << META_SOURCE_UNIT_SHIFT),
+                );
+                self.source_span.set(
+                    (source_span.start as u64 & SPAN_START_MASK) | ((source_span.end as u64) << 32),
+                );
                 match handlers {
                     Some(handlers) => self.handlers.set(heap, host, handlers.as_tagged(heap)),
                     None => self.handlers.clear(heap),
                 }
-                self.expected_slots
-                    .set(heap, host, Smi::new(*expected_slots as i64));
-                self.mode.set(heap, host, Smi::new(*mode as i64));
-                self.tail_callable
-                    .set(heap, host, Smi::new(*tail_callable as i64));
-                self.source_unit
-                    .set(heap, host, Smi::new(*source_unit as i64));
-                self.source_start
-                    .set(heap, host, Smi::new(source_span.start as i64));
-                self.source_end
-                    .set(heap, host, Smi::new(source_span.end as i64));
             }
-            CallableInfoInit::Native { index, mode } => {
+            CallableInfoInit::Native { index, mode, leaf } => {
                 self.function_data
                     .set(heap, host, Smi::new(index.0 as i64).into_tagged());
                 self.constants.set(heap, host, empty);
-                self.register_count.set(heap, host, Smi::new(0));
-                self.descriptor.set(heap, host, Smi::new(1 << 16));
-                self.source_unit.set(heap, host, Smi::new(0));
-                self.source_start.set(heap, host, Smi::new(0));
-                self.source_end.set(heap, host, Smi::new(0));
+                self.flags.set(
+                    (1 << FLAGS_FORMAL_MIN_SHIFT)
+                        | ((FunctionKind::Normal as u64) << FLAGS_KIND_SHIFT)
+                        | ((*mode as u64) << FLAGS_MODE_SHIFT)
+                        | if *leaf { FLAGS_LEAF } else { 0 },
+                );
+                self.metadata.set(0);
+                self.source_span.set(0);
                 self.handlers.clear(heap);
-                self.expected_slots.set(heap, host, Smi::new(0));
-                self.mode.set(heap, host, Smi::new(*mode as i64));
-                self.tail_callable.set(heap, host, Smi::new(0));
             }
         }
         self.feedback.clear(heap);
         self.name.init(heap.known().the_hole.get(heap).erase());
-        self.formal_parameter_count.set(heap, host, Smi::new(0));
-        self.formal_length.set(heap, host, Smi::new(0));
-        self.kind
-            .set(heap, host, Smi::new(FunctionKind::Normal as i64));
     }
 
     fn header(&self) -> &Header {
@@ -208,11 +229,27 @@ impl EdgeVisitable for CallableInfoObject {
         visitor.visit(self.handlers.as_raw());
         visitor.visit(self.feedback.as_raw());
         visitor.visit(self.name.as_raw());
-        visitor.visit(self.descriptor.as_raw());
     }
 }
 
 impl CallableInfoObject {
+    /// The packed frame facts and flags; the low 32 bits keep the old
+    /// descriptor layout used by the inline cache.
+    #[inline(always)]
+    pub fn descriptor(&self) -> u64 {
+        self.flags.get()
+    }
+
+    #[inline(always)]
+    pub fn register_count(&self) -> usize {
+        (self.flags.get() & FLAGS_REGISTER_COUNT_MASK) as usize
+    }
+
+    #[inline(always)]
+    pub fn formal_min(&self) -> usize {
+        ((self.flags.get() & FLAGS_FORMAL_MIN_MASK) >> FLAGS_FORMAL_MIN_SHIFT) as usize
+    }
+
     /// The native-registry index when this is a native function.
     #[inline]
     pub fn native_index(&self, heap: &Heap) -> Option<NativeIndex> {
@@ -226,6 +263,78 @@ impl CallableInfoObject {
         self.function_data.get(heap).get_as::<Code>(heap)
     }
 
+    /// The packed frame facts for a frame push.
+    #[inline(always)]
+    pub fn frame_facts(&self) -> (usize, usize) {
+        let d = self.flags.get();
+        (
+            (d & FLAGS_REGISTER_COUNT_MASK) as usize,
+            ((d & FLAGS_FORMAL_MIN_MASK) >> FLAGS_FORMAL_MIN_SHIFT) as usize,
+        )
+    }
+
+    #[inline(always)]
+    pub fn mode(&self) -> LanguageMode {
+        LanguageMode::from_mode(((self.flags.get() & FLAGS_MODE_MASK) >> FLAGS_MODE_SHIFT) as u8)
+    }
+
+    #[inline(always)]
+    pub fn tail_callable(&self) -> bool {
+        self.flags.get() & FLAGS_TAIL_CALLABLE != 0
+    }
+
+    /// A native function that cannot re-enter guest code; its stack window
+    /// does not need handle staging.
+    #[inline(always)]
+    pub fn is_leaf_native(&self) -> bool {
+        self.flags.get() & FLAGS_LEAF != 0
+    }
+
+    pub fn set_leaf_native(&self, leaf: bool) {
+        let mut flags = self.flags.get();
+        if leaf {
+            flags |= FLAGS_LEAF;
+        } else {
+            flags &= !FLAGS_LEAF;
+        }
+        self.flags.set(flags);
+    }
+
+    #[inline(always)]
+    pub fn function_kind(&self) -> FunctionKind {
+        FunctionKind::decode(((self.flags.get() & FLAGS_KIND_MASK) >> FLAGS_KIND_SHIFT) as i64)
+    }
+
+    #[inline(always)]
+    pub fn formal_parameter_count(&self) -> usize {
+        self.formal_min().saturating_sub(1)
+    }
+
+    #[inline(always)]
+    pub fn formal_length(&self) -> usize {
+        (self.metadata.get() & META_FORMAL_LENGTH_MASK) as usize
+    }
+
+    #[inline(always)]
+    pub fn expected_slots(&self) -> usize {
+        ((self.metadata.get() & META_EXPECTED_SLOTS_MASK) >> META_EXPECTED_SLOTS_SHIFT) as usize
+    }
+
+    #[inline(always)]
+    pub fn source_unit(&self) -> u32 {
+        (self.metadata.get() >> META_SOURCE_UNIT_SHIFT) as u32
+    }
+
+    #[inline(always)]
+    pub fn source_start(&self) -> u32 {
+        (self.source_span.get() & SPAN_START_MASK) as u32
+    }
+
+    #[inline(always)]
+    pub fn source_end(&self) -> u32 {
+        (self.source_span.get() >> 32) as u32
+    }
+
     /// Bind a name without changing the function's `length`/`kind`.
     pub fn set_name(&self, heap: &Heap, name: Option<Tagged<'_, Value>>) {
         self.name.set(
@@ -233,24 +342,6 @@ impl CallableInfoObject {
             self.tagged(heap),
             name.unwrap_or_else(|| heap.known().the_hole.get(heap).erase()),
         );
-    }
-
-    /// The packed frame facts off the descriptor Smi
-    /// (`register_count | formal_min << 16`, where `formal_min` counts
-    /// formal parameters plus the receiver): what a frame push needs.
-    #[inline(always)]
-    pub fn frame_facts(&self) -> (usize, usize) {
-        let d = self.descriptor.to_smi_unchecked().value() as u64;
-        ((d & 0xffff) as usize, ((d >> 16) & 0xffff) as usize)
-    }
-
-    #[inline(always)]
-    pub fn tail_callable(&self) -> bool {
-        self.tail_callable.to_smi_unchecked().value() != 0
-    }
-
-    pub fn mode(&self) -> LanguageMode {
-        LanguageMode::from_mode(self.mode.to_smi_unchecked().value() as u8)
     }
 
     pub fn set_metadata_full(
@@ -267,26 +358,24 @@ impl CallableInfoObject {
             host,
             name.unwrap_or_else(|| heap.known().the_hole.get(heap).erase()),
         );
-        self.formal_parameter_count
-            .set(heap, host, Smi::new(formal_parameter_count as i64));
-        self.formal_length
-            .set(heap, host, Smi::new(formal_length as i64));
-        self.kind.set(heap, host, Smi::new(kind as i64));
-        let register_count = self.register_count.to_smi_unchecked().value() as u64;
-        let descriptor =
-            register_count | ((formal_parameter_count as u64 + 1) << 16) | ((kind as u64) << 32);
-        self.descriptor.set(heap, host, Smi::new(descriptor as i64));
+        let flags = self.flags.get();
+        let flags = (flags & !(FLAGS_FORMAL_MIN_MASK | FLAGS_KIND_MASK))
+            | (((formal_parameter_count as u64 + 1) & 0xffff) << FLAGS_FORMAL_MIN_SHIFT)
+            | (((kind as u64) & 0xf) << FLAGS_KIND_SHIFT);
+        self.flags.set(flags);
+        let metadata = self.metadata.get();
+        self.metadata.set(
+            (metadata & !META_FORMAL_LENGTH_MASK)
+                | (formal_length as u64 & META_FORMAL_LENGTH_MASK),
+        );
     }
 
-    /// Replace this callable's code and metadata with `other`'s.
+    /// Replace this callable's data and metadata with `other`'s.
     pub fn copy_from(&self, heap: &Heap, other: Tagged<CallableInfoObject>) {
         let host = self.tagged(heap);
         self.function_data
             .set(heap, host, other.function_data.get(heap));
-        self.mode.set(heap, host, other.mode.get(heap));
         self.constants.set(heap, host, other.constants.get(heap));
-        self.register_count
-            .set(heap, host, other.register_count.get(heap));
         match other.handlers.get(heap) {
             Some(handlers) => self.handlers.set(heap, host, handlers),
             None => self.handlers.clear(heap),
@@ -296,14 +385,9 @@ impl CallableInfoObject {
             None => self.feedback.clear(heap),
         }
         self.name.set(heap, host, other.name.get(heap));
-        self.formal_parameter_count
-            .set(heap, host, other.formal_parameter_count.get(heap));
-        self.descriptor.set(heap, host, other.descriptor.get(heap));
-        self.formal_length
-            .set(heap, host, other.formal_length.get(heap));
-        self.expected_slots
-            .set(heap, host, other.expected_slots.get(heap));
-        self.kind.set(heap, host, other.kind.get(heap));
+        self.flags.set(other.flags.get());
+        self.metadata.set(other.metadata.get());
+        self.source_span.set(other.source_span.get());
     }
 
     /// Attach the (already allocated) inline-cache state.
@@ -321,24 +405,6 @@ impl CallableInfoObject {
             .get(heap)
             .get_as::<DenseString>(heap)
             .map(|name| name.erase())
-    }
-
-    pub fn formal_parameter_count(&self) -> usize {
-        self.formal_parameter_count.to_smi().value() as usize
-    }
-
-    /// JS-visible `length`
-    pub fn formal_length(&self) -> usize {
-        self.formal_length.to_smi().value() as usize
-    }
-
-    /// Parser estimate of `this.<name> = ...` stores in this function.
-    pub fn expected_slots(&self) -> usize {
-        self.expected_slots.to_smi().value() as usize
-    }
-
-    pub fn function_kind(&self) -> FunctionKind {
-        FunctionKind::decode(self.kind.to_smi().value())
     }
 
     /// Decode a constant-pool property name.

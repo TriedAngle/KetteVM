@@ -389,14 +389,11 @@ impl<'a> Tagged<'a, Value> {
             return Some(CallTarget::Native(index));
         }
         let context = unsafe { slots.at(heap, 1).cast::<ContextObject>() };
-        let descriptor = info.descriptor.to_smi_unchecked().value() as u64;
+        let descriptor = info.descriptor();
         let register_count = (descriptor & 0xffff) as usize;
         let formal_min = ((descriptor >> 16) & 0xffff) as usize;
         let kind = FunctionKind::decode(((descriptor >> 32) & 0xf) as i64);
-        debug_assert_eq!(
-            register_count,
-            info.register_count.to_smi().value() as usize
-        );
+        debug_assert_eq!(register_count, info.register_count());
         debug_assert_eq!(formal_min, info.formal_parameter_count() + 1);
         debug_assert_eq!(kind, info.function_kind());
         Some(CallTarget::Bytecode {

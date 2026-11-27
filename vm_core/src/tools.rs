@@ -953,9 +953,9 @@ fn query_target(
 ) -> Option<QueryTarget> {
     let object = value.as_heap_object()?;
     let info = object.callable_info(heap)?;
-    let unit_id = info.source_unit.to_smi_unchecked().value();
-    let start = info.source_start.to_smi_unchecked().value();
-    let end = info.source_end.to_smi_unchecked().value();
+    let unit_id = info.source_unit();
+    let start = info.source_start();
+    let end = info.source_end();
     let name = StringRef::try_from(heap, info.name.get(heap))
         .map(|name| name.to_rust_string(heap))
         .unwrap_or_default();

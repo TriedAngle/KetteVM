@@ -803,6 +803,20 @@ impl Stack {
         }
     }
 
+    /// The `top` the stack needs for `args` to sit inside the rooted
+    /// region; `None` when it already does (a window inside a frame).
+    #[inline]
+    pub fn rooting_top(&self, args: Args) -> Option<usize> {
+        if args.count == 0 {
+            return None;
+        }
+        args.check();
+        let base = self.slots_ptr() as usize;
+        let end = args.ptr.as_ptr() as usize + args.count * core::mem::size_of::<Value>();
+        let needed = (end - base) / core::mem::size_of::<Register>();
+        (needed > self.top()).then_some(needed)
+    }
+
     #[inline(always)]
     pub fn pop_frame(&self, base: usize) -> FrameMeta {
         let header = self.frame_header(base);

@@ -154,6 +154,7 @@ impl Runtime for VmCore {
                 CallableInfoInit::Native {
                     index: call_index,
                     mode: mode_from_strict(true),
+                    leaf: false,
                 },
                 &scope,
             );
