@@ -114,7 +114,6 @@ impl Object {
             CallableInfoInit::Native {
                 index,
                 mode: mode_from_strict(true),
-                leaf: false,
             },
             scope,
         );
@@ -206,7 +205,7 @@ impl Object {
         length: u32,
     ) -> (Handle<'s, Object>, Handle<'s, Object>) {
         let name_str = vm.interner().intern_str(heap, scope, name);
-        let fn_obj = Self::native_constructor(heap, scope, index, length);
+        let fn_obj = Self::make_native_object(heap, scope, index, true, length);
         Self::set_builtin_name(vm, heap, scope, fn_obj, name);
 
         // prototype object: fresh extendable object chained to proto_parent
@@ -307,10 +306,7 @@ impl Object {
         index: NativeIndex,
         length: u32,
     ) {
-        let method = Self::native_function(heap, scope, index, length);
-        if let Some(info) = method.as_tagged(heap).callable_info(heap) {
-            info.set_leaf_native(vm.native_is_leaf(index));
-        }
+        let method = Self::make_native_object(heap, scope, index, false, length);
         let name_str = vm.interner().intern_str(heap, scope, name);
         let method_name = scope.handle(name_str.as_tagged(heap));
         Self::set_builtin_name(vm, heap, scope, method, name);

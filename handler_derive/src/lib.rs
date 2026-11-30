@@ -725,7 +725,7 @@ impl MatchRewriter {
                             ctx.set_throw_pc(#pc);
                             crate::loop_match::throw_ptr()
                         } else {
-                            crate::loop_match::offset(ctx, __next_pc)
+                            crate::loop_match::reenter_offset(ctx, regs, __next_pc)
                         }
                     };
                 ))

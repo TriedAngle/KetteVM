@@ -56,7 +56,6 @@ fn raw_function_pointer<'s>(
     address: usize,
 ) -> Handle<'s, CValue> {
     let ffi = vm.ffi();
-    let trampoline = ffi.trampoline();
     let signature = ffi
         .types()
         .function(heap, scope, params, result, false)
@@ -73,7 +72,7 @@ fn raw_function_pointer<'s>(
         },
         scope,
     );
-    ffi.function(heap, scope, trampoline, &signature, &target, library)
+    ffi.function(heap, scope, &signature, &target, library)
         .expect("function")
 }
 

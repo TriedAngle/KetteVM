@@ -93,8 +93,9 @@ pub struct FfiState {
     types: TypeRegistry,
     /// Native getter/setter for per-type field accessors;
     accessors: (NativeIndex, NativeIndex),
-    /// The native every C function value maps to.
+    /// The reentrant C-function trampoline and its leaf twin.
     trampoline: NativeIndex,
+    leaf_trampoline: NativeIndex,
     /// Enum helper methods installed on each enum prototype.
     enum_value: NativeIndex,
     enum_from_value: NativeIndex,
@@ -125,17 +126,13 @@ impl FfiState {
     pub fn set_natives(
         &mut self,
         trampoline: NativeIndex,
+        leaf_trampoline: NativeIndex,
         field_get: NativeIndex,
         field_set: NativeIndex,
     ) {
         self.trampoline = trampoline;
+        self.leaf_trampoline = leaf_trampoline;
         self.accessors = (field_get, field_set);
-    }
-
-    /// The native every C function value maps to.
-    #[inline(always)]
-    pub fn trampoline(&self) -> NativeIndex {
-        self.trampoline
     }
 
     pub fn set_enum_natives(&mut self, value: NativeIndex, from_value: NativeIndex) {
@@ -294,6 +291,7 @@ impl Default for FfiState {
             types: TypeRegistry::new(),
             accessors: (NativeIndex(0), NativeIndex(0)),
             trampoline: NativeIndex(0),
+            leaf_trampoline: NativeIndex(0),
             enum_value: NativeIndex(0),
             enum_from_value: NativeIndex(0),
             closures: Mutex::new(Vec::new()),
@@ -467,14 +465,9 @@ fn type_has_function(heap: &Heap, ty: Tagged<TypeInfo>) -> bool {
         TypeKind::Array => ty
             .element(heap)
             .is_some_and(|element| type_has_function(heap, element)),
-        TypeKind::Struct | TypeKind::Union => ty.fields(heap).is_some_and(|fields| {
-            (0..fields.len()).step_by(3).any(|index| {
-                fields
-                    .at(heap, index + 1)
-                    .get_as::<TypeInfo>(heap)
-                    .is_some_and(|field| type_has_function(heap, field))
-            })
-        }),
+        TypeKind::Struct | TypeKind::Union => ty
+            .field_types(heap)
+            .any(|(_, field)| type_has_function(heap, field)),
         _ => false,
     }
 }

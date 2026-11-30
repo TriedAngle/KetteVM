@@ -227,6 +227,10 @@ pub fn dispatch_at<'h>(ctx: &mut Ctx<'h>, mut ip: *const u8, mut acc: Acc) -> Re
             return Ok(acc);
         }
         if ip == throw_ptr() {
+            if let Some(pc) = ctx.take_reload() {
+                ip = offset(ctx, pc);
+                continue;
+            }
             match unwind(ctx, ctx.throw_pc()) {
                 Unwind::Caught { pc, ex } => {
                     acc = Acc::set(ex);

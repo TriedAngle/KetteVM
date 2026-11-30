@@ -46,8 +46,8 @@ pub use dictionary::{
 };
 pub use feedback::{FeedbackVector, FeedbackVectorInit, SiteRead};
 pub use ffi_objects::{
-    CValue, CValueFlags, CValueInit, FLAG_VARIADIC, ForeignLibrary, ForeignLibraryInit, TypeInfo,
-    TypeInfoInit,
+    CValue, CValueFlags, CValueInit, FLAG_VARIADIC, ForeignLibrary, ForeignLibraryInit, TypeFields,
+    TypeInfo, TypeInfoInit,
 };
 pub use float::Float;
 pub use helpers::WrapperKind;
@@ -160,59 +160,62 @@ pub enum ObjectKind {
     FeedbackVector = 12,
     BuiltinEnd = 13,
 
+    // Internal values and primitives. They are never property receivers and
+    // stay below the receiver range so `is_receiver` is the spec Object test
+    // (V8's `LAST_PRIMITIVE_HEAP_OBJECT_TYPE == ODDBALL_TYPE` invariant).
+    Cell = 14,
+    PrototypeInfo = 15,
+    DataHandler = 16,
+    /// Sparse-array elements backing store (internal, never a receiver)
+    NumberDictionary = 17,
+    /// Compiled code: the instruction bytes.
+    Code = 18,
+    /// Native accessor backing: registry indices for a native getter/setter.
+    AccessorInfo = 19,
+    /// One loaded script's lexical context and its name index.
+    ScriptContextTable = 20,
+    /// Internal name -> script-context-index hash table.
+    NameToIndexHashTable = 21,
+    /// A loaded foreign library: dynamic-loader handle and path.
+    ForeignLibrary = 22,
+    /// A C type descriptor: kind, layout, related types, call plan.
+    TypeInfo = 23,
+    /// A Valid UTF-8 string with inline bytes (non-ECma representation).
+    Utf8String = 24,
+    /// A string whose payload lives in host memory, kept alive by `owner`.
+    ExternalString = 25,
+    /// A globally interned symbolic name (Kette atom).
+    Atom = 26,
+    /// An immutable bit string (inline bytes or a view into a root).
+    BitArray = 27,
+    /// An integer range with an iteration cursor.
+    Range = 28,
+    /// Sentinel and odd heap values (`undefined`, `null`, booleans, the hole).
+    /// Not ECMAScript Objects.
+    Oddball = 29,
+
     // Property receivers. Every kind in this range must either start with the
     // `Object` layout prefix or have an explicitly guarded lookup path.
     /// `elements` points to the well-known `empty_fixed_array`, `len` is 0
-    Object = 14,
+    Object = 30,
     /// `elements` points to a `FixedArray`
-    Array = 15,
+    Array = 31,
     /// `elements` points to a `FixedByteArray`.
-    ByteArray = 16,
+    ByteArray = 32,
     /// `elements` points to a `DenseString`.
-    String = 17,
+    String = 33,
     /// A Proxy exotic object (`ProxyObject`): no own properties, all
     /// internal methods dispatch through handler traps.
-    Proxy = 18,
-    /// Sentinel and odd heap values.
-    Oddball = 19,
+    Proxy = 34,
     /// Storage for a C aggregate value (struct, union, array).
-    CValue = 20,
+    CValue = 35,
     /// A guest `Thread` object; host execution state lives in `VmCore`.
-    ThreadObject = 21,
+    ThreadObject = 36,
     /// A shared 64-bit atomic cell.
-    AtomicI64Object = 22,
+    AtomicI64Object = 37,
     /// A shared atomic reference cell.
-    AtomicRefObject = 23,
-    ReceiverEnd = 24,
-
-    // Internal values that are never property receivers.
-    Cell = 25,
-    PrototypeInfo = 26,
-    DataHandler = 27,
-    /// Sparse-array elements backing store (internal, never a receiver)
-    NumberDictionary = 28,
-    /// Compiled code: the instruction bytes.
-    Code = 29,
-    /// Native accessor backing: registry indices for a native getter/setter.
-    AccessorInfo = 30,
-    /// One loaded script's lexical context and its name index.
-    ScriptContextTable = 31,
-    /// Internal name -> script-context-index hash table.
-    NameToIndexHashTable = 32,
-    /// A loaded foreign library: dynamic-loader handle and path.
-    ForeignLibrary = 33,
-    /// A C type descriptor: kind, layout, related types, call plan.
-    TypeInfo = 34,
-    /// A Valid UTF-8 string with inline bytes (non-ECma representation).
-    Utf8String = 35,
-    /// A string whose payload lives in host memory, kept alive by `owner`.
-    ExternalString = 36,
-    /// A globally interned symbolic name (Kette atom).
-    Atom = 37,
-    /// An immutable bit string (inline bytes or a view into a root).
-    BitArray = 38,
-    /// An integer range with an iteration cursor.
-    Range = 39,
+    AtomicRefObject = 38,
+    ReceiverEnd = 39,
 }
 
 impl ObjectKind {

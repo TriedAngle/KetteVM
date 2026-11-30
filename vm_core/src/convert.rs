@@ -102,15 +102,14 @@ impl<'a> Tagged<'a, Value> {
 
     /// Whether the value is an ECMAScript Object (JSReceiver) for
     /// `Object.*` / `Reflect.*` checks and proxy target validation.
-    #[inline]
+    #[inline(always)]
     pub fn is_object(self, heap: &Heap) -> bool {
         let Some(obj) = self.as_heap_object() else {
             return false;
         };
-        if self == heap.known().the_hole.get(heap) {
-            return false;
-        }
-        obj.map(heap).kind().is_receiver() && !self.is_primitive(heap)
+        // Primitive heap values (oddballs, strings, floats, symbols) stay
+        // below the receiver range, so this is the spec "is an Object" test.
+        obj.map(heap).kind().is_receiver()
     }
 
     /// Whether the value is `null` or `undefined` (the spec's nullish

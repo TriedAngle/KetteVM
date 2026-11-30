@@ -1760,12 +1760,8 @@ pub fn op_jump_if_nullish(frame: Frame) {
 #[handler(BindThis)]
 pub fn op_bind_this(frame: Frame) {
     let heap = frame.ctx().heap();
-    if !frame
-        .regs()
-        .get(0, heap)
-        .as_heap_object()
-        .is_some_and(|obj| obj.map(heap).kind().kind().is_receiver())
-    {
+    // Primitive receivers need `this` conversion.
+    if !frame.regs().get(0, heap).is_object(heap) {
         tail!(slow_bind_this)
     }
     next!()

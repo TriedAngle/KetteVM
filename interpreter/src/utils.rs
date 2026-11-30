@@ -29,11 +29,7 @@ pub fn call_native_target<'a>(
     let nctx = HostCtx::new(vm, runtime, heap, state);
     f(
         nctx,
-        CallInfo {
-            callee: Some(callable),
-            receiver,
-            new_target,
-        },
+        CallInfo::new(Some(callable), receiver, new_target),
         args.slice_from(1).as_args(),
     )
 }
@@ -702,7 +698,7 @@ pub fn construct_native<'a>(
     count: usize,
 ) -> Tagged<'a, Value> {
     let vm = x.vm();
-    let f = vm.native(rt);
+    let (f, leaf) = vm.native_entry(rt);
     let state = x.state();
     let base = x.frame_base();
     let stack = state.stack();
@@ -714,15 +710,6 @@ pub fn construct_native<'a>(
         raise!(vm, x.heap_mut(), state, VmError::StackOverflow);
     };
     let runtime = x.runtime();
-    let leaf = {
-        let heap = x.heap();
-        stack
-            .reg_handle(base, callee_reg)
-            .as_tagged(heap)
-            .as_heap_object()
-            .and_then(|object| object.callable_info(heap))
-            .is_some_and(|info| info.is_leaf_native())
-    };
     if leaf {
         let saved = stack.top();
         let bump = stack.rooting_top(args);
@@ -733,11 +720,7 @@ pub fn construct_native<'a>(
             let heap = x.heap_mut();
             let callee = stack.reg_handle(base, callee_reg);
             let receiver = args.get_handle(heap, 0);
-            let info = CallInfo {
-                callee: Some(callee),
-                receiver,
-                new_target: Some(callee),
-            };
+            let info = CallInfo::new(Some(callee), receiver, Some(callee));
             let nctx = HostCtx::new(vm, runtime, heap, state);
             f(nctx, info, args.slice_from(1))
         };
@@ -753,11 +736,7 @@ pub fn construct_native<'a>(
             let staged = scope.stage_args(args);
             let callee = scope.handle(stack.reg_handle(base, callee_reg).as_tagged(heap));
             let receiver = staged.get_handle(heap, 0);
-            let info = CallInfo {
-                callee: Some(callee),
-                receiver,
-                new_target: Some(callee),
-            };
+            let info = CallInfo::new(Some(callee), receiver, Some(callee));
             let nctx = HostCtx::new(vm, runtime, heap, state);
             f(nctx, info, staged.slice_from(1))
         })

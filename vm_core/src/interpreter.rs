@@ -46,6 +46,12 @@ impl Regs {
         }
     }
 
+    /// Whether this window points into a retired stack buffer.
+    #[inline(always)]
+    pub fn is_stale(self, ctx: &Ctx<'_>) -> bool {
+        self.ptr != ctx.regs().ptr
+    }
+
     #[cfg(debug_assertions)]
     #[inline(always)]
     fn check(&self) {
@@ -200,6 +206,8 @@ pub struct Ctx<'s> {
     /// throws with a sentinel successor pointer; the pc rides here so
     /// the per-instruction dispatch path stays two pointer compares.
     throw_pc: Cell<usize>,
+    /// Resume pc of a cold handler that moved the stack, or `usize::MAX`.
+    reload_pc: Cell<usize>,
     /// The executing frame's runtime and its resolved state: re-resolved on
     /// a frame switch only when the runtime changes, so the native path is
     /// one load with no branch.
@@ -220,6 +228,7 @@ impl<'s> Ctx<'s> {
             code: Cell::new(code),
             safepoints: Cell::new(SAFEPOINT_INTERVAL),
             throw_pc: Cell::new(0),
+            reload_pc: Cell::new(usize::MAX),
             runtime: Cell::new((runtime_id, runtime)),
         }
     }
@@ -384,6 +393,20 @@ impl<'s> Ctx<'s> {
         self.throw_pc.get()
     }
 
+    /// Ask the dispatch loop to rebase its register window before `pc`.
+    /// The request rides the throw sentinel.
+    #[inline(always)]
+    pub fn request_reload(&self, pc: usize) {
+        self.reload_pc.set(pc);
+    }
+
+    /// Consume a pending rebase request.
+    #[inline(always)]
+    pub fn take_reload(&self) -> Option<usize> {
+        let pc = self.reload_pc.replace(usize::MAX);
+        (pc != usize::MAX).then_some(pc)
+    }
+
     #[inline(always)]
     pub fn caller_meta(&self, pc: usize, handler_pc: usize) -> FrameMeta {
         let base = self.frame_base();
@@ -406,21 +429,13 @@ impl<'s> Ctx<'s> {
         window: Args,
     ) -> Tagged<'_, Value> {
         let callee = self.stack().reg_handle(self.frame_base(), callee_reg);
-        let leaf = {
-            let heap = self.heap();
-            callee
-                .as_tagged(heap)
-                .as_heap_object()
-                .and_then(|object| object.callable_info(heap))
-                .is_some_and(|info| info.is_leaf_native())
-        };
         let receiver = window.get_handle(self.heap(), 0);
         self.call_native_inner(
             rt,
             Some(callee),
             receiver,
             window.slice_from(1),
-            leaf,
+            false,
             window,
         )
     }
@@ -430,9 +445,8 @@ impl<'s> Ctx<'s> {
     #[inline(always)]
     pub fn call_native_direct(&mut self, rt: NativeIndex, args: Args) -> Tagged<'_, Value> {
         let receiver = self.heap().known().undefined.root_handle().erase();
-        // `CallNative` has no callable object to carry the leaf bit; keep
-        // it on the safe (staged) path.
-        self.call_native_inner(rt, None, receiver, args, false, args)
+        // `CallNative` stays on the safe (staged) path unconditionally.
+        self.call_native_inner(rt, None, receiver, args, true, args)
     }
 
     #[inline(always)]
@@ -442,11 +456,12 @@ impl<'s> Ctx<'s> {
         callee: Option<Handle<'_, Value>>,
         receiver: Handle<'_, Value>,
         args: Args,
-        leaf: bool,
+        force_staged: bool,
         root: Args,
     ) -> Tagged<'_, Value> {
         let (vm, state) = (self.vm, self.state);
-        let f = vm.native(rt);
+        let (f, leaf) = vm.native_entry(rt);
+        let leaf = leaf && !force_staged;
         let v = if leaf {
             // The native cannot re-enter: its raw window is only at risk
             // from GC, so root it above `top` for the call.
@@ -457,15 +472,7 @@ impl<'s> Ctx<'s> {
                 stack.set_top(top);
             }
             let nctx = HostCtx::new(vm, state.runtime(vm, self.heap()), self.heap_mut(), state);
-            let v = f(
-                nctx,
-                CallInfo {
-                    callee,
-                    receiver,
-                    new_target: None,
-                },
-                args,
-            );
+            let v = f(nctx, CallInfo::new(callee, receiver, None), args);
             if bump.is_some() {
                 stack.set_top(saved);
             }
@@ -479,15 +486,7 @@ impl<'s> Ctx<'s> {
                 let callee = callee.map(|callee| scope.handle(callee.as_tagged(heap)));
                 let args = scope.stage_args(args);
                 let nctx = HostCtx::new(vm, state.runtime(vm, heap), heap, state);
-                f(
-                    nctx,
-                    CallInfo {
-                        callee,
-                        receiver,
-                        new_target: None,
-                    },
-                    args,
-                )
+                f(nctx, CallInfo::new(callee, receiver, None), args)
             })
         };
         // A park below the task's top interpreter entry (a nested

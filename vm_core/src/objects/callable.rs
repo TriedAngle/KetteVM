@@ -6,30 +6,196 @@ use crate::{
 use core::alloc::Layout;
 use core::cell::Cell;
 
-/// Frame facts and function flags.
+/// Packed frame facts and callable flags.
 ///
-/// `register_count (16) | formal_min (16) | kind (4) | mode (2) |
-/// tail_callable (1) | leaf (1)`. `formal_min` is
+/// Layout: `register_count (16) | formal_min (16) | kind (4) | mode (2) |
+/// tail_callable (1)`. `formal_min` is
 /// `formal_parameter_count + 1`; the low 32 bits keep the old descriptor
 /// layout used by the inline cache.
-const FLAGS_REGISTER_COUNT_MASK: u64 = 0xffff;
-const FLAGS_FORMAL_MIN_SHIFT: u64 = 16;
-const FLAGS_FORMAL_MIN_MASK: u64 = 0xffff << FLAGS_FORMAL_MIN_SHIFT;
-const FLAGS_KIND_SHIFT: u64 = 32;
-const FLAGS_KIND_MASK: u64 = 0xf << FLAGS_KIND_SHIFT;
-const FLAGS_MODE_SHIFT: u64 = 36;
-const FLAGS_MODE_MASK: u64 = 0x3 << FLAGS_MODE_SHIFT;
-const FLAGS_TAIL_CALLABLE: u64 = 1 << 38;
-const FLAGS_LEAF: u64 = 1 << 39;
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct CallableFlags(u64);
+
+impl CallableFlags {
+    const REGISTER_COUNT_MASK: u64 = 0xffff;
+    const FORMAL_MIN_SHIFT: u64 = 16;
+    const FORMAL_MIN_MASK: u64 = 0xffff << Self::FORMAL_MIN_SHIFT;
+    const KIND_SHIFT: u64 = 32;
+    const KIND_MASK: u64 = 0xf << Self::KIND_SHIFT;
+    const MODE_SHIFT: u64 = 36;
+    const MODE_MASK: u64 = 0x3 << Self::MODE_SHIFT;
+    const TAIL_CALLABLE: u64 = 1 << 38;
+
+    #[inline]
+    pub fn new(
+        register_count: usize,
+        formal_min: usize,
+        kind: FunctionKind,
+        mode: u8,
+        tail_callable: bool,
+    ) -> Self {
+        debug_assert!(register_count <= u16::MAX as usize);
+        debug_assert!((1..=u16::MAX as usize).contains(&formal_min));
+        debug_assert!((kind as u64) <= 0xf);
+        debug_assert!(mode <= 0x3);
+        Self(
+            (register_count as u64 & Self::REGISTER_COUNT_MASK)
+                | ((formal_min as u64 & 0xffff) << Self::FORMAL_MIN_SHIFT)
+                | ((kind as u64 & 0xf) << Self::KIND_SHIFT)
+                | ((mode as u64 & 0x3) << Self::MODE_SHIFT)
+                | if tail_callable {
+                    Self::TAIL_CALLABLE
+                } else {
+                    0
+                },
+        )
+    }
+
+    #[inline]
+    pub fn with_register_count(self, register_count: usize) -> Self {
+        debug_assert!(register_count <= u16::MAX as usize);
+        Self(
+            (self.0 & !Self::REGISTER_COUNT_MASK)
+                | (register_count as u64 & Self::REGISTER_COUNT_MASK),
+        )
+    }
+
+    #[inline]
+    pub fn with_formal_min(self, formal_min: usize) -> Self {
+        debug_assert!((1..=u16::MAX as usize).contains(&formal_min));
+        Self(
+            (self.0 & !Self::FORMAL_MIN_MASK)
+                | ((formal_min as u64 & 0xffff) << Self::FORMAL_MIN_SHIFT),
+        )
+    }
+
+    #[inline]
+    pub fn with_kind(self, kind: FunctionKind) -> Self {
+        debug_assert!((kind as u64) <= 0xf);
+        Self((self.0 & !Self::KIND_MASK) | ((kind as u64 & 0xf) << Self::KIND_SHIFT))
+    }
+
+    #[inline]
+    pub fn with_mode(self, mode: u8) -> Self {
+        debug_assert!(mode <= 0x3);
+        Self((self.0 & !Self::MODE_MASK) | ((mode as u64 & 0x3) << Self::MODE_SHIFT))
+    }
+
+    #[inline]
+    pub fn with_tail_callable(self, tail_callable: bool) -> Self {
+        if tail_callable {
+            Self(self.0 | Self::TAIL_CALLABLE)
+        } else {
+            Self(self.0 & !Self::TAIL_CALLABLE)
+        }
+    }
+
+    #[inline(always)]
+    pub fn register_count(self) -> usize {
+        (self.0 & Self::REGISTER_COUNT_MASK) as usize
+    }
+
+    #[inline(always)]
+    pub fn formal_min(self) -> usize {
+        ((self.0 & Self::FORMAL_MIN_MASK) >> Self::FORMAL_MIN_SHIFT) as usize
+    }
+
+    #[inline(always)]
+    pub fn kind(self) -> FunctionKind {
+        FunctionKind::decode(((self.0 & Self::KIND_MASK) >> Self::KIND_SHIFT) as i64)
+    }
+
+    #[inline(always)]
+    pub fn mode(self) -> u8 {
+        ((self.0 & Self::MODE_MASK) >> Self::MODE_SHIFT) as u8
+    }
+
+    #[inline(always)]
+    pub fn tail_callable(self) -> bool {
+        self.0 & Self::TAIL_CALLABLE != 0
+    }
+
+    #[inline(always)]
+    pub fn raw(self) -> u64 {
+        self.0
+    }
+}
 
 /// `formal_length (16) | expected_slots (16) | source_unit (32)`.
-const META_FORMAL_LENGTH_MASK: u64 = 0xffff;
-const META_EXPECTED_SLOTS_SHIFT: u64 = 16;
-const META_EXPECTED_SLOTS_MASK: u64 = 0xffff << META_EXPECTED_SLOTS_SHIFT;
-const META_SOURCE_UNIT_SHIFT: u64 = 32;
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct CallableMetadata(u64);
+
+impl CallableMetadata {
+    const FORMAL_LENGTH_MASK: u64 = 0xffff;
+    const EXPECTED_SLOTS_SHIFT: u64 = 16;
+    const EXPECTED_SLOTS_MASK: u64 = 0xffff << Self::EXPECTED_SLOTS_SHIFT;
+    const SOURCE_UNIT_SHIFT: u64 = 32;
+
+    #[inline]
+    pub fn new(formal_length: usize, expected_slots: usize, source_unit: u32) -> Self {
+        debug_assert!(formal_length <= u16::MAX as usize);
+        debug_assert!(expected_slots <= u16::MAX as usize);
+        Self(
+            (formal_length as u64 & 0xffff)
+                | ((expected_slots as u64 & 0xffff) << Self::EXPECTED_SLOTS_SHIFT)
+                | ((source_unit as u64) << Self::SOURCE_UNIT_SHIFT),
+        )
+    }
+
+    #[inline]
+    pub fn with_formal_length(self, formal_length: usize) -> Self {
+        debug_assert!(formal_length <= u16::MAX as usize);
+        Self((self.0 & !Self::FORMAL_LENGTH_MASK) | (formal_length as u64 & 0xffff))
+    }
+
+    #[inline(always)]
+    pub fn formal_length(self) -> usize {
+        (self.0 & Self::FORMAL_LENGTH_MASK) as usize
+    }
+
+    #[inline(always)]
+    pub fn expected_slots(self) -> usize {
+        ((self.0 & Self::EXPECTED_SLOTS_MASK) >> Self::EXPECTED_SLOTS_SHIFT) as usize
+    }
+
+    #[inline(always)]
+    pub fn source_unit(self) -> u32 {
+        (self.0 >> Self::SOURCE_UNIT_SHIFT) as u32
+    }
+
+    #[inline(always)]
+    pub fn raw(self) -> u64 {
+        self.0
+    }
+}
 
 /// `source_start (32) | source_end (32)`.
-const SPAN_START_MASK: u64 = 0xffff_ffff;
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct CallableSourceSpan(u64);
+
+impl CallableSourceSpan {
+    #[inline]
+    pub fn new(start: u32, end: u32) -> Self {
+        Self(start as u64 | ((end as u64) << 32))
+    }
+
+    #[inline(always)]
+    pub fn start(self) -> u32 {
+        self.0 as u32
+    }
+
+    #[inline(always)]
+    pub fn end(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+
+    #[inline(always)]
+    pub fn raw(self) -> u64 {
+        self.0
+    }
+}
 
 #[repr(C)]
 pub struct CallableInfoObject {
@@ -43,17 +209,14 @@ pub struct CallableInfoObject {
     /// the hole while the function has no feedback slots.
     pub feedback: OptionGcSlot<FeedbackVector>,
     pub name: GcSlot,
-    /// Frame facts, language mode, kind, tail-callability and the native
-    /// reentrancy flag. Plain words: immutable after publication, and never
-    /// visited by the collector.
-    pub flags: Cell<u64>,
+    /// Frame facts, language mode, kind and tail-callability. Plain words:
+    /// immutable after publication, and never visited by the collector.
+    pub flags: Cell<CallableFlags>,
     /// JS-visible `length`, constructor slot estimate and source unit.
-    pub metadata: Cell<u64>,
+    pub metadata: Cell<CallableMetadata>,
     /// Definition range in the compile unit.
-    pub source_span: Cell<u64>,
+    pub source_span: Cell<CallableSourceSpan>,
 }
-
-const _: () = assert!(core::mem::size_of::<CallableInfoObject>() == 72);
 
 #[repr(i64)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -134,13 +297,7 @@ pub enum CallableInfoInit<'a> {
         source_span: bytecode::SourceSpan,
     },
     /// A native function backed by the VM's NativeRegistry.
-    Native {
-        index: NativeIndex,
-        mode: u8,
-        /// The native cannot re-enter guest code, so its stack window never
-        /// needs handle staging.
-        leaf: bool,
-    },
+    Native { index: NativeIndex, mode: u8 },
 }
 
 impl HeapObject for CallableInfoObject {
@@ -170,41 +327,32 @@ impl HeapObject for CallableInfoObject {
                 self.function_data
                     .set(heap, host, code.as_tagged(heap).erase());
                 self.constants.set(heap, host, constants.as_tagged(heap));
-                self.flags.set(
-                    (*register_count as u64 & FLAGS_REGISTER_COUNT_MASK)
-                        | (1 << FLAGS_FORMAL_MIN_SHIFT)
-                        | ((FunctionKind::Normal as u64) << FLAGS_KIND_SHIFT)
-                        | ((*mode as u64) << FLAGS_MODE_SHIFT)
-                        | if *tail_callable {
-                            FLAGS_TAIL_CALLABLE
-                        } else {
-                            0
-                        },
-                );
-                self.metadata.set(
-                    ((*expected_slots as u64 & 0xffff) << META_EXPECTED_SLOTS_SHIFT)
-                        | ((*source_unit as u64) << META_SOURCE_UNIT_SHIFT),
-                );
-                self.source_span.set(
-                    (source_span.start as u64 & SPAN_START_MASK) | ((source_span.end as u64) << 32),
-                );
+                self.flags.set(CallableFlags::new(
+                    *register_count,
+                    1,
+                    FunctionKind::Normal,
+                    *mode,
+                    *tail_callable,
+                ));
+                self.metadata
+                    .set(CallableMetadata::new(0, *expected_slots, *source_unit));
+                self.source_span.set(CallableSourceSpan::new(
+                    source_span.start as u32,
+                    source_span.end as u32,
+                ));
                 match handlers {
                     Some(handlers) => self.handlers.set(heap, host, handlers.as_tagged(heap)),
                     None => self.handlers.clear(heap),
                 }
             }
-            CallableInfoInit::Native { index, mode, leaf } => {
+            CallableInfoInit::Native { index, mode } => {
                 self.function_data
                     .set(heap, host, Smi::new(index.0 as i64).into_tagged());
                 self.constants.set(heap, host, empty);
-                self.flags.set(
-                    (1 << FLAGS_FORMAL_MIN_SHIFT)
-                        | ((FunctionKind::Normal as u64) << FLAGS_KIND_SHIFT)
-                        | ((*mode as u64) << FLAGS_MODE_SHIFT)
-                        | if *leaf { FLAGS_LEAF } else { 0 },
-                );
-                self.metadata.set(0);
-                self.source_span.set(0);
+                self.flags
+                    .set(CallableFlags::new(0, 1, FunctionKind::Normal, *mode, false));
+                self.metadata.set(CallableMetadata::new(0, 0, 0));
+                self.source_span.set(CallableSourceSpan::new(0, 0));
                 self.handlers.clear(heap);
             }
         }
@@ -237,17 +385,17 @@ impl CallableInfoObject {
     /// descriptor layout used by the inline cache.
     #[inline(always)]
     pub fn descriptor(&self) -> u64 {
-        self.flags.get()
+        self.flags.get().raw()
     }
 
     #[inline(always)]
     pub fn register_count(&self) -> usize {
-        (self.flags.get() & FLAGS_REGISTER_COUNT_MASK) as usize
+        self.flags.get().register_count()
     }
 
     #[inline(always)]
     pub fn formal_min(&self) -> usize {
-        ((self.flags.get() & FLAGS_FORMAL_MIN_MASK) >> FLAGS_FORMAL_MIN_SHIFT) as usize
+        self.flags.get().formal_min()
     }
 
     /// The native-registry index when this is a native function.
@@ -266,43 +414,23 @@ impl CallableInfoObject {
     /// The packed frame facts for a frame push.
     #[inline(always)]
     pub fn frame_facts(&self) -> (usize, usize) {
-        let d = self.flags.get();
-        (
-            (d & FLAGS_REGISTER_COUNT_MASK) as usize,
-            ((d & FLAGS_FORMAL_MIN_MASK) >> FLAGS_FORMAL_MIN_SHIFT) as usize,
-        )
+        let flags = self.flags.get();
+        (flags.register_count(), flags.formal_min())
     }
 
     #[inline(always)]
     pub fn mode(&self) -> LanguageMode {
-        LanguageMode::from_mode(((self.flags.get() & FLAGS_MODE_MASK) >> FLAGS_MODE_SHIFT) as u8)
+        LanguageMode::from_mode(self.flags.get().mode())
     }
 
     #[inline(always)]
     pub fn tail_callable(&self) -> bool {
-        self.flags.get() & FLAGS_TAIL_CALLABLE != 0
-    }
-
-    /// A native function that cannot re-enter guest code; its stack window
-    /// does not need handle staging.
-    #[inline(always)]
-    pub fn is_leaf_native(&self) -> bool {
-        self.flags.get() & FLAGS_LEAF != 0
-    }
-
-    pub fn set_leaf_native(&self, leaf: bool) {
-        let mut flags = self.flags.get();
-        if leaf {
-            flags |= FLAGS_LEAF;
-        } else {
-            flags &= !FLAGS_LEAF;
-        }
-        self.flags.set(flags);
+        self.flags.get().tail_callable()
     }
 
     #[inline(always)]
     pub fn function_kind(&self) -> FunctionKind {
-        FunctionKind::decode(((self.flags.get() & FLAGS_KIND_MASK) >> FLAGS_KIND_SHIFT) as i64)
+        self.flags.get().kind()
     }
 
     #[inline(always)]
@@ -312,27 +440,27 @@ impl CallableInfoObject {
 
     #[inline(always)]
     pub fn formal_length(&self) -> usize {
-        (self.metadata.get() & META_FORMAL_LENGTH_MASK) as usize
+        self.metadata.get().formal_length()
     }
 
     #[inline(always)]
     pub fn expected_slots(&self) -> usize {
-        ((self.metadata.get() & META_EXPECTED_SLOTS_MASK) >> META_EXPECTED_SLOTS_SHIFT) as usize
+        self.metadata.get().expected_slots()
     }
 
     #[inline(always)]
     pub fn source_unit(&self) -> u32 {
-        (self.metadata.get() >> META_SOURCE_UNIT_SHIFT) as u32
+        self.metadata.get().source_unit()
     }
 
     #[inline(always)]
     pub fn source_start(&self) -> u32 {
-        (self.source_span.get() & SPAN_START_MASK) as u32
+        self.source_span.get().start()
     }
 
     #[inline(always)]
     pub fn source_end(&self) -> u32 {
-        (self.source_span.get() >> 32) as u32
+        self.source_span.get().end()
     }
 
     /// Bind a name without changing the function's `length`/`kind`.
@@ -358,16 +486,14 @@ impl CallableInfoObject {
             host,
             name.unwrap_or_else(|| heap.known().the_hole.get(heap).erase()),
         );
-        let flags = self.flags.get();
-        let flags = (flags & !(FLAGS_FORMAL_MIN_MASK | FLAGS_KIND_MASK))
-            | (((formal_parameter_count as u64 + 1) & 0xffff) << FLAGS_FORMAL_MIN_SHIFT)
-            | (((kind as u64) & 0xf) << FLAGS_KIND_SHIFT);
-        self.flags.set(flags);
-        let metadata = self.metadata.get();
-        self.metadata.set(
-            (metadata & !META_FORMAL_LENGTH_MASK)
-                | (formal_length as u64 & META_FORMAL_LENGTH_MASK),
+        self.flags.set(
+            self.flags
+                .get()
+                .with_formal_min(formal_parameter_count + 1)
+                .with_kind(kind),
         );
+        self.metadata
+            .set(self.metadata.get().with_formal_length(formal_length));
     }
 
     /// Replace this callable's data and metadata with `other`'s.

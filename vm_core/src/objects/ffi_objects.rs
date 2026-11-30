@@ -315,6 +315,36 @@ pub struct TypeInfo {
     pub value_map: OptionGcSlot<Map>,
 }
 
+/// Iterator over `(name, type)` field pairs. Field storage is
+/// `[name, type, offset]` triples; the offset is not exposed here.
+pub struct TypeFields<'a> {
+    fields: Option<Tagged<'a, FixedArray>>,
+    index: usize,
+    heap: &'a Heap,
+}
+
+impl<'a> Iterator for TypeFields<'a> {
+    type Item = (Option<Tagged<'a, DenseString>>, Tagged<'a, TypeInfo>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let fields = self.fields?;
+        loop {
+            let index = self.index;
+            if index + 2 >= fields.len() {
+                return None;
+            }
+            self.index = index + 3;
+            let name = fields.at(self.heap, index).get_as::<DenseString>(self.heap);
+            if let Some(ty) = fields
+                .at(self.heap, index + 1)
+                .get_as::<TypeInfo>(self.heap)
+            {
+                return Some((name, ty));
+            }
+        }
+    }
+}
+
 impl TypeInfo {
     pub fn kind(&self) -> TypeKind {
         TypeKind::from_u8(self.kind.to_smi_unchecked().value() as u8)
@@ -368,6 +398,15 @@ impl TypeInfo {
         self.fields.get(heap)
     }
 
+    /// Iterate over the struct/union fields as `(name, type)` pairs.
+    pub fn field_types<'a>(&self, heap: &'a Heap) -> TypeFields<'a> {
+        TypeFields {
+            fields: self.fields.get(heap),
+            index: 0,
+            heap,
+        }
+    }
+
     pub fn params<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, FixedArray<TypeInfo>>> {
         self.params.get(heap)
     }
@@ -416,21 +455,9 @@ impl TypeInfo {
 
     /// Field names in declaration order; `None` for an anonymous field.
     pub fn field_names(&self, heap: &Heap) -> Vec<Option<String>> {
-        let Some(fields) = self.fields(heap) else {
-            return Vec::new();
-        };
-        let mut names = Vec::with_capacity(fields.len() / 3);
-        let mut index = 0;
-        while index + 2 < fields.len() {
-            names.push(
-                fields
-                    .at(heap, index)
-                    .get_as::<DenseString>(heap)
-                    .map(|name| name.to_rust_string(heap)),
-            );
-            index += 3;
-        }
-        names
+        self.field_types(heap)
+            .map(|(name, _)| name.map(|name| name.to_rust_string(heap)))
+            .collect()
     }
 }
 

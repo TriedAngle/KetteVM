@@ -2,8 +2,8 @@ use crate::ffi::memory;
 use crate::ffi::{FfiError, FfiResult, FfiState, TypeId, TypeKind, signature_may_reenter};
 use crate::{
     CValue, CValueFlags, CValueInit, CallableInfoInit, CallableInfoObject, DenseString,
-    FixedByteArray, ForeignLibrary, FunctionKind, Handle, HandleScope, Heap, NativeIndex, TypeInfo,
-    Utf8String, mode_from_strict,
+    FixedByteArray, ForeignLibrary, FunctionKind, Handle, HandleScope, Heap, TypeInfo, Utf8String,
+    mode_from_strict,
 };
 
 impl FfiState {
@@ -320,7 +320,6 @@ impl FfiState {
         &self,
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
-        trampoline: NativeIndex,
         signature: &Handle<TypeInfo>,
         target: &Handle<CValue>,
         library: &Handle<ForeignLibrary>,
@@ -331,12 +330,15 @@ impl FfiState {
         }
         let params = info.params(heap).ok_or(FfiError::NotAFunction(info.id()))?;
         let arity = params.len();
-        let leaf = !signature_may_reenter(heap, info);
+        let trampoline = if signature_may_reenter(heap, info) {
+            self.trampoline
+        } else {
+            self.leaf_trampoline
+        };
         let callable = heap.allocate_handle::<CallableInfoObject>(
             CallableInfoInit::Native {
                 index: trampoline,
                 mode: mode_from_strict(true),
-                leaf,
             },
             scope,
         );

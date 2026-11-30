@@ -1349,6 +1349,14 @@ impl VM {
             .expect("unknown native function index")
     }
 
+    /// The native function and its leaf tag, from one table load.
+    pub fn native_entry(&self, index: NativeIndex) -> (NativeFn, bool) {
+        self.shared
+            .natives
+            .entry(index)
+            .expect("unknown native function index")
+    }
+
     pub fn register_native(&mut self, f: NativeFn) -> NativeIndex {
         Arc::get_mut(&mut self.shared)
             .expect("cannot register natives on a shared VM")
@@ -1361,10 +1369,6 @@ impl VM {
             .expect("cannot register natives on a shared VM")
             .natives
             .insert_leaf(f)
-    }
-
-    pub fn native_is_leaf(&self, index: NativeIndex) -> bool {
-        self.shared.natives.is_leaf(index)
     }
 
     pub fn visit_roots(&self, visitor: &mut dyn Visitor) {

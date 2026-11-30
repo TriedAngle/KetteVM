@@ -10,6 +10,7 @@ use crate::{
 /// FFI natives.
 pub fn install(vm: &mut VM) -> Result<(), SetupError> {
     let ffi_call = vm.register_native(ffi_trampoline);
+    let ffi_call_leaf = vm.register_leaf_native(ffi_trampoline);
     let library = vm.register_native(ffi_library);
     let cstring = vm.register_native(ffi_cstring);
     let wstring = vm.register_native(ffi_wstring);
@@ -52,7 +53,8 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
         .map(|&(name, read, write)| (name, vm.register_native(read), vm.register_native(write)))
         .collect();
 
-    vm.ffi_mut().set_natives(ffi_call, field_get, field_set);
+    vm.ffi_mut()
+        .set_natives(ffi_call, ffi_call_leaf, field_get, field_set);
     vm.ffi_mut().set_enum_natives(enum_value, enum_from_value);
     let ffi = vm.ffi();
     let mut thread = vm.attach();
@@ -732,7 +734,6 @@ fn library_fn<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a
         vm, heap, state, ..
     } = ctx;
     let ffi = vm.ffi();
-    let trampoline = vm.ffi().trampoline();
 
     let name = {
         let value = args.get_handle(heap, 0).as_tagged(heap);
@@ -778,7 +779,7 @@ fn library_fn<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a
             Ok(target) => target,
             Err(error) => return raise_ffi(vm, heap, state, error),
         };
-        match ffi.function(heap, &scope, trampoline, &signature, &target, &library) {
+        match ffi.function(heap, &scope, &signature, &target, &library) {
             Ok(function) => function.as_tagged(heap).erase(),
             Err(error) => raise_ffi(vm, heap, state, error),
         }

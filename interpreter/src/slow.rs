@@ -181,7 +181,7 @@ pub fn incdec_body<'a>(
     heap: &'a mut Heap,
     state: &'a ThreadState,
     roots: RootsArg<'_>,
-    regs: Regs,
+    base: usize,
     r: i32,
     old: Handle<'_, Value>,
     delta: f64,
@@ -189,7 +189,7 @@ pub fn incdec_body<'a>(
     // the old value is rooted by the caller; a Smi never moves anyway
     if let Some(bits) = old.as_tagged(heap).smi_bits() {
         let new = heap.new_number((bits >> 1) as f64 + delta);
-        regs.set(r, new);
+        Regs::on_stack(state.stack(), base).set(r, new);
         return old.as_tagged(heap);
     }
     state.handle_scope(|scope| {
@@ -201,7 +201,8 @@ pub fn incdec_body<'a>(
                 scope.handle(heap.new_number(n))
             };
         let new = heap.new_number(n + delta);
-        regs.set(r, new);
+        // `to_numeric` may have re-entered guest code and moved the stack.
+        Regs::on_stack(state.stack(), base).set(r, new);
         old_num.as_tagged(heap).erase()
     })
 }
@@ -734,18 +735,10 @@ pub fn slow_inc_loc(frame: Frame) {
     let r = frame.signed::<0>();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
+    let base = frame.ctx().frame_base();
     let v = state.handle_scope(|scope| {
         let old = scope.handle(frame.regs().get(r, frame.ctx().heap()));
-        incdec_body(
-            vm,
-            frame.ctx().heap_mut(),
-            state,
-            roots,
-            frame.regs(),
-            r,
-            old,
-            1.0,
-        )
+        incdec_body(vm, frame.ctx().heap_mut(), state, roots, base, r, old, 1.0)
     });
     frame.set_acc(v);
     reenter!(pc)
@@ -758,18 +751,10 @@ pub fn slow_dec_loc(frame: Frame) {
     let r = frame.signed::<0>();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
+    let base = frame.ctx().frame_base();
     let v = state.handle_scope(|scope| {
         let old = scope.handle(frame.regs().get(r, frame.ctx().heap()));
-        incdec_body(
-            vm,
-            frame.ctx().heap_mut(),
-            state,
-            roots,
-            frame.regs(),
-            r,
-            old,
-            -1.0,
-        )
+        incdec_body(vm, frame.ctx().heap_mut(), state, roots, base, r, old, -1.0)
     });
     frame.set_acc(v);
     reenter!(pc)

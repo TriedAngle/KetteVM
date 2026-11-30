@@ -38,6 +38,17 @@ pub fn throw_ptr() -> *const u8 {
     usize::MAX as *const u8
 }
 
+/// Continue at `next_pc`, requesting a window rebase when the stack moved.
+#[inline(always)]
+pub fn reenter_offset(ctx: &Ctx<'_>, regs: Regs, next_pc: usize) -> *const u8 {
+    if regs.is_stale(ctx) {
+        ctx.request_reload(next_pc);
+        throw_ptr()
+    } else {
+        offset(ctx, next_pc)
+    }
+}
+
 /// Decode the current instruction into caller-named locals
 macro_rules! decode {
     ($op:ident, $ip:expr, $ops:ident, $next:ident) => {
@@ -102,7 +113,7 @@ macro_rules! tail {
 
 /// reenter as a cold
 macro_rules! reenter {
-    ($ctx:expr, $acc:expr, $pc:expr, $next_pc:expr, $v:expr) => {{
+    ($ctx:expr, $regs:expr, $acc:expr, $pc:expr, $next_pc:expr, $v:expr) => {{
         let v = $v;
         let raw = v.raw().to_bits();
         // Consume the value (and with it the heap borrow) before touching
@@ -121,7 +132,7 @@ macro_rules! reenter {
             $ctx.state().set_park_pending(true);
             core::ptr::null()
         } else {
-            offset($ctx, $next_pc)
+            reenter_offset($ctx, $regs, $next_pc)
         }
     }};
 }
@@ -323,7 +334,6 @@ fn run_dispatch<'h>(ctx: &mut Ctx<'h>, mut ip: *const u8, mut acc: Acc) -> Resul
     let mut regs = ctx.regs();
     let roots = RootsArg::new(ctx.vm().known());
     let mut frame_base = ctx.frame_base();
-
     loop {
         step::<1>(ctx, &mut ip, &mut regs, &mut acc, &mut frame_base, roots);
 
@@ -332,10 +342,13 @@ fn run_dispatch<'h>(ctx: &mut Ctx<'h>, mut ip: *const u8, mut acc: Acc) -> Resul
             return Ok(acc);
         }
 
-        // The throw sentinel is become's `throw_dispatch`: unwind from
-        // the faulting pc recorded by the handler. Two pointer compares
-        // are the whole per-instruction flow cost.
         if ip == throw_ptr() {
+            if let Some(pc) = ctx.take_reload() {
+                regs = ctx.regs();
+                frame_base = ctx.frame_base();
+                ip = offset(ctx, pc);
+                continue;
+            }
             match unwind(ctx, ctx.throw_pc()) {
                 Unwind::Caught { pc, ex } => {
                     acc = Acc::set(ex);
@@ -501,16 +514,19 @@ pub fn call_enter<'h>(
             callee_reg,
             staged,
         }) => {
+            let regs = ctx.regs();
             let v = ctx.call_native(rt, callee_reg, staged);
-            reenter!(ctx, acc, pc, next_pc, v)
+            reenter!(ctx, regs, acc, pc, next_pc, v)
         }
         Ok(StagedCall::Proxy { callee_reg, staged }) => {
+            let regs = ctx.regs();
             let v = proxy_apply_staged(ctx, callee_reg, staged);
-            reenter!(ctx, acc, pc, next_pc, v.get(ctx.heap()))
+            reenter!(ctx, regs, acc, pc, next_pc, v.get(ctx.heap()))
         }
         Ok(StagedCall::Bound { callee_reg, staged }) => {
+            let regs = ctx.regs();
             let v = bound_apply_staged(ctx, callee_reg, staged);
-            reenter!(ctx, acc, pc, next_pc, v.get(ctx.heap()))
+            reenter!(ctx, regs, acc, pc, next_pc, v.get(ctx.heap()))
         }
     }
 }
@@ -951,7 +967,7 @@ pub fn op_construct<'h, const STRIDE: usize>(
         }
         Ok(ConstructStart::Native(rt)) => {
             let v = construct_native(ctx, rt, callee_reg, args_base, count);
-            reenter!(ctx, acc, pc, next_pc, v)
+            reenter!(ctx, regs, acc, pc, next_pc, v)
         }
         Ok(ConstructStart::Slow) => {
             // The receiver synthesis may have collected; re-derive the

@@ -190,6 +190,21 @@ pub struct CallInfo<'a> {
     /// `new.target` for `[[Construct]]`.
     pub new_target: Option<Handle<'a, Value>>,
 }
+
+impl<'a> CallInfo<'a> {
+    #[inline(always)]
+    pub fn new(
+        callee: Option<Handle<'a, Value>>,
+        receiver: Handle<'a, Value>,
+        new_target: Option<Handle<'a, Value>>,
+    ) -> Self {
+        Self {
+            callee,
+            receiver,
+            new_target,
+        }
+    }
+}
 pub type NativeFn = for<'a, 'i> fn(HostCtx<'a>, CallInfo<'i>, Args) -> Tagged<'a, Value>;
 
 /// Return the exception sentinel for an already-pending exception.
@@ -217,12 +232,37 @@ impl From<NativeIndex> for u32 {
     }
 }
 
-struct NativeEntry {
-    f: NativeFn,
-    /// The native cannot call back into the interpreter; its stack window
-    /// does not need handle staging.
-    leaf: bool,
+/// A native function pointer with bit 0 tagging the leaf flag. The table
+/// stays dense (one word per entry); the pointer is still resolved through
+/// a validated index, never stored in bytecode or a callable object.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct NativeEntry(usize);
+
+impl NativeEntry {
+    const LEAF: usize = 1;
+
+    #[inline]
+    fn new(f: NativeFn, leaf: bool) -> Self {
+        let ptr = f as usize;
+        assert_eq!(
+            ptr & Self::LEAF,
+            0,
+            "native function pointer must be 2-byte aligned"
+        );
+        Self(ptr | usize::from(leaf))
+    }
+
+    #[inline]
+    fn decode(self) -> (NativeFn, bool) {
+        // Safety: only `insert_with` writes this word, always from a
+        // `NativeFn`; the low bit is the leaf tag, not part of the address.
+        let f = unsafe { core::mem::transmute(self.0 & !Self::LEAF) };
+        (f, self.0 & Self::LEAF != 0)
+    }
 }
+
+const _: () = assert!(core::mem::size_of::<NativeEntry>() == core::mem::size_of::<usize>());
 
 pub struct NativeRegistry {
     entries: Vec<NativeEntry>,
@@ -245,16 +285,16 @@ impl NativeRegistry {
 
     fn insert_with(&mut self, f: NativeFn, leaf: bool) -> NativeIndex {
         let index = NativeIndex(self.entries.len());
-        self.entries.push(NativeEntry { f, leaf });
+        self.entries.push(NativeEntry::new(f, leaf));
         index
     }
 
     pub fn get(&self, index: NativeIndex) -> Option<NativeFn> {
-        self.entries.get(index.0).map(|entry| entry.f)
+        self.entries.get(index.0).map(|entry| entry.decode().0)
     }
 
-    pub fn is_leaf(&self, index: NativeIndex) -> bool {
-        self.entries.get(index.0).is_some_and(|entry| entry.leaf)
+    pub fn entry(&self, index: NativeIndex) -> Option<(NativeFn, bool)> {
+        self.entries.get(index.0).map(|entry| entry.decode())
     }
 
     pub fn len(&self) -> usize {
