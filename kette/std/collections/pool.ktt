@@ -1,8 +1,8 @@
-use atomic { AtomicI64 }
-use collections.delay_scheduler { DelayScheduler }
-use poller { Poller }
-use sync { Mutex }
-use threads { Thread }
+let AtomicI64 = std.atomic.AtomicI64
+let DelayScheduler = std.collections.delay_scheduler.DelayScheduler
+let Poller = std.poller.Poller
+let Mutex = std.sync.Mutex
+let Thread = std.threads.Thread
 
 let WorkQueueTraits = {
     new: {
@@ -99,7 +99,14 @@ let WorkQueueTraits = {
 
 let WorkQueue = {
     traits*: WorkQueueTraits
-    items, head, count, capacity, guard, closed, workers, wakeIndex: undefined
+    items: null,
+    head: null,
+    count: null,
+    capacity: null,
+    guard: null,
+    closed: null,
+    workers: null,
+    wakeIndex: null,
 }
 
 let ThreadPoolTraits = {
@@ -237,10 +244,21 @@ let ThreadPoolTraits = {
 
 let ThreadPool = {
     traits*: ThreadPoolTraits
-    size, driver, workQueue, scheduler, threads, poller, pollerLock, pollerReady, polling, closed: undefined
+    size: null,
+    driver: null,
+    workQueue: null,
+    scheduler: null,
+    threads: null,
+    poller: null,
+    pollerLock: null,
+    pollerReady: null,
+    polling: null,
+    closed: null,
 }
 
-mod collections.pool {
-    export ThreadPool = ThreadPool
-    export ThreadPoolTraits = ThreadPoolTraits
+
+
+{
+    ThreadPool,
+    ThreadPoolTraits,
 }

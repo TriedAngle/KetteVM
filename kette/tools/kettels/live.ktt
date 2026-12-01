@@ -3,17 +3,16 @@
 
 KetteTools.evalFile("kette/tools/kettels/boot.ktt")
 
-use sys
-use sys.socket { TcpStream }
-use threads { Thread }
-use kettels as kls
+let sys = std.sys
+let { TcpStream, ... } = std.sys.socket
+let { Thread, ... } = std.threads
+let kls = tool.kettels
+let { MainThread, ... } = std.main_thread
 
-KetteTools.evalFile("kette/vendor/tgpu.ktt")
-KetteTools.evalFile("kette/vendor/glfw.ktt")
-KetteTools.evalFile("kette/examples/ui/app.ktt")
-
-use main_thread { MainThread }
-use ui_app { run }
+globalThis.app = {}
+std.packages.addRoot(app, "kette/examples/ui", "app")
+std.packages.ensure("app")
+let { run, ... } = app.ui_app
 
 let connection = kls.Connection.new(TcpStream.fromFds(0, 1, false, kls.pool.ensurePoller()), "stdio", true)
 kls.startConnection(connection)
@@ -22,7 +21,11 @@ let lsp = null
 
 let onReady = |api| {
     kls.hooks.onSave = |uri, text| {
-        if kls.findSubstring(uri, "scene.ktt", 0) >= 0 {
+        let path = kls.pathOf(uri)
+        MainThread.runSync(|| {
+            std.packages.reloadFile(path)
+        })
+        if kls.findSubstring(uri, "scene.ktt", 0) >= 0 or kls.findSubstring(uri, "app.ktt", 0) >= 0 {
             MainThread.run(|| {
                 api.reload()
             })
@@ -61,6 +64,6 @@ let onClose = {
 }
 
 run({
-    onReady: onReady
-    onClose: onClose
+    onReady,
+    onClose,
 })

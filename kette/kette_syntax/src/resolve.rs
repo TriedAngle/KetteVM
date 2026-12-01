@@ -3,8 +3,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
 use crate::ast::{
-    AstNode, ExportDecl, Expr, ForExpr, IfExpr, Object, ObjectEntry, ParamList, Pattern,
-    PatternValue, Script, SlotEntry, Stmt, TryExpr, UseDecl, UseTree, WhileExpr,
+    AstNode, Expr, ForExpr, IfExpr, Object, ObjectEntry, ParamList, Pattern, PatternValue, Script,
+    SlotEntry, Stmt, TryExpr, WhileExpr,
 };
 use crate::name::{NameId, NameTable, SELF_NAME};
 use crate::{AstChildren, NodeId, SyntaxToken, TextRange, TokenId, Tree};
@@ -18,7 +18,6 @@ pub struct BindingId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScopeKind {
     Script,
-    Module,
     Function { owns_self: bool },
 }
 
@@ -30,8 +29,6 @@ pub enum BindingKind {
     CatchParam,
     ForBinding,
     SelfParam,
-    Import,
-    Export,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,7 +138,6 @@ pub fn resolve(tree: &Tree) -> Resolved {
         node_scopes: vec![None; tree.nodes().len()],
         token_bindings: vec![None; tree.tokens().len()],
         stack: Vec::new(),
-        module: None,
         excluded: Vec::new(),
         loop_depth: 0,
     };
@@ -170,7 +166,6 @@ struct Resolver<'a> {
     node_scopes: Vec<Option<ScopeId>>,
     token_bindings: Vec<Option<BindingId>>,
     stack: Vec<ScopeId>,
-    module: Option<ScopeId>,
     excluded: Vec<BindingId>,
     loop_depth: u32,
 }
@@ -343,7 +338,7 @@ impl<'a> Resolver<'a> {
 
     fn scope_owns_self(&self, scope: ScopeId) -> bool {
         match self.scopes[scope.0 as usize].kind {
-            ScopeKind::Script | ScopeKind::Module => true,
+            ScopeKind::Script => true,
             ScopeKind::Function { owns_self } => owns_self,
         }
     }
@@ -375,66 +370,6 @@ impl<'a> Resolver<'a> {
                 if let Some(expr) = statement.expr() {
                     self.collect_expr(expr, false);
                 }
-            }
-            Stmt::Mod(module) => {
-                let scope = self.push_scope(ScopeKind::Module, module.syntax().text_range().start);
-                self.node_scopes[module.syntax().id().0 as usize] = Some(scope);
-                let saved = self.module;
-                self.module = Some(scope);
-                self.collect_statements(module.statements());
-                self.module = saved;
-                self.pop_scope();
-            }
-            Stmt::Use(declaration) => self.collect_use(declaration),
-            Stmt::Export(export) => self.collect_export(export),
-        }
-    }
-
-    fn collect_export(&mut self, export: ExportDecl<'a>) {
-        // Export names are module slots, not lexical bindings.
-        if let Some(value) = export.value() {
-            self.collect_expr(value, false);
-        }
-    }
-
-    fn collect_use(&mut self, declaration: UseDecl<'a>) {
-        let scope = self.current_scope();
-        let prefix = declaration.path().and_then(|path| path.last_segment());
-        if let Some(tree) = declaration.tree() {
-            self.collect_use_tree(tree, scope, prefix);
-            return;
-        }
-        let Some(path) = declaration.path() else {
-            return;
-        };
-        let token = declaration.alias().or_else(|| path.last_segment());
-        if let Some(token) = token {
-            self.declare_token(scope, token, BindingKind::Import);
-        }
-    }
-
-    fn collect_use_tree(
-        &mut self,
-        tree: UseTree<'a>,
-        scope: ScopeId,
-        prefix: Option<SyntaxToken<'a>>,
-    ) {
-        if tree.has_self()
-            && let Some(token) = prefix
-        {
-            self.declare_token(scope, token, BindingKind::Import);
-        }
-        for item in tree.items() {
-            let last = item.path.last_segment();
-            if let Some(nested) = item.tree
-                && item.alias.is_none()
-            {
-                self.collect_use_tree(nested, scope, last);
-                continue;
-            }
-            let token = item.alias.or(last);
-            if let Some(token) = token {
-                self.declare_token(scope, token, BindingKind::Import);
             }
         }
     }
@@ -868,7 +803,6 @@ impl<'a> Resolver<'a> {
                         self.collect_expr(value, false);
                     }
                 }
-                ObjectEntry::Export(export) => self.collect_export(export),
                 ObjectEntry::Expr(statement) => {
                     if let Some(expr) = statement.expr() {
                         self.collect_expr(expr, false);
@@ -892,11 +826,6 @@ impl<'a> Resolver<'a> {
     fn collect_slot_value(&mut self, slot: SlotEntry<'a>) {
         match slot {
             SlotEntry::Slot(slot) => {
-                if let Some(value) = slot.value() {
-                    self.collect_expr(value, true);
-                }
-            }
-            SlotEntry::Multi(slot) => {
                 if let Some(value) = slot.value() {
                     self.collect_expr(value, true);
                 }
@@ -932,16 +861,6 @@ impl<'a> Resolver<'a> {
             Stmt::Expr(statement) => {
                 if let Some(expr) = statement.expr() {
                     self.resolve_expr(expr, scope);
-                }
-            }
-            Stmt::Mod(module) => {
-                let module_scope = self.scope_of_node(module.syntax().id());
-                self.resolve_statements(module.statements(), module_scope);
-            }
-            Stmt::Use(_) => {}
-            Stmt::Export(export) => {
-                if let Some(value) = export.value() {
-                    self.resolve_expr(value, scope);
                 }
             }
         }
@@ -1117,11 +1036,8 @@ impl<'a> Resolver<'a> {
                     SlotEntry::Slot(slot) => {
                         if let Some(value) = slot.value() {
                             self.resolve_expr(value, enclosing);
-                        }
-                    }
-                    SlotEntry::Multi(slot) => {
-                        if let Some(value) = slot.value() {
-                            self.resolve_expr(value, enclosing);
+                        } else if let Some(key) = slot.key() {
+                            self.resolve_name_token(key, enclosing);
                         }
                     }
                 }
@@ -1148,11 +1064,6 @@ impl<'a> Resolver<'a> {
                         }
                         self.resolve_expr(value, scope);
                         self.excluded.truncate(mark);
-                    }
-                }
-                ObjectEntry::Export(export) => {
-                    if let Some(value) = export.value() {
-                        self.resolve_expr(value, scope);
                     }
                 }
                 ObjectEntry::Expr(statement) => {
@@ -1280,6 +1191,20 @@ impl<'a> Resolver<'a> {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn resolve_name_token(&mut self, token: crate::SyntaxToken<'a>, scope: ScopeId) {
+        let Some(name) = self.token_name(token) else {
+            return;
+        };
+        let start = token.text_range().start;
+        let Some((binding, binding_scope)) = self.lookup(scope, name, start) else {
+            return;
+        };
+        self.token_bindings[token.id().0 as usize] = Some(binding);
+        if binding_scope != scope {
+            self.record_upvar(scope, binding, binding_scope);
         }
     }
 

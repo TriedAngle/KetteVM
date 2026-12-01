@@ -1,0 +1,8 @@
+{
+    requires: ["std", "std.sys", "vendor.kette", "tool.kettefmt"]
+    units: [
+        { file: "utils.ktt", into: "tool.kettels" },
+        { file: "semantics.ktt", into: "tool.kettels" },
+        { file: "server.ktt", into: "tool.kettels" },
+    ]
+}

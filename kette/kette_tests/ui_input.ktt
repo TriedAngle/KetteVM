@@ -1,22 +1,6 @@
-use ui {
-    ClickEvent,
-    DoubleClickEvent,
-    DragEvent,
-    DragEndEvent,
-    DragStartEvent,
-    Event,
-    KeyDownEvent,
-    KeyUpEvent,
-    MouseDownEvent,
-    MouseEnterEvent,
-    MouseLeaveEvent,
-    MouseMoveEvent,
-    MouseUpEvent,
-    Widgets,
-    Space,
-    Splitter,
-    rgb
-}
+std.packages.ensure("std.ui")
+
+let { ClickEvent, DoubleClickEvent, DragEvent, DragEndEvent, DragStartEvent, Event, KeyDownEvent, KeyUpEvent, MouseDownEvent, MouseEnterEvent, MouseLeaveEvent, MouseMoveEvent, MouseUpEvent, Widgets, Space, Splitter, rgb, ... } = std.ui
 
 let hitSpace = Space.new(200, 200)
 let outer = Widgets.Box(100, 100, rgb(10, 20, 30))

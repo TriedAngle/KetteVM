@@ -1,4 +1,6 @@
-use ui { Event, EventType, KeyDownEvent, KeyEvent, MouseDownEvent, MouseEvent, MouseEventValue, Space, Widgets }
+std.packages.ensure("std.ui")
+
+let { Event, EventType, KeyDownEvent, KeyEvent, MouseDownEvent, MouseEvent, MouseEventValue, Space, Widgets, ... } = std.ui
 
 let event = MouseDownEvent.create({ x: 10, y: 20 })
 Test.assert(Object.isType(event, MouseEventValue), true)

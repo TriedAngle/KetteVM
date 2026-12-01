@@ -11,27 +11,17 @@
 // examples:
 //   kettefmt kette/std
 //   kettefmt --check kette
-//   kettefmt --stdout kette/tools/kettefmt.ktt
+//   kettefmt --stdout kette/tools/kettefmt/kettefmt.ktt
 //   kettefmt --threads 8 kette
 //
 // Formatting is layout-preserving: indentation, spacing, comments, and blank
 // lines are normalized; lines are never joined or reflowed.
 
-if globalThis.Modules == undefined {
-    KetteTools.evalFile("kette/std/startup.ktt")
-}
-if !Modules.kette {
-    KetteTools.evalFile("kette/vendor/kette/kette.ktt")
-}
-if !Modules.kette.syntax {
-    KetteTools.evalFile("kette/vendor/kette/syntax.ktt")
-}
-
-use kette.syntax
-use sys
-use atomic { AtomicI64 }
-use sys.file { File }
-use threads { Thread }
+let syntax = vendor.kette.syntax
+let sys = std.sys
+let { AtomicI64, ... } = std.atomic
+let { File, ... } = std.sys.file
+let { Thread, ... } = std.threads
 
 let INDENT = "    "
 
@@ -77,7 +67,7 @@ let tightAfter = match |kind| {
 }
 
 let isSlotParent = match |kind| {
-    :Slot | :SlotMulti | :PatternField => true
+    :Slot | :PatternField => true
     _ => false
 }
 
@@ -313,15 +303,12 @@ let formatSource = |source| {
     })
 }
 
-mod kettefmt {
-    export format = format
-    export formatSource = formatSource
-}
 
-if globalThis.KETTEFMT_LIBRARY == true {
-    return
-}
+    let format = format
+    let formatSource = formatSource
 
+
+if globalThis.KETTEFMT_LIBRARY != true {
 let usage = {
     print("usage: kettefmt [--check] [--stdout] [--threads N] <path>...")
 }
@@ -440,7 +427,7 @@ while scan < pending.length {
 let count = files.length
 let results = files.map(|path| {
     {
-        path: path,
+        path,
         message: null,
         changed: false,
         output: null,
@@ -541,4 +528,11 @@ results.forEach(|result| {
 
 if failed or (check and changed > 0) {
     sys.exit(1)
+}
+
+}
+
+{
+    format,
+    formatSource,
 }

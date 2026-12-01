@@ -1,5 +1,4 @@
-use ffi
-use sys
+let { ffi, sys, ... } = std
 let { Ptr, struct, void, bool, i32, u32, f32, u8, u64, CString, ... } = ffi
 
 let tgpu_path = match sys.name {
@@ -45,7 +44,7 @@ let ImageUsage = {
     colorAttachment: 16,
 }
 let ImageLayout = ffi.enum({
-    undefined: 0,
+    null: 0,
     general: 1,
     compute: 2,
     fragment: 3,
@@ -72,7 +71,7 @@ let SamplerAddressMode = ffi.enum({
     clampToEdge: 2,
 })
 let Format = ffi.enum({
-    undefined: 0,
+    null: 0,
 })
 let CompareOp = ffi.enum({
     never: 0,
@@ -278,7 +277,7 @@ let PushConstants = struct({
 })
 
 let raw = {
-    lib: lib,
+    lib,
     instance_create: lib.fn("tgpu_instance_create", [Ptr], Ptr),
     instance_destroy: lib.fn("tgpu_instance_destroy", [Ptr], void),
     device_create: lib.fn("tgpu_device_create", [Ptr, Ptr, Ptr, u64], Ptr),
@@ -483,7 +482,7 @@ let imageDesc = { |options|
     if options.label != null {
         desc.label = options.label
     }
-    desc.format = optionAtom(options.format, Format.undefined)
+    desc.format = optionAtom(options.format, Format.null)
     desc.width = option(options.width, 0)
     desc.height = option(options.height, 0)
     desc.depth = option(options.depth, 1)
@@ -492,7 +491,7 @@ let imageDesc = { |options|
     desc.usage = option(options.usage, 0)
     desc.memory = optionAtom(options.memory, MemoryPreset.gpuOnly)
     desc.host_access = optionAtom(options.hostAccess, HostAccess.none)
-    desc.initial_layout = optionAtom(options.initialLayout, ImageLayout.undefined)
+    desc.initial_layout = optionAtom(options.initialLayout, ImageLayout.null)
     desc
 }
 let viewImageDesc = { |options|
@@ -588,7 +587,7 @@ let createRenderPipeline = { |device, options|
                 desc.fragment_entry = fragmentEntry
                 desc.color_formats = formats
                 desc.color_format_count = colorFormats.length
-                desc.depth_format = optionAtom(options.depthFormat, Format.undefined)
+                desc.depth_format = optionAtom(options.depthFormat, Format.null)
                 desc.depth_test = option(options.depthTest, false)
                 desc.depth_write = option(options.depthWrite, false)
                 desc.depth_compare = optionAtom(options.depthCompare, CompareOp.less)
@@ -611,231 +610,177 @@ let createRenderPipeline = { |device, options|
         })
     })
 }
-mod vendor.tgpu {
-    export INVALID_HANDLE = invalid_handle
-    export loadSpirv = loadSpirv
-    export loadSlang = loadSlang
-    export createComputePipeline = createComputePipeline
-    export createRenderPipeline = createRenderPipeline
-    export sized = sized
-    export swapchainDesc = swapchainDesc
-    export bufferDesc = bufferDesc
-    export samplerDesc = samplerDesc
-    export imageDesc = imageDesc
-    export viewImageDesc = viewImageDesc
-    export bindlessDesc = bindlessDesc
-    export computePipelineDesc = computePipelineDesc
-    export renderPipelineDesc = renderPipelineDesc
-    export renderDesc = renderDesc
-    export WindowKind = WindowKind
-    export PresentMode = PresentMode
-    export MemoryPreset = MemoryPreset
-    export HostAccess = HostAccess
-    export BufferUsage = BufferUsage
-    export ImageUsage = ImageUsage
-    export ImageLayout = ImageLayout
-    export LoadOp = LoadOp
-    export StoreOp = StoreOp
-    export Filter = Filter
-    export SamplerMipmapMode = SamplerMipmapMode
-    export SamplerAddressMode = SamplerAddressMode
-    export Format = Format
-    export CompareOp = CompareOp
-    export CullMode = CullMode
-    export FrontFace = FrontFace
-    export Topology = Topology
-    export Blend = Blend
-    export VertexInputRate = VertexInputRate
-    export raw = raw
-    export ImageView = ImageView
-    export Image = Image
-    export Sampler = Sampler
-    export Window = Window
-    export SwapchainDesc = SwapchainDesc
-    export BufferDesc = BufferDesc
-    export SamplerDesc = SamplerDesc
-    export ImageDesc = ImageDesc
-    export ViewImageDesc = ViewImageDesc
-    export BindlessDesc = BindlessDesc
-    export ComputePipelineDesc = ComputePipelineDesc
-    export VertexAttribute = VertexAttribute
-    export VertexBufferLayout = VertexBufferLayout
-    export BufferImageCopy = BufferImageCopy
-    export RenderPipelineDesc = RenderPipelineDesc
-    export ColorAttachment = ColorAttachment
-    export RenderDesc = RenderDesc
-    export Frame = Frame
-    export Extent2D = Extent2D
-    export PushConstants = PushConstants
-    export instanceCreate = { |desc|
+
+    let INVALID_HANDLE = invalid_handle
+    let instanceCreate = { |desc|
         let value = raw.instance_create(desc)
         ensureLast("tgpu_instance_create")
         value
     }
-    export instanceDestroy = raw.instance_destroy
-    export deviceCreate = { |instance, desc, queues, capacity|
+    let instanceDestroy = raw.instance_destroy
+    let deviceCreate = { |instance, desc, queues, capacity|
         let value = raw.device_create(instance, desc, queues, capacity)
         ensureLast("tgpu_device_create")
         value
     }
-    export deviceDestroy = raw.device_destroy
-    export deviceWaitIdle = raw.device_wait_idle
-    export queueDestroy = raw.queue_destroy
-    export swapchainCreate = { |device, desc|
+    let deviceDestroy = raw.device_destroy
+    let deviceWaitIdle = raw.device_wait_idle
+    let queueDestroy = raw.queue_destroy
+    let swapchainCreate = { |device, desc|
         let value = raw.swapchain_create(device, desc)
         ensureLast("tgpu_device_create_swapchain")
         value
     }
-    export swapchainDestroy = raw.swapchain_destroy
-    export swapchainExtent = { |swapchain, out|
+    let swapchainDestroy = raw.swapchain_destroy
+    let swapchainExtent = { |swapchain, out|
         ensureStatus(raw.swapchain_extent(swapchain, out), "tgpu_swapchain_extent")
     }
-    export swapchainFormat = raw.swapchain_format
-    export swapchainBeginFrame = { |queue, swapchain, out|
+    let swapchainFormat = raw.swapchain_format
+    let swapchainBeginFrame = { |queue, swapchain, out|
         ensureStatus(
             raw.swapchain_begin_frame(queue, swapchain, out),
             "tgpu_swapchain_begin_frame"
         )
     }
-    export swapchainEndFrame = { |queue, swapchain, frame, records, count|
+    let swapchainEndFrame = { |queue, swapchain, frame, records, count|
         ensureStatus(
             raw.swapchain_end_frame(queue, swapchain, frame, records, count),
             "tgpu_swapchain_end_frame"
         )
     }
-    export swapchainView = raw.swapchain_view
-    export swapchainSetExtent = raw.swapchain_set_extent
-    export swapchainRecreate = { |swapchain|
+    let swapchainView = raw.swapchain_view
+    let swapchainSetExtent = raw.swapchain_set_extent
+    let swapchainRecreate = { |swapchain|
         ensureStatus(raw.swapchain_recreate(swapchain), "tgpu_swapchain_recreate")
     }
-    export bufferCreate = { |device, desc, data, len|
+    let bufferCreate = { |device, desc, data, len|
         let value = raw.buffer_create(device, desc, data, len)
         ensureLast("tgpu_device_create_buffer")
         value
     }
-    export bufferDestroy = raw.buffer_destroy
-    export viewImageCreate = { |device, desc|
+    let bufferDestroy = raw.buffer_destroy
+    let viewImageCreate = { |device, desc|
         let value = raw.view_image_create(device, desc)
         ensureLast("tgpu_device_create_view_image")
         value
     }
-    export viewImageDestroy = raw.view_image_destroy
-    export viewImageImage = raw.view_image_image
-    export viewImageView = raw.view_image_view
-    export viewImageSampler = raw.view_image_sampler
-    export bindlessCreate = { |device, desc|
+    let viewImageDestroy = raw.view_image_destroy
+    let viewImageImage = raw.view_image_image
+    let viewImageView = raw.view_image_view
+    let viewImageSampler = raw.view_image_sampler
+    let bindlessCreate = { |device, desc|
         let value = raw.bindless_create(device, desc)
         ensureLast("tgpu_device_create_bindless")
         value
     }
-    export bindlessDestroy = raw.bindless_destroy
-    export bindlessAddRwBuffer = { |heap, buffer|
+    let bindlessDestroy = raw.bindless_destroy
+    let bindlessAddRwBuffer = { |heap, buffer|
         ensureHandle(
             raw.bindless_add_rw_buffer(heap, buffer),
             "tgpu_bindless_add_rw_buffer"
         )
     }
-    export bindlessAddStorageImage = { |heap, view, layout|
+    let bindlessAddStorageImage = { |heap, view, layout|
         ensureHandle(
             raw.bindless_add_storage_image(heap, view, layout),
             "tgpu_bindless_add_storage_image"
         )
     }
-    export bindlessAddSampledImage = { |heap, view, layout|
+    let bindlessAddSampledImage = { |heap, view, layout|
         ensureHandle(
             raw.bindless_add_sampled_image(heap, view, layout),
             "tgpu_bindless_add_sampled_image"
         )
     }
-    export bindlessAddSampler = { |heap, sampler_value|
+    let bindlessAddSampler = { |heap, sampler_value|
         ensureHandle(
             raw.bindless_add_sampler(heap, sampler_value),
             "tgpu_bindless_add_sampler"
         )
     }
-    export bindlessUpdateStorageImage = { |heap, handle, view, layout|
+    let bindlessUpdateStorageImage = { |heap, handle, view, layout|
         ensureStatus(
             raw.bindless_update_storage_image(heap, handle, view, layout),
             "tgpu_bindless_update_storage_image"
         )
     }
-    export bindlessUpdateSampledImage = { |heap, handle, view, layout|
+    let bindlessUpdateSampledImage = { |heap, handle, view, layout|
         ensureStatus(
             raw.bindless_update_sampled_image(heap, handle, view, layout),
             "tgpu_bindless_update_sampled_image"
         )
     }
-    export bindlessUpdateSampler = { |heap, handle, sampler_value|
+    let bindlessUpdateSampler = { |heap, handle, sampler_value|
         ensureStatus(
             raw.bindless_update_sampler(heap, handle, sampler_value),
             "tgpu_bindless_update_sampler"
         )
     }
-    export shaderCreate = { |device, label, words, count|
+    let shaderCreate = { |device, label, words, count|
         let value = raw.shader_create(device, label, words, count)
         ensureLast("tgpu_device_create_shader")
         value
     }
-    export shaderCreateSlang = { |device, label, source, len|
+    let shaderCreateSlang = { |device, label, source, len|
         let value = raw.shader_create_slang(device, label, source, len)
         ensureLast("tgpu_device_create_shader_slang")
         value
     }
-    export shaderDestroy = raw.shader_destroy
-    export computePipelineCreate = { |device, desc|
+    let shaderDestroy = raw.shader_destroy
+    let computePipelineCreate = { |device, desc|
         let value = raw.compute_pipeline_create(device, desc)
         ensureLast("tgpu_device_create_compute_pipeline")
         value
     }
-    export computePipelineDestroy = raw.compute_pipeline_destroy
-    export renderPipelineCreate = { |device, desc|
+    let computePipelineDestroy = raw.compute_pipeline_destroy
+    let renderPipelineCreate = { |device, desc|
         let value = raw.render_pipeline_create(device, desc)
         ensureLast("tgpu_device_create_render_pipeline")
         value
     }
-    export renderPipelineDestroy = raw.render_pipeline_destroy
-    export recorderBegin = { |queue|
+    let renderPipelineDestroy = raw.render_pipeline_destroy
+    let recorderBegin = { |queue|
         let value = raw.recorder_begin(queue)
         ensureLast("tgpu_queue_begin_commands")
         value
     }
-    export recorderTransitionImage = { |recorder, image, layout|
+    let recorderTransitionImage = { |recorder, image, layout|
         ensureStatus(
             raw.recorder_transition_image(recorder, image, layout),
             "tgpu_recorder_transition_image"
         )
     }
-    export recorderTransitionFrame = { |recorder, swapchain, frame, layout|
+    let recorderTransitionFrame = { |recorder, swapchain, frame, layout|
         ensureStatus(
             raw.recorder_transition_frame(recorder, swapchain, frame, layout),
             "tgpu_recorder_transition_frame"
         )
     }
-    export recorderBindCompute = { |recorder, pipeline, heap, push, len|
+    let recorderBindCompute = { |recorder, pipeline, heap, push, len|
         ensureStatus(
             raw.recorder_bind_compute(recorder, pipeline, heap, push, len),
             "tgpu_recorder_bind_compute"
         )
     }
-    export recorderDispatch = { |recorder, x, y, z|
+    let recorderDispatch = { |recorder, x, y, z|
         ensureStatus(
             raw.recorder_dispatch(recorder, x, y, z),
             "tgpu_recorder_dispatch"
         )
     }
-    export recorderBindRender = { |recorder, pipeline, heap, push, len|
+    let recorderBindRender = { |recorder, pipeline, heap, push, len|
         ensureStatus(
             raw.recorder_bind_render(recorder, pipeline, heap, push, len),
             "tgpu_recorder_bind_render"
         )
     }
-    export recorderBeginRender = { |recorder, desc|
+    let recorderBeginRender = { |recorder, desc|
         ensureStatus(
             raw.recorder_begin_render(recorder, desc),
             "tgpu_recorder_begin_render"
         )
     }
-    export recorderDraw = { |recorder, first_vertex, vertex_count, first_instance, instance_count|
+    let recorderDraw = { |recorder, first_vertex, vertex_count, first_instance, instance_count|
         ensureStatus(
             raw.recorder_draw(
                 recorder,
@@ -847,7 +792,7 @@ mod vendor.tgpu {
             "tgpu_recorder_draw"
         )
     }
-    export recorderDrawIndexed = { |recorder, first_index, index_count, vertex_offset, first_instance, instance_count|
+    let recorderDrawIndexed = { |recorder, first_index, index_count, vertex_offset, first_instance, instance_count|
         ensureStatus(
             raw.recorder_draw_indexed(
                 recorder,
@@ -860,75 +805,75 @@ mod vendor.tgpu {
             "tgpu_recorder_draw_indexed"
         )
     }
-    export recorderBindVertexBuffer = { |recorder, slot, buffer, offset|
+    let recorderBindVertexBuffer = { |recorder, slot, buffer, offset|
         ensureStatus(
             raw.recorder_bind_vertex(recorder, slot, buffer, offset),
             "tgpu_recorder_bind_vertex_buffer"
         )
     }
-    export recorderUpdateBuffer = { |recorder, buffer, offset, data, len|
+    let recorderUpdateBuffer = { |recorder, buffer, offset, data, len|
         ensureStatus(
             raw.recorder_update_buffer(recorder, buffer, offset, data, len),
             "tgpu_recorder_update_buffer"
         )
     }
-    export recorderBufferTransition = { |recorder, buffer, from, to|
+    let recorderBufferTransition = { |recorder, buffer, from, to|
         ensureStatus(
             raw.recorder_buffer_transition(recorder, buffer, from, to),
             "tgpu_recorder_buffer_transition"
         )
     }
-    export recorderCopyBufferToImage = { |recorder, buffer, image, layout, region|
+    let recorderCopyBufferToImage = { |recorder, buffer, image, layout, region|
         ensureStatus(
             raw.recorder_copy_buffer_to_image(recorder, buffer, image, layout, region),
             "tgpu_recorder_copy_buffer_to_image"
         )
     }
-    export recorderCopyImageToBuffer = { |recorder, image, layout, buffer, region|
+    let recorderCopyImageToBuffer = { |recorder, image, layout, buffer, region|
         ensureStatus(
             raw.recorder_copy_image_to_buffer(recorder, image, layout, buffer, region),
             "tgpu_recorder_copy_image_to_buffer"
         )
     }
-    export bufferWrite = { |buffer, offset, data, len|
+    let bufferWrite = { |buffer, offset, data, len|
         ensureStatus(raw.buffer_write(buffer, offset, data, len), "tgpu_buffer_write")
     }
-    export bufferRead = { |buffer, offset, data, len|
+    let bufferRead = { |buffer, offset, data, len|
         ensureStatus(raw.buffer_read(buffer, offset, data, len), "tgpu_buffer_read")
     }
-    export textureCreate = { |queue, device, desc, data, len|
+    let textureCreate = { |queue, device, desc, data, len|
         let value = raw.texture_create(queue, device, desc, data, len)
         ensureLast("tgpu_queue_create_texture_2d")
         value
     }
-    export bindlessAddReadBuffer = { |heap, buffer|
+    let bindlessAddReadBuffer = { |heap, buffer|
         raw.bindless_add_read(heap, buffer)
     }
-    export bindlessAddUniformBuffer = { |heap, buffer, range|
+    let bindlessAddUniformBuffer = { |heap, buffer, range|
         raw.bindless_add_uniform(heap, buffer, range)
     }
-    export swapchainSetPresentMode = { |swapchain, mode|
+    let swapchainSetPresentMode = { |swapchain, mode|
         raw.swapchain_set_present(swapchain, mode)
     }
-    export queueSubmit = { |queue, commands, count, out_value|
+    let queueSubmit = { |queue, commands, count, out_value|
         ensureStatus(
             raw.queue_submit(queue, commands, count, out_value),
             "tgpu_queue_submit"
         )
     }
-    export queueWait = { |queue, value|
+    let queueWait = { |queue, value|
         ensureStatus(raw.queue_wait(queue, value), "tgpu_queue_wait")
     }
-    export recorderEndRender = { |recorder|
+    let recorderEndRender = { |recorder|
         ensureStatus(raw.recorder_end_render(recorder), "tgpu_recorder_end_render")
     }
-    export recorderFinish = { |recorder|
+    let recorderFinish = { |recorder|
         let value = raw.recorder_finish(recorder)
         ensureLast("tgpu_recorder_finish")
         value
     }
-    export commandBufferDestroy = raw.command_buffer_destroy
-    export GPU = {
+    let commandBufferDestroy = raw.command_buffer_destroy
+    let GPU = {
         instance: null
         device: null
         queue: null
@@ -1008,7 +953,7 @@ mod vendor.tgpu {
         }
         viewImage: |options| {
             let create = { |image, sampler|
-                with(viewImageDesc({ image: image, sampler: sampler }), |desc| {
+                with(viewImageDesc({ image, sampler }), |desc| {
                     let value = raw.view_image_create(self.device, desc)
                     ensureLast("tgpu_device_create_view_image")
                     value
@@ -1070,7 +1015,7 @@ mod vendor.tgpu {
             }
             self.swapchainBeginFrame({
                 queue: self.queue
-                swapchain: swapchain
+                swapchain,
                 frame: self.frame
             })
             let extent = self.swapchainExtent(swapchain)
@@ -1405,4 +1350,124 @@ mod vendor.tgpu {
         }
     }
 
+{
+    INVALID_HANDLE,
+    loadSpirv,
+    loadSlang,
+    createComputePipeline,
+    createRenderPipeline,
+    sized,
+    swapchainDesc,
+    bufferDesc,
+    samplerDesc,
+    imageDesc,
+    viewImageDesc,
+    bindlessDesc,
+    computePipelineDesc,
+    renderPipelineDesc,
+    renderDesc,
+    WindowKind,
+    PresentMode,
+    MemoryPreset,
+    HostAccess,
+    BufferUsage,
+    ImageUsage,
+    ImageLayout,
+    LoadOp,
+    StoreOp,
+    Filter,
+    SamplerMipmapMode,
+    SamplerAddressMode,
+    Format,
+    CompareOp,
+    CullMode,
+    FrontFace,
+    Topology,
+    Blend,
+    VertexInputRate,
+    raw,
+    ImageView,
+    Image,
+    Sampler,
+    Window,
+    SwapchainDesc,
+    BufferDesc,
+    SamplerDesc,
+    ImageDesc,
+    ViewImageDesc,
+    BindlessDesc,
+    ComputePipelineDesc,
+    VertexAttribute,
+    VertexBufferLayout,
+    BufferImageCopy,
+    RenderPipelineDesc,
+    ColorAttachment,
+    RenderDesc,
+    Frame,
+    Extent2D,
+    PushConstants,
+    instanceCreate,
+    instanceDestroy,
+    deviceCreate,
+    deviceDestroy,
+    deviceWaitIdle,
+    queueDestroy,
+    swapchainCreate,
+    swapchainDestroy,
+    swapchainExtent,
+    swapchainFormat,
+    swapchainBeginFrame,
+    swapchainEndFrame,
+    swapchainView,
+    swapchainSetExtent,
+    swapchainRecreate,
+    bufferCreate,
+    bufferDestroy,
+    viewImageCreate,
+    viewImageDestroy,
+    viewImageImage,
+    viewImageView,
+    viewImageSampler,
+    bindlessCreate,
+    bindlessDestroy,
+    bindlessAddRwBuffer,
+    bindlessAddStorageImage,
+    bindlessAddSampledImage,
+    bindlessAddSampler,
+    bindlessUpdateStorageImage,
+    bindlessUpdateSampledImage,
+    bindlessUpdateSampler,
+    shaderCreate,
+    shaderCreateSlang,
+    shaderDestroy,
+    computePipelineCreate,
+    computePipelineDestroy,
+    renderPipelineCreate,
+    renderPipelineDestroy,
+    recorderBegin,
+    recorderTransitionImage,
+    recorderTransitionFrame,
+    recorderBindCompute,
+    recorderDispatch,
+    recorderBindRender,
+    recorderBeginRender,
+    recorderDraw,
+    recorderDrawIndexed,
+    recorderBindVertexBuffer,
+    recorderUpdateBuffer,
+    recorderBufferTransition,
+    recorderCopyBufferToImage,
+    recorderCopyImageToBuffer,
+    bufferWrite,
+    bufferRead,
+    textureCreate,
+    bindlessAddReadBuffer,
+    bindlessAddUniformBuffer,
+    swapchainSetPresentMode,
+    queueSubmit,
+    queueWait,
+    recorderEndRender,
+    recorderFinish,
+    commandBufferDestroy,
+    GPU,
 }

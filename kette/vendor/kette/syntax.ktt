@@ -1,7 +1,6 @@
-use collections.traits { Collection }
-use ffi
-use kette
-
+let Collection = std.collections.traits.Collection
+let ffi = std.ffi
+let kette = vendor.kette
 let raw = kette.raw
 
 let TOKEN_BIT = 2147483648
@@ -16,17 +15,16 @@ let KINDS = [
     :LtEq, :GtEq, :Plus, :Minus, :Slash, :Percent, :Bang, :LtLt, :GtGt,
     :LtLtLt, :GtGtGt, :AmpAmpAmp, :PipePipePipe, :CaretCaretCaret,
     :TildeTildeTilde, :LtGt, :PipeGt,
-    :Let, :Mod, :If, :Else, :While, :For, :In, :SelfKw, :Null, :True,
+    :Let, :If, :Else, :While, :For, :In, :SelfKw, :Null, :True,
     :False, :Return, :Break, :Continue, :As, :SelfContext, :Try, :Catch, :Throw,
     :LetStar, :Ellipsis, :PlusEq, :MinusEq, :StarEq, :SlashEq, :PercentEq,
     :AndEq, :OrEq, :LtLtEq, :GtGtEq, :LtLtLtEq, :GtGtGtEq,
     :AmpAmpAmpEq, :PipePipePipeEq, :CaretCaretCaretEq,
     :FatArrow, :Match, :Script, :Body,
-    :ExprStmt, :LetStmt, :Object, :Slot, :SlotMulti, :ParamList, :ArgList,
+    :ExprStmt, :LetStmt, :Object, :Slot, :ParamList, :ArgList,
     :Array, :PatternName, :PatternArray, :Get, :Index, :Send, :Call,
     :AssignExpr, :Unary, :Binary, :ReturnStmt, :BreakStmt, :ContinueStmt, :ThrowExpr,
-    :TryExpr, :IfExpr, :WhileExpr, :ForExpr, :ModDecl, :UseDecl, :UseTree,
-    :ExportDecl, :Paren, :Atom, :Path, :ErrorNode, :PatternAlias,
+    :TryExpr, :IfExpr, :WhileExpr, :ForExpr, :Paren, :Atom, :ErrorNode, :PatternAlias,
     :MatchExpr, :MatchArm, :PatternLiteral, :PatternWildcard,
     :PatternObject, :PatternField, :PatternType, :PatternOr, :PatternValue,
     :PatternAtom, :AtomLiteral,
@@ -43,7 +41,7 @@ let isTrivia = match |kind| {
 }
 
 let isKeyword = match |kind| {
-    :Let | :Mod | :If | :Else | :While | :For | :In | :SelfKw | :Null
+    :Let | :If | :Else | :While | :For | :In | :SelfKw | :Null
     | :True | :False | :Return | :Break | :Continue | :As | :SelfContext
     | :Try | :Catch | :Throw | :LetStar | :Match => true
     _ => false
@@ -73,10 +71,9 @@ let isAtomParent = match |parent| {
 }
 
 let identType = match |parent| {
-    :Slot | :SlotMulti | :PatternField | :Get => 3
+    :Slot | :PatternField | :Get => 3
     :Send => 5
     :Call => 4
-    :Path | :UseTree | :ModDecl | :UseDecl => 6
     :PatternName => 2
     :AtomLiteral | :PatternAtom => 7
     _ => 1
@@ -289,20 +286,22 @@ let parseFile = |path| {
     tree
 }
 
-mod kette.syntax {
-    export TOKEN_BIT = TOKEN_BIT
-    export NO_NODE = NO_NODE
-    export isTrivia = isTrivia
-    export isKeyword = isKeyword
-    export isOperatorKind = isOperatorKind
-    export isOperator = isOperator
-    export isAtomParent = isAtomParent
-    export identType = identType
-    export isTokenChild = isTokenChild
-    export childId = childId
-    export parse = parse
-    export parseFile = parseFile
-    export resolve = resolve
-    export Resolution = Resolution
-    export Resolved = Resolved
+
+
+{
+    TOKEN_BIT,
+    NO_NODE,
+    isTrivia,
+    isKeyword,
+    isOperatorKind,
+    isOperator,
+    isAtomParent,
+    identType,
+    isTokenChild,
+    childId,
+    parse,
+    parseFile,
+    resolve,
+    Resolution,
+    Resolved,
 }

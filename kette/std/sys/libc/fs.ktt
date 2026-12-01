@@ -1,5 +1,6 @@
-use ffi { self, u8 }
-use sys.libc { raw }
+let ffi = std.ffi
+let u8 = std.ffi.u8
+let raw = std.sys.libc.raw
 
 let Seek = {
     SET: 0,
@@ -178,8 +179,10 @@ let readDir = |path| {
     names
 }
 
-mod sys.libc.file {
-    export Seek = Seek
-    export File = File
-    export readDir = readDir
+
+
+{
+    Seek,
+    File,
+    readDir,
 }

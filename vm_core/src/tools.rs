@@ -459,134 +459,6 @@ impl KetteTools {
         })
     }
 
-    /// `KetteTools.moduleSource(path)` — all `mod path` declarations.
-    pub fn module_source<'a>(
-        ctx: HostCtx<'a>,
-        _call: CallInfo<'_>,
-        args: Args,
-    ) -> Tagged<'a, Value> {
-        let HostCtx {
-            vm, heap, state, ..
-        } = ctx;
-        let Some(path) = string_arg(heap, args, 0) else {
-            return Errors::raise_with(
-                vm,
-                heap,
-                state,
-                VmError::EvalError,
-                "moduleSource expects a module path",
-            );
-        };
-        let targets = vm.with_units(|units| {
-            let mut targets = Vec::new();
-            for unit in units {
-                for module in &unit.modules {
-                    if module.path == path {
-                        targets.push((unit.name.clone(), module.span.start, module.span.end));
-                    }
-                }
-            }
-            targets
-        });
-        state.handle_scope(|scope| source_targets(heap, &scope, vm, &targets))
-    }
-
-    /// `KetteTools.exportSource(path, name)` — all matching export declarations.
-    pub fn export_source<'a>(
-        ctx: HostCtx<'a>,
-        _call: CallInfo<'_>,
-        args: Args,
-    ) -> Tagged<'a, Value> {
-        let HostCtx {
-            vm, heap, state, ..
-        } = ctx;
-        let Some(path) = string_arg(heap, args, 0) else {
-            return Errors::raise_with(
-                vm,
-                heap,
-                state,
-                VmError::EvalError,
-                "exportSource expects a module path",
-            );
-        };
-        let Some(name) = string_arg(heap, args, 1) else {
-            return Errors::raise_with(
-                vm,
-                heap,
-                state,
-                VmError::EvalError,
-                "exportSource expects an export name",
-            );
-        };
-        let targets = vm.with_units(|units| {
-            let mut targets = Vec::new();
-            for unit in units {
-                for export in &unit.exports {
-                    if export.module == path && export.name == name {
-                        targets.push((unit.name.clone(), export.span.start, export.span.end));
-                    }
-                }
-            }
-            targets
-        });
-        state.handle_scope(|scope| source_targets(heap, &scope, vm, &targets))
-    }
-
-    /// `KetteTools.importSource(unit, alias)` — module/name imported by a
-    /// `use` alias. Returns `[module, name]`, or `null`.
-    pub fn import_source<'a>(
-        ctx: HostCtx<'a>,
-        _call: CallInfo<'_>,
-        args: Args,
-    ) -> Tagged<'a, Value> {
-        let HostCtx {
-            vm, heap, state, ..
-        } = ctx;
-        let Some(unit_name) = string_arg(heap, args, 0) else {
-            return Errors::raise_with(
-                vm,
-                heap,
-                state,
-                VmError::EvalError,
-                "importSource expects a unit name",
-            );
-        };
-        let Some(alias) = string_arg(heap, args, 1) else {
-            return Errors::raise_with(
-                vm,
-                heap,
-                state,
-                VmError::EvalError,
-                "importSource expects an alias",
-            );
-        };
-        let found = vm.with_units(|units| {
-            units
-                .iter()
-                .rev()
-                .find(|unit| unit.name == unit_name)
-                .and_then(|unit| {
-                    unit.imports
-                        .iter()
-                        .rev()
-                        .find(|import| import.alias == alias)
-                        .map(|import| (import.module.clone(), import.name.clone()))
-                })
-        });
-        state.handle_scope(|scope| match found {
-            Some((module, name)) => {
-                let module = vm.interner().intern_str(heap, &scope, &module);
-                let name = vm
-                    .interner()
-                    .intern_str(heap, &scope, name.as_deref().unwrap_or(""));
-                let values = [module.as_tagged(heap).erase(), name.as_tagged(heap).erase()];
-                let staged = scope.stage(&values);
-                heap.new_array(&scope, staged).erase()
-            }
-            None => heap.known().null.get(heap).erase(),
-        })
-    }
-
     /// `KetteTools.setSourceInfo(mode)` — set the source policy for units
     /// compiled later. Accepted modes are "omit", "lazy", and "complete".
     pub fn set_source_info<'a>(
@@ -751,7 +623,7 @@ impl KetteTools {
         roots: &WellKnown,
         interner: &StringInterner,
         scope: &HandleScope<'_>,
-        natives: [NativeIndex; 16],
+        natives: [NativeIndex; 13],
     ) {
         let global = roots.global_object.get_handle(heap, scope);
         let map = heap.allocate_handle::<Map>(
@@ -766,7 +638,7 @@ impl KetteTools {
         let tools = scope.handle(heap.new_object(scope, map, HandleSlice::EMPTY));
         let primitives = scope.handle(heap.new_object(scope, map, HandleSlice::EMPTY));
 
-        let methods: [(&str, NativeIndex); 16] = [
+        let methods: [(&str, NativeIndex); 13] = [
             ("forceMinorGC", natives[0]),
             ("forceMajorGC", natives[1]),
             ("shutdown", natives[2]),
@@ -779,10 +651,7 @@ impl KetteTools {
             ("sendTarget", natives[9]),
             ("unitText", natives[10]),
             ("unitNames", natives[11]),
-            ("moduleSource", natives[12]),
-            ("exportSource", natives[13]),
-            ("unitHash", natives[14]),
-            ("importSource", natives[15]),
+            ("unitHash", natives[12]),
         ];
         for (name, index) in methods {
             let method = Object::native_function(heap, scope, index, 0);
@@ -980,27 +849,6 @@ fn query_target(
         end: end.max(start) as u32,
         kind: "bytecode".to_string(),
     })
-}
-
-fn source_targets<'a>(
-    heap: &'a mut Heap,
-    scope: &HandleScope<'_>,
-    vm: &VM,
-    targets: &[(String, u32, u32)],
-) -> Tagged<'a, Value> {
-    let mut entries = Vec::with_capacity(targets.len());
-    for (unit, start, end) in targets {
-        let unit = vm.interner().intern_str(heap, scope, unit);
-        let values = [
-            unit.as_tagged(heap).erase(),
-            Smi::new(*start as i64).into_tagged(),
-            Smi::new(*end as i64).into_tagged(),
-        ];
-        let staged = scope.stage(&values);
-        entries.push(scope.handle(heap.new_array(scope, staged)));
-    }
-    let staged = scope.stage_handles(&entries);
-    heap.new_array(scope, staged).erase()
 }
 
 fn identity(value: Tagged<'_, Value>) -> Tagged<'static, Value> {

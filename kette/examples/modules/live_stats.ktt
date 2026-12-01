@@ -1,5 +1,0 @@
-use live.math
-
-mod live.math extend stats {
-    export seen = math.value
-}

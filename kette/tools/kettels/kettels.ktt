@@ -3,9 +3,17 @@
 
 KetteTools.evalFile("kette/tools/kettels/boot.ktt")
 
-use sys
-use sys.socket { TcpListener, TcpStream }
-use kettels as kls
+let sys = std.sys
+let { TcpListener, TcpStream, ... } = std.sys.socket
+let kls = tool.kettels
+
+kls.hooks.onSave = |uri, text| {
+    let path = kls.pathOf(uri)
+    let name = std.packages.packageForFile(path)
+    if name != null {
+        std.packages.reload(name)
+    }
+}
 
 let arguments = sys.env.arguments
 let tcpPort = 0

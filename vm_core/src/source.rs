@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use bytecode::{ModuleDecl, ModuleExport, ModuleImport, SourceEntry, SourceInfo, SourceSpan};
+use bytecode::{SourceEntry, SourceInfo, SourceSpan};
 
 use crate::RawCell;
 
@@ -18,10 +18,6 @@ pub struct SourceUnit {
     pub mode: SourceInfo,
     pub source: Arc<str>,
     pub functions: Vec<SourceFunction>,
-    // ODO: move these somewhere else once we implement JS modules.
-    pub modules: Vec<ModuleDecl>,
-    pub exports: Vec<ModuleExport>,
-    pub imports: Vec<ModuleImport>,
     /// Rooted array of callable infos, indexed by function id.
     pub callables: Option<Box<RawCell>>,
 }
@@ -57,9 +53,6 @@ impl SourceUnit {
             mode,
             source: text,
             functions,
-            modules: program.modules().to_vec(),
-            exports: program.exports().to_vec(),
-            imports: program.imports().to_vec(),
             callables: None,
         }
     }

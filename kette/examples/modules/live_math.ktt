@@ -1,4 +1,0 @@
-mod live.math {
-    export value = globalThis.LIVE_VALUE
-    export square = |x| { x * x }
-}

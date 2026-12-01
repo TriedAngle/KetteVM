@@ -1,5 +1,4 @@
-use ffi
-use sys
+let { ffi, sys, ... } = std
 let { Ptr, struct, void, bool, i32, u32, f32, f64, u8, CString, ... } = ffi
 
 let raylib_path = match sys.name {
@@ -173,108 +172,110 @@ let rlSetMatrixProjection = lib.fn("rlSetMatrixProjection", [Matrix], void)
 let rlEnableDepthTest = lib.fn("rlEnableDepthTest", [], void)
 let rlDisableDepthTest = lib.fn("rlDisableDepthTest", [], void)
 
-mod vendor.raylib {
-    export Vector2 = Vector2
-    export Vector3 = Vector3
-    export Color = Color
-    export Rectangle = Rectangle
-    export Texture2D = Texture2D
-    export RenderTexture2D = RenderTexture2D
-    export Camera3D = Camera3D
-    export Matrix = Matrix
-    export Float16 = Float16
 
-    export CameraMode = CameraMode
-    export CameraProjection = CameraProjection
-    export PrimitiveType = PrimitiveType
-    export MatrixMode = MatrixMode
-    export PI = PI
 
-    export LIGHTGRAY = LIGHTGRAY
-    export GRAY = GRAY
-    export DARKGRAY = DARKGRAY
-    export YELLOW = YELLOW
-    export GOLD = GOLD
-    export ORANGE = ORANGE
-    export PINK = PINK
-    export RED = RED
-    export MAROON = MAROON
-    export GREEN = GREEN
-    export LIME = LIME
-    export DARKGREEN = DARKGREEN
-    export SKYBLUE = SKYBLUE
-    export BLUE = BLUE
-    export DARKBLUE = DARKBLUE
-    export PURPLE = PURPLE
-    export VIOLET = VIOLET
-    export DARKPURPLE = DARKPURPLE
-    export BEIGE = BEIGE
-    export BROWN = BROWN
-    export DARKBROWN = DARKBROWN
-    export WHITE = WHITE
-    export BLACK = BLACK
-    export BLANK = BLANK
-    export MAGENTA = MAGENTA
-    export RAYWHITE = RAYWHITE
 
-    export InitWindow = InitWindow
-    export CloseWindow = CloseWindow
-    export WindowShouldClose = WindowShouldClose
-    export IsWindowReady = IsWindowReady
-    export SetTargetFPS = SetTargetFPS
-    export GetFrameTime = GetFrameTime
-    export GetTime = GetTime
-    export GetFPS = GetFPS
-    export GetScreenWidth = GetScreenWidth
-    export GetScreenHeight = GetScreenHeight
-    export DisableCursor = DisableCursor
-    export EnableCursor = EnableCursor
 
-    export BeginDrawing = BeginDrawing
-    export EndDrawing = EndDrawing
-    export ClearBackground = ClearBackground
-    export DrawText = DrawText
-    export DrawGrid = DrawGrid
-    export DrawSphere = DrawSphere
-    export DrawSphereWires = DrawSphereWires
-    export DrawCube = DrawCube
-    export DrawCubeWires = DrawCubeWires
-    export DrawRectangle = DrawRectangle
-    export DrawRectangleLines = DrawRectangleLines
-    export Fade = Fade
 
-    export BeginMode3D = BeginMode3D
-    export EndMode3D = EndMode3D
-    export UpdateCamera = UpdateCamera
-    export LoadRenderTexture = LoadRenderTexture
-    export UnloadRenderTexture = UnloadRenderTexture
-    export BeginTextureMode = BeginTextureMode
-    export EndTextureMode = EndTextureMode
 
-    export Vector3Add = Vector3Add
-    export Vector3Subtract = Vector3Subtract
-    export Vector3Normalize = Vector3Normalize
-    export Vector3CrossProduct = Vector3CrossProduct
-    export Vector3DotProduct = Vector3DotProduct
-    export MatrixFrustum = MatrixFrustum
-    export MatrixLookAt = MatrixLookAt
-    export MatrixToFloatV = MatrixToFloatV
 
-    export rlClearScreenBuffers = rlClearScreenBuffers
-    export rlSetTexture = rlSetTexture
-    export rlBegin = rlBegin
-    export rlEnd = rlEnd
-    export rlColor4ub = rlColor4ub
-    export rlNormal3f = rlNormal3f
-    export rlTexCoord2f = rlTexCoord2f
-    export rlVertex3f = rlVertex3f
-    export rlDrawRenderBatchActive = rlDrawRenderBatchActive
-    export rlMatrixMode = rlMatrixMode
-    export rlPushMatrix = rlPushMatrix
-    export rlPopMatrix = rlPopMatrix
-    export rlLoadIdentity = rlLoadIdentity
-    export rlMultMatrixf = rlMultMatrixf
-    export rlSetMatrixProjection = rlSetMatrixProjection
-    export rlEnableDepthTest = rlEnableDepthTest
-    export rlDisableDepthTest = rlDisableDepthTest
+
+
+{
+    Vector2,
+    Vector3,
+    Color,
+    Rectangle,
+    Texture2D,
+    RenderTexture2D,
+    Camera3D,
+    Matrix,
+    Float16,
+    CameraMode,
+    CameraProjection,
+    PrimitiveType,
+    MatrixMode,
+    PI,
+    LIGHTGRAY,
+    GRAY,
+    DARKGRAY,
+    YELLOW,
+    GOLD,
+    ORANGE,
+    PINK,
+    RED,
+    MAROON,
+    GREEN,
+    LIME,
+    DARKGREEN,
+    SKYBLUE,
+    BLUE,
+    DARKBLUE,
+    PURPLE,
+    VIOLET,
+    DARKPURPLE,
+    BEIGE,
+    BROWN,
+    DARKBROWN,
+    WHITE,
+    BLACK,
+    BLANK,
+    MAGENTA,
+    RAYWHITE,
+    InitWindow,
+    CloseWindow,
+    WindowShouldClose,
+    IsWindowReady,
+    SetTargetFPS,
+    GetFrameTime,
+    GetTime,
+    GetFPS,
+    GetScreenWidth,
+    GetScreenHeight,
+    DisableCursor,
+    EnableCursor,
+    BeginDrawing,
+    EndDrawing,
+    ClearBackground,
+    DrawText,
+    DrawGrid,
+    DrawSphere,
+    DrawSphereWires,
+    DrawCube,
+    DrawCubeWires,
+    DrawRectangle,
+    DrawRectangleLines,
+    Fade,
+    BeginMode3D,
+    EndMode3D,
+    UpdateCamera,
+    LoadRenderTexture,
+    UnloadRenderTexture,
+    BeginTextureMode,
+    EndTextureMode,
+    Vector3Add,
+    Vector3Subtract,
+    Vector3Normalize,
+    Vector3CrossProduct,
+    Vector3DotProduct,
+    MatrixFrustum,
+    MatrixLookAt,
+    MatrixToFloatV,
+    rlClearScreenBuffers,
+    rlSetTexture,
+    rlBegin,
+    rlEnd,
+    rlColor4ub,
+    rlNormal3f,
+    rlTexCoord2f,
+    rlVertex3f,
+    rlDrawRenderBatchActive,
+    rlMatrixMode,
+    rlPushMatrix,
+    rlPopMatrix,
+    rlLoadIdentity,
+    rlMultMatrixf,
+    rlSetMatrixProjection,
+    rlEnableDepthTest,
+    rlDisableDepthTest,
 }

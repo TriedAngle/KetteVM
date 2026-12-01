@@ -1,6 +1,6 @@
-use collections.queue { Queue }
-use sync { Condition, Mutex }
-use threads { Thread }
+let Queue = std.collections.queue.Queue
+let { Condition, Mutex, ... } = std.sync
+let Thread = std.threads.Thread
 
 let tasks = Queue.new()
 let owner = null
@@ -69,9 +69,9 @@ let pump = {
         try {
             task()
         } catch (error) {
-            if Modules.sys != undefined and Modules.sys.writeStderr != undefined {
+            if std.sys != null and std.sys.writeStderr != null {
                 let message = if error.message != null { error.message } else { error }
-                Modules.sys.writeStderr("main: " + message + "\n")
+                std.sys.writeStderr("main: " + message + "\n")
             }
         }
         task = tasks.tryTake()
@@ -79,14 +79,16 @@ let pump = {
 }
 
 let MainThread = {
-    install: install
-    isMain: isMain
-    run: run
-    runSync: runSync
-    pump: pump
-    setWaker: setWaker
+    install,
+    isMain,
+    run,
+    runSync,
+    pump,
+    setWaker,
 }
 
-mod main_thread {
-    export MainThread = MainThread
+
+
+{
+    MainThread,
 }

@@ -1,5 +1,4 @@
-use ffi
-use sys
+let { ffi, sys, ... } = std
 let { Ptr, void, i32, f64, CString, ... } = ffi
 let CLIENT_API = 139265
 let NO_API = 0
@@ -63,8 +62,8 @@ let objc_msgSend = match sys.name {
 }
 
 let raw = {
-    lib: lib,
-    objc: objc,
+    lib,
+    objc,
     init: lib.fn("glfwInit", [], i32),
     terminate: lib.fn("glfwTerminate", [], void),
     default_window_hints: lib.fn("glfwDefaultWindowHints", [], void),
@@ -88,12 +87,12 @@ let raw = {
     get_cursor_pos: lib.fn("glfwGetCursorPos", [Ptr, Ptr, Ptr], void),
     get_mouse_button: lib.fn("glfwGetMouseButton", [Ptr, i32], i32),
     set_key_callback: lib.fn("glfwSetKeyCallback", [Ptr, Ptr], void),
-    glfwGetCocoaWindow: glfwGetCocoaWindow,
-    glfwGetX11Display: glfwGetX11Display,
-    glfwGetX11Window: glfwGetX11Window,
-    glfwGetWin32Window: glfwGetWin32Window,
-    sel_registerName: sel_registerName,
-    objc_msgSend: objc_msgSend,
+    glfwGetCocoaWindow,
+    glfwGetX11Display,
+    glfwGetX11Window,
+    glfwGetWin32Window,
+    sel_registerName,
+    objc_msgSend,
 }
 
 let state = {
@@ -135,7 +134,7 @@ let WindowTraits = {
 
         raw.default_window_hints()
         let client_api = match options.clientApi {
-            null | undefined => ClientApi.opengl
+            null | null => ClientApi.opengl
             value => value
         }
         match client_api {
@@ -252,7 +251,7 @@ let WindowTraits = {
             void,
             |handle, key, scancode, action, mods| {
                 let key_name = Key.fromValue(key)
-                if key_name == undefined {
+                if key_name == null {
                     key_name = key
                 }
                 callback(key_name, scancode, Action.fromValue(action), mods)
@@ -314,8 +313,8 @@ let WindowTraits = {
     // Build the tgpu.Window desc for the current platform.
     // The caller must load the `vendor.tgpu` module first.
     tgpuWindow: {
-        let tgpu = Modules.vendor.tgpu
-        if tgpu == undefined {
+        let tgpu = vendor.tgpu
+        if tgpu == null {
             throw "vendor.tgpu is not loaded"
         }
         let result = tgpu.Window.new()
@@ -371,11 +370,13 @@ let Window = {
     refreshCallback: null
 }
 
-mod vendor.glfw {
-    export WindowTraits = WindowTraits
-    export Window = Window
-    export ClientApi = ClientApi
-    export Key = Key
-    export Action = Action
-    export raw = raw
+
+
+{
+    WindowTraits,
+    Window,
+    ClientApi,
+    Key,
+    Action,
+    raw,
 }

@@ -1,7 +1,7 @@
-use ui { Splitter, Space, Widgets, rgb }
+let { Splitter, Space, Widgets, rgb, ... } = std.ui
 
-mod ui_scene {
-    export build = |width, height| {
+
+    let build = |width, height| {
         let space = Space.new(width, height)
 
         let toolbar = Splitter.row(
@@ -31,4 +31,7 @@ mod ui_scene {
 
         space
     }
+
+{
+    build,
 }

@@ -337,8 +337,6 @@ pub unsafe extern "C" fn kette_resolve_binding_kind(
         BindingKind::CatchParam => 3,
         BindingKind::ForBinding => 4,
         BindingKind::SelfParam => 5,
-        BindingKind::Import => 6,
-        BindingKind::Export => 7,
     }
 }
 
@@ -384,6 +382,6 @@ pub unsafe extern "C" fn kette_resolve_binding_top_level(
     let scope = resolved.resolved.scope(binding.scope);
     match scope.kind {
         ScopeKind::Script => 1,
-        ScopeKind::Module | ScopeKind::Function { .. } => 0,
+        ScopeKind::Function { .. } => 0,
     }
 }

@@ -2,11 +2,11 @@
 // Run: cargo run -- kette/examples/raylib/portal_window.ktt
 
 KetteTools.evalFile("kette/std/startup.ktt")
-KetteTools.evalFile("kette/vendor/raylib.ktt")
 
-use sys { raw }
-use vendor.raylib as rb
+std.packages.ensure("vendor.raylib")
 
+let raw = std.sys.raw
+let rb = vendor.raylib
 // Release the external storage of a group of C values.
 let freeAll = |values| {
     let* free = |index| {

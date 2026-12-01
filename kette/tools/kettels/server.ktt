@@ -1,16 +1,14 @@
 // JSON-RPC transport, connection state, and request dispatch.
-use collections.pool { ThreadPool }
-use collections.queue { Queue }
-use sync { Mutex }
-use sys
-use sys.file { File }
-use sys.socket { Bytes, TcpListener, TcpStream }
-use atomic { AtomicI64 }
-use kette.syntax
-use threads { Thread, interrupt }
-use kettels as kls
-
-
+let { ThreadPool, ... } = std.collections.pool
+let { Queue, ... } = std.collections.queue
+let { Mutex, ... } = std.sync
+let sys = std.sys
+let { File, ... } = std.sys.file
+let { Bytes, TcpListener, TcpStream, ... } = std.sys.socket
+let { AtomicI64, ... } = std.atomic
+let syntax = vendor.kette.syntax
+let { Thread, interrupt, ... } = std.threads
+let kls = tool.kettels
 let pool = ThreadPool.newInline()
 let inbox = Queue.new()
 let logLock = Mutex.new()
@@ -133,14 +131,14 @@ let parseNumber = |text, start| {
         value = value * 10 + d
         index = index + 1
     }
-    { value: value }
+    { value, }
 }
 let parseContentLength = |header| {
     let at = kls.findSubstring(header, "Content-Length:", 0)
     if at < 0 {
         throw "lsp: missing Content-Length"
     }
-    let { value } = parseNumber(header, at + 15)
+    let { value, ... } = parseNumber(header, at + 15)
     value
 }
 let readMessage = |connection| {
@@ -207,8 +205,8 @@ let ConnectionTraits = {
         if id != null {
             self.send({
                 jsonrpc: "2.0"
-                id: id
-                result: result
+                id,
+                result,
             })
         }
     }
@@ -216,10 +214,10 @@ let ConnectionTraits = {
         if id != null {
             self.send({
                 jsonrpc: "2.0"
-                id: id
+                id,
                 error: {
-                    code: code
-                    message: message
+                    code,
+                    message,
                 }
             })
         }
@@ -227,8 +225,8 @@ let ConnectionTraits = {
     notify: |method, params| {
         self.send({
             jsonrpc: "2.0"
-            method: method
-            params: params
+            method,
+            params,
         })
     }
     close: {
@@ -251,7 +249,14 @@ let ConnectionTraits = {
 }
 let Connection = {
     traits*: ConnectionTraits
-    stream, name, stdio, documents, io, index, closed, diagnosticsTask: undefined
+    stream: null,
+    name: null,
+    stdio: null,
+    documents: null,
+    io: null,
+    index: null,
+    closed: null,
+    diagnosticsTask: null,
 }
 let startConnection = |connection| {
     let writer = pool.spawnNamed("kettels-writer-" + connection.name, {
@@ -292,8 +297,8 @@ let startConnection = |connection| {
                 break
             }
             inbox.push({
-                connection: connection
-                message: message
+                connection,
+                message,
             })
         }
         connection.finish()
@@ -313,9 +318,9 @@ let scheduleDiagnostics = |connection, uri| {
     connection.diagnosticsTask = pool.scheduler.schedule(120000000, {
         inbox.push({
             diagnostics: {
-                connection: connection
-                uri: uri
-                text: text
+                connection,
+                uri,
+                text,
             }
         })
     })
@@ -327,7 +332,7 @@ globalThis.KETTE_TRANSCRIPT = []
 globalThis.print = |value| {
     globalThis.KETTE_TRANSCRIPT.push("" + value)
 }
-if globalThis.Console != undefined {
+if globalThis.Console != null {
     Console.print = |value| {
         globalThis.KETTE_TRANSCRIPT.push("" + value)
     }
@@ -368,7 +373,7 @@ let evaluate = |source, name| {
         }
     }
     {
-        ok: ok
+        ok,
         value: valueText
         error: message
         transcript: drainTranscript()
@@ -460,7 +465,7 @@ let handleRequest = |connection, message| {
             if changes.length > 0 {
                 let text = kls.applyChanges(connection, uri, changes)
                 kls.invalidateResolution(connection, uri)
-                connection.index.semantic[uri] = undefined
+                connection.index.semantic[uri] = null
                 connection.documents[uri] = text
                 scheduleDiagnostics(connection, uri)
             }
@@ -470,7 +475,7 @@ let handleRequest = |connection, message| {
             if params.text != null {
                 connection.documents[uri] = params.text
                 kls.invalidateResolution(connection, uri)
-                connection.index.semantic[uri] = undefined
+                connection.index.semantic[uri] = null
             }
             if connection.documents[uri] != null {
                 kls.publishDiagnostics(connection, uri, connection.documents[uri])
@@ -492,19 +497,19 @@ let handleRequest = |connection, message| {
             }
             if connection.index.parses[uri] != null {
                 connection.index.parses[uri].tree.dispose()
-                connection.index.parses[uri] = undefined
+                connection.index.parses[uri] = null
             }
             let name = kls.unitKey(connection, uri)
             kls.dropUnit(connection.index.globals, name)
             kls.dropUnit(connection.index.slots, name)
             kls.dropUnit(connection.index.names, name)
-            connection.index.indexSources[name] = undefined
-            connection.index.indexedDocs[uri] = undefined
-            connection.index.indexedUnits[name] = undefined
-            connection.index.semantic[uri] = undefined
-            connection.documents[uri] = undefined
+            connection.index.indexSources[name] = null
+            connection.index.indexedDocs[uri] = null
+            connection.index.indexedUnits[name] = null
+            connection.index.semantic[uri] = null
+            connection.documents[uri] = null
             connection.notify("textDocument/publishDiagnostics", {
-                uri: uri
+                uri,
                 diagnostics: []
             })
         }
@@ -516,7 +521,7 @@ let handleRequest = |connection, message| {
                 let source = connection.documents[uri]
                 let chunks = kls.semanticFor(connection, uri, source)
                 let data = if chunks.length > 0 { chunks[0] } else { [] }
-                connection.respond(id, { data: data })
+                connection.respond(id, { data, })
             }
         }
         :ketteSemanticTokens => {
@@ -526,7 +531,7 @@ let handleRequest = |connection, message| {
             } else {
                 let source = connection.documents[uri]
                 let chunks = kls.semanticFor(connection, uri, source)
-                connection.respond(id, { chunks: chunks })
+                connection.respond(id, { chunks, })
             }
         }
         :formatting => {
@@ -536,7 +541,7 @@ let handleRequest = |connection, message| {
             } else {
                 let source = connection.documents[uri]
                 let formatted = try {
-                    Modules.kettefmt.formatSource(source)
+                    tool.kettefmt.formatSource(source)
                 } catch (error) {
                     connection.respondError(id, -32603, errorText(error))
                     return true
@@ -562,9 +567,7 @@ let handleRequest = |connection, message| {
                 connection.respond(id, null)
             } else {
                 let cached = kls.resolveDocument(connection, uri, source)
-                let tree = cached.tree
-                let resolved = cached.resolved
-                let map = cached.map
+                let { tree, resolved, map, ... } = cached
                 let key = kls.unitKey(connection, uri)
                 let position = params.position
                 let found = kls.tokenAtPosition(tree, map, position)
@@ -627,7 +630,7 @@ let handleRequest = |connection, message| {
                         connection.respond(id, {
                             contents: {
                                 kind: "markdown"
-                                value: value
+                                value,
                             }
                             range: kls.rangeOf(map, access.start, access.end)
                         })
@@ -640,7 +643,7 @@ let handleRequest = |connection, message| {
                             range: kls.rangeOf(map, access.start, access.end)
                         })
                     }
-                } else if found.parent == :Slot or found.parent == :SlotMulti {
+                } else if found.parent == :Slot {
                     let at = kls.positionOf(map, found.start)
                     connection.respond(id, {
                         contents: {
@@ -668,7 +671,7 @@ let handleRequest = |connection, message| {
                         connection.respond(id, {
                             contents: {
                                 kind: "markdown"
-                                value: value
+                                value,
                             }
                             range: kls.rangeOf(map, found.start, found.end)
                         })
@@ -706,9 +709,7 @@ let handleRequest = |connection, message| {
                 connection.respond(id, null)
             } else {
                 let cached = kls.resolveDocument(connection, uri, source)
-                let tree = cached.tree
-                let resolved = cached.resolved
-                let map = cached.map
+                let { tree, resolved, map, ... } = cached
                 let token = kls.tokenAtPosition(tree, map, params.position)
                 let key = kls.unitKey(connection, uri)
                 if token == null {
@@ -717,7 +718,7 @@ let handleRequest = |connection, message| {
                     let info = kls.resolveAccess(connection, tree, resolved, key, source, token)
                     if info.target != null {
                         let target = info.target
-                        let targetUnit = if target[1] == key { { map: map } } else { kls.unitMap(connection, target[1]) }
+                        let targetUnit = if target[1] == key { { map, } } else { kls.unitMap(connection, target[1]) }
                         if targetUnit == null {
                             connection.respond(id, null)
                         } else {
@@ -784,9 +785,7 @@ let handleRequest = |connection, message| {
                 connection.respond(id, [])
             } else {
                 let cached = kls.resolveDocument(connection, uri, source)
-                let tree = cached.tree
-                let resolved = cached.resolved
-                let map = cached.map
+                let { tree, resolved, map, ... } = cached
                 let token = kls.tokenAtPosition(tree, map, params.position)
                 if token == null or token.kind != :Ident {
                     connection.respond(id, [])
@@ -800,7 +799,7 @@ let handleRequest = |connection, message| {
                             if candidate.kind == :Ident and resolved.bindingAt(candidate) == binding {
                                 if include or candidate.start != declaration.start or candidate.end != declaration.end {
                                     result.push({
-                                        uri: uri
+                                        uri,
                                         range: kls.rangeOf(map, candidate.start, candidate.end)
                                     })
                                 }
@@ -862,22 +861,46 @@ let handleRequest = |connection, message| {
             }
             kls.noteLoaded(path)
             connection.index.sources[path] = source
-            let result = evaluate(source, path)
-            connection.respond(id, result)
+            let packageName = std.packages.packageForFile(path)
+            if packageName != null {
+                let result = null
+                let failure = null
+                try {
+                    std.packages.reload(packageName)
+                    result = {
+                        ok: true
+                        value: "reloaded package " + packageName
+                        error: null
+                        transcript: drainTranscript()
+                    }
+                } catch (error) {
+                    failure = errorText(error)
+                    result = {
+                        ok: false
+                        value: null
+                        error: failure
+                        transcript: drainTranscript()
+                    }
+                }
+                connection.respond(id, result)
+            } else {
+                let result = evaluate(source, path)
+                connection.respond(id, result)
+            }
         }
         :check => {
             let tree = syntax.parse(params.source)
             let diagnostics = kls.diagnosticsFrom(tree, kls.buildMap(params.source))
             tree.dispose()
             connection.respond(id, {
-                diagnostics: diagnostics
+                diagnostics,
             })
         }
         :format => {
             let result = try {
                 {
                     ok: true
-                    text: Modules.kettefmt.formatSource(params.source)
+                    text: tool.kettefmt.formatSource(params.source)
                 }
             } catch (error) {
                 {
@@ -897,9 +920,9 @@ let handleRequest = |connection, message| {
             connection.respond(id, {
                 root: sys.cwd
                 uptimeMs: Math.floor((Thread.nanoTime() - started) / 1000000)
-                evaluations: evaluations
+                evaluations,
                 epoch: imageEpoch
-                modules: Object.getOwnPropertyNames(Modules).join(",")
+                packages: Object.getOwnPropertyNames(std.packages.packages).join(",")
                 files: kls.loadedFiles
             })
         }
@@ -955,8 +978,7 @@ let serve = |connection| {
     }
     if connection != null {
         connection.close()
-        let reader = connection.io.reader
-        let writer = connection.io.writer
+        let { reader, writer, ... } = connection.io
         while (reader != null and reader.isAlive()) or (writer != null and writer.isAlive()) {
             Thread.sleep(1)
         }
@@ -966,35 +988,67 @@ let serve = |connection| {
     pool.shutdown()
 }
 
-mod kettels extend server {
-    export hooks = hooks
-    export serve = serve
-    export pool = pool
-    export inbox = inbox
-    export logLock = logLock
-    export POLL_MIN_NANOS = POLL_MIN_NANOS
-    export POLL_MAX_NANOS = POLL_MAX_NANOS
-    export pause = pause
-    export activity = activity
-    export log = log
-    export writeAll = writeAll
-    export readOne = readOne
-    export readExact = readExact
-    export digit = digit
-    export parseNumber = parseNumber
-    export parseContentLength = parseContentLength
-    export readMessage = readMessage
-    export ConnectionTraits = ConnectionTraits
-    export Connection = Connection
-    export startConnection = startConnection
-    export scheduleDiagnostics = scheduleDiagnostics
-    export evaluations = evaluations
-    export imageEpoch = imageEpoch
-    export started = started
-    export drainTranscript = drainTranscript
-    export errorText = errorText
-    export evaluate = evaluate
-    export textDocument = textDocument
-    export methodKind = methodKind
-    export handleRequest = handleRequest
+
+    let hooks = hooks
+    let serve = serve
+    let pool = pool
+    let inbox = inbox
+    let logLock = logLock
+    let POLL_MIN_NANOS = POLL_MIN_NANOS
+    let POLL_MAX_NANOS = POLL_MAX_NANOS
+    let pause = pause
+    let activity = activity
+    let log = log
+    let writeAll = writeAll
+    let readOne = readOne
+    let readExact = readExact
+    let digit = digit
+    let parseNumber = parseNumber
+    let parseContentLength = parseContentLength
+    let readMessage = readMessage
+    let ConnectionTraits = ConnectionTraits
+    let Connection = Connection
+    let startConnection = startConnection
+    let scheduleDiagnostics = scheduleDiagnostics
+    let evaluations = evaluations
+    let imageEpoch = imageEpoch
+    let started = started
+    let drainTranscript = drainTranscript
+    let errorText = errorText
+    let evaluate = evaluate
+    let textDocument = textDocument
+    let methodKind = methodKind
+    let handleRequest = handleRequest
+
+{
+    hooks,
+    serve,
+    pool,
+    inbox,
+    logLock,
+    POLL_MIN_NANOS,
+    POLL_MAX_NANOS,
+    pause,
+    activity,
+    log,
+    writeAll,
+    readOne,
+    readExact,
+    digit,
+    parseNumber,
+    parseContentLength,
+    readMessage,
+    ConnectionTraits,
+    Connection,
+    startConnection,
+    scheduleDiagnostics,
+    evaluations,
+    imageEpoch,
+    started,
+    drainTranscript,
+    errorText,
+    evaluate,
+    textDocument,
+    methodKind,
+    handleRequest,
 }

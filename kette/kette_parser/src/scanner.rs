@@ -530,7 +530,6 @@ fn is_ident_continue(c: char) -> bool {
 fn keyword(text: &str) -> Option<SyntaxKind> {
     Some(match text {
         "let" => Let,
-        "mod" => Mod,
         "if" => If,
         "else" => Else,
         "while" => While,

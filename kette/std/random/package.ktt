@@ -1,0 +1,6 @@
+{
+    requires: ["std", "std.sys"]
+    units: [
+        { file: "random.ktt", into: "std.random" },
+    ]
+}

@@ -1,4 +1,4 @@
-use ui { ColLayout, OP_CLIP, OP_CLIP_POP, OP_RECT, OP_SHADOW, RowLayout, SIZE_FILL, SIZE_FIT }
+let { ColLayout, OP_CLIP, OP_CLIP_POP, OP_RECT, OP_SHADOW, RowLayout, SIZE_FILL, SIZE_FIT, ... } = std.ui
 
 let Expect = {
     checks: 0
@@ -205,8 +205,10 @@ let PaintCheck = {
     }
 }
 
-mod ui.verify {
-    export Expect = Expect
-    export LayoutCheck = LayoutCheck
-    export PaintCheck = PaintCheck
+
+
+{
+    Expect,
+    LayoutCheck,
+    PaintCheck,
 }

@@ -1,0 +1,6 @@
+{
+    requires: ["std", "std.sys"]
+    units: [
+        { file: "tgpu.ktt", into: "vendor.tgpu" },
+    ]
+}

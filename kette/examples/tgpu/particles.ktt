@@ -2,16 +2,15 @@
 // Run: cargo run -- kette/examples/tgpu/particles.ktt
 
 KetteTools.evalFile("kette/std/startup.ktt")
-KetteTools.evalFile("kette/vendor/tgpu.ktt")
-KetteTools.evalFile("kette/vendor/glfw.ktt")
 
-use collections.sequence { range }
-use ffi
-use random
-use sys
-use vendor.glfw
-use vendor.tgpu
+std.packages.ensure("std.sys")
+std.packages.ensure("std.random")
+std.packages.ensure("vendor.glfw")
+std.packages.ensure("vendor.tgpu")
 
+let range = std.collections.sequence.range
+let { ffi, random, sys, ... } = std
+let { glfw, tgpu, ... } = vendor
 let PARTICLE_COUNT = 10000
 let FLOATS_PER_PARTICLE = 8
 let PARTICLE_BYTES = PARTICLE_COUNT * FLOATS_PER_PARTICLE * 4
@@ -21,7 +20,7 @@ let window = glfw.Window.new("tgpu particles (Kette)", 800, 600, {
     clientApi: glfw.ClientApi.none,
 })
 
-let { width: start_width, height: start_height } = window.framebufferSize()
+let { width: start_width, height: start_height, ... } = window.framebufferSize()
 if start_width <= 0 or start_height <= 0 {
     throw "window has no framebuffer"
 }
@@ -82,8 +81,8 @@ let createPresentImage = |width, height| {
     gpu.presentImage({
         image: {
             format: color_format
-            width: width
-            height: height
+            width,
+            height,
             // COPY_SRC | COPY_DST | STORAGE | COLOR_ATTACHMENT | SAMPLED
             usage: tgpu.ImageUsage.copySrc + tgpu.ImageUsage.copyDst +
                 tgpu.ImageUsage.storage + tgpu.ImageUsage.colorAttachment +
@@ -104,21 +103,21 @@ let bindless = gpu.bindless({
 
 let pc = gpu.pushConstants(tgpu.PushConstants)
 pc.particles = gpu.bindlessAddRwBuffer({
-    bindless: bindless
+    bindless,
     buffer: particle_buffer
 })
 pc.output_image = gpu.bindlessAddStorageImage({
-    bindless: bindless
+    bindless,
     image: present_image
     layout: tgpu.ImageLayout.general
 })
 pc.present_texture = gpu.bindlessAddSampledImage({
-    bindless: bindless
+    bindless,
     image: present_image
     layout: tgpu.ImageLayout.fragment
 })
 pc.present_sampler = gpu.bindlessAddSampler({
-    bindless: bindless
+    bindless,
     image: present_image
 })
 pc.window.width = extent.width
@@ -127,19 +126,19 @@ pc.window.height = extent.height
 let resizePresentImage = |width, height| {
     present_image = createPresentImage(width, height)
     gpu.bindlessUpdateStorageImage({
-        bindless: bindless
+        bindless,
         handle: pc.output_image
         image: present_image
         layout: tgpu.ImageLayout.general
     })
     gpu.bindlessUpdateSampledImage({
-        bindless: bindless
+        bindless,
         handle: pc.present_texture
         image: present_image
         layout: tgpu.ImageLayout.fragment
     })
     gpu.bindlessUpdateSampler({
-        bindless: bindless
+        bindless,
         handle: pc.present_sampler
         image: present_image
     })
@@ -151,20 +150,20 @@ let shader = gpu.shaderSlang(SHADER_PATH)
 
 let createComputePipeline = |entry| {
     gpu.computePipeline({
-        shader: shader
-        entry: entry
-        bindless: bindless
+        shader,
+        entry,
+        bindless,
         pushConstants: pc
     })
 }
 let compute_pipeline = createComputePipeline("computeMain")
 let clear_pipeline = createComputePipeline("computeClear")
 let render_pipeline = gpu.renderPipeline({
-    shader: shader
+    shader,
     vertexEntry: "vertexMain"
     fragmentEntry: "fragmentMain"
     colorFormats: [color_format]
-    bindless: bindless
+    bindless,
     pushConstants: pc
 })
 
@@ -178,7 +177,7 @@ let frame_count = 0
 while window.isOpen() {
     window.poll()
 
-    let { width: frame_width, height: frame_height } = window.framebufferSize()
+    let { width: frame_width, height: frame_height, ... } = window.framebufferSize()
 
     if frame_width <= 0 or frame_height <= 0 {
         continue
@@ -188,7 +187,7 @@ while window.isOpen() {
         extent.width = frame_width
         extent.height = frame_height
         gpu.swapchainSetExtent(swapchain, extent)
-        gpu.swapchainRecreate({ swapchain: swapchain })
+        gpu.swapchainRecreate({ swapchain, })
     }
 
     let now = window.time()
@@ -199,7 +198,7 @@ while window.isOpen() {
     last_time = now
     smoothed_dt = smoothed_dt * 0.9 + measured * 0.1
 
-    let { frame, extent: current, resized } = gpu.acquireFrame(swapchain)
+    let { frame, extent: current, resized, ... } = gpu.acquireFrame(swapchain)
     if resized {
         extent = current
         resizePresentImage(extent.width, extent.height)
@@ -209,58 +208,58 @@ while window.isOpen() {
     pc.mouse.y = mouse.y
     pc.dt = smoothed_dt * 6.0
 
-    let recorder = gpu.recorderBegin({ queue: queue })
+    let recorder = gpu.recorderBegin({ queue, })
 
     gpu.recorderTransitionImage({
-        recorder: recorder
+        recorder,
         image: present_image
         layout: tgpu.ImageLayout.compute
     })
 
     gpu.recorderBindCompute({
-        recorder: recorder
+        recorder,
         pipeline: compute_pipeline
-        bindless: bindless
+        bindless,
         pushConstants: pc
     })
     gpu.recorderDispatch({
-        recorder: recorder
+        recorder,
         x: Math.ceil(PARTICLE_COUNT / 256)
         y: 1
         z: 1
     })
 
     gpu.recorderBindCompute({
-        recorder: recorder
+        recorder,
         pipeline: clear_pipeline
-        bindless: bindless
+        bindless,
         pushConstants: pc
     })
     gpu.recorderDispatch({
-        recorder: recorder
+        recorder,
         x: Math.ceil(extent.width / 16)
         y: Math.ceil(extent.height / 16)
         z: 1
     })
 
     gpu.recorderTransitionImage({
-        recorder: recorder
+        recorder,
         image: present_image
         layout: tgpu.ImageLayout.fragment
     })
 
     gpu.recorderTransitionFrame({
-        recorder: recorder
-        swapchain: swapchain
-        frame: frame
+        recorder,
+        swapchain,
+        frame,
         layout: tgpu.ImageLayout.color
     })
 
     let color = sys.raw.fabsf(sys.raw.sinf(frame_count / 120.0))
     gpu.writeColorAttachment({
-        attachments: attachments
+        attachments,
         index: 0
-        view: gpu.swapchainView({ swapchain: swapchain, frame: frame })
+        view: gpu.swapchainView({ swapchain, frame })
         layout: tgpu.ImageLayout.color
         load: tgpu.LoadOp.clear
         store: tgpu.StoreOp.store
@@ -271,14 +270,14 @@ while window.isOpen() {
     render_info.height = extent.height
 
     gpu.render({
-        recorder: recorder
+        recorder,
         desc: render_info
         pipeline: render_pipeline
-        bindless: bindless
+        bindless,
         pushConstants: pc
     }, |recorder| {
         gpu.recorderDraw({
-            recorder: recorder
+            recorder,
             firstVertex: 0
             vertexCount: 6
             firstInstance: 0
@@ -287,18 +286,18 @@ while window.isOpen() {
     })
 
     gpu.recorderTransitionFrame({
-        recorder: recorder
-        swapchain: swapchain
-        frame: frame
+        recorder,
+        swapchain,
+        frame,
         layout: tgpu.ImageLayout.present
     })
 
-    let command = gpu.recorderFinish({ recorder: recorder })
+    let command = gpu.recorderFinish({ recorder, })
     gpu.swapchainEndFrame({
-        queue: queue
-        swapchain: swapchain
-        frame: frame
-        command: command
+        queue,
+        swapchain,
+        frame,
+        command,
     })
 
     frame_count = frame_count + 1

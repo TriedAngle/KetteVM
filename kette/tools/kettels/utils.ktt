@@ -1,6 +1,5 @@
 // Source maps and text/position helpers for the image LSP.
-use sys
-
+let sys = std.sys
 /// Returns the first index of `needle` at or after `from`, or -1.
 let findSubstring = |text, needle, from| {
     let i = from
@@ -55,11 +54,11 @@ let buildMap = |source| {
     }
     source_view.free()
     {
-        lineStarts: lineStarts
-        lineUnits: lineUnits
-        shifts: shifts
+        lineStarts,
+        lineUnits,
+        shifts,
         units: unit
-        bytes: bytes
+        bytes,
     }
 }
 /// Returns the 0-based line containing a byte offset.
@@ -101,7 +100,7 @@ let unitAt = |map, byte| {
 let positionOf = |map, byte| {
     let line = lineOf(map, byte)
     {
-        line: line
+        line,
         character: unitAt(map, byte) - map.lineUnits[line]
     }
 }
@@ -356,28 +355,53 @@ let applyChanges = |connection, uri, changes| {
     source
 }
 
-mod kettels extend utils {
-    export findSubstring = findSubstring
-    export buildMap = buildMap
-    export lineOf = lineOf
-    export excessAt = excessAt
-    export unitAt = unitAt
-    export positionOf = positionOf
-    export byteAt = byteAt
-    export rangeOf = rangeOf
-    export sliceText = sliceText
-    export trimText = trimText
-    export lineText = lineText
-    export stripStar = stripStar
-    export reverseJoin = reverseJoin
-    export docAt = docAt
-    export hoverText = hoverText
-    export pathOf = pathOf
-    export uriFor = uriFor
-    export unitKey = unitKey
-    export positionInRange = positionInRange
-    export tokenAtPosition = tokenAtPosition
-    export tokenAtOffset = tokenAtOffset
-    export sendAt = sendAt
-    export applyChanges = applyChanges
+
+    let findSubstring = findSubstring
+    let buildMap = buildMap
+    let lineOf = lineOf
+    let excessAt = excessAt
+    let unitAt = unitAt
+    let positionOf = positionOf
+    let byteAt = byteAt
+    let rangeOf = rangeOf
+    let sliceText = sliceText
+    let trimText = trimText
+    let lineText = lineText
+    let stripStar = stripStar
+    let reverseJoin = reverseJoin
+    let docAt = docAt
+    let hoverText = hoverText
+    let pathOf = pathOf
+    let uriFor = uriFor
+    let unitKey = unitKey
+    let positionInRange = positionInRange
+    let tokenAtPosition = tokenAtPosition
+    let tokenAtOffset = tokenAtOffset
+    let sendAt = sendAt
+    let applyChanges = applyChanges
+
+{
+    findSubstring,
+    buildMap,
+    lineOf,
+    excessAt,
+    unitAt,
+    positionOf,
+    byteAt,
+    rangeOf,
+    sliceText,
+    trimText,
+    lineText,
+    stripStar,
+    reverseJoin,
+    docAt,
+    hoverText,
+    pathOf,
+    uriFor,
+    unitKey,
+    positionInRange,
+    tokenAtPosition,
+    tokenAtOffset,
+    sendAt,
+    applyChanges,
 }

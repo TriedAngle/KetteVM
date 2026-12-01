@@ -1,5 +1,4 @@
-use sys
-
+let sys = std.sys
 let seed = |value| {
     sys.raw.srand(value)
 }
@@ -13,9 +12,11 @@ let int = |from, to| {
     from + Math.floor(unit() * (to - from + 1))
 }
 
-mod random {
-    export seed = seed
-    export unit = unit
-    export between = between
-    export int = int
+
+
+{
+    seed,
+    unit,
+    between,
+    int,
 }

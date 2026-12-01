@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 
 use crate::ast::{
-    AstNode, BinaryExpr, CallExpr, ExportDecl, Expr, ForExpr, IfExpr, IndexExpr, LetStmt, Object,
-    ObjectEntry, SendExpr, Slot, SlotEntry, SlotKind, SlotMulti, Stmt, ThrowExpr, TryExpr,
-    UnaryExpr, WhileExpr,
+    AstNode, BinaryExpr, CallExpr, Expr, ForExpr, IfExpr, IndexExpr, LetStmt, Object, ObjectEntry,
+    SendExpr, Slot, SlotEntry, SlotKind, Stmt, ThrowExpr, TryExpr, UnaryExpr, WhileExpr,
 };
 use crate::{TextRange, Tree};
 
@@ -17,7 +16,7 @@ pub fn validate(tree: &Tree) -> Vec<Diagnostic> {
     let mut validator = Validator {
         diagnostics: Vec::new(),
     };
-    validator.statements(tree.script().statements(), false);
+    validator.statements(tree.script().statements());
     validator
         .diagnostics
         .sort_by_key(|diagnostic| diagnostic.range.start);
@@ -47,215 +46,198 @@ impl Validator {
         });
     }
 
-    fn statements<'a>(&mut self, statements: crate::AstChildren<'a, Stmt<'a>>, in_module: bool) {
+    fn statements<'a>(&mut self, statements: crate::AstChildren<'a, Stmt<'a>>) {
         for statement in statements {
-            self.statement(statement, in_module);
+            self.statement(statement);
         }
     }
 
-    fn statement(&mut self, statement: Stmt<'_>, in_module: bool) {
+    fn statement(&mut self, statement: Stmt<'_>) {
         match statement {
-            Stmt::Let(statement) => self.let_statement(statement, in_module),
+            Stmt::Let(statement) => self.let_statement(statement),
             Stmt::Expr(statement) => {
                 if let Some(expr) = statement.expr() {
-                    self.expr(expr, in_module);
+                    self.expr(expr);
                 }
             }
-            Stmt::Mod(module) => {
-                self.statements(module.statements(), true);
-            }
-            Stmt::Use(_) => {}
-            Stmt::Export(export) => self.export(export, in_module),
         }
     }
 
-    fn let_statement(&mut self, statement: LetStmt<'_>, in_module: bool) {
+    fn let_statement(&mut self, statement: LetStmt<'_>) {
         if let Some(value) = statement.value() {
-            self.expr(value, in_module);
+            self.expr(value);
         }
     }
 
-    fn export(&mut self, export: ExportDecl<'_>, in_module: bool) {
-        if !in_module {
-            self.error(
-                export.syntax().text_range(),
-                "`export` is only valid inside a module",
-            );
-        }
-        if let Some(value) = export.value() {
-            self.expr(value, in_module);
-        }
-    }
-
-    fn expr(&mut self, expr: Expr<'_>, in_module: bool) {
+    fn expr(&mut self, expr: Expr<'_>) {
         match expr {
             Expr::Atom(_) | Expr::AtomLiteral(_) => {}
             Expr::Paren(paren) => {
                 if let Some(inner) = paren.expr() {
-                    self.expr(inner, in_module);
+                    self.expr(inner);
                 }
             }
-            Expr::Object(object) => self.object(object, false, in_module),
+            Expr::Object(object) => self.object(object, false),
             Expr::Array(array) => {
                 for element in array.elements() {
-                    self.expr(element, in_module);
+                    self.expr(element);
                 }
             }
             Expr::BitString(bits) => {
                 for segment in bits.segments() {
                     if let Some(value) = segment.value() {
-                        self.expr(value, in_module);
+                        self.expr(value);
                     }
                     if let Some(size) = segment.size() {
-                        self.expr(size, in_module);
+                        self.expr(size);
                     }
                 }
             }
-            Expr::If(expr) => self.if_expr(expr, in_module),
-            Expr::While(expr) => self.while_expr(expr, in_module),
-            Expr::For(expr) => self.for_expr(expr, in_module),
-            Expr::Try(expr) => self.try_expr(expr, in_module),
-            Expr::Throw(expr) => self.throw_expr(expr, in_module),
+            Expr::If(expr) => self.if_expr(expr),
+            Expr::While(expr) => self.while_expr(expr),
+            Expr::For(expr) => self.for_expr(expr),
+            Expr::Try(expr) => self.try_expr(expr),
+            Expr::Throw(expr) => self.throw_expr(expr),
             Expr::Return(statement) => {
                 if let Some(value) = statement.value() {
-                    self.expr(value, in_module);
+                    self.expr(value);
                 }
             }
             Expr::Break(statement) => {
                 if let Some(value) = statement.value() {
-                    self.expr(value, in_module);
+                    self.expr(value);
                 }
             }
             Expr::Continue(_) => {}
-            Expr::Unary(expr) => self.unary_expr(expr, in_module),
-            Expr::Binary(expr) => self.binary_expr(expr, in_module),
+            Expr::Unary(expr) => self.unary_expr(expr),
+            Expr::Binary(expr) => self.binary_expr(expr),
             Expr::Assign(expr) => {
                 if let Some(place) = expr.place() {
-                    self.expr(place, in_module);
+                    self.expr(place);
                 }
                 if let Some(value) = expr.value() {
-                    self.expr(value, in_module);
+                    self.expr(value);
                 }
             }
             Expr::Get(expr) => {
                 if let Some(receiver) = expr.receiver() {
-                    self.expr(receiver, in_module);
+                    self.expr(receiver);
                 }
             }
-            Expr::Index(expr) => self.index_expr(expr, in_module),
-            Expr::Send(expr) => self.send_expr(expr, in_module),
-            Expr::Call(expr) => self.call_expr(expr, in_module),
+            Expr::Index(expr) => self.index_expr(expr),
+            Expr::Send(expr) => self.send_expr(expr),
+            Expr::Call(expr) => self.call_expr(expr),
             Expr::Match(expr) => {
                 if let Some(scrutinee) = expr.scrutinee() {
-                    self.expr(scrutinee, in_module);
+                    self.expr(scrutinee);
                 }
                 for arm in expr.arms() {
                     if let Some(guard) = arm.guard() {
-                        self.expr(guard, in_module);
+                        self.expr(guard);
                     }
                     if let Some(body) = arm.body() {
-                        self.expr(body, in_module);
+                        self.expr(body);
                     }
                 }
             }
         }
     }
 
-    fn unary_expr(&mut self, expr: UnaryExpr<'_>, in_module: bool) {
+    fn unary_expr(&mut self, expr: UnaryExpr<'_>) {
         if let Some(operand) = expr.operand() {
-            self.expr(operand, in_module);
+            self.expr(operand);
         }
     }
 
-    fn binary_expr(&mut self, expr: BinaryExpr<'_>, in_module: bool) {
+    fn binary_expr(&mut self, expr: BinaryExpr<'_>) {
         if let Some(lhs) = expr.lhs() {
-            self.expr(lhs, in_module);
+            self.expr(lhs);
         }
         if let Some(rhs) = expr.rhs() {
-            self.expr(rhs, in_module);
+            self.expr(rhs);
         }
     }
 
-    fn index_expr(&mut self, expr: IndexExpr<'_>, in_module: bool) {
+    fn index_expr(&mut self, expr: IndexExpr<'_>) {
         if let Some(receiver) = expr.receiver() {
-            self.expr(receiver, in_module);
+            self.expr(receiver);
         }
         if let Some(index) = expr.index() {
-            self.expr(index, in_module);
+            self.expr(index);
         }
     }
 
-    fn send_expr(&mut self, expr: SendExpr<'_>, in_module: bool) {
+    fn send_expr(&mut self, expr: SendExpr<'_>) {
         if let Some(receiver) = expr.receiver() {
-            self.expr(receiver, in_module);
+            self.expr(receiver);
         }
         if let Some(args) = expr.args() {
             for arg in args.args() {
-                self.expr(arg, in_module);
+                self.expr(arg);
             }
         }
     }
 
-    fn call_expr(&mut self, expr: CallExpr<'_>, in_module: bool) {
+    fn call_expr(&mut self, expr: CallExpr<'_>) {
         if let Some(receiver) = expr.receiver() {
-            self.expr(receiver, in_module);
+            self.expr(receiver);
         }
         if let Some(args) = expr.args() {
             for arg in args.args() {
-                self.expr(arg, in_module);
+                self.expr(arg);
             }
         }
     }
 
-    fn throw_expr(&mut self, expr: ThrowExpr<'_>, in_module: bool) {
+    fn throw_expr(&mut self, expr: ThrowExpr<'_>) {
         if let Some(value) = expr.value() {
-            self.expr(value, in_module);
+            self.expr(value);
         }
     }
 
-    fn if_expr(&mut self, expr: IfExpr<'_>, in_module: bool) {
+    fn if_expr(&mut self, expr: IfExpr<'_>) {
         if let Some(condition) = expr.condition() {
-            self.expr(condition, in_module);
+            self.expr(condition);
         }
         if let Some(then_branch) = expr.then_branch() {
-            self.object(then_branch, true, in_module);
+            self.object(then_branch, true);
         }
         if let Some(else_branch) = expr.else_branch() {
             match else_branch {
-                Expr::Object(object) => self.object(object, true, in_module),
-                other => self.expr(other, in_module),
+                Expr::Object(object) => self.object(object, true),
+                other => self.expr(other),
             }
         }
     }
 
-    fn while_expr(&mut self, expr: WhileExpr<'_>, in_module: bool) {
+    fn while_expr(&mut self, expr: WhileExpr<'_>) {
         if let Some(condition) = expr.condition() {
-            self.expr(condition, in_module);
+            self.expr(condition);
         }
         if let Some(body) = expr.body() {
-            self.object(body, true, in_module);
+            self.object(body, true);
         }
     }
 
-    fn for_expr(&mut self, expr: ForExpr<'_>, in_module: bool) {
+    fn for_expr(&mut self, expr: ForExpr<'_>) {
         if let Some(iterable) = expr.iterable() {
-            self.expr(iterable, in_module);
+            self.expr(iterable);
         }
         if let Some(body) = expr.body() {
-            self.object(body, true, in_module);
+            self.object(body, true);
         }
     }
 
-    fn try_expr(&mut self, expr: TryExpr<'_>, in_module: bool) {
+    fn try_expr(&mut self, expr: TryExpr<'_>) {
         if let Some(body) = expr.body() {
-            self.object(body, true, in_module);
+            self.object(body, true);
         }
         if let Some(handler) = expr.catch() {
-            self.object(handler, true, in_module);
+            self.object(handler, true);
         }
     }
 
-    fn object(&mut self, object: Object<'_>, control: bool, in_module: bool) {
+    fn object(&mut self, object: Object<'_>, control: bool) {
         let mut seen_params = false;
         let mut seen_body = false;
         let mut names: HashMap<String, SlotUsage> = HashMap::new();
@@ -276,7 +258,7 @@ impl Validator {
                     if seen_body {
                         self.error(slot.syntax().text_range(), "slots must precede the body");
                     }
-                    self.slot_entry(slot, &mut names, &mut indices, in_module);
+                    self.slot_entry(slot, &mut names, &mut indices);
                 }
                 ObjectEntry::Params(params) => {
                     if seen_params {
@@ -292,16 +274,12 @@ impl Validator {
                 }
                 ObjectEntry::Let(statement) => {
                     seen_body = true;
-                    self.let_statement(statement, in_module);
-                }
-                ObjectEntry::Export(export) => {
-                    seen_body = true;
-                    self.export(export, in_module);
+                    self.let_statement(statement);
                 }
                 ObjectEntry::Expr(statement) => {
                     seen_body = true;
                     if let Some(expr) = statement.expr() {
-                        self.expr(expr, in_module);
+                        self.expr(expr);
                     }
                 }
             }
@@ -313,11 +291,9 @@ impl Validator {
         entry: SlotEntry<'_>,
         names: &mut HashMap<String, SlotUsage>,
         indices: &mut HashMap<u32, SlotUsage>,
-        in_module: bool,
     ) {
         match entry {
-            SlotEntry::Slot(slot) => self.slot(slot, names, indices, in_module),
-            SlotEntry::Multi(multi) => self.multi_slot(multi, names, in_module),
+            SlotEntry::Slot(slot) => self.slot(slot, names, indices),
         }
     }
 
@@ -326,17 +302,26 @@ impl Validator {
         slot: Slot<'_>,
         names: &mut HashMap<String, SlotUsage>,
         indices: &mut HashMap<u32, SlotUsage>,
-        in_module: bool,
     ) {
-        let Some(kind) = slot.kind() else {
-            self.error(slot.syntax().text_range(), "invalid slot head");
-            return;
-        };
         let Some(key) = slot.key_text() else {
             self.error(slot.syntax().text_range(), "slot has no key");
             return;
         };
         let range = slot.syntax().text_range();
+        let Some(kind) = slot.kind() else {
+            let usage = names.entry(key.to_string()).or_default();
+            usage.data += 1;
+            if usage.data > 1 {
+                self.error(range, format!("duplicate slot `{key}`"));
+            }
+            if usage.getter + usage.setter > 0 {
+                self.error(range, format!("slot `{key}` conflicts with an accessor"));
+            }
+            if let Some(value) = slot.value() {
+                self.expr(value);
+            }
+            return;
+        };
         match kind {
             SlotKind::Named | SlotKind::Quoted => {
                 let usage = names.entry(key.to_string()).or_default();
@@ -384,34 +369,7 @@ impl Validator {
             },
         }
         if let Some(value) = slot.value() {
-            self.expr(value, in_module);
-        }
-    }
-
-    fn multi_slot(
-        &mut self,
-        slot: SlotMulti<'_>,
-        names: &mut HashMap<String, SlotUsage>,
-        in_module: bool,
-    ) {
-        let range = slot.syntax().text_range();
-        let mut count = 0;
-        for key in slot.key_texts() {
-            count += 1;
-            let usage = names.entry(key.to_string()).or_default();
-            usage.data += 1;
-            if usage.data > 1 {
-                self.error(range, format!("duplicate slot `{key}`"));
-            }
-            if usage.getter + usage.setter > 0 {
-                self.error(range, format!("slot `{key}` conflicts with an accessor"));
-            }
-        }
-        if count < 2 {
-            self.error(range, "a multi slot needs at least two keys");
-        }
-        if let Some(value) = slot.value() {
-            self.expr(value, in_module);
+            self.expr(value);
         }
     }
 }

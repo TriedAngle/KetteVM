@@ -2,11 +2,12 @@
 // Run: cargo run -- kette/examples/glfw/window_demo.ktt
 
 KetteTools.evalFile("kette/std/startup.ktt")
-KetteTools.evalFile("kette/vendor/glfw.ktt")
 
-use ffi
-use sys
-use vendor.glfw
+std.packages.ensure("std.sys")
+std.packages.ensure("vendor.glfw")
+
+let { ffi, sys, ... } = std
+let glfw = vendor.glfw
 let { void, i32, u32, f32, CString, ... } = ffi
 
 let gl_path = match sys.name {

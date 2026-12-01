@@ -3,10 +3,9 @@
 // Run: cargo run -- kette/examples/ui/window.ktt
 
 KetteTools.evalFile("kette/std/startup.ktt")
-KetteTools.evalFile("kette/vendor/tgpu.ktt")
-KetteTools.evalFile("kette/vendor/glfw.ktt")
-KetteTools.evalFile("kette/examples/ui/app.ktt")
 
-use ui_app { run }
+globalThis.app = {}
+std.packages.addRoot(app, "kette/examples/ui", "app")
+std.packages.ensure("app")
 
-run({})
+app.ui_app.run({})

@@ -1,0 +1,23 @@
+let windows = KetteTools.primitives.os.name == "windows"
+
+let units = if windows {
+    [
+        { file: "windows/sys.ktt", into: "std.sys.windows" },
+        { file: "windows/fs.ktt", into: "std.sys.windows.file" },
+    ]
+} else {
+    [
+        { file: "libc/sys.ktt", into: "std.sys.libc" },
+        { file: "libc/fs.ktt", into: "std.sys.libc.file" },
+        { file: "libc/socket.ktt", into: "std.sys.libc.socket" },
+    ]
+}
+
+units.push({ file: "sys.ktt", into: "std.sys" })
+units.push({ file: "fs.ktt", into: "std.sys.file" })
+units.push({ file: "socket.ktt", into: "std.sys.socket" })
+
+{
+    requires: ["std"]
+    units,
+}

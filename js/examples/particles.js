@@ -2,14 +2,16 @@
 // Run: cargo run -- js/examples/particles.js
 
 KetteTools.evalFile("kette/std/startup.ktt");
-KetteTools.evalFile("kette/vendor/tgpu.ktt");
-KetteTools.evalFile("kette/vendor/glfw.ktt");
+globalThis.std.packages.ensure("std.sys");
+globalThis.std.packages.ensure("std.random");
+globalThis.std.packages.ensure("vendor.glfw");
+globalThis.std.packages.ensure("vendor.tgpu");
 
-const tgpu = globalThis.Modules.vendor.tgpu;
-const glfw = globalThis.Modules.vendor.glfw;
-const sys = globalThis.Modules.sys;
-const ffi = globalThis.Modules.ffi;
-const random = globalThis.Modules.random;
+const tgpu = globalThis.vendor.tgpu;
+const glfw = globalThis.vendor.glfw;
+const sys = globalThis.std.sys;
+const ffi = globalThis.std.ffi;
+const random = globalThis.std.random;
 
 const PARTICLE_COUNT = 10000;
 const FLOATS_PER_PARTICLE = 8;

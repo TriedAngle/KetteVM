@@ -1,6 +1,6 @@
-use atomic { AtomicI64 }
-use error.traits { ErrorTraits }
-use threads { Thread, parkNanos, wake }
+let AtomicI64 = std.atomic.AtomicI64
+let ErrorTraits = std.error.traits.ErrorTraits
+let { Thread, parkNanos, wake, ... } = std.threads
 
 let IllegalLockState = {
     traits*: ErrorTraits
@@ -91,7 +91,9 @@ let WaitQueueTraits = {
 
 let WaitQueue = {
     traits*: WaitQueueTraits
-    head, tail, guard: undefined
+    head: null,
+    tail: null,
+    guard: null,
 }
 
 // One literal site: every waiter shares the same map.
@@ -201,7 +203,8 @@ let MutexTraits = {
 
 let Mutex = {
     traits*: MutexTraits
-    locked, waiters: undefined
+    locked: null,
+    waiters: null,
 }
 
 let RecursiveMutexTraits = {
@@ -358,7 +361,10 @@ let RecursiveMutexTraits = {
 
 let RecursiveMutex = {
     traits*: RecursiveMutexTraits
-    locked, owner, recursions, waiters: undefined
+    locked: null,
+    owner: null,
+    recursions: null,
+    waiters: null,
 }
 
 let ConditionTraits = {
@@ -418,15 +424,17 @@ let ConditionTraits = {
 
 let Condition = {
     traits*: ConditionTraits
-    waiters: undefined
+    waiters: null
 }
 
-mod sync {
-    export IllegalLockState = IllegalLockState
-    export WaitQueue = WaitQueue
-    export Mutex = Mutex
-    export RecursiveMutex = RecursiveMutex
-    export Condition = Condition
-}
 
-ModuleRegistry._installLock(RecursiveMutex.new())
+
+
+
+{
+    IllegalLockState,
+    WaitQueue,
+    Mutex,
+    RecursiveMutex,
+    Condition,
+}

@@ -1,0 +1,7 @@
+{
+    requires: ["std", "std.sys", "std.ui", "vendor.glfw", "vendor.tgpu"]
+    units: [
+        { file: "scene.ktt", into: "app.scene" },
+        { file: "app.ktt", into: "app.ui_app" },
+    ]
+}

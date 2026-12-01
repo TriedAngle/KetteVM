@@ -1,0 +1,7 @@
+{
+    requires: ["std", "std.sys"]
+    units: [
+        { file: "kette.ktt", into: "vendor.kette" },
+        { file: "syntax.ktt", into: "vendor.kette.syntax" },
+    ]
+}

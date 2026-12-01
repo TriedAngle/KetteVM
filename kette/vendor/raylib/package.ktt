@@ -1,0 +1,6 @@
+{
+    requires: ["std", "std.sys"]
+    units: [
+        { file: "raylib.ktt", into: "vendor.raylib" },
+    ]
+}

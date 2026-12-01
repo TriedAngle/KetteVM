@@ -3,7 +3,7 @@
 
 KetteTools.evalFile("kette/std/startup.ktt")
 
-use ffi
+let ffi = std.ffi
 let { void, i32, u64, ... } = ffi
 let libc = ffi.library(null)
 

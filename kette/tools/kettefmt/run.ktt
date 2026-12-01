@@ -1,0 +1,6 @@
+// Run: kettevm kette/tools/kettefmt/run.ktt -- <path>...
+KetteTools.evalFile("kette/std/startup.ktt")
+globalThis.tool = {}
+std.packages.addRoot(tool, "kette/tools", "tool")
+globalThis.KETTEFMT_LIBRARY = false
+std.packages.ensure("tool.kettefmt")

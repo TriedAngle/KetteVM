@@ -1,0 +1,439 @@
+// Flat node, visuals, widgets and paint operations.
+let IllegalStateError = std.error.IllegalStateError
+let Thread = std.threads.Thread
+let { MAX_SIZE, SIZE_FILL, SIZE_FIT, SIZE_FIXED, LeafLayout, RowLayout, TextLayout, ... } = std.ui
+let { DragEndEvent, DragEvent, DragStartEvent, EventDispatch, EventTargetTraits, MouseDownEvent, setFields, ... } = std.ui
+
+let OP_RECT = 1
+let OP_CLIP = 2
+let OP_CLIP_POP = 3
+let OP_SHADOW = 4
+
+let rgb = |r, g, b| { r * 65536 + g * 256 + b }
+
+let VisualTraits = {
+    paint: |node, list, x, y| {
+        if node.color != 0 {
+            Paint.rect(list, x, y, node.w, node.h, node.color)
+        }
+        node
+    }
+
+    contains: |node, x, y| {
+        x >= 0 and y >= 0 and x < node.w and y < node.h
+    }
+}
+
+let RectVisual = {
+    traits*: VisualTraits
+}
+
+let NodeTraits = {
+    parent*: EventTargetTraits
+
+    new: {
+        let n = self.clone()
+        n.children = []
+        n.name = "box"
+        n.layout = LeafLayout
+        n.visuals = RectVisual
+        n
+    }
+
+    create: |fields| {
+        let n = self.new()
+        setFields(n, fields)
+        n
+    }
+
+    setSpace: |space| {
+        self.space = space
+        self.children.forEach(|child| {
+            child.setSpace(space)
+        })
+        self
+    }
+
+    isLayoutRoot: {
+        self.boundary == 1 or
+            (self.wMode == SIZE_FIXED and self.w > 0 and self.hMode == SIZE_FIXED and self.h > 0)
+    }
+
+    measure: |aw, ah| {
+        if self.mValid and self.mAw == aw and self.mAh == ah {
+            return self
+        }
+        self.layout.measure(self, aw, ah)
+    }
+
+    arrange: |x, y, w, h| {
+        self.layout.arrange(self, x, y, w, h)
+    }
+
+    paint: |ox, oy, list| {
+        let x = ox + self.x
+        let y = oy + self.y
+        self.dirtyPaint = 0
+        if self.paintBoundary == 1 {
+            if !self.pValid or self.pX != x or self.pY != y {
+                self.pList = []
+                self.paintBody(x, y, self.pList)
+                self.pValid = true
+                self.pX = x
+                self.pY = y
+            }
+            let index = 0
+            while index < self.pList.length {
+                list.push(self.pList[index])
+                index = index + 1
+            }
+        } else {
+            self.paintBody(x, y, list)
+        }
+        self
+    }
+
+    paintBody: |x, y, list| {
+        if self.shadow == 1 {
+            Paint.shadow(list, x + 4, y + 4, self.w, self.h, rgb(0, 0, 0))
+        }
+        self.visuals.paint(self, list, x, y)
+        if self.clip == 1 {
+            Paint.clip(list, x, y, self.w, self.h)
+        }
+        let index = 0
+        while index < self.children.length {
+            self.children[index].paint(x, y, list)
+            index = index + 1
+        }
+        if self.clip == 1 {
+            list.push(OP_CLIP_POP)
+        }
+        self
+    }
+
+    addChild: |child| {
+        if child.owner != null {
+            throw IllegalStateError("node already has a parent")
+        }
+        child.owner = self
+        child.setSpace(self.space)
+        self.children.push(child)
+        self.markLayout()
+        self.markPaint()
+        child
+    }
+
+    markLayout: {
+        let* visit = |n, root| {
+            if n != null {
+                n.dirtyLayout = 1
+                n.mValid = false
+                if n.isLayoutRoot() {
+                    n
+                } else {
+                    visit(n.owner, n)
+                }
+            } else {
+                root
+            }
+        }
+        let root = visit(self, null)
+        if root != null and root.space != null and root.layoutQueued == 0 {
+            root.layoutQueued = 1
+            root.space.layoutDirty.push(root)
+            root.space.requestPulse()
+        }
+        self.markPaint()
+    }
+
+    markPaint: {
+        let* visit = |n, root| {
+            if n != null {
+                n.dirtyPaint = 1
+                n.pValid = false
+                if n.paintBoundary == 1 {
+                    n
+                } else {
+                    visit(n.owner, n)
+                }
+            } else {
+                root
+            }
+        }
+        let root = visit(self, null)
+        if root != null and root.space != null and root.paintQueued == 0 {
+            root.paintQueued = 1
+            root.space.paintDirty.push(root)
+            root.space.requestPulse()
+        }
+        self
+    }
+
+    dispatchEvent: |event| {
+        if self.space != null and self.space.owner != Thread.current() {
+            throw IllegalStateError("dispatchEvent must run on the space owner thread")
+        }
+        EventDispatch.node(self, event)
+    }
+
+    hitTest: |x, y| {
+        if self.mouseEnabled == 0 {
+            return null
+        }
+        if !self.visuals.contains(self, x, y) {
+            return null
+        }
+        let index = self.children.length - 1
+        while index >= 0 {
+            let child = self.children[index]
+            let hit = child.hitTest(x - child.x, y - child.y)
+            if hit != null {
+                return hit
+            }
+            index = index - 1
+        }
+        self
+    }
+}
+
+let Node = {
+    traits*: NodeTraits
+    name: "box"
+    owner: null
+    children: null
+    filters: null
+    handlers: null
+    data: null
+    mouseEnabled: 1
+    x: 0
+    y: 0
+    w: 0
+    h: 0
+    mw: 0
+    mh: 0
+    minW: 0
+    minH: 0
+    maxW: MAX_SIZE
+    maxH: MAX_SIZE
+    wMode: SIZE_FIXED
+    hMode: SIZE_FIXED
+    pad: 0
+    gap: 0
+    layout: null
+    visuals: null
+    clip: 0
+    shadow: 0
+    color: 0
+    dirtyLayout: 1
+    dirtyPaint: 1
+    layoutQueued: 0
+    paintQueued: 0
+    space: null
+    mValid: false
+    mAw: 0
+    mAh: 0
+    boundary: 0
+    paintBoundary: 0
+    pList: null
+    pValid: false
+    pX: 0
+    pY: 0
+}
+
+let Widgets = {
+    Box: |w, h, color| {
+        Node.create({
+            w,
+            h,
+            color,
+        })
+    }
+
+    Row: |pad, gap, children| {
+        let row = Node.create({
+            name: "row"
+            layout: RowLayout
+            pad,
+            gap,
+        })
+        children.forEach(|child| {
+            row.addChild(child)
+        })
+        row
+    }
+
+    Text: |s, color| {
+        Node.create({
+            name: "text"
+            layout: TextLayout
+            wMode: SIZE_FIT
+            hMode: SIZE_FIT
+            color,
+            data: { text: s, cw: 8, ch: 16 }
+        })
+    }
+
+    Window: |title, x, y, w, h, content| {
+        let n = Node.create({
+            name: title
+            x,
+            y,
+            w,
+            h,
+            color: rgb(245, 245, 245)
+            shadow: 1
+            clip: 1
+            boundary: 1
+            paintBoundary: 1
+        })
+
+        let bar = self.Box(w, 24, rgb(62, 92, 140))
+        bar.name = "titlebar"
+        let move = { active: 0, dx: 0, dy: 0 }
+        bar.on(DragStartEvent, |e| {
+            e.consume()
+            move.active = 1
+            move.dx = e.x - n.x
+            move.dy = e.y - n.y
+        })
+        bar.on(DragEvent, |e| {
+            if move.active == 1 {
+                e.consume()
+                n.x = Math.floor(e.x - move.dx)
+                n.y = Math.floor(e.y - move.dy)
+                n.markPaint()
+            }
+        })
+        bar.on(DragEndEvent, |e| {
+            if move.active == 1 {
+                e.consume()
+                move.active = 0
+            }
+        })
+        n.filter(MouseDownEvent, |e| {
+            if n.space != null {
+                Windows.raise(n.space.root, n)
+            }
+        })
+        n.addChild(bar)
+
+        content.x = 0
+        content.y = 24
+        content.w = w
+        content.h = h - 24
+        n.addChild(content)
+        n
+    }
+}
+
+let Splitter = {
+    new: |left, right, color| {
+        let s = Widgets.Box(6, 0, color)
+        s.name = "splitter"
+        s.wMode = SIZE_FIXED
+        s.data = { left: left, right: right, minLeft: 40, minRight: 40 }
+        let drag = { active: 0, lastX: 0 }
+        s.on(DragStartEvent, |e| {
+            e.consume()
+            drag.active = 1
+            drag.lastX = e.x
+        })
+        s.on(DragEvent, |e| {
+            if drag.active == 1 {
+                e.consume()
+                self.resize(s, e.x - drag.lastX)
+                drag.lastX = e.x
+            }
+        })
+        s.on(DragEndEvent, |e| {
+            if drag.active == 1 {
+                e.consume()
+                drag.active = 0
+            }
+        })
+        s
+    }
+
+    row: |pad, gap, left, right, color| {
+        left.wMode = SIZE_FIXED
+        right.wMode = SIZE_FILL
+        Widgets.Row(pad, gap, [left, self.new(left, right, color), right])
+    }
+
+    resize: |s, delta| {
+        let row = s.owner
+        if row == null { return s }
+        let left = s.data.left
+        let max = row.w - row.pad - row.pad - s.w - row.gap - row.gap - s.data.minRight
+        let width = left.w + delta
+        if width < s.data.minLeft { width = s.data.minLeft }
+        if width > max { width = max }
+        left.w = width
+        left.mValid = false
+        row.markLayout()
+        s
+    }
+}
+
+let Paint = {
+    rect: |list, x, y, w, h, color| {
+        list.push(OP_RECT)
+        list.push(x)
+        list.push(y)
+        list.push(w)
+        list.push(h)
+        list.push(color)
+    }
+
+    shadow: |list, x, y, w, h, color| {
+        list.push(OP_SHADOW)
+        list.push(x)
+        list.push(y)
+        list.push(w)
+        list.push(h)
+        list.push(color)
+    }
+
+    clip: |list, x, y, w, h| {
+        list.push(OP_CLIP)
+        list.push(x)
+        list.push(y)
+        list.push(w)
+        list.push(h)
+    }
+}
+
+let Windows = {
+    raise: |world, win| {
+        if world.children.length > 0 and world.children[world.children.length - 1] == win {
+            return win
+        }
+        let out = []
+        world.children.forEach(|child| {
+            if child != win { out.push(child) }
+        })
+        out.push(win)
+        world.children = out
+        world.markPaint()
+        win
+    }
+}
+
+
+
+{
+    OP_RECT,
+    OP_CLIP,
+    OP_CLIP_POP,
+    OP_SHADOW,
+    rgb,
+    VisualTraits,
+    RectVisual,
+    NodeTraits,
+    Node,
+    Widgets,
+    Splitter,
+    Paint,
+    Windows,
+}

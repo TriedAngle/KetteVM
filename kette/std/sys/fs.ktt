@@ -1,4 +1,4 @@
-use sys { platform }
+let platform = std.sys.platform
 
 let backend = platform.file
 let Seek = backend.Seek
@@ -43,8 +43,11 @@ let File = {
     inner: null
 }
 
-mod sys.file {
-    export Seek = Seek
-    export File = File
-    export readDir = backend.readDir
+
+    let readDir = backend.readDir
+
+{
+    Seek,
+    File,
+    readDir,
 }

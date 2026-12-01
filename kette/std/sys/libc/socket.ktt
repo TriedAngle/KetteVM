@@ -1,7 +1,8 @@
-use ffi { self, i32, u8 }
-use poller { self, READABLE, WRITABLE }
-use sys.libc { raw }
-use threads { Thread }
+let { poller, ffi, ... } = std
+let { i32, u8, ... } = std.ffi
+let { READABLE, WRITABLE, ... } = std.poller
+let raw = std.sys.libc.raw
+let Thread = std.threads.Thread
 
 let AF_INET = 2
 let SOCK_STREAM = 1
@@ -96,7 +97,7 @@ let TcpStreamTraits = {
         if writeFd >= 0 and writeFd != readFd {
             native.setNonBlocking(writeFd)
         }
-        stream.poller = if ownerPoller == undefined or ownerPoller == null { poller.current() } else { ownerPoller }
+        stream.poller = if ownerPoller == null or ownerPoller == null { poller.current() } else { ownerPoller }
         if readFd == writeFd {
             stream.readWaiter = stream.poller.open(readFd, READABLE ||| WRITABLE)
             stream.writeWaiter = stream.readWaiter
@@ -159,8 +160,7 @@ let TcpStreamTraits = {
             return 0
         }
         self.disposed = true
-        let readWaiter = self.readWaiter
-        let writeWaiter = self.writeWaiter
+        let { readWaiter, writeWaiter, ... } = self
         self.readWaiter = null
         self.writeWaiter = null
         if readWaiter != null {
@@ -203,7 +203,7 @@ let TcpListenerTraits = {
         }
         listener.disposed = false
         native.setNonBlocking(listener.fd)
-        listener.poller = if ownerPoller == undefined or ownerPoller == null { poller.current() } else { ownerPoller }
+        listener.poller = if ownerPoller == null or ownerPoller == null { poller.current() } else { ownerPoller }
         listener.waiter = listener.poller.open(listener.fd, READABLE)
         let address = makeAddress(host, port)
         if raw.bind(listener.fd, address, 16) != 0 {
@@ -266,9 +266,11 @@ let TcpListener = {
     waiter: null
 }
 
-mod sys.libc.socket {
-    export TcpListener = TcpListener
-    export TcpListenerTraits = TcpListenerTraits
-    export TcpStream = TcpStream
-    export TcpStreamTraits = TcpStreamTraits
+
+
+{
+    TcpListener,
+    TcpListenerTraits,
+    TcpStream,
+    TcpStreamTraits,
 }

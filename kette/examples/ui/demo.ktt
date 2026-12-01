@@ -3,7 +3,9 @@
 
 KetteTools.evalFile("kette/std/startup.ktt")
 
-use ui { Dump, MouseDownEvent, Node, NodeTraits, Widgets, rgb, SIZE_FILL, Space, Term }
+std.packages.ensure("std.ui")
+
+let { Dump, MouseDownEvent, Node, NodeTraits, Widgets, rgb, SIZE_FILL, Space, Term, ... } = std.ui
 
 let SHOW_OPS = 0
 // 0 off, 1 ascii, 2 ansi

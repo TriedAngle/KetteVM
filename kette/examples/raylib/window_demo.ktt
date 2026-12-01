@@ -2,10 +2,10 @@
 // Run: cargo run -- kette/examples/raylib/window_demo.ktt
 
 KetteTools.evalFile("kette/std/startup.ktt")
-KetteTools.evalFile("kette/vendor/raylib.ktt")
 
-use vendor.raylib as rb
+std.packages.ensure("vendor.raylib")
 
+let rb = vendor.raylib
 rb.InitWindow(800, 450, "kette + raylib")
 rb.SetTargetFPS(60)
 print(rb.GetScreenWidth())

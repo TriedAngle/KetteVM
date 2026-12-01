@@ -1,5 +1,5 @@
-use atomic { AtomicI64, AtomicRef }
-use threads { Thread, wake }
+let { AtomicI64, AtomicRef, ... } = std.atomic
+let { Thread, wake, ... } = std.threads
 
 let DelayedTaskTraits = {
     new: |when, action| {
@@ -18,7 +18,10 @@ let DelayedTaskTraits = {
 
 let DelayedTask = {
     traits*: DelayedTaskTraits
-    when, action, cancelled, heapIndex: undefined
+    when: null,
+    action: null,
+    cancelled: null,
+    heapIndex: null,
 }
 
 let DelaySchedulerTraits = {
@@ -118,7 +121,7 @@ let DelaySchedulerTraits = {
     }
     pushPending: |task| {
         let next = self.pending.load()
-        let node = { task: task, next: next }
+        let node = { task, next }
         while self.pending.compareExchange(next, node) != next {
             next = self.pending.load()
             node.next = next
@@ -253,12 +256,19 @@ let DelaySchedulerTraits = {
 
 let DelayScheduler = {
     traits*: DelaySchedulerTraits
-    heap, length, pending, active, closed, thread: undefined
+    heap: null,
+    length: null,
+    pending: null,
+    active: null,
+    closed: null,
+    thread: null,
 }
 
-mod collections.delay_scheduler {
-    export DelayedTask = DelayedTask
-    export DelayedTaskTraits = DelayedTaskTraits
-    export DelayScheduler = DelayScheduler
-    export DelaySchedulerTraits = DelaySchedulerTraits
+
+
+{
+    DelayedTask,
+    DelayedTaskTraits,
+    DelayScheduler,
+    DelaySchedulerTraits,
 }

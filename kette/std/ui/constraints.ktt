@@ -1,0 +1,336 @@
+// Layout constraints and layout strategies.
+let SIZE_FIXED = 0
+let SIZE_FILL = 1
+let SIZE_FIT = 2
+let MAX_SIZE = 1000000
+
+// Layout strategies keep Node one flat shape.
+let LayoutTraits = {
+    pick: |mode, declared, content, avail| {
+        if mode == SIZE_FILL {
+            avail
+        } else if mode == SIZE_FIT or declared == 0 {
+            content
+        } else {
+            declared
+        }
+    }
+
+    measure: |n, aw, ah| {
+        let baseW = if n.wMode == SIZE_FIXED and n.w > 0 { n.w } else { aw }
+        let baseH = if n.hMode == SIZE_FIXED and n.h > 0 { n.h } else { ah }
+        let innerW = baseW - n.pad - n.pad
+        let innerH = baseH - n.pad - n.pad
+        if innerW < 0 { innerW = 0 }
+        if innerH < 0 { innerH = 0 }
+        let contentW = 0
+        let contentH = 0
+        let* visit = |i| {
+            if i < n.children.length {
+                let c = n.children[i]
+                c.measure(innerW, innerH)
+                if c.x + c.mw > contentW { contentW = c.x + c.mw }
+                if c.y + c.mh > contentH { contentH = c.y + c.mh }
+                visit(i + 1)
+            }
+        }
+        visit(0)
+        contentW = contentW + n.pad + n.pad
+        contentH = contentH + n.pad + n.pad
+        n.mw = self.pick(n.wMode, n.w, contentW, aw)
+        n.mh = self.pick(n.hMode, n.h, contentH, ah)
+        if n.mw < 0 { n.mw = 0 }
+        if n.mh < 0 { n.mh = 0 }
+        if n.mw < n.minW { n.mw = n.minW }
+        if n.mw > n.maxW { n.mw = n.maxW }
+        if n.mh < n.minH { n.mh = n.minH }
+        if n.mh > n.maxH { n.mh = n.maxH }
+        n.mAw = aw
+        n.mAh = ah
+        n.mValid = true
+        n
+    }
+
+    arrange: |n, x, y, w, h| {
+        n.x = x
+        n.y = y
+        n.w = w
+        n.h = h
+        let* visit = |i| {
+            if i < n.children.length {
+                let c = n.children[i]
+                let cw = if c.w > 0 { c.w } else { c.mw }
+                let ch = if c.h > 0 { c.h } else { c.mh }
+                c.arrange(c.x, c.y, cw, ch)
+                visit(i + 1)
+            }
+        }
+        visit(0)
+        n
+    }
+}
+
+let LeafLayout = {
+    traits*: LayoutTraits
+}
+
+let RowLayoutTraits = {
+    parent*: LayoutTraits
+
+    measure: |n, aw, ah| {
+        let baseW = if n.wMode == SIZE_FIXED and n.w > 0 { n.w } else { aw }
+        let baseH = if n.hMode == SIZE_FIXED and n.h > 0 { n.h } else { ah }
+        let innerW = baseW - n.pad - n.pad
+        let innerH = baseH - n.pad - n.pad
+        if innerW < 0 { innerW = 0 }
+        if innerH < 0 { innerH = 0 }
+        let contentW = 0
+        let contentH = 0
+        let hasFill = 0
+        let* visit = |i| {
+            if i < n.children.length {
+                let c = n.children[i]
+                c.measure(innerW, innerH)
+                if c.wMode == SIZE_FILL {
+                    hasFill = 1
+                } else {
+                    contentW = contentW + c.mw
+                }
+                if c.mh > contentH { contentH = c.mh }
+                visit(i + 1)
+            }
+        }
+        visit(0)
+        if n.children.length > 1 {
+            contentW = contentW + n.gap * (n.children.length - 1)
+        }
+        if hasFill == 1 { contentW = innerW }
+        contentW = contentW + n.pad + n.pad
+        contentH = contentH + n.pad + n.pad
+        n.mw = self.pick(n.wMode, n.w, contentW, aw)
+        n.mh = self.pick(n.hMode, n.h, contentH, ah)
+        if n.mw < 0 { n.mw = 0 }
+        if n.mh < 0 { n.mh = 0 }
+        if n.mw < n.minW { n.mw = n.minW }
+        if n.mw > n.maxW { n.mw = n.maxW }
+        if n.mh < n.minH { n.mh = n.minH }
+        if n.mh > n.maxH { n.mh = n.maxH }
+        n.mAw = aw
+        n.mAh = ah
+        n.mValid = true
+        n
+    }
+
+    arrange: |n, x, y, w, h| {
+        n.x = x
+        n.y = y
+        n.w = w
+        n.h = h
+        let innerW = n.w - n.pad - n.pad
+        let innerH = n.h - n.pad - n.pad
+        let count = n.children.length
+        let fixed = 0
+        let fills = 0
+        let* countFills = |i| {
+            if i < count {
+                let c = n.children[i]
+                if c.wMode == SIZE_FILL {
+                    fills = fills + 1
+                } else {
+                    fixed = fixed + c.mw
+                }
+                countFills(i + 1)
+            }
+        }
+        countFills(0)
+        let gaps = if count > 1 { n.gap * (count - 1) } else { 0 }
+        let remaining = innerW - fixed - gaps
+        let share = if fills > 0 { Math.floor(remaining / fills) } else { 0 }
+        let extra = if fills > 0 { remaining - share * fills } else { 0 }
+        let cx = n.pad
+        let* place = |i| {
+            if i < count {
+                let c = n.children[i]
+                let cw = if c.wMode == SIZE_FILL {
+                    let value = share
+                    if extra > 0 {
+                        extra = extra - 1
+                        value + 1
+                    } else {
+                        value
+                    }
+                } else {
+                    c.mw
+                }
+                if c.wMode == SIZE_FILL { c.measure(cw, innerH) }
+                let ch = if c.hMode == SIZE_FIT { c.mh } else { innerH }
+                c.arrange(cx, n.pad, cw, ch)
+                cx = cx + cw + n.gap
+                place(i + 1)
+            }
+        }
+        place(0)
+        n
+    }
+}
+
+let RowLayout = {
+    traits*: RowLayoutTraits
+}
+
+let ColLayoutTraits = {
+    parent*: LayoutTraits
+
+    measure: |n, aw, ah| {
+        let baseW = if n.wMode == SIZE_FIXED and n.w > 0 { n.w } else { aw }
+        let baseH = if n.hMode == SIZE_FIXED and n.h > 0 { n.h } else { ah }
+        let innerW = baseW - n.pad - n.pad
+        let innerH = baseH - n.pad - n.pad
+        if innerW < 0 { innerW = 0 }
+        if innerH < 0 { innerH = 0 }
+        let contentW = 0
+        let contentH = 0
+        let hasFill = 0
+        let* visit = |i| {
+            if i < n.children.length {
+                let c = n.children[i]
+                c.measure(innerW, innerH)
+                if c.mw > contentW { contentW = c.mw }
+                if c.hMode == SIZE_FILL {
+                    hasFill = 1
+                } else {
+                    contentH = contentH + c.mh
+                }
+                visit(i + 1)
+            }
+        }
+        visit(0)
+        if n.children.length > 1 {
+            contentH = contentH + n.gap * (n.children.length - 1)
+        }
+        if hasFill == 1 { contentH = innerH }
+        contentW = contentW + n.pad + n.pad
+        contentH = contentH + n.pad + n.pad
+        n.mw = self.pick(n.wMode, n.w, contentW, aw)
+        n.mh = self.pick(n.hMode, n.h, contentH, ah)
+        if n.mw < 0 { n.mw = 0 }
+        if n.mh < 0 { n.mh = 0 }
+        if n.mw < n.minW { n.mw = n.minW }
+        if n.mw > n.maxW { n.mw = n.maxW }
+        if n.mh < n.minH { n.mh = n.minH }
+        if n.mh > n.maxH { n.mh = n.maxH }
+        n.mAw = aw
+        n.mAh = ah
+        n.mValid = true
+        n
+    }
+
+    arrange: |n, x, y, w, h| {
+        n.x = x
+        n.y = y
+        n.w = w
+        n.h = h
+        let innerW = n.w - n.pad - n.pad
+        let innerH = n.h - n.pad - n.pad
+        let count = n.children.length
+        let fixed = 0
+        let fills = 0
+        let* countFills = |i| {
+            if i < count {
+                let c = n.children[i]
+                if c.hMode == SIZE_FILL {
+                    fills = fills + 1
+                } else {
+                    fixed = fixed + c.mh
+                }
+                countFills(i + 1)
+            }
+        }
+        countFills(0)
+        let gaps = if count > 1 { n.gap * (count - 1) } else { 0 }
+        let remaining = innerH - fixed - gaps
+        let share = if fills > 0 { Math.floor(remaining / fills) } else { 0 }
+        let extra = if fills > 0 { remaining - share * fills } else { 0 }
+        let cy = n.pad
+        let* place = |i| {
+            if i < count {
+                let c = n.children[i]
+                let ch = if c.hMode == SIZE_FILL {
+                    let value = share
+                    if extra > 0 {
+                        extra = extra - 1
+                        value + 1
+                    } else {
+                        value
+                    }
+                } else {
+                    c.mh
+                }
+                if c.hMode == SIZE_FILL { c.measure(innerW, ch) }
+                let cw = if c.wMode == SIZE_FIT { c.mw } else { innerW }
+                c.arrange(n.pad, cy, cw, ch)
+                cy = cy + ch + n.gap
+                place(i + 1)
+            }
+        }
+        place(0)
+        n
+    }
+}
+
+let ColLayout = {
+    traits*: ColLayoutTraits
+}
+
+let TextLayoutTraits = {
+    parent*: LayoutTraits
+
+    measure: |n, aw, ah| {
+        let t = n.data
+        let natural = t.text.length * t.cw
+        let avail = aw - n.pad - n.pad
+        if avail < 1 { avail = 1 }
+        let width = if n.wMode == SIZE_FIXED and n.w > 0 {
+            n.w
+        } else if n.wMode == SIZE_FILL {
+            avail
+        } else if natural < avail {
+            natural
+        } else {
+            avail
+        }
+        if width < n.minW { width = n.minW }
+        if width > n.maxW { width = n.maxW }
+        if width < 1 { width = 1 }
+        let lines = Math.floor((natural + width - 1) / width)
+        n.mw = width
+        n.mh = if n.hMode == SIZE_FIXED and n.h > 0 { n.h } else { lines * t.ch }
+        if n.mh < n.minH { n.mh = n.minH }
+        if n.mh > n.maxH { n.mh = n.maxH }
+        n.mAw = aw
+        n.mAh = ah
+        n.mValid = true
+        n
+    }
+}
+
+let TextLayout = {
+    traits*: TextLayoutTraits
+}
+
+
+
+{
+    SIZE_FIXED,
+    SIZE_FILL,
+    SIZE_FIT,
+    MAX_SIZE,
+    LayoutTraits,
+    LeafLayout,
+    RowLayoutTraits,
+    RowLayout,
+    ColLayoutTraits,
+    ColLayout,
+    TextLayoutTraits,
+    TextLayout,
+}

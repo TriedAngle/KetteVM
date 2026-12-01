@@ -1,10 +1,11 @@
-use ffi { self, cstring }
+let ffi = std.ffi
+let cstring = std.ffi.cstring
 
 let process = KetteTools.primitives.os
 let env = KetteTools.primitives.env
 let backend = match process.name {
-    "windows" => Modules.sys.windows
-    _ => Modules.sys.libc
+    "windows" => std.sys.windows
+    _ => std.sys.libc
 }
 
 let utf8Length = |text| {
@@ -18,7 +19,7 @@ let utf8View = |text| {
     let data = cstring(text)
     let size = backend.raw.strlen(data)
     {
-        size: size
+        size,
         at: |index| { data.add(index).get(0) }
         free: { data.free() }
     }
@@ -32,8 +33,8 @@ let writeStderr = |text| {
 }
 
 let lib = |name| {
-    let home = if env.HOME != undefined { env.HOME } else { env.USERPROFILE }
-    if home != undefined {
+    let home = if env.HOME != null { env.HOME } else { env.USERPROFILE }
+    if home != null {
         let path = home + "/lib/" + name
         let loaded = try {
             ffi.library(path)
@@ -47,26 +48,34 @@ let lib = |name| {
     ffi.library(name)
 }
 
-mod sys {
-    export platform = backend
-    export raw = backend.raw
-    export lib = lib
-    export utf8Length = utf8Length
-    export utf8View = utf8View
-    export writeStderr = writeStderr
-    export getcwd = backend.getcwd
-    export chdir = backend.chdir
-    export getenv = backend.getenv
 
-    export name = process.name
-    export cwd = process.cwd
-    export env = env
-    export exit = process.exit
+    let platform = backend
+    let raw = backend.raw
+    let { getcwd, chdir, getenv, ... } = backend
 
-    export setCwd = |path| {
+    let { name, cwd, ... } = process
+    let exit = process.exit
+
+    let setCwd = |path| {
         let cwd = process.setCwd(path)
         process.cwd = cwd
-        Modules.sys.cwd = cwd
+        std.sys.cwd = cwd
         cwd
     }
+
+{
+    platform,
+    raw,
+    lib,
+    utf8Length,
+    utf8View,
+    writeStderr,
+    getcwd,
+    chdir,
+    getenv,
+    name,
+    cwd,
+    env,
+    exit,
+    setCwd,
 }

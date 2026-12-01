@@ -85,18 +85,17 @@ let IllegalStateError = {
     message: ""
 }
 
-mod error {
-    export Error = Error
-    export ElementDoesNotExist = ElementDoesNotExist
-    export IndexOutOfBounds = IndexOutOfBounds
-    export UnimplementedError = UnimplementedError
-    export ConcurrentModificationError = ConcurrentModificationError
-    export NoSuchElementError = NoSuchElementError
-    export IllegalStateError = IllegalStateError
-
-    mod error.traits {
-        export ErrorTraits = ErrorTraits
-        export IndexOutOfBoundsTraits = IndexOutOfBoundsTraits
-        export UnimplementedErrorTraits = UnimplementedErrorTraits
+{
+    Error,
+    ElementDoesNotExist,
+    IndexOutOfBounds,
+    UnimplementedError,
+    ConcurrentModificationError,
+    NoSuchElementError,
+    IllegalStateError,
+    traits: {
+        ErrorTraits,
+        IndexOutOfBoundsTraits,
+        UnimplementedErrorTraits,
     }
 }

@@ -1,0 +1,6 @@
+{
+    requires: ["std", "std.sys", "vendor.kette"]
+    units: [
+        { file: "kettefmt.ktt", into: "tool.kettefmt" },
+    ]
+}

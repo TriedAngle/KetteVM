@@ -1,6 +1,6 @@
-use atomic { AtomicI64, AtomicRef }
-use sync { Mutex }
-use threads { Thread, wake }
+let { AtomicI64, AtomicRef, ... } = std.atomic
+let Mutex = std.sync.Mutex
+let { Thread, wake, ... } = std.threads
 
 let native = KetteTools.primitives.poller
 let READABLE = native.readable
@@ -84,7 +84,14 @@ let PollWaiterTraits = {
 
 let PollWaiter = {
     traits*: PollWaiterTraits
-    id, generation, tag, fd, events, readState, writeState, released: undefined
+    id: null,
+    generation: null,
+    tag: null,
+    fd: null,
+    events: null,
+    readState: null,
+    writeState: null,
+    released: null,
 }
 
 let PollerTraits = {
@@ -202,9 +209,9 @@ let PollerTraits = {
 
     fail: |error| {
         if self.failed.compareExchange(0, 1) == 0 {
-            if Modules.sys != undefined and Modules.sys.writeStderr != undefined {
+            if std.sys != null and std.sys.writeStderr != null {
                 let message = if error.message != null { error.message } else { error }
-                Modules.sys.writeStderr("poller: " + message + "\n")
+                std.sys.writeStderr("poller: " + message + "\n")
             }
         }
     }
@@ -277,7 +284,16 @@ let PollerTraits = {
 
 let Poller = {
     traits*: PollerTraits
-    fd, wakeFd, blocks, next, generation, free, openLock, closed, failed, thread: undefined
+    fd: null,
+    wakeFd: null,
+    blocks: null,
+    next: null,
+    generation: null,
+    free: null,
+    openLock: null,
+    closed: null,
+    failed: null,
+    thread: null,
 }
 
 let sharedPoller = null
@@ -290,20 +306,22 @@ let shared = {
 
 let current = {
     let scheduler = Thread.current().scheduler
-    if scheduler != null and scheduler.ensurePoller != undefined {
+    if scheduler != null and scheduler.ensurePoller != null {
         scheduler.ensurePoller()
     } else {
         shared()
     }
 }
 
-mod poller {
-    export Poller = Poller
-    export PollerTraits = PollerTraits
-    export PollWaiter = PollWaiter
-    export PollWaiterTraits = PollWaiterTraits
-    export READABLE = READABLE
-    export WRITABLE = WRITABLE
-    export current = current
-    export shared = shared
+
+
+{
+    Poller,
+    PollerTraits,
+    PollWaiter,
+    PollWaiterTraits,
+    READABLE,
+    WRITABLE,
+    current,
+    shared,
 }

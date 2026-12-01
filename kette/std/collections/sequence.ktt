@@ -1,5 +1,5 @@
-use collections.traits { MutableCollection, MutableIndexable }
-use error { ElementDoesNotExist, IndexOutOfBounds }
+let { MutableCollection, MutableIndexable, ... } = std.collections.traits
+let { ElementDoesNotExist, IndexOutOfBounds, ... } = std.error
 
 let range = |from, to| {
     Range.exclusive(from, to)
@@ -13,7 +13,7 @@ let SequenceTraits = {
         self.newWithSize(0)
     }
     newWithSize: |size| {
-        self.newWithSizeFill(size, undefined)
+        self.newWithSizeFill(size, null)
     }
     newWithSizeFill: |size, fill| {
         if size < 0 or size % 1 != 0 {
@@ -44,7 +44,7 @@ let SequenceTraits = {
     intoArray: {
         let result = []
         if self.count > 0 {
-            result[self.count - 1] = undefined
+            result[self.count - 1] = null
         }
         let* copy = |i| {
             if i < self.count {
@@ -304,13 +304,17 @@ let SequenceTraits = {
 
 let Sequence = {
     traits*: SequenceTraits
-    items, start, count: undefined
+    items: null,
+    start: null,
+    count: null,
     // Own slot: parent writes mutate the holder.
     version: 0
 }
 
-mod collections.sequence {
-    export range = range
-    export Sequence = Sequence
-    export SequenceTraits = SequenceTraits
+
+
+{
+    range,
+    Sequence,
+    SequenceTraits,
 }

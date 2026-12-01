@@ -1,0 +1,310 @@
+// Event types, event values, targets and dispatch.
+let defineFields = |base, fields| {
+    let value = base.clone()
+    Object.getOwnPropertyNames(fields).forEach(|name| {
+        value[name] = fields[name]
+    })
+    value
+}
+
+let setFields = |target, fields| {
+    if fields != null and fields != null {
+        let names = Object.getOwnPropertyNames(target)
+        Object.getOwnPropertyNames(fields).forEach(|name| {
+            if names.includes(name) and fields[name] != null {
+                target[name] = fields[name]
+            }
+        })
+    }
+    target
+}
+
+// Event types are prototype objects; each group has its own event shape.
+let EventTypeTraits = {
+    new: |name, parent, prototype| {
+        let type = self.clone()
+        type.name = name
+        type.parent = parent
+        type.prototype = if prototype == null or prototype == null {
+            if parent != null { parent.prototype } else { null }
+        } else {
+            prototype
+        }
+        type.ancestors = if parent == null { [] } else { parent.ancestors.clone() }
+        if parent != null {
+            type.ancestors.push(parent)
+        }
+        type
+    }
+
+    create: |fields| {
+        Event.new(self, fields)
+    }
+
+    isA: |type| {
+        self == type or self.ancestors.includes(type)
+    }
+}
+
+let EventType = {
+    traits*: EventTypeTraits
+    name: "event"
+    parent: null
+    prototype: null
+    ancestors: []
+}
+
+let EventTargetTraits = {
+    on: |type, action| {
+        if self.handlers == null {
+            self.handlers = []
+        }
+        self.handlers.push({ type, action })
+        self
+    }
+
+    filter: |type, action| {
+        if self.filters == null {
+            self.filters = []
+        }
+        self.filters.push({ type, action })
+        self
+    }
+}
+
+let EventTraits = {
+    new: |type, fields| {
+        let event = type.prototype.clone()
+        event.type = type
+        setFields(event, fields)
+        event
+    }
+
+    consume: {
+        self.consumed = true
+        self
+    }
+
+    stopPropagation: {
+        self.canBePropagated = false
+        self
+    }
+
+    position: {
+        { x: self.x, y: self.y }
+    }
+
+    localPosition: {
+        let { x, y, ... } = self
+        let current = self.currentTarget
+        while current != null {
+            x = x - current.x
+            y = y - current.y
+            current = current.owner
+        }
+        { x, y }
+    }
+
+    screenPosition: {
+        { x: self.screenX, y: self.screenY }
+    }
+
+    delta: {
+        { x: self.deltaX, y: self.deltaY }
+    }
+}
+
+let Event = {
+    traits*: EventTraits
+    type: EventType
+    target: null
+    source: null
+    currentTarget: null
+    timestamp: 0
+    consumed: false
+    canBePropagated: true
+}
+
+let UIEventValue = defineFields(Event, {
+    modifiers: 0
+})
+
+let MouseEventValue = defineFields(UIEventValue, {
+    x: 0
+    y: 0
+    screenX: 0
+    screenY: 0
+    button: 0
+    deltaX: 0
+    deltaY: 0
+})
+
+let DragEventValue = defineFields(MouseEventValue, {
+    gestureSource: null
+})
+
+let KeyEventValue = defineFields(UIEventValue, {
+    key: 0
+    scanCode: 0
+    isRepeated: false
+})
+
+let SpaceEventValue = defineFields(Event, {
+    width: 0
+    height: 0
+})
+
+EventType.prototype = Event
+
+let MouseEvent = EventType.new("mouse", EventType, MouseEventValue)
+let MouseDownEvent = EventType.new("mouse_down", MouseEvent, MouseEventValue)
+let MouseUpEvent = EventType.new("mouse_up", MouseEvent, MouseEventValue)
+let MouseMoveEvent = EventType.new("mouse_move", MouseEvent, MouseEventValue)
+let MouseEnterEvent = EventType.new("mouse_enter", MouseEvent, MouseEventValue)
+let MouseLeaveEvent = EventType.new("mouse_leave", MouseEvent, MouseEventValue)
+let ClickEvent = EventType.new("click", MouseEvent, MouseEventValue)
+let DoubleClickEvent = EventType.new("double_click", MouseEvent, MouseEventValue)
+let DragEvent = EventType.new("drag", MouseEvent, DragEventValue)
+let DragStartEvent = EventType.new("drag_start", MouseEvent, DragEventValue)
+let DragEndEvent = EventType.new("drag_end", MouseEvent, DragEventValue)
+let KeyEvent = EventType.new("key", EventType, KeyEventValue)
+let KeyDownEvent = EventType.new("key_down", KeyEvent, KeyEventValue)
+let KeyUpEvent = EventType.new("key_up", KeyEvent, KeyEventValue)
+let SpaceEvent = EventType.new("space", EventType, SpaceEventValue)
+let SpaceResizeEvent = EventType.new("space_resize", SpaceEvent, SpaceEventValue)
+let SpaceRefreshEvent = EventType.new("space_refresh", SpaceEvent, SpaceEventValue)
+
+let EventDispatch = {
+    filters: |target, event| {
+        if target.filters != null {
+            let entries = []
+            target.filters.forEach(|entry| {
+                entries.push(entry)
+            })
+            let index = 0
+            while index < entries.length and !event.consumed {
+                let entry = entries[index]
+                if event.type.isA(entry.type) {
+                    event.currentTarget = target
+                    entry.action(event)
+                }
+                index = index + 1
+            }
+        }
+        event
+    }
+
+    handlers: |target, event| {
+        if target.handlers != null {
+            let entries = []
+            target.handlers.forEach(|entry| {
+                entries.push(entry)
+            })
+            let index = 0
+            while index < entries.length and !event.consumed {
+                let entry = entries[index]
+                if event.type.isA(entry.type) {
+                    event.currentTarget = target
+                    entry.action(event)
+                }
+                index = index + 1
+            }
+        }
+        event
+    }
+
+    node: |node, event| {
+        event.target = node
+        if event.source == null {
+            event.source = node
+        }
+        let space = node.space
+        if event.timestamp == 0 and space != null {
+            event.timestamp = space.time
+        }
+        if !event.canBePropagated {
+            self.filters(node, event)
+            if !event.consumed {
+                self.handlers(node, event)
+            }
+            return event
+        }
+
+        let path = []
+        let current = node
+        while current != null {
+            path.push(current)
+            current = current.owner
+        }
+        if space != null {
+            path.push(space)
+        }
+
+        let index = path.length - 1
+        while index >= 0 and !event.consumed and event.canBePropagated {
+            self.filters(path[index], event)
+            index = index - 1
+        }
+        if !event.consumed and event.canBePropagated {
+            self.handlers(node, event)
+        }
+        if event.canBePropagated {
+            let index = 1
+            while index < path.length and !event.consumed and event.canBePropagated {
+                self.handlers(path[index], event)
+                index = index + 1
+            }
+        }
+        event
+    }
+
+    space: |space, event| {
+        event.target = space
+        if event.source == null {
+            event.source = space
+        }
+        if event.timestamp == 0 {
+            event.timestamp = space.time
+        }
+        self.filters(space, event)
+        if !event.consumed {
+            self.handlers(space, event)
+        }
+        event
+    }
+}
+
+
+
+{
+    defineFields,
+    setFields,
+    EventTypeTraits,
+    EventType,
+    UIEventValue,
+    MouseEventValue,
+    DragEventValue,
+    KeyEventValue,
+    SpaceEventValue,
+    MouseEvent,
+    MouseDownEvent,
+    MouseUpEvent,
+    MouseMoveEvent,
+    MouseEnterEvent,
+    MouseLeaveEvent,
+    ClickEvent,
+    DoubleClickEvent,
+    DragEvent,
+    DragStartEvent,
+    DragEndEvent,
+    KeyEvent,
+    KeyDownEvent,
+    KeyUpEvent,
+    SpaceEvent,
+    SpaceResizeEvent,
+    SpaceRefreshEvent,
+    EventTargetTraits,
+    EventTraits,
+    Event,
+    EventDispatch,
+}

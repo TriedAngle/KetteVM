@@ -1,6 +1,6 @@
-use error { IndexOutOfBounds }
-use error.traits { ErrorTraits }
-use sync { Condition, Mutex }
+let IndexOutOfBounds = std.error.IndexOutOfBounds
+let ErrorTraits = std.error.traits.ErrorTraits
+let { Condition, Mutex, ... } = std.sync
 
 let ChannelClosed = {
     traits*: ErrorTraits
@@ -17,7 +17,7 @@ let ChannelTraits = {
         }
         let channel = self.clone()
         channel.items = []
-        channel.items[capacity - 1] = undefined
+        channel.items[capacity - 1] = null
         channel.head = 0
         channel.count = 0
         channel.limit = capacity
@@ -53,7 +53,7 @@ let ChannelTraits = {
             throw ChannelClosed.new("receive from closed channel")
         }
         let value = self.items[self.head]
-        self.items[self.head] = undefined
+        self.items[self.head] = null
         self.head = (self.head + 1) % self.limit
         self.count = self.count - 1
         self.notFull.signal()
@@ -80,7 +80,7 @@ let ChannelTraits = {
             return None
         }
         let value = self.items[self.head]
-        self.items[self.head] = undefined
+        self.items[self.head] = null
         self.head = (self.head + 1) % self.limit
         self.count = self.count - 1
         self.notFull.signal()
@@ -132,11 +132,20 @@ let ChannelTraits = {
 
 let Channel = {
     traits*: ChannelTraits
-    items, head, count, limit, closed, lock, notEmpty, notFull: undefined
+    items: null,
+    head: null,
+    count: null,
+    limit: null,
+    closed: null,
+    lock: null,
+    notEmpty: null,
+    notFull: null,
 }
 
-mod collections.channel {
-    export Channel = Channel
-    export ChannelClosed = ChannelClosed
-    export ChannelTraits = ChannelTraits
+
+
+{
+    Channel,
+    ChannelClosed,
+    ChannelTraits,
 }

@@ -11,7 +11,7 @@ semantic tokens from the image's parser.
     tools/build-kette-native.sh
 
 `kettels.ktt` uses the parser through `libkette`, and loads the repository-root
-relative `kette/std/startup.ktt` and `kette/tools/kettefmt.ktt`.
+relative `kette/std/startup.ktt` and `kette/tools/kettefmt/kettefmt.ktt`.
 
 ## VS Code
 
@@ -63,19 +63,20 @@ serve multiple image connections:
     kettevm kette/tools/kettels/kettels.ktt -- --tcp 9433
 
 Each connection has its own reader, writer, outbox, and open-document map.
-Document changes are full-text updates and never evaluate or reload image
-code; only the explicit image requests below mutate the image. Requests from
-all connections are serialized on the image dispatcher.
+Document changes are full-text updates and never evaluate code. Saving a file
+owned by a loaded package reloads that package; other saves only refresh
+diagnostics. Explicit image requests below can also mutate the image. Requests
+from all connections are serialized on the image dispatcher.
 
 The protocol is LSP plus image requests:
 
 - `kette/eval`: evaluate in the image as a REPL unit.
 - `kette/check`: parser diagnostics.
 - `kette/format`: format through `kettefmt`.
-- `kette/loadFile`: load a file into the image.
+- `kette/loadFile`: reload the owning package, or evaluate the file as a script.
 - `kette/transcript`: drain captured `print` output.
 - `kette/imageInfo`: root, uptime, evaluation counters, image epoch, loaded
-  modules, and the files evaluated into the image.
+  packages, and the files evaluated into the image.
 
 `print` is rebound to the transcript before user code runs, so user output
 never corrupts the LSP stream.

@@ -36,8 +36,6 @@ struct Parser<'a> {
     builder: Builder,
     last_end: u32,
     errors: Vec<ParseError>,
-    in_module: bool,
-    allow_mod: bool,
 }
 
 pub fn parse(source: &str) -> Parse {
@@ -70,8 +68,6 @@ impl<'a> Parser<'a> {
             builder: Builder::new(Arc::from(source)),
             last_end: 0,
             errors: Vec::new(),
-            in_module: false,
-            allow_mod: true,
         }
     }
 
@@ -289,34 +285,10 @@ impl<'a> Parser<'a> {
         self.finish();
     }
 
-    fn is_contextual(&self, token: Sig, word: &str) -> bool {
-        token.kind == Ident
-            && &self.source[token.range.start as usize..token.range.end as usize] == word
-    }
-
-    fn at_contextual(&self, word: &str) -> bool {
-        self.is_contextual(self.peek(), word)
-    }
-
     fn parse_statement(&mut self) -> Result<(), ()> {
         let token = self.peek();
-        if token.kind == Mod {
-            if !self.allow_mod {
-                return self.fail(token.range, "`mod` is not allowed here");
-            }
-            self.parse_mod()?;
-            return Ok(());
-        }
         if token.kind == Let || token.kind == LetStar {
             self.parse_let()?;
-            return Ok(());
-        }
-        if self.at_contextual("use") && self.peek2().0.kind.is_name() {
-            self.parse_use()?;
-            return Ok(());
-        }
-        if self.in_module && self.at_contextual("export") {
-            self.parse_export()?;
             return Ok(());
         }
         self.parse_expr_stmt()
@@ -337,103 +309,6 @@ impl<'a> Parser<'a> {
             self.expect(Let)?;
         }
         self.parse_pattern()?;
-        self.expect(Assign)?;
-        self.parse_expression()?;
-        Ok(self.finish())
-    }
-
-    fn parse_mod(&mut self) -> Result<NodeId, ()> {
-        self.start(ModDecl);
-        self.expect(Mod)?;
-        self.parse_path()?;
-
-        if self.at_contextual("extend") {
-            self.bump();
-            self.expect_name()?;
-        }
-
-        let saved_module = self.in_module;
-        let saved_allow = self.allow_mod;
-        self.in_module = true;
-        self.allow_mod = true;
-
-        self.expect(LBrace)?;
-        loop {
-            let token = self.peek();
-            if token.kind == RBrace || token.kind == SyntaxKind::Eof {
-                break;
-            }
-            if token.kind == Semicolon {
-                self.bump();
-                continue;
-            }
-            let depth = self.builder.depth();
-            if self.parse_statement().is_err() {
-                self.builder.close_to(depth);
-                self.recover_statement();
-                continue;
-            }
-            let next = self.peek();
-            if next.kind == Semicolon {
-                self.bump();
-            } else if next.kind != RBrace && !next.after_newline {
-                self.record_error(next.range, "expected `;` or a newline");
-                self.recover_statement();
-            }
-        }
-        self.expect(RBrace)?;
-
-        self.in_module = saved_module;
-        self.allow_mod = saved_allow;
-        Ok(self.finish())
-    }
-
-    fn parse_use(&mut self) -> Result<NodeId, ()> {
-        self.start(UseDecl);
-        self.bump();
-        self.parse_path()?;
-        if self.peek().kind == As {
-            self.bump();
-            self.expect_name()?;
-        }
-        if self.peek().kind == LBrace {
-            self.parse_use_tree()?;
-        }
-        Ok(self.finish())
-    }
-
-    fn parse_use_tree(&mut self) -> Result<NodeId, ()> {
-        self.start(UseTree);
-        self.expect(LBrace)?;
-        loop {
-            if self.peek().kind == RBrace {
-                break;
-            }
-            if self.peek().kind == SelfKw {
-                self.bump();
-            } else {
-                self.parse_path()?;
-                if self.peek().kind == As {
-                    self.bump();
-                    self.expect_name()?;
-                }
-                if self.peek().kind == LBrace {
-                    self.parse_use_tree()?;
-                }
-            }
-            if self.peek().kind != Comma {
-                break;
-            }
-            self.bump();
-        }
-        self.expect(RBrace)?;
-        Ok(self.finish())
-    }
-
-    fn parse_export(&mut self) -> Result<NodeId, ()> {
-        self.start(ExportDecl);
-        self.bump();
-        self.expect_name()?;
         self.expect(Assign)?;
         self.parse_expression()?;
         Ok(self.finish())
@@ -579,16 +454,6 @@ impl<'a> Parser<'a> {
             }
             return Ok(());
         }
-    }
-
-    fn parse_path(&mut self) -> Result<NodeId, ()> {
-        self.start(Path);
-        self.expect_name()?;
-        while self.peek().kind == Period {
-            self.bump();
-            self.expect_name()?;
-        }
-        Ok(self.finish())
     }
 
     fn parse_expression(&mut self) -> Result<NodeId, ()> {
@@ -1067,6 +932,7 @@ impl<'a> Parser<'a> {
     fn parse_object_contents(&mut self, mut has_params: bool) -> Result<(), ()> {
         self.expect(LBrace)?;
         let mut saw_body = false;
+        let mut saw_shorthand = false;
         loop {
             let token = self.peek();
             if token.kind == RBrace || token.kind == SyntaxKind::Eof {
@@ -1086,13 +952,16 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let depth = self.builder.depth();
-            match self.parse_object_entry() {
+            match self.parse_object_entry(saw_shorthand) {
                 Err(()) => {
                     self.builder.close_to(depth);
                     self.recover_entry();
                     continue;
                 }
-                Ok(is_slot) => {
+                Ok((is_slot, is_shorthand)) => {
+                    if is_shorthand {
+                        saw_shorthand = true;
+                    }
                     if !is_slot {
                         saw_body = true;
                     }
@@ -1116,16 +985,11 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_object_entry(&mut self) -> Result<bool, ()> {
+    fn parse_object_entry(&mut self, saw_shorthand: bool) -> Result<(bool, bool), ()> {
         let token = self.peek();
         if token.kind == Let || token.kind == LetStar {
             self.parse_let()?;
-            return Ok(false);
-        }
-
-        if self.in_module && self.at_contextual("export") && self.peek2().0.kind.is_name() {
-            self.parse_export()?;
-            return Ok(false);
+            return Ok((false, false));
         }
 
         if token.kind == QuotedName {
@@ -1133,12 +997,12 @@ impl<'a> Parser<'a> {
                 return self.fail(token.range, "a quoted name must be a slot key");
             }
             self.parse_named_slot(true)?;
-            return Ok(true);
+            return Ok((true, false));
         }
 
         if token.kind == Number && self.peek2().0.kind == Colon {
             self.parse_number_slot()?;
-            return Ok(true);
+            return Ok((true, false));
         }
 
         if token.kind.is_name() {
@@ -1146,26 +1010,36 @@ impl<'a> Parser<'a> {
             match next.kind {
                 Colon => {
                     self.parse_named_slot(false)?;
-                    return Ok(true);
+                    return Ok((true, false));
                 }
                 GtGt | LtLt if after_next.kind == Colon => {
                     self.parse_accessor_slot()?;
-                    return Ok(true);
+                    return Ok((true, false));
                 }
                 Star if after_next.kind == Colon => {
                     self.parse_parent_slot()?;
-                    return Ok(true);
+                    return Ok((true, false));
                 }
                 Comma => {
-                    self.parse_multi_slot()?;
-                    return Ok(true);
+                    self.parse_shorthand_slot()?;
+                    return Ok((true, true));
+                }
+                _ if saw_shorthand => {
+                    self.parse_shorthand_slot()?;
+                    return Ok((true, true));
                 }
                 _ => {}
             }
         }
 
         self.parse_expr_stmt()?;
-        Ok(false)
+        Ok((false, false))
+    }
+
+    fn parse_shorthand_slot(&mut self) -> Result<NodeId, ()> {
+        self.start(Slot);
+        self.expect_name()?;
+        Ok(self.finish())
     }
 
     fn parse_named_slot(&mut self, quoted: bool) -> Result<NodeId, ()> {
@@ -1201,20 +1075,6 @@ impl<'a> Parser<'a> {
         self.start(Slot);
         self.expect_name()?;
         self.bump();
-        self.expect(Colon)?;
-        self.parse_expression()?;
-        Ok(self.finish())
-    }
-
-    fn parse_multi_slot(&mut self) -> Result<NodeId, ()> {
-        self.start(SlotMulti);
-        loop {
-            self.expect_name()?;
-            if self.peek().kind != Comma {
-                break;
-            }
-            self.bump();
-        }
         self.expect(Colon)?;
         self.parse_expression()?;
         Ok(self.finish())

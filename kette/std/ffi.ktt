@@ -39,38 +39,40 @@ let freeAll = |values| {
     }
 }
 
-mod ffi {
-    export void = void
-    export bool = bool
-    export char = char
-    export char16 = char16
-    export wchar = wchar
-    export i8 = i8
-    export u8 = u8
-    export i16 = i16
-    export u16 = u16
-    export i32 = i32
-    export u32 = u32
-    export i64 = i64
-    export u64 = u64
-    export f32 = f32
-    export f64 = f64
-    export CString = CString
-    export Ptr = Ptr
 
-    export library = library
-    export cstring = cstring
-    export wstring = wstring
-    export string_at = string_at
-    export string = string
-    export wstring_at = wstring_at
-    export isNull = isNull
-    export pointer = pointer
-    export fn = fn
-    export callback = callback
-    export struct = struct
-    export enum = enum
-    export array = array
-    export buffer = buffer
-    export freeAll = freeAll
+
+
+{
+    void,
+    bool,
+    char,
+    char16,
+    wchar,
+    i8,
+    u8,
+    i16,
+    u16,
+    i32,
+    u32,
+    i64,
+    u64,
+    f32,
+    f64,
+    CString,
+    Ptr,
+    library,
+    cstring,
+    wstring,
+    string_at,
+    string,
+    wstring_at,
+    isNull,
+    pointer,
+    fn,
+    callback,
+    struct,
+    enum,
+    array,
+    buffer,
+    freeAll,
 }

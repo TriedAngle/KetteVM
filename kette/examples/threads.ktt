@@ -2,8 +2,8 @@
 // Run: cargo run -- kette/examples/threads.ktt
 
 KetteTools.evalFile("kette/std/startup.ktt")
-use atomic { AtomicI64 }
-use threads { Thread }
+let AtomicI64 = std.atomic.AtomicI64
+let Thread = std.threads.Thread
 
 let rounds = 200000
 

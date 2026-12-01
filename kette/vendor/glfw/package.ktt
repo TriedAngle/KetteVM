@@ -1,0 +1,6 @@
+{
+    requires: ["std", "std.sys"]
+    units: [
+        { file: "glfw.ktt", into: "vendor.glfw" },
+    ]
+}

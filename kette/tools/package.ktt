@@ -1,0 +1,3 @@
+{
+    requires: ["tool.kettels", "tool.kettefmt"]
+}

@@ -2,15 +2,13 @@ use std::collections::{HashMap, HashSet};
 
 use bytecode::{
     CallableKind, ConstIdx, Constant, Feedback, FnBuilder, Function, FunctionId, FunctionMeta,
-    GlobalDeclarations, Label, ModuleDecl, ModuleExport, ModuleImport, Program, Reg, RegList,
-    RtArg, ScopeLayout, ScopeLocal, SourceEntryKind, SourceInfo, SourceMode, SourceSpan, TempScope,
-    TestTypeKind,
+    GlobalDeclarations, Label, Program, Reg, RegList, RtArg, ScopeLayout, ScopeLocal,
+    SourceEntryKind, SourceInfo, SourceMode, SourceSpan, TempScope, TestTypeKind,
 };
 use kette_syntax::ast::{
-    AssignExpr, AstNode, AtomLiteral, BinaryExpr, BitString, CallExpr, ExportDecl, Expr, ForExpr,
-    GetExpr, IfExpr, IndexExpr, LetStmt, MatchArm, MatchExpr, ModDecl, Object, ObjectEntry,
-    Pattern, PatternValue, SendExpr, SlotEntry, SlotKind, SlotMulti, Stmt, ThrowExpr, TryExpr,
-    UnaryExpr, UseDecl, UseTree, WhileExpr,
+    AssignExpr, AstNode, AtomLiteral, BinaryExpr, BitString, CallExpr, Expr, ForExpr, GetExpr,
+    IfExpr, IndexExpr, LetStmt, MatchArm, MatchExpr, Object, ObjectEntry, Pattern, PatternValue,
+    SendExpr, SlotEntry, SlotKind, Stmt, ThrowExpr, TryExpr, UnaryExpr, WhileExpr,
 };
 use kette_syntax::ops::{AssignOp, BinaryOp};
 use kette_syntax::resolve::{Binding, BindingId, BindingKind, Resolution, Resolved};
@@ -46,17 +44,8 @@ pub fn generate(
             declare_globals,
             install_accessor,
         );
-        let (function, modules, exports, imports) = generator.generate()?;
+        let function = generator.generate()?;
         program.add_function(function);
-        for module in modules {
-            program.add_module(module);
-        }
-        for export in exports {
-            program.add_export(export);
-        }
-        for import in imports {
-            program.add_import(import);
-        }
     }
     debug_assert!(
         bytecode::validate(&program).is_ok(),
@@ -223,9 +212,6 @@ struct FunctionGen<'a> {
     loops: Vec<LoopCtx>,
     try_depth: u32,
     loop_label: Option<Label>,
-    modules: Vec<ModuleDecl>,
-    exports: Vec<ModuleExport>,
-    imports: Vec<ModuleImport>,
 }
 
 impl<'a> FunctionGen<'a> {
@@ -242,7 +228,6 @@ impl<'a> FunctionGen<'a> {
         let frame = plan.frame(frame_id);
         let arity = match frame.kind {
             FrameKind::Script => 0,
-            FrameKind::Module(_) => 1,
             FrameKind::Object(_) => frame.params.len() as u32,
         };
         let ctx_save = Reg::new(frame.local_count as i32);
@@ -265,9 +250,6 @@ impl<'a> FunctionGen<'a> {
             loops: Vec::new(),
             try_depth: 0,
             loop_label: None,
-            modules: Vec::new(),
-            exports: Vec::new(),
-            imports: Vec::new(),
         }
     }
 
@@ -294,7 +276,7 @@ impl<'a> FunctionGen<'a> {
     fn span(&self) -> SourceSpan {
         let range = match self.frame.kind {
             FrameKind::Script => self.tree.node(self.tree.root_id()).range,
-            FrameKind::Object(node) | FrameKind::Module(node) => self.tree.node(node).range,
+            FrameKind::Object(node) => self.tree.node(node).range,
         };
         SourceSpan::new(range.start, range.end)
     }
@@ -336,16 +318,6 @@ impl<'a> FunctionGen<'a> {
 
     fn load_binding(&mut self, binding: BindingId) -> Result<(), CompileError> {
         let info = self.binding_at(binding)?;
-        if info.kind == BindingKind::Export && matches!(self.frame.kind, FrameKind::Module(_)) {
-            let Some(staging) = self.frame.staging else {
-                return self.err_node(self.tree.root_id(), "module staging");
-            };
-            let name = self.resolved.name(info.name).as_bytes().to_vec();
-            let name = self.b.name(&name);
-            let feedback = self.b.new_feedback();
-            self.b.load_named_property(staging, name, feedback);
-            return Ok(());
-        }
         match self.plan.location(binding) {
             Location::Reg(reg) => {
                 if self.plan.binding_frame(binding) != self.frame_id {
@@ -373,17 +345,6 @@ impl<'a> FunctionGen<'a> {
 
     fn store_binding(&mut self, binding: BindingId) -> Result<(), CompileError> {
         let info = self.binding_at(binding)?;
-        if info.kind == BindingKind::Export && matches!(self.frame.kind, FrameKind::Module(_)) {
-            let Some(staging) = self.frame.staging else {
-                return self.err_node(self.tree.root_id(), "module staging");
-            };
-            let name = self.resolved.name(info.name).as_bytes().to_vec();
-            let name = self.b.name(&name);
-            let feedback = self.b.new_feedback();
-            self.b
-                .store_named_property_no_shadow(staging, name, feedback);
-            return Ok(());
-        }
         match self.plan.location(binding) {
             Location::Reg(reg) => {
                 if self.plan.binding_frame(binding) != self.frame_id {
@@ -447,44 +408,13 @@ impl<'a> FunctionGen<'a> {
             .unwrap_or_default()
     }
 
-    fn current_module_path(&self) -> String {
-        let mut parts = Vec::new();
-        let mut frame = Some(self.frame_id);
-        while let Some(id) = frame {
-            let info = self.plan.frame(id);
-            if let FrameKind::Module(node) = info.kind
-                && let Some(module) = ModDecl::cast(SyntaxNode::new(self.tree, node))
-                && let Some(path) = module.path()
-            {
-                let segment = path
-                    .segments()
-                    .map(|token| token.text().to_string())
-                    .collect::<Vec<_>>()
-                    .join(".");
-                parts.insert(0, segment);
-            }
-            frame = info.parent;
-        }
-        parts.join(".")
-    }
-
     fn load_global(&mut self, name: &str) {
         let name = self.b.name(name.as_bytes());
         let feedback = self.b.new_feedback();
         self.b.load_global(name, feedback);
     }
 
-    fn generate(
-        mut self,
-    ) -> Result<
-        (
-            Function,
-            Vec<ModuleDecl>,
-            Vec<ModuleExport>,
-            Vec<ModuleImport>,
-        ),
-        CompileError,
-    > {
+    fn generate(mut self) -> Result<Function, CompileError> {
         self.prologue()?;
         if self.tail_callable() {
             let label = self.b.new_label();
@@ -502,22 +432,13 @@ impl<'a> FunctionGen<'a> {
                 let tail = self.tail_callable();
                 self.object_body(object, self.completion, tail)?;
             }
-            FrameKind::Module(node) => {
-                let module = kette_syntax::ast::ModDecl::cast(SyntaxNode::new(self.tree, node))
-                    .expect("module frame points at a ModDecl");
-                self.statements(module.statements(), self.completion)?;
-            }
         }
         self.b.load(self.completion);
         if self.frame.creates_context {
             self.b.pop_context(self.ctx_save);
         }
         self.b.ret();
-        let modules = core::mem::take(&mut self.modules);
-        let exports = core::mem::take(&mut self.exports);
-        let imports = core::mem::take(&mut self.imports);
-        let function = self.finish();
-        Ok((function, modules, exports, imports))
+        Ok(self.finish())
     }
 
     fn prologue(&mut self) -> Result<(), CompileError> {
@@ -594,12 +515,6 @@ impl<'a> FunctionGen<'a> {
             self.b.load(self.b.this_reg());
             self.store_binding(this)?;
         }
-        if matches!(self.frame.kind, FrameKind::Module(_))
-            && let Some(staging) = self.frame.staging
-        {
-            self.b.load(self.b.param(0));
-            self.b.store(staging);
-        }
         Ok(())
     }
 
@@ -631,9 +546,6 @@ impl<'a> FunctionGen<'a> {
                 }
                 Ok(())
             }
-            Stmt::Mod(module) => self.module(module.syntax().id()),
-            Stmt::Use(declaration) => self.use_decl(declaration),
-            Stmt::Export(export) => self.export(export),
         };
         self.source_end(source, span, SourceEntryKind::Stmt);
         result
@@ -654,7 +566,6 @@ impl<'a> FunctionGen<'a> {
             match entry {
                 ObjectEntry::Slot(_) | ObjectEntry::Params(_) => {}
                 ObjectEntry::Let(statement) => self.let_statement(statement)?,
-                ObjectEntry::Export(export) => self.export(export)?,
                 ObjectEntry::Expr(statement) => {
                     if let Some(expr) = statement.expr() {
                         let mut tailed = false;
@@ -1916,8 +1827,18 @@ impl<'a> FunctionGen<'a> {
         temps: &TempScope,
     ) -> Result<(), CompileError> {
         match slot {
-            SlotEntry::Multi(multi) => self.emit_multi_slot(multi, object, temps),
             SlotEntry::Slot(slot) => {
+                if slot.value().is_none() {
+                    let Some(key) = slot.key() else {
+                        return self.err_node(slot.syntax().id(), "missing slot key");
+                    };
+                    let binding = self.binding(key)?;
+                    self.load_binding(binding)?;
+                    let name = self.b.name(key.text().as_bytes());
+                    let feedback = self.b.new_feedback();
+                    self.b.define_named_own_property(object, name, 0, feedback);
+                    return Ok(());
+                }
                 let Some(kind) = slot.kind() else {
                     return self.err_node(slot.syntax().id(), "invalid slot");
                 };
@@ -1964,211 +1885,6 @@ impl<'a> FunctionGen<'a> {
                 Ok(())
             }
         }
-    }
-
-    fn emit_multi_slot(
-        &mut self,
-        slot: SlotMulti<'a>,
-        object: Reg,
-        temps: &TempScope,
-    ) -> Result<(), CompileError> {
-        let Some(value) = slot.value() else {
-            return self.err_node(slot.syntax().id(), "missing slot value");
-        };
-        self.expr(value)?;
-        let value = self.b.stage_acc(temps);
-        for key in slot.key_texts() {
-            let name = self.b.name(key.as_bytes());
-            self.b.load(value);
-            let feedback = self.b.new_feedback();
-            self.b.define_named_own_property(object, name, 0, feedback);
-        }
-        Ok(())
-    }
-
-    fn module(&mut self, node: NodeId) -> Result<(), CompileError> {
-        let module = kette_syntax::ast::ModDecl::cast(SyntaxNode::new(self.tree, node))
-            .expect("module statement");
-        let frame = self.plan.function_of_node[node.0 as usize]
-            .ok_or_else(|| self.error(node, "missing module function"))?;
-        let path = module
-            .path()
-            .map(|path| {
-                path.segments()
-                    .map(|token| token.text().to_string())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let parent = self.current_module_path();
-        let declared = path.join(".");
-        let full = if parent.is_empty() {
-            declared
-        } else {
-            format!("{parent}.{declared}")
-        };
-        self.modules.push(ModuleDecl {
-            path: full,
-            span: SourceSpan::new(
-                module.syntax().text_range().start,
-                module.syntax().text_range().end,
-            ),
-        });
-        let temps = self.b.temp_scope();
-        let registry_feedback = self.b.new_feedback();
-        self.load_global("ModuleRegistry");
-        let registry = self.b.stage_acc(&temps);
-        let method = if module.extend().is_some() {
-            "extend"
-        } else {
-            "declare"
-        };
-        let method = self.b.name(method.as_bytes());
-        self.b
-            .load_named_property(registry, method, registry_feedback);
-        let callee = self.b.stage_acc(&temps);
-        let index = self.b.constant(Constant::Callable(FunctionId(frame.0)));
-        self.b.create_closure(index);
-        let closure = self.b.stage_acc(&temps);
-        let args = if let Some(extension) = module.extend() {
-            let target = self.modules_path(&path, &temps)?;
-            let extension = extension.text().as_bytes().to_vec();
-            let extension = self
-                .b
-                .constant(Constant::String(extension.into_boxed_slice()));
-            self.b.load_constant(extension);
-            let extension = self.b.stage_acc(&temps);
-            vec![target, extension, closure]
-        } else {
-            let name = path.join(".").into_bytes();
-            let name = self.b.constant(Constant::String(name.into_boxed_slice()));
-            self.b.load_constant(name);
-            let name = self.b.stage_acc(&temps);
-            vec![name, closure]
-        };
-        self.call_regs(&temps, callee, registry, &args)
-    }
-
-    fn modules_path(&mut self, path: &[String], temps: &TempScope) -> Result<Reg, CompileError> {
-        self.load_global("Modules");
-        let mut current = self.b.stage_acc(temps);
-        for segment in path {
-            let name = self.b.name(segment.as_bytes());
-            let feedback = self.b.new_feedback();
-            self.b.load_named_property(current, name, feedback);
-            current = self.b.stage_acc(temps);
-        }
-        Ok(current)
-    }
-
-    fn export(&mut self, export: ExportDecl<'a>) -> Result<(), CompileError> {
-        let Some(name) = export.name() else {
-            return self.err_node(export.syntax().id(), "missing export name");
-        };
-        let Some(value) = export.value() else {
-            return self.err_node(export.syntax().id(), "missing export value");
-        };
-        if !matches!(self.frame.kind, FrameKind::Module(_)) {
-            return self.err_node(export.syntax().id(), "export outside module");
-        }
-        let Some(staging) = self.frame.staging else {
-            return self.err_node(export.syntax().id(), "missing module staging");
-        };
-        self.exports.push(ModuleExport {
-            module: self.current_module_path(),
-            name: name.text().to_string(),
-            span: SourceSpan::new(name.text_range().start, name.text_range().end),
-        });
-        let name = self.b.name(name.text().as_bytes());
-        self.expr(value)?;
-        let feedback = self.b.new_feedback();
-        self.b
-            .store_named_property_no_shadow(staging, name, feedback);
-        Ok(())
-    }
-
-    fn use_decl(&mut self, declaration: UseDecl<'a>) -> Result<(), CompileError> {
-        let path = declaration
-            .path()
-            .map(|path| {
-                path.segments()
-                    .map(|token| token.text().to_string())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let prefix = declaration.path().and_then(|path| path.last_segment());
-        if let Some(tree) = declaration.tree() {
-            return self.use_tree(&path, prefix, tree);
-        }
-        let alias = declaration
-            .alias()
-            .or_else(|| declaration.path().and_then(|p| p.last_segment()));
-        let Some(alias) = alias else {
-            return self.err_node(declaration.syntax().id(), "missing import name");
-        };
-        self.imports.push(ModuleImport {
-            module: path.join("."),
-            name: None,
-            alias: alias.text().to_string(),
-            span: SourceSpan::new(alias.text_range().start, alias.text_range().end),
-        });
-        self.import(&path, alias)
-    }
-
-    fn use_tree(
-        &mut self,
-        prefix: &[String],
-        prefix_token: Option<SyntaxToken<'a>>,
-        tree: UseTree<'a>,
-    ) -> Result<(), CompileError> {
-        if tree.has_self() {
-            let Some(alias) = prefix_token else {
-                return self.err_node(tree.syntax().id(), "self import needs a module path");
-            };
-            self.imports.push(ModuleImport {
-                module: prefix.join("."),
-                name: None,
-                alias: alias.text().to_string(),
-                span: SourceSpan::new(alias.text_range().start, alias.text_range().end),
-            });
-            self.import(prefix, alias)?;
-        }
-        for item in tree.items() {
-            let mut full = prefix.to_vec();
-            full.extend(item.path.segments().map(|token| token.text().to_string()));
-            let last = item.path.last_segment();
-            if let Some(nested) = item.tree
-                && item.alias.is_none()
-            {
-                self.use_tree(&full, last, nested)?;
-                continue;
-            }
-            let alias = item.alias.or(last);
-            let Some(alias) = alias else {
-                return self.err_node(tree.syntax().id(), "missing import name");
-            };
-            let module = if full.len() > 1 {
-                full[..full.len() - 1].join(".")
-            } else {
-                String::new()
-            };
-            let name = last.map(|token| token.text().to_string());
-            self.imports.push(ModuleImport {
-                module,
-                name,
-                alias: alias.text().to_string(),
-                span: SourceSpan::new(alias.text_range().start, alias.text_range().end),
-            });
-            self.import(&full, alias)?;
-        }
-        Ok(())
-    }
-
-    fn import(&mut self, path: &[String], alias: SyntaxToken<'a>) -> Result<(), CompileError> {
-        let binding = self.binding(alias)?;
-        let temps = self.b.temp_scope();
-        let value = self.modules_path(path, &temps)?;
-        self.b.load(value);
-        self.store_binding(binding)
     }
 
     fn bind_pattern_acc(&mut self, pattern: Pattern<'a>) -> Result<(), CompileError> {

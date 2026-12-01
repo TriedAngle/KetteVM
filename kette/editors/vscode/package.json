@@ -1,7 +1,7 @@
 {
   "name": "kette-image",
   "displayName": "Kette Image",
-  "description": "Kette live image, semantic highlighting, and REPL",
+  "description": "Kette live image, package-aware reload, semantic highlighting, and REPL",
   "version": "0.1.0",
   "publisher": "kette",
   "engines": {
@@ -190,12 +190,12 @@
         "kette.serverScript": {
           "type": "string",
           "default": "kette/tools/kettels/kettels.ktt",
-          "description": "Headless image LSP script, relative to the workspace root."
+          "description": "Headless package-aware image LSP script, relative to the workspace root."
         },
         "kette.uiScript": {
           "type": "string",
           "default": "kette/tools/kettels/live.ktt",
-          "description": "UI image LSP script, relative to the workspace root."
+          "description": "UI package-aware image LSP script, relative to the workspace root."
         },
         "kette.root": {
           "type": "string",

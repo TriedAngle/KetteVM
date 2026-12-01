@@ -358,30 +358,6 @@ pub struct SourceEntry {
     pub kind: SourceEntryKind,
 }
 
-/// A `mod path { ... }` declaration and its source range.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModuleDecl {
-    pub path: String,
-    pub span: SourceSpan,
-}
-
-/// An `export name = ...` declaration inside a module.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModuleExport {
-    pub module: String,
-    pub name: String,
-    pub span: SourceSpan,
-}
-
-/// A `use path { name as alias }` declaration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModuleImport {
-    pub module: String,
-    pub name: Option<String>,
-    pub alias: String,
-    pub span: SourceSpan,
-}
-
 /// A finished, frozen function: emitted code plus its pools and frame
 /// metadata. Produced by [`FnBuilder::finish`](crate::FnBuilder::finish).
 #[derive(Debug, Clone, Default)]
@@ -421,9 +397,6 @@ pub struct Function {
 #[derive(Debug, Default)]
 pub struct Program {
     functions: Vec<Function>,
-    modules: Vec<ModuleDecl>,
-    exports: Vec<ModuleExport>,
-    imports: Vec<ModuleImport>,
 }
 
 impl Program {
@@ -434,9 +407,6 @@ impl Program {
     pub fn with_capacity(functions: usize) -> Self {
         Self {
             functions: Vec::with_capacity(functions),
-            modules: Vec::new(),
-            exports: Vec::new(),
-            imports: Vec::new(),
         }
     }
 
@@ -449,30 +419,6 @@ impl Program {
     }
 
     /// Freeze a finished function into the table and return its handle.
-    pub fn add_module(&mut self, module: ModuleDecl) {
-        self.modules.push(module);
-    }
-
-    pub fn add_export(&mut self, export: ModuleExport) {
-        self.exports.push(export);
-    }
-
-    pub fn modules(&self) -> &[ModuleDecl] {
-        &self.modules
-    }
-
-    pub fn exports(&self) -> &[ModuleExport] {
-        &self.exports
-    }
-
-    pub fn add_import(&mut self, import: ModuleImport) {
-        self.imports.push(import);
-    }
-
-    pub fn imports(&self) -> &[ModuleImport] {
-        &self.imports
-    }
-
     pub fn add_function(&mut self, function: Function) -> FunctionId {
         let id = FunctionId(self.functions.len() as u32);
         self.functions.push(function);

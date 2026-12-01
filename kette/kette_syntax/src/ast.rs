@@ -2,7 +2,7 @@ use crate::SyntaxKind::{self, *};
 use crate::ops::{AssignOp, BinaryOp, UnaryOp};
 pub use crate::{AstChildren, AstNode};
 
-use crate::{Child, SyntaxElement, SyntaxNode, SyntaxToken, Tree};
+use crate::{Child, SyntaxNode, SyntaxToken, Tree};
 
 macro_rules! ast_node {
     ($name:ident, $kind:ident) => {
@@ -62,11 +62,6 @@ macro_rules! ast_enum {
 ast_node!(Script, Script);
 ast_node!(ExprStmt, ExprStmt);
 ast_node!(LetStmt, LetStmt);
-ast_node!(ModDecl, ModDecl);
-ast_node!(UseDecl, UseDecl);
-ast_node!(UseTree, UseTree);
-ast_node!(ExportDecl, ExportDecl);
-ast_node!(Path, Path);
 ast_node!(PatternName, PatternName);
 ast_node!(PatternArray, PatternArray);
 ast_node!(PatternAlias, PatternAlias);
@@ -87,7 +82,6 @@ ast_node!(MatchExpr, MatchExpr);
 ast_node!(MatchArm, MatchArm);
 ast_node!(Object, Object);
 ast_node!(Slot, Slot);
-ast_node!(SlotMulti, SlotMulti);
 ast_node!(ParamList, ParamList);
 ast_node!(ArgList, ArgList);
 ast_node!(Array, Array);
@@ -137,9 +131,6 @@ ast_enum!(Expr {
 ast_enum!(Stmt {
     Let(LetStmt),
     Expr(ExprStmt),
-    Mod(ModDecl),
-    Use(UseDecl),
-    Export(ExportDecl),
 });
 
 ast_enum!(Pattern {
@@ -158,14 +149,12 @@ ast_enum!(Pattern {
 
 ast_enum!(SlotEntry {
     Slot(Slot),
-    Multi(SlotMulti),
 });
 
 ast_enum!(ObjectEntry {
     Slot(SlotEntry),
     Params(ParamList),
     Let(LetStmt),
-    Export(ExportDecl),
     Expr(ExprStmt),
 });
 
@@ -201,100 +190,6 @@ impl Tree {
 impl<'a> Script<'a> {
     pub fn statements(self) -> AstChildren<'a, Stmt<'a>> {
         self.syntax.children_as()
-    }
-}
-
-impl<'a> ModDecl<'a> {
-    pub fn path(self) -> Option<Path<'a>> {
-        self.syntax.child_as()
-    }
-
-    /// The `extend` target after `mod name extend`.
-    pub fn extend(self) -> Option<SyntaxToken<'a>> {
-        let mut tokens = Tokens::new(self.syntax);
-        while let Some(token) = tokens.next_token() {
-            if token.text() == "extend" {
-                return tokens.next_token().filter(|token| token.kind().is_name());
-            }
-        }
-        None
-    }
-
-    pub fn statements(self) -> AstChildren<'a, Stmt<'a>> {
-        self.syntax.children_as()
-    }
-}
-
-impl<'a> UseDecl<'a> {
-    pub fn path(self) -> Option<Path<'a>> {
-        self.syntax.child_as()
-    }
-
-    pub fn alias(self) -> Option<SyntaxToken<'a>> {
-        let mut tokens = Tokens::new(self.syntax);
-        while let Some(token) = tokens.next_token() {
-            if token.kind() == As {
-                return tokens.next_token().filter(|token| token.kind().is_name());
-            }
-        }
-        None
-    }
-
-    pub fn tree(self) -> Option<UseTree<'a>> {
-        self.syntax.child_as()
-    }
-}
-
-impl<'a> UseTree<'a> {
-    pub fn items(self) -> UseItems<'a> {
-        UseItems {
-            elements: Elements::new(self.syntax),
-            done: false,
-        }
-    }
-
-    pub fn paths(self) -> AstChildren<'a, Path<'a>> {
-        self.syntax.children_as()
-    }
-
-    pub fn trees(self) -> AstChildren<'a, UseTree<'a>> {
-        self.syntax.children_as()
-    }
-
-    pub fn has_self(self) -> bool {
-        self.syntax.tokens().any(|token| {
-            token.kind() == SelfKw
-                && token
-                    .parent()
-                    .is_some_and(|parent| parent.id() == self.syntax.id())
-        })
-    }
-}
-
-impl<'a> ExportDecl<'a> {
-    pub fn name(self) -> Option<SyntaxToken<'a>> {
-        self.syntax
-            .tokens()
-            .filter(|token| token.kind().is_name())
-            .nth(1)
-    }
-
-    pub fn value(self) -> Option<Expr<'a>> {
-        self.syntax.child_as()
-    }
-}
-
-impl<'a> Path<'a> {
-    pub fn segments(self) -> impl Iterator<Item = SyntaxToken<'a>> + 'a {
-        self.syntax.tokens().filter(|token| token.kind().is_name())
-    }
-
-    pub fn last_segment(self) -> Option<SyntaxToken<'a>> {
-        let mut last = None;
-        for token in self.segments() {
-            last = Some(token);
-        }
-        last
     }
 }
 
@@ -524,39 +419,16 @@ impl<'a> Slot<'a> {
     }
 }
 
-impl<'a> SlotMulti<'a> {
-    pub fn keys(self) -> impl Iterator<Item = SyntaxToken<'a>> + 'a {
-        self.syntax.tokens().filter(|token| token.kind().is_name())
-    }
-
-    pub fn key_texts(self) -> impl Iterator<Item = &'a str> + 'a {
-        self.keys().map(|token| token.text())
-    }
-
-    pub fn value(self) -> Option<Expr<'a>> {
-        self.syntax.child_as()
-    }
-}
-
 impl<'a> SlotEntry<'a> {
     pub fn single(self) -> Option<Slot<'a>> {
         match self {
             Self::Slot(slot) => Some(slot),
-            Self::Multi(_) => None,
-        }
-    }
-
-    pub fn multi(self) -> Option<SlotMulti<'a>> {
-        match self {
-            Self::Multi(slot) => Some(slot),
-            Self::Slot(_) => None,
         }
     }
 
     pub fn value(self) -> Option<Expr<'a>> {
         match self {
             Self::Slot(slot) => slot.value(),
-            Self::Multi(slot) => slot.value(),
         }
     }
 }
@@ -866,109 +738,6 @@ impl<'a> Iterator for Params<'a> {
                 _ => {}
             }
         }
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct UseItem<'a> {
-    pub path: Path<'a>,
-    pub alias: Option<SyntaxToken<'a>>,
-    pub tree: Option<UseTree<'a>>,
-}
-
-pub struct UseItems<'a> {
-    elements: Elements<'a>,
-    done: bool,
-}
-
-impl<'a> Iterator for UseItems<'a> {
-    type Item = UseItem<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        loop {
-            match self.elements.next_element()? {
-                SyntaxElement::Token(token) => match token.kind() {
-                    LBrace | Comma | SelfKw => continue,
-                    RBrace => {
-                        self.done = true;
-                        return None;
-                    }
-                    _ => {
-                        self.done = true;
-                        return None;
-                    }
-                },
-                SyntaxElement::Node(node) => {
-                    let path = match Path::cast(node) {
-                        Some(path) => path,
-                        None => {
-                            self.done = true;
-                            return None;
-                        }
-                    };
-                    let alias = if self.elements.peek_kind() == Some(As) {
-                        self.elements.next_element();
-                        self.elements
-                            .next_element()
-                            .and_then(SyntaxElement::as_token)
-                            .filter(|token| token.kind().is_name())
-                    } else {
-                        None
-                    };
-                    let tree = match self.elements.peek_element() {
-                        Some(SyntaxElement::Node(node)) if UseTree::can_cast(node.kind()) => {
-                            self.elements.next_element();
-                            UseTree::cast(node)
-                        }
-                        _ => None,
-                    };
-                    return Some(UseItem { path, alias, tree });
-                }
-            }
-        }
-    }
-}
-
-#[derive(Clone)]
-struct Elements<'a> {
-    tree: &'a Tree,
-    iter: std::slice::Iter<'a, Child>,
-}
-
-impl<'a> Elements<'a> {
-    fn new(node: SyntaxNode<'a>) -> Self {
-        Self {
-            tree: node.tree(),
-            iter: node.tree().children(node.id()).iter(),
-        }
-    }
-
-    fn next_element(&mut self) -> Option<SyntaxElement<'a>> {
-        for child in self.iter.by_ref() {
-            let element = match *child {
-                Child::Node(id) => SyntaxElement::Node(SyntaxNode::new(self.tree, id)),
-                Child::Token(id) => SyntaxElement::Token(SyntaxToken::new(self.tree, id)),
-            };
-            if let SyntaxElement::Token(token) = element
-                && token.kind().is_trivia()
-            {
-                continue;
-            }
-            return Some(element);
-        }
-        None
-    }
-
-    fn peek_element(&self) -> Option<SyntaxElement<'a>> {
-        self.clone().next_element()
-    }
-
-    fn peek_kind(&self) -> Option<SyntaxKind> {
-        self.peek_element().map(SyntaxElement::kind)
     }
 }
 

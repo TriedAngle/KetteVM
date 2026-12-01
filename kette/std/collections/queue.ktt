@@ -1,4 +1,4 @@
-use sync { Condition, Mutex }
+let { Condition, Mutex, ... } = std.sync
 
 let QueueTraits = {
     new: {
@@ -108,10 +108,18 @@ let QueueTraits = {
 
 let Queue = {
     traits*: QueueTraits
-    items, head, count, capacity, lock, notEmpty, closed: undefined
+    items: null,
+    head: null,
+    count: null,
+    capacity: null,
+    lock: null,
+    notEmpty: null,
+    closed: null,
 }
 
-mod collections.queue {
-    export Queue = Queue
-    export QueueTraits = QueueTraits
+
+
+{
+    Queue,
+    QueueTraits,
 }

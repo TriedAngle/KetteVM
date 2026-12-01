@@ -1,5 +1,7 @@
-use threads { Thread }
-use ui { OP_RECT, SIZE_FILL, Space, Widgets, rgb }
+std.packages.ensure("std.ui")
+
+let Thread = std.threads.Thread
+let { OP_RECT, SIZE_FILL, Space, Widgets, rgb, ... } = std.ui
 
 let space = Space.new(800, 600)
 let order = []

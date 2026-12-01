@@ -1,0 +1,329 @@
+// Filesystem package loader.
+//
+// A package is a directory containing package.ktt. The manifest returns an
+// object with requires, units, init and optional target. Unit files return an
+// object that is merged into the unit target.
+
+let splitPath = |name| {
+    let parts = []
+    let part = ""
+    let* visit = |i| {
+        if i < name.length {
+            let ch = name[i]
+            if ch == "." {
+                if part == "" {
+                    throw "invalid package path: " + name
+                }
+                parts.push(part)
+                part = ""
+            } else {
+                part = part + ch
+            }
+            visit(i + 1)
+        }
+    }
+    visit(0)
+    if part == "" {
+        throw "invalid package path: " + name
+    }
+    parts.push(part)
+    parts
+}
+
+let endsWith = |text, suffix| {
+    if suffix.length > text.length {
+        return false
+    }
+    let offset = text.length - suffix.length
+    let index = 0
+    let matched = true
+    while index < suffix.length {
+        if text[offset + index] != suffix[index] {
+            matched = false
+            break
+        }
+        index = index + 1
+    }
+    matched
+}
+
+let packageDir = |rootPath, rest| {
+    if rest.length == 0 {
+        rootPath
+    } else {
+        rootPath + "/" + rest.join("/")
+    }
+}
+
+let packages = {
+    roots: {}
+    packages: {}
+    loaded: {}
+    loading: {}
+    owners: {}
+    unitFiles: {}
+
+    addRoot: |a, b, c| {
+        let object = a
+        let path = b
+        let name = c
+        if Object.getPrototypeOf(a) != Object.prototype {
+            name = a
+            object = b
+            path = c
+        }
+        if name == null {
+            name = ""
+            let index = 0
+            while index < path.length {
+                let ch = path[index]
+                if ch == "/" {
+                    name = ""
+                } else {
+                    name = name + ch
+                }
+                index = index + 1
+            }
+        }
+        self.roots[name] = {
+            object,
+            path,
+        }
+        object
+    }
+
+    resolve: |name| {
+        let parts = splitPath(name)
+        let first = parts[0]
+        let root = self.roots[first]
+        if root == null {
+            throw "unknown package root: " + first
+        }
+        {
+            name,
+            root,
+            rest: parts.slice(1)
+        }
+    }
+
+    ensureObject: |name| {
+        let target = self.resolve(name)
+        let current = target.root.object
+        target.rest.forEach(|part| {
+            if current[part] == null {
+                current[part] = {}
+            }
+            current = current[part]
+        })
+        current
+    }
+
+    validate: |name, manifest| {
+        if manifest == null or Object.getPrototypeOf(manifest) != Object.prototype {
+            throw "package " + name + " must return a manifest object"
+        }
+        let allowed = ["requires", "units", "init", "target", "open"]
+        Object.getOwnPropertyNames(manifest).forEach(|key| {
+            if !allowed.includes(key) {
+                throw "unknown package manifest field: " + key
+            }
+        })
+        if manifest.requires != null and !Array.isArray(manifest.requires) {
+            throw "package requires must be an array: " + name
+        }
+        if manifest.units != null and !Array.isArray(manifest.units) {
+            throw "package units must be an array: " + name
+        }
+    }
+
+    merge: |targetPath, target, values, file, open| {
+        let owner = self.owners[targetPath]
+        if owner == null {
+            owner = {}
+            self.owners[targetPath] = owner
+        }
+        let names = Object.getOwnPropertyNames(values)
+        names.forEach(|name| {
+            let existing = owner[name]
+            if existing != null and existing != file and !open {
+                throw "package definition conflict: " + targetPath + "." + name
+            }
+            owner[name] = file
+            target[name] = values[name]
+        })
+        {
+            targetPath,
+            names,
+        }
+    }
+
+    removeFile: |file| {
+        let entries = self.unitFiles[file]
+        if entries == null {
+            return 0
+        }
+        let index = 0
+        while index < entries.length {
+            let entry = entries[index]
+            let owner = self.owners[entry.targetPath]
+            if owner != null {
+                let nameIndex = 0
+                while nameIndex < entry.names.length {
+                    let name = entry.names[nameIndex]
+                    if owner[name] == file {
+                        Object.deleteProperty(self.ensureObject(entry.targetPath), name)
+                        Object.deleteProperty(owner, name)
+                    }
+                    nameIndex = nameIndex + 1
+                }
+            }
+            index = index + 1
+        }
+        self.unitFiles[file] = null
+        0
+    }
+
+    loadUnit: |packageName, dir, entry, defaultTarget, open| {
+        let file = if entry != null and entry.file != null { entry.file } else { entry }
+        let targetPath = defaultTarget
+        if entry != null and entry.into != null {
+            targetPath = entry.into
+        }
+        let path = dir + "/" + file
+        let values = KetteTools.evalFile(path)
+        self.removeFile(path)
+        if values == null {
+            return 0
+        }
+        let target = self.ensureObject(targetPath)
+        let record = self.merge(targetPath, target, values, path, open)
+        let entries = self.unitFiles[path]
+        if entries == null {
+            entries = []
+            self.unitFiles[path] = entries
+        }
+        entries.push(record)
+        0
+    }
+
+    ensure: |name| {
+        let loaded = self.loaded[name]
+        if loaded != null {
+            return loaded
+        }
+        let loading = self.loading[name]
+        if loading != null {
+            return loading
+        }
+
+        let targetInfo = self.resolve(name)
+        let dir = packageDir(targetInfo.root.path, targetInfo.rest)
+        let manifest = KetteTools.evalFile(dir + "/package.ktt")
+        self.validate(name, manifest)
+
+        let targetPath = if manifest.target != null { manifest.target } else { name }
+        let target = self.ensureObject(targetPath)
+        let open = manifest.open == true
+
+        self.loading[name] = target
+        let requires = if manifest.requires != null { manifest.requires } else { [] }
+        let units = if manifest.units != null { manifest.units } else { [] }
+
+        try {
+            requires.forEach(|dependency| {
+                self.ensure(dependency)
+            })
+            let files = []
+            units.forEach(|entry| {
+                let file = if entry != null and entry.file != null { entry.file } else { entry }
+                files.push(dir + "/" + file)
+                self.loadUnit(name, dir, entry, targetPath, open)
+            })
+            self.packages[name] = {
+                name,
+                dir,
+                targetPath,
+                target,
+                files,
+                manifest,
+            }
+            if manifest.init != null {
+                manifest.init()
+            }
+        } catch (error) {
+            self.loading[name] = null
+            throw error
+        }
+
+        self.loading[name] = null
+        self.loaded[name] = target
+        target
+    }
+
+    require: |name| {
+        self.ensure(name)
+    }
+
+    load: |name| {
+        self.ensure(name)
+    }
+
+
+    packageForFile: |file| {
+        let names = Object.getOwnPropertyNames(self.packages)
+        let index = 0
+        while index < names.length {
+            let name = names[index]
+            let info = self.packages[name]
+            if info != null {
+                let fileIndex = 0
+                while fileIndex < info.files.length {
+                    let candidate = info.files[fileIndex]
+                    if candidate == file or endsWith(file, candidate) {
+                        return name
+                    }
+                    fileIndex = fileIndex + 1
+                }
+            }
+            index = index + 1
+        }
+        null
+    }
+
+    reloadFile: |file| {
+        let name = self.packageForFile(file)
+        if name == null {
+            return KetteTools.evalFile(file)
+        }
+        self.reload(name)
+    }
+
+    reload: |name| {
+        let info = self.packages[name]
+        if info == null {
+            return self.ensure(name)
+        }
+        let index = 0
+        while index < info.files.length {
+            self.removeFile(info.files[index])
+            index = index + 1
+        }
+        self.loaded[name] = null
+        self.loading[name] = null
+        self.packages[name] = null
+        self.ensure(name)
+    }
+}
+
+if globalThis.std == null {
+    globalThis.std = {}
+}
+if globalThis.vendor == null {
+    globalThis.vendor = {}
+}
+
+std.packages = packages
+packages.addRoot(std, "kette/std")
+packages.addRoot(vendor, "kette/vendor")
+
+packages

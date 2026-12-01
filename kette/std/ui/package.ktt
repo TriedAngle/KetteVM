@@ -1,0 +1,10 @@
+{
+    requires: ["std"]
+    units: [
+        { file: "event.ktt", into: "std.ui" },
+        { file: "constraints.ktt", into: "std.ui" },
+        { file: "node.ktt", into: "std.ui" },
+        { file: "ui.ktt", into: "std.ui" },
+        { file: "verify.ktt", into: "std.ui" },
+    ]
+}

@@ -90,7 +90,7 @@ class CommandsViewProvider {
   <button data-command="kette.startHeadlessImage" class="secondary">Start Headless Image</button>
   <button data-command="kette.restart" class="secondary">Restart Image</button>
 
-  <p class="hint">Eval sends text to the running image. It does not re-evaluate on every keystroke.</p>
+  <p class="hint">Eval sends text to the running image. Saving a package file reloads its owning package.</p>
 <script>
   const vscode = acquireVsCodeApi();
   for (const button of document.querySelectorAll("button")) {

@@ -13,7 +13,6 @@ pub struct FrameId(pub u32);
 pub enum FrameKind {
     Script,
     Object(NodeId),
-    Module(NodeId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +31,6 @@ pub struct Frame {
     pub params: Vec<BindingId>,
     pub rest: Option<BindingId>,
     pub self_binding: Option<BindingId>,
-    pub staging: Option<Reg>,
     pub local_count: u32,
     pub context_slots: u32,
     pub creates_context: bool,
@@ -106,10 +104,6 @@ impl Plan {
                     };
                     locations[binding.0 as usize] = Some(slot);
                 }
-            }
-            if matches!(frame.kind, FrameKind::Module(_)) {
-                frame.staging = Some(Reg::new(register as i32));
-                register += 1;
             }
             frame.local_count = register;
             frame.context_slots = context;
@@ -200,7 +194,6 @@ impl<'a> Planner<'a> {
             params: Vec::new(),
             rest: None,
             self_binding: None,
-            staging: None,
             local_count: 0,
             context_slots: 0,
             creates_context: true,
@@ -214,7 +207,7 @@ impl<'a> Planner<'a> {
         let id = FrameId(self.frames.len() as u32);
         let recursive_binding = match kind {
             FrameKind::Object(node) => self.recursive_values[node.0 as usize],
-            _ => None,
+            FrameKind::Script => None,
         };
         self.frames.push(Frame {
             kind,
@@ -224,14 +217,13 @@ impl<'a> Planner<'a> {
             params: Vec::new(),
             rest: None,
             self_binding: None,
-            staging: None,
             local_count: 0,
             context_slots: 0,
             creates_context: false,
             recursive_binding,
         });
         self.frame_of_scope[scope.0 as usize] = Some(id);
-        if let FrameKind::Object(node) | FrameKind::Module(node) = kind {
+        if let FrameKind::Object(node) = kind {
             self.function_of_node[node.0 as usize] = Some(id);
         }
         id
@@ -286,20 +278,6 @@ impl<'a> Planner<'a> {
             Stmt::Expr(statement) => {
                 if let Some(expr) = statement.expr() {
                     self.expr(expr, frame);
-                }
-            }
-            Stmt::Mod(module) => {
-                let scope = self
-                    .resolved
-                    .scope_of(module.syntax().id())
-                    .expect("module scope");
-                let child = self.new_frame(FrameKind::Module(module.syntax().id()), scope, frame);
-                self.statements(module.statements(), child);
-            }
-            Stmt::Use(_) => {}
-            Stmt::Export(export) => {
-                if let Some(value) = export.value() {
-                    self.expr(value, frame);
                 }
             }
         }
@@ -443,19 +421,11 @@ impl<'a> Planner<'a> {
         }
 
         for entry in object.entries() {
-            if let ObjectEntry::Slot(slot) = entry {
-                match slot {
-                    kette_syntax::ast::SlotEntry::Slot(slot) => {
-                        if let Some(value) = slot.value() {
-                            self.expr(value, frame);
-                        }
-                    }
-                    kette_syntax::ast::SlotEntry::Multi(slot) => {
-                        if let Some(value) = slot.value() {
-                            self.expr(value, frame);
-                        }
-                    }
-                }
+            if let ObjectEntry::Slot(slot) = entry
+                && let kette_syntax::ast::SlotEntry::Slot(slot) = slot
+                && let Some(value) = slot.value()
+            {
+                self.expr(value, frame);
             }
         }
 
@@ -472,11 +442,6 @@ impl<'a> Planner<'a> {
                 ObjectEntry::Let(statement) => {
                     self.note_recursive_value(statement);
                     if let Some(value) = statement.value() {
-                        self.expr(value, frame);
-                    }
-                }
-                ObjectEntry::Export(export) => {
-                    if let Some(value) = export.value() {
                         self.expr(value, frame);
                     }
                 }

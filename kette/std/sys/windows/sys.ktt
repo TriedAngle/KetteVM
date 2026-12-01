@@ -1,10 +1,11 @@
-use ffi { self, Ptr, i32, i64, u32, u64, f32 }
+let ffi = std.ffi
+let { Ptr, i32, i64, u32, u64, f32, ... } = std.ffi
 
 let lib = ffi.library("ucrtbase.dll")
 let WString = ffi.pointer(ffi.char16)
 
 let raw = {
-    lib: lib,
+    lib,
     fopen: lib.fn("_wfopen", [WString, WString], Ptr),
     tmpfile: lib.fn("tmpfile", [], Ptr),
     fclose: lib.fn("fclose", [Ptr], i32),
@@ -63,9 +64,11 @@ let getenv = |name| {
     ffi.wstring_at(value)
 }
 
-mod sys.windows {
-    export raw = raw
-    export getcwd = getcwd
-    export chdir = chdir
-    export getenv = getenv
+
+
+{
+    raw,
+    getcwd,
+    chdir,
+    getenv,
 }

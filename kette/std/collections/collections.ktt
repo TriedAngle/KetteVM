@@ -1,10 +1,5 @@
-let errors = Modules.error
-let ElementDoesNotExist = errors.ElementDoesNotExist
-let IndexOutOfBounds = errors.IndexOutOfBounds
-let UnimplementedError = errors.UnimplementedError
-let ConcurrentModificationError = errors.ConcurrentModificationError
-let NoSuchElementError = errors.NoSuchElementError
-let IllegalStateError = errors.IllegalStateError
+let errors = std.error
+let { ElementDoesNotExist, IndexOutOfBounds, UnimplementedError, ConcurrentModificationError, NoSuchElementError, IllegalStateError, ... } = errors
 
 let Collection = {
     size: { throw UnimplementedError("size") }
@@ -187,7 +182,7 @@ let Collection = {
     copyFilteredBy: |block| {
         self.filter(self.emptyCopy(), block)
     }
-    asSequence: { Modules.collections.sequence.Sequence.from(self) }
+    asSequence: { std.collections.sequence.Sequence.from(self) }
 }
 
 let MutableCollection = {
@@ -206,8 +201,8 @@ let MutableCollection = {
         self
     }
     mapSelf: |block| {
-        let values = Modules.collections.sequence.Sequence.new()
-        let keys = Modules.collections.sequence.Sequence.new()
+        let values = std.collections.sequence.Sequence.new()
+        let keys = std.collections.sequence.Sequence.new()
         self.forEachWithKey(|value, key| {
             values.add(value)
             keys.add(key)
@@ -219,8 +214,8 @@ let MutableCollection = {
         self
     }
     filterSelf: |block| {
-        let values = Modules.collections.sequence.Sequence.new()
-        let keys = Modules.collections.sequence.Sequence.new()
+        let values = std.collections.sequence.Sequence.new()
+        let keys = std.collections.sequence.Sequence.new()
         self.forEachWithKey(|value, key| {
             values.add(value)
             keys.add(key)
@@ -293,7 +288,7 @@ let Indexable = {
         }
     }
     keys: {
-        self.map(Modules.collections.sequence.Sequence.new(), |value, key| { key })
+        self.map(std.collections.sequence.Sequence.new(), |value, key| { key })
     }
     indexOf: |value| {
         let iterator = self.iterator()
@@ -596,7 +591,10 @@ let IteratorTraits = {
 
 let Iter = {
     traits*: IteratorTraits
-    source, index, lastRet, version: undefined
+    source: null,
+    index: null,
+    lastRet: null,
+    version: null,
     newWithSource: |source| {
         let it = self.clone()
         it.source = source
@@ -607,10 +605,12 @@ let Iter = {
     }
 }
 
-mod collections.traits {
-    export Collection = Collection
-    export MutableCollection = MutableCollection
-    export Indexable = Indexable
-    export MutableIndexable = MutableIndexable
-    export IteratorTraits = IteratorTraits
+
+
+{
+    Collection,
+    MutableCollection,
+    Indexable,
+    MutableIndexable,
+    IteratorTraits,
 }

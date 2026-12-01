@@ -1,4 +1,5 @@
-use ffi { self, Ptr, void, i32, u32, i64, f32, f64, u8, u64, CString }
+let ffi = std.ffi
+let { Ptr, void, i32, u32, i64, f32, f64, u8, u64, CString, ... } = std.ffi
 
 let lib = ffi.library(null)
 let errno_location = if KetteTools.primitives.os.name == "macos" {
@@ -8,7 +9,7 @@ let errno_location = if KetteTools.primitives.os.name == "macos" {
 }
 
 let raw = {
-    lib: lib,
+    lib,
     fopen: lib.fn("fopen", [CString, CString], Ptr),
     tmpfile: lib.fn("tmpfile", [], Ptr),
     fclose: lib.fn("fclose", [Ptr], i32),
@@ -40,7 +41,7 @@ let raw = {
     read: lib.fn("read", [i32, Ptr, u64], i64),
     write: lib.fn("write", [i32, Ptr, u64], i64),
     poll: lib.fn("poll", [Ptr, u32, i32], i32),
-    errno_location: errno_location,
+    errno_location,
 }
 
 let getcwd = {
@@ -82,9 +83,11 @@ let getenv = |name| {
     ffi.string_at(value)
 }
 
-mod sys.libc {
-    export raw = raw
-    export getcwd = getcwd
-    export chdir = chdir
-    export getenv = getenv
+
+
+{
+    raw,
+    getcwd,
+    chdir,
+    getenv,
 }

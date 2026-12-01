@@ -53,9 +53,11 @@ let waker = Thread.newPlatform("kette-waker", {
 })
 waker.start()
 
-mod threads {
-    export Thread = Thread
-    export wake = wake
-    export interrupt = interrupt
-    export parkNanos = parkNanos
+
+
+{
+    Thread,
+    wake,
+    interrupt,
+    parkNanos,
 }
