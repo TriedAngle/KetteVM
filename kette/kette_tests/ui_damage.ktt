@@ -1,0 +1,75 @@
+std.packages.ensure("std.ui")
+
+let { Insets, Space, Widgets, rgb, ... } = std.ui
+
+let space = Space.new(400, 300)
+let box = Widgets.Box(20, 20, rgb(10, 20, 30))
+let row = Widgets.Row(Insets.all(0), 0, [box])
+let win = Widgets.Window("w", 10, 10, 100, 80, row)
+space.root.addChild(win)
+space.pulse()
+Test.assert(space.damageFull, 1)
+space.clearDamage()
+Test.assert(space.damage, null)
+
+// A move damages the old and the new bounds.
+win.constraints.position.x = 50
+win.constraints.position.y = 40
+win.x = 50
+win.y = 40
+win.requestPaint()
+space.pulse()
+Test.assert(space.damageFull, 0)
+Test.assert(space.damages.length, 2)
+Test.assert(space.damage.x0, 10)
+Test.assert(space.damage.y0, 10)
+Test.assert(space.damage.x1, 150)
+Test.assert(space.damage.y1, 120)
+
+// A content change only damages the changed subtree.
+space.clearDamage()
+box.color = rgb(30, 20, 10)
+box.markPaint()
+space.pulse()
+Test.assert(space.damageFull, 0)
+Test.assert(space.damage != null, true)
+Test.assert(space.damage.x0 >= win.x, true)
+Test.assert(space.damage.y0 >= win.y, true)
+Test.assert(space.damage.x1 - space.damage.x0 < win.w, true)
+Test.assert(space.damage.y1 - space.damage.y0 < win.h, true)
+
+// Damage does not reach an unrelated window.
+let other = Widgets.Window("other", 250, 200, 100, 80, Widgets.Box(0, 0, rgb(1, 2, 3)))
+space.root.addChild(other)
+space.pulse()
+space.clearDamage()
+box.color = rgb(40, 30, 20)
+box.markPaint()
+space.pulse()
+Test.assert(space.damage.x1 < 250, true)
+Test.assert(space.damage.y1 < 200, true)
+
+// Explicit damage rects are clipped to the space.
+space.clearDamage()
+space.damageRect(-20, -10, 50, 30)
+Test.assert(space.damage.x0, 0)
+Test.assert(space.damage.y0, 0)
+Test.assert(space.damage.x1, 50)
+Test.assert(space.damage.y1, 30)
+space.damageRect(390, 290, 500, 400)
+Test.assert(space.damage.x1, 400)
+Test.assert(space.damage.y1, 300)
+
+// Too many rectangles fall back to a full repaint.
+space.clearDamage()
+let i = 0
+while i < 65 {
+    space.damageRect(i, i, i + 2, i + 2)
+    i = i + 1
+}
+Test.assert(space.damageFull, 1)
+
+// Large damage falls back to a full repaint.
+space.clearDamage()
+space.damageRect(0, 0, 400, 300)
+Test.assert(space.damageFull, 1)

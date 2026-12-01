@@ -87,6 +87,21 @@ let MapTraits = {
     get?: |key| {
         self.getOrElse(key, { null })
     }
+    lookup: |key| {
+        let mask = self.capacity - 1
+        let index = Object.keyHash(key) &&& mask
+        let slots = self.slots
+        while true {
+            let base = index * 3
+            let state = slots[base]
+            if state == 0 {
+                return null
+            } else if state == 1 and slots[base + 1] == key {
+                return slots[base + 2]
+            }
+            index = (index + 1) &&& mask
+        }
+    }
     getOrElse: |key, block| {
         let mask = self.capacity - 1
         let index = Object.keyHash(key) &&& mask

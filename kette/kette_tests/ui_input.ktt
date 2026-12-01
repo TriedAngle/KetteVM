@@ -1,15 +1,14 @@
 std.packages.ensure("std.ui")
 
-let { ClickEvent, DoubleClickEvent, DragEvent, DragEndEvent, DragStartEvent, Event, KeyDownEvent, KeyUpEvent, MouseDownEvent, MouseEnterEvent, MouseLeaveEvent, MouseMoveEvent, MouseUpEvent, Widgets, Space, Splitter, rgb, ... } = std.ui
+let { ClickEvent, DoubleClickEvent, DragEvent, DragEndEvent, DragStartEvent, Event, Insets, KeyDownEvent, KeyUpEvent, MouseDownEvent, MouseEnterEvent, MouseLeaveEvent, MouseMoveEvent, MouseUpEvent, Widgets, Space, Splitter, rgb, ... } = std.ui
 
 let hitSpace = Space.new(200, 200)
 let outer = Widgets.Box(100, 100, rgb(10, 20, 30))
 let inner = Widgets.Box(50, 50, rgb(40, 50, 60))
-inner.x = 10
-inner.y = 10
+inner.constraints.position = { x: 10, y: 10 }
 outer.addChild(inner)
 let clipped = Widgets.Box(50, 50, rgb(70, 80, 90))
-clipped.x = 120
+clipped.constraints.position = { x: 120, y: 0 }
 outer.addChild(clipped)
 outer.clip = 1
 hitSpace.root.addChild(outer)
@@ -24,7 +23,7 @@ Test.assert(hitSpace.pick(20, 20) == outer, true)
 let hoverSpace = Space.new(200, 100)
 let leftBox = Widgets.Box(50, 50, rgb(1, 2, 3))
 let rightBox = Widgets.Box(50, 50, rgb(4, 5, 6))
-rightBox.x = 60
+rightBox.constraints.position = { x: 60, y: 0 }
 hoverSpace.root.addChild(leftBox)
 hoverSpace.root.addChild(rightBox)
 hoverSpace.pulse()
@@ -203,7 +202,7 @@ Test.assert(windowNode.y, 80)
 let splitSpace = Space.new(800, 600)
 let splitLeft = Widgets.Box(60, 44, rgb(200, 80, 80))
 let splitRight = Widgets.Box(0, 44, rgb(80, 160, 80))
-let splitRow = Splitter.row(8, 8, splitLeft, splitRight, rgb(120, 120, 140))
+let splitRow = Splitter.row(Insets.all(8), 8, splitLeft, splitRight, rgb(120, 120, 140))
 let splitWindow = Widgets.Window("W", 60, 60, 360, 200, splitRow)
 splitSpace.root.addChild(splitWindow)
 splitSpace.pulse()

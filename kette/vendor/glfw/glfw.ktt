@@ -1,5 +1,5 @@
 let { ffi, sys, ... } = std
-let { Ptr, void, i32, f64, CString, ... } = ffi
+let { Ptr, void, i32, u32, f64, CString, ... } = ffi
 let CLIENT_API = 139265
 let NO_API = 0
 
@@ -9,6 +9,15 @@ let ClientApi = ffi.enum({
 })
 let Key = ffi.enum({
     escape: 256
+    enter: 257
+    tab: 258
+    backspace: 259
+    delete: 261
+    right: 262
+    left: 263
+    down: 264
+    up: 265
+    space: 32
     r: 82
     n: 78
 })
@@ -77,6 +86,7 @@ let raw = {
     poll_events: lib.fn("glfwPollEvents", [], void),
     wait_events_timeout: lib.fn("glfwWaitEventsTimeout", [f64], void),
     post_empty_event: lib.fn("glfwPostEmptyEvent", [], void),
+    focus_window: lib.fn("glfwFocusWindow", [Ptr], void),
     set_window_refresh_callback: lib.fn("glfwSetWindowRefreshCallback", [Ptr, Ptr], void),
     framebuffer_size: lib.fn("glfwGetFramebufferSize", [Ptr, Ptr, Ptr], void),
     window_size: lib.fn("glfwGetWindowSize", [Ptr, Ptr, Ptr], void),
@@ -87,6 +97,7 @@ let raw = {
     get_cursor_pos: lib.fn("glfwGetCursorPos", [Ptr, Ptr, Ptr], void),
     get_mouse_button: lib.fn("glfwGetMouseButton", [Ptr, i32], i32),
     set_key_callback: lib.fn("glfwSetKeyCallback", [Ptr, Ptr], void),
+    set_char_callback: lib.fn("glfwSetCharCallback", [Ptr, Ptr], void),
     glfwGetCocoaWindow,
     glfwGetX11Display,
     glfwGetX11Window,
@@ -118,6 +129,71 @@ let framebuffer_coords = |handle, x, y| {
     window_size.free()
     frame_size.free()
     result
+}
+
+let LETTERS = "abcdefghijklmnopqrstuvwxyz"
+let LETTERS_UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+let DIGITS = "0123456789"
+let PUNCT = {
+    39: "'"
+    44: ","
+    45: "-"
+    46: "."
+    47: "/"
+    59: ";"
+    61: "="
+    91: "["
+    92: "\\"
+    93: "]"
+    96: "`"
+}
+let PUNCT_SHIFT = {
+    39: "\""
+    44: "<"
+    45: "_"
+    46: ">"
+    47: "?"
+    59: ":"
+    61: "+"
+    91: "{"
+    92: "|"
+    93: "}"
+    96: "~"
+}
+
+let key_text = |key, mods| {
+    let shift = (mods &&& 1) != 0
+    if key >= 65 and key <= 90 {
+        if shift {
+            return LETTERS_UPPER[key - 65]
+        }
+        return LETTERS[key - 65]
+    }
+    if key >= 48 and key <= 57 {
+        if shift {
+            let shifted = {
+                48: ")"
+                49: "!"
+                50: "@"
+                51: "#"
+                52: "$"
+                53: "%"
+                54: "^"
+                55: "&"
+                56: "*"
+                57: "("
+            }
+            return shifted[key]
+        }
+        return DIGITS[key - 48]
+    }
+    if key == 32 {
+        return " "
+    }
+    if shift {
+        return PUNCT_SHIFT[key]
+    }
+    return PUNCT[key]
 }
 
 let WindowTraits = {
@@ -153,6 +229,7 @@ let WindowTraits = {
         }
         window.disposed = false
         window.keyCallback = null
+        window.charCallback = null
         window.cursorCallback = null
         window.mouseCallback = null
         window.refreshCallback = null
@@ -225,6 +302,11 @@ let WindowTraits = {
         raw.time()
     }
 
+    focus: {
+        raw.focus_window(self.handle)
+        self
+    }
+
     cursor: {
         let position = ffi.array(f64, 2).new()
         raw.get_cursor_pos(self.handle, position.add(0), position.add(1))
@@ -254,11 +336,26 @@ let WindowTraits = {
                 if key_name == null {
                     key_name = key
                 }
-                callback(key_name, scancode, Action.fromValue(action), mods)
+                callback(
+                    key_name,
+                    scancode,
+                    Action.fromValue(action),
+                    mods,
+                    key_text(key, mods)
+                )
             }
         )
         self.keyCallback = wrapped
         raw.set_key_callback(self.handle, wrapped)
+        self
+    }
+
+    onChar: |callback| {
+        let wrapped = ffi.callback([Ptr, u32], void, |handle, codepoint| {
+            callback(codepoint)
+        })
+        self.charCallback = wrapped
+        raw.set_char_callback(self.handle, wrapped)
         self
     }
 
@@ -346,6 +443,7 @@ let WindowTraits = {
         }
         self.disposed = true
         self.keyCallback = null
+        self.charCallback = null
         self.cursorCallback = null
         self.mouseCallback = null
         self.refreshCallback = null
@@ -365,6 +463,7 @@ let Window = {
     handle: null
     disposed: false
     keyCallback: null
+    charCallback: null
     cursorCallback: null
     mouseCallback: null
     refreshCallback: null

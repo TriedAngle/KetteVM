@@ -1,6 +1,6 @@
 // Renders the UI paint list in a GLFW window through tgpu.
 // Hot reload: R. Add a third window: N.
-// Run: cargo run -- kette/examples/ui/window.ktt
+// Run: cargo run --release -- kette/examples/ui/window.ktt
 
 KetteTools.evalFile("kette/std/startup.ktt")
 

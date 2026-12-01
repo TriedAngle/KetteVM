@@ -1,0 +1,96 @@
+// Font metrics and MSDF atlas lookup.
+let Map = std.collections.map.Map
+let HEX = "0123456789abcdef"
+
+let Font = {
+    size: 0
+    atlasSize: 0
+    atlasWidth: 0
+    atlasHeight: 0
+    lineHeight: 0
+    ascender: 0
+    descender: 0
+    distanceRange: 0
+    pxRange: 0
+    fallbackAdvance: 0
+    chars: null
+
+    // JSON codepoints are Unicode scalar values; Kette indexes UTF-16 units.
+    charForCode: |code| {
+        let hex = |n| {
+            "" + HEX[Math.floor(n / 4096) % 16] + HEX[Math.floor(n / 256) % 16] +
+                HEX[Math.floor(n / 16) % 16] + HEX[n % 16]
+        }
+        if code <= 65535 {
+            JSON.parse("\"\\u" + hex(code) + "\"")
+        } else {
+            let v = code - 65536
+            let hi = 55296 + Math.floor(v / 1024)
+            let lo = 56320 + (v % 1024)
+            JSON.parse("\"\\u" + hex(hi) + "\\u" + hex(lo) + "\"")
+        }
+    }
+
+    fromJson: |json, size| {
+        let f = self.clone()
+        let sign = if json.atlas.yOrigin == "top" { -1 } else { 1 }
+        f.size = size
+        f.atlasSize = json.atlas.size
+        f.atlasWidth = json.atlas.width
+        f.atlasHeight = json.atlas.height
+        f.lineHeight = json.metrics.lineHeight * size
+        f.ascender = sign * json.metrics.ascender * size
+        f.descender = sign * json.metrics.descender * size
+        f.distanceRange = json.atlas.distanceRange
+        f.pxRange = json.atlas.distanceRange * size / json.atlas.size
+        f.fallbackAdvance = size * 0.5
+        f.chars = Map.new()
+        json.glyphs.forEach(|g| {
+            if g.unicode != null {
+                let glyph = {
+                    advance: g.advance * size
+                    planeL: if g.planeBounds == null { 0 } else { g.planeBounds.left * size }
+                    planeT: if g.planeBounds == null { 0 } else { g.planeBounds.top * size }
+                    planeR: if g.planeBounds == null { 0 } else { g.planeBounds.right * size }
+                    planeB: if g.planeBounds == null { 0 } else { g.planeBounds.bottom * size }
+                    atlasL: if g.atlasBounds == null { 0 } else { g.atlasBounds.left }
+                    atlasT: if g.atlasBounds == null { 0 } else { g.atlasBounds.top }
+                    atlasR: if g.atlasBounds == null { 0 } else { g.atlasBounds.right }
+                    atlasB: if g.atlasBounds == null { 0 } else { g.atlasBounds.bottom }
+                    atlasPage: 0
+                }
+                f.chars.set(f.charForCode(g.unicode), glyph)
+            }
+        })
+        f
+    }
+
+    prepareText: |lines, text| {
+        self
+    }
+
+    glyphForChar: |ch| {
+        self.chars.lookup(ch)
+    }
+
+    atlasWidthOf: |page| {
+        self.atlasWidth
+    }
+
+    atlasHeightOf: |page| {
+        self.atlasHeight
+    }
+
+    atlasHandleOf: |page| {
+        0
+    }
+
+    advanceChar: |ch| {
+        let glyph = self.chars.lookup(ch)
+        if glyph == null { self.fallbackAdvance } else { glyph.advance }
+    }
+}
+
+{
+    Font,
+}

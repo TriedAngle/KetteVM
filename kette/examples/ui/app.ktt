@@ -1,14 +1,17 @@
 // Shared GLFW/tgpu UI runner.
 
 let ffi = std.ffi
-let { KeyDownEvent, KeyUpEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Widgets, OP_CLIP, OP_RECT, OP_SHADOW, SpaceRefreshEvent, SpaceResizeEvent, Space, rgb, ... } = std.ui
+let ui = std.ui
 let MainThread = std.main_thread.MainThread
 let { glfw, tgpu, ... } = vendor
 let { struct, u32, f32, ... } = ffi
 
-let CAPACITY = 4096
-let FLOATS = 8
+let CAPACITY = 8192
+let FLOATS = 16
 let INSTANCE_BYTES = FLOATS * 4
+let GROUP_CAPACITY = 4096
+let GROUP_FLOATS = 8
+let GROUP_BYTES = GROUP_FLOATS * 4
 let IDLE_WAIT = 0.5
 
 let UiPush = struct({
@@ -16,50 +19,380 @@ let UiPush = struct({
     screen_width: f32
     screen_height: f32
     pad: f32
+    sampler: u32
+    pad2: f32
+    pad3: f32
+    pad4: f32
+    groups: u32
+    time: f32
 })
 
-let fillInstances = |ops, instances| {
+let CompositePush = struct({
+    image: u32
+    sampler: u32
+    pad0: f32
+    pad1: f32
+})
+
+let HEX = "0123456789abcdef"
+let hex4 = |n| {
+    "" + HEX[Math.floor(n / 4096) % 16] + HEX[Math.floor(n / 256) % 16] +
+        HEX[Math.floor(n / 16) % 16] + HEX[n % 16]
+}
+let codepointText = |code| {
+    if code < 65536 {
+        return JSON.parse("\"\\u" + hex4(code) + "\"")
+    }
+    let n = code - 65536
+    let hi = 55296 + Math.floor(n / 1024)
+    let lo = 56320 + n % 1024
+    JSON.parse("\"\\u" + hex4(hi) + "\\u" + hex4(lo) + "\"")
+}
+
+let fillOps = |list, from, to, instances, startX, startY, startW, startH, startGroup| {
     let count = 0
-    let* visit = |i| {
-        if i < ops.length {
-            let op = ops[i]
-            if op == OP_RECT {
-                if count < CAPACITY {
-                    let x = ops[i + 1]
-                    let y = ops[i + 2]
-                    let w = ops[i + 3]
-                    let h = ops[i + 4]
-                    let color = ops[i + 5]
-                    let r = Math.floor(color / 65536)
-                    let g = Math.floor(color / 256) - r * 256
-                    let b = color - r * 65536 - g * 256
-                    let base = count * FLOATS
-                    instances.set(base + 0, x)
-                    instances.set(base + 1, y)
-                    instances.set(base + 2, w)
-                    instances.set(base + 3, h)
-                    instances.set(base + 4, r / 255.0)
-                    instances.set(base + 5, g / 255.0)
-                    instances.set(base + 6, b / 255.0)
-                    instances.set(base + 7, 1.0)
-                    count = count + 1
-                }
-                visit(i + 6)
-            } else if op == OP_SHADOW {
-                visit(i + 6)
-            } else if op == OP_CLIP {
-                visit(i + 5)
-            } else {
-                visit(i + 1)
-            }
+    let group = startGroup
+    let depth = 0
+    let stack = []
+    let clipX = startX
+    let clipY = startY
+    let clipW = startW
+    let clipH = startH
+
+    let write = |x, y, w, h, u0, v0, u1, v1, color, mode, pxRange, atlas, wobble| {
+        if x + w <= clipX or y + h <= clipY or x >= clipX + clipW or y >= clipY + clipH {
+            return
+        }
+        if count < CAPACITY {
+            let base = count * FLOATS
+            instances[base + 0] = x
+            instances[base + 1] = y
+            instances[base + 2] = w
+            instances[base + 3] = h
+            instances[base + 4] = u0
+            instances[base + 5] = v0
+            instances[base + 6] = u1
+            instances[base + 7] = v1
+            instances[base + 8] = clipX
+            instances[base + 9] = clipY
+            instances[base + 10] = clipX + clipW
+            instances[base + 11] = clipY + clipH
+            let red = Math.floor(color / 65536)
+            instances[base + 12] = Math.floor(pxRange + 0.5) + atlas * 16 + wobble * 8192
+            instances[base + 13] = group * 2 + mode
+            instances[base + 14] = color - red * 65536
+            instances[base + 15] = 65280 + red
+            count = count + 1
         }
     }
-    visit(0)
+
+    // Boundary values are local to their group; the shader applies the group
+    // offset and the ancestor clip, so moving a group needs no instance rebuild.
+    let* visit = |list, from, to, startX, startY, startW, startH, g| {
+        let savedX = clipX
+        let savedY = clipY
+        let savedW = clipW
+        let savedH = clipH
+        let savedDepth = depth
+        let savedGroup = group
+        clipX = startX
+        clipY = startY
+        clipW = startW
+        clipH = startH
+        group = g
+        let i = from
+        while i < to {
+            let item = list[i]
+            if item.ops != null {
+                let groupId = item.node.pGroup
+                if groupId < 0 or groupId >= GROUP_CAPACITY {
+                    groupId = 0
+                }
+                visit(
+                    item.ops, 0, item.ops.length,
+                    -1000000000, -1000000000, 2000000000, 2000000000,
+                    groupId
+                )
+                group = g
+                i = i + 1
+            } else if item.run != null {
+                let run = item.run
+                let font = run.font
+                if font != null and run.lines != null {
+                    let lineIndex = 0
+                    run.lines.forEach(|line| {
+                        let penX = item.x
+                        let baseline = item.y + font.ascender + lineIndex * font.lineHeight
+                        let k = line.start
+                        while k < line.end {
+                            let glyph = run.glyphs[k]
+                            if glyph != null {
+                                let gw = glyph.planeR - glyph.planeL
+                                let gh = glyph.planeB - glyph.planeT
+                                if gw > 0 and gh > 0 and glyph.atlasR > glyph.atlasL {
+                                    let aw = font.atlasWidthOf(glyph.atlasPage)
+                                    let ah = font.atlasHeightOf(glyph.atlasPage)
+                                    write(
+                                        penX + glyph.planeL, baseline + glyph.planeT, gw, gh,
+                                        glyph.atlasL / aw, glyph.atlasT / ah,
+                                        glyph.atlasR / aw, glyph.atlasB / ah,
+                                        item.color, 1.0, font.pxRange,
+                                        font.atlasHandleOf(glyph.atlasPage), item.wobble
+                                    )
+                                }
+                                penX = penX + glyph.advance
+                            } else {
+                                penX = penX + font.fallbackAdvance
+                            }
+                            k = k + 1
+                        }
+                        lineIndex = lineIndex + 1
+                    })
+                }
+                i = i + 1
+            } else if item == ui.OP_RECT {
+                write(
+                    list[i + 1], list[i + 2], list[i + 3], list[i + 4],
+                    0.0, 0.0, 0.0, 0.0, list[i + 5], 0.0, 0.0, 0.0, 0
+                )
+                i = i + 6
+            } else if item == ui.OP_GLYPH {
+                write(
+                    list[i + 1], list[i + 2], list[i + 3], list[i + 4],
+                    list[i + 5], list[i + 6], list[i + 7], list[i + 8],
+                    list[i + 9], 1.0, list[i + 10], list[i + 11], 0
+                )
+                i = i + 12
+            } else if item == ui.OP_SHADOW {
+                i = i + 6
+            } else if item == ui.OP_CLIP {
+                let at = depth * 4
+                stack[at] = clipX
+                stack[at + 1] = clipY
+                stack[at + 2] = clipW
+                stack[at + 3] = clipH
+                depth = depth + 1
+                let nx = if list[i + 1] > clipX { list[i + 1] } else { clipX }
+                let ny = if list[i + 2] > clipY { list[i + 2] } else { clipY }
+                let nr = if list[i + 1] + list[i + 3] < clipX + clipW {
+                    list[i + 1] + list[i + 3]
+                } else {
+                    clipX + clipW
+                }
+                let nb = if list[i + 2] + list[i + 4] < clipY + clipH {
+                    list[i + 2] + list[i + 4]
+                } else {
+                    clipY + clipH
+                }
+                clipX = nx
+                clipY = ny
+                clipW = if nr > nx { nr - nx } else { 0 }
+                clipH = if nb > ny { nb - ny } else { 0 }
+                i = i + 5
+            } else if item == ui.OP_CLIP_POP {
+                if depth > 0 {
+                    depth = depth - 1
+                    let at = depth * 4
+                    clipX = stack[at]
+                    clipY = stack[at + 1]
+                    clipW = stack[at + 2]
+                    clipH = stack[at + 3]
+                }
+                i = i + 1
+            } else {
+                i = i + 1
+            }
+        }
+        clipX = savedX
+        clipY = savedY
+        clipW = savedW
+        clipH = savedH
+        depth = savedDepth
+        group = savedGroup
+    }
+
+    visit(list, from, to, startX, startY, startW, startH, startGroup)
     count
 }
 
+let buildPlan = |ops| {
+    let plan = []
+    let i = 0
+    let runStart = 0
+    while i < ops.length {
+        let item = ops[i]
+        if item.ops != null {
+            if i > runStart {
+                plan.push({
+                    kind: 0, node: null, ops: null,
+                    from: runStart, to: i, start: 0, count: 0, revision: 0
+                })
+            }
+            plan.push({
+                kind: 1, node: item.node, ops: item.ops,
+                from: 0, to: item.ops.length, start: 0, count: 0, revision: 0
+            })
+            i = i + 1
+            runStart = i
+        } else {
+            let arity = ui.OP_ARITY[item]
+            if arity == null or arity <= 0 {
+                arity = 1
+            }
+            i = i + arity
+        }
+    }
+    if ops.length > runStart {
+        plan.push({
+            kind: 0, node: null, ops: null,
+            from: runStart, to: ops.length, start: 0, count: 0, revision: 0
+        })
+    }
+    plan
+}
+
+let syncInstances = |ops, plan, segmentData, instanceBuffer, space, sceneW, sceneH| {
+    let next = buildPlan(ops)
+    let structural = if next.length != plan.length { 1 } else { 0 }
+    let i = 0
+    while structural == 0 and i < next.length {
+        let a = next[i]
+        let b = plan[i]
+        if a.kind != b.kind {
+            structural = 1
+        } else if a.kind == 1 and a.node != b.node {
+            structural = 1
+        } else if a.kind == 0 and (a.from != b.from or a.to != b.to) {
+            structural = 1
+        }
+        i = i + 1
+    }
+
+    let rootRevision = space.rootRevision
+    if structural == 0 {
+        i = 0
+        while structural == 0 and i < next.length {
+            let seg = next[i]
+            let old = plan[i]
+            let revision = if seg.kind == 1 { seg.node.pInstanceRevision } else { rootRevision }
+            seg.start = old.start
+            seg.count = old.count
+            seg.revision = old.revision
+            if revision != old.revision {
+                let local = seg.kind == 1
+                let n = fillOps(
+                    if local { seg.ops } else { ops },
+                    seg.from,
+                    seg.to,
+                    segmentData,
+                    if local { -1000000000 } else { 0 },
+                    if local { -1000000000 } else { 0 },
+                    if local { 2000000000 } else { sceneW },
+                    if local { 2000000000 } else { sceneH },
+                    if local { seg.node.pGroup } else { 0 }
+                )
+                if n != old.count {
+                    structural = 1
+                } else {
+                    if n > 0 {
+                        tgpu.bufferWrite(
+                            instanceBuffer,
+                            old.start * INSTANCE_BYTES,
+                            segmentData.cast(ffi.u8),
+                            n * INSTANCE_BYTES
+                        )
+                    }
+                    seg.revision = revision
+                }
+            }
+            i = i + 1
+        }
+    }
+
+    if structural == 1 {
+        let cursor = 0
+        i = 0
+        while i < next.length {
+            let seg = next[i]
+            let local = seg.kind == 1
+            let n = fillOps(
+                if local { seg.ops } else { ops },
+                seg.from,
+                seg.to,
+                segmentData,
+                if local { -1000000000 } else { 0 },
+                if local { -1000000000 } else { 0 },
+                if local { 2000000000 } else { sceneW },
+                if local { 2000000000 } else { sceneH },
+                if local { seg.node.pGroup } else { 0 }
+            )
+            seg.start = cursor
+            seg.count = n
+            seg.revision = if local { seg.node.pInstanceRevision } else { rootRevision }
+            if n > 0 {
+                tgpu.bufferWrite(
+                    instanceBuffer,
+                    cursor * INSTANCE_BYTES,
+                    segmentData.cast(ffi.u8),
+                    n * INSTANCE_BYTES
+                )
+            }
+            cursor = cursor + n
+            i = i + 1
+        }
+        { plan: next, count: cursor }
+    } else {
+        let total = 0
+        i = 0
+        while i < next.length {
+            total = total + next[i].count
+            i = i + 1
+        }
+        { plan: next, count: total }
+    }
+}
+
+let syncGroups = |space, groupData, sceneW, sceneH| {
+    let* set = |id, ox, oy, cx, cy, cr, cb| {
+        if id < 0 or id >= GROUP_CAPACITY {
+            return
+        }
+        let base = id * GROUP_FLOATS
+        groupData[base + 0] = ox
+        groupData[base + 1] = oy
+        groupData[base + 2] = 0.0
+        groupData[base + 3] = 0.0
+        groupData[base + 4] = cx
+        groupData[base + 5] = cy
+        groupData[base + 6] = cr
+        groupData[base + 7] = cb
+    }
+    set(0, 0, 0, 0, 0, sceneW, sceneH)
+    let* visit = |node, ox, oy, cx, cy, cr, cb| {
+        let x = ox + node.x
+        let y = oy + node.y
+        if node.paintBoundary == 1 {
+            set(node.pGroup, x, y, cx, cy, cr, cb)
+        }
+        let nx = cx
+        let ny = cy
+        let nr = cr
+        let nb = cb
+        if node.clip == 1 {
+            nx = if x > cx { x } else { cx }
+            ny = if y > cy { y } else { cy }
+            nr = if x + node.w < cr { x + node.w } else { cr }
+            nb = if y + node.h < cb { y + node.h } else { cb }
+        }
+        node.children.forEach(|child| {
+            visit(child, x, y, nx, ny, nr, nb)
+        })
+    }
+    visit(space.root, 0, 0, 0, 0, sceneW, sceneH)
+}
+
 let loadScene = |width, height| {
-    app.scene.build(width, height)
+    app.scene.build(width, height, app.font)
 }
 
 let sceneError = |error| {
@@ -70,8 +403,8 @@ let sceneError = |error| {
 }
 
 let failedScene = |width, height| {
-    let space = Space.new(width, height)
-    space.root.color = rgb(96, 40, 40)
+    let space = ui.Space.new(width, height)
+    space.root.color = ui.rgb(96, 40, 40)
     space
 }
 
@@ -86,6 +419,7 @@ let run = |options| {
         throw "window has no framebuffer"
     }
 
+    window.focus()
     let gpu = tgpu.GPU.new()
     let queue = gpu.queue
 
@@ -107,11 +441,144 @@ let run = |options| {
         hostAccess: tgpu.HostAccess.readWriteRandom
     })
 
-    let bindless = gpu.bindless({ maxReadBuffers: 1 })
+    let group_buffer = gpu.buffer({
+        size: GROUP_CAPACITY * GROUP_BYTES
+        usage: tgpu.BufferUsage.storage
+        memory: tgpu.MemoryPreset.dynamic
+        hostAccess: tgpu.HostAccess.readWriteRandom
+    })
+
+    let bindless = gpu.bindless({
+        maxReadBuffers: 1
+        maxRwBuffers: 1
+        maxSampledImages: 16
+        maxSamplers: 1
+    })
     let instance_index = tgpu.bindlessAddReadBuffer(bindless, instance_buffer)
+    let group_index = tgpu.bindlessAddRwBuffer(bindless, group_buffer)
 
     let shader = gpu.shaderSlang("kette/examples/ui/shader.slang")
     let ui_push = gpu.pushConstants(UiPush)
+    ui_push.groups = group_index
+
+    let atlas_handles = []
+    let atlas_generations = []
+    let atlas_widths = []
+    let atlas_heights = []
+    let atlas_page_count = 0
+    let atlas_version = 0
+    let font_paths = match std.sys.name {
+        "macos" => [
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        ]
+        "windows" => [
+            "C:/Windows/Fonts/msyh.ttc",
+            "C:/Windows/Fonts/simsun.ttc",
+            "C:/Windows/Fonts/arial.ttf",
+        ]
+        _ => [
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ]
+    }
+    let native_font = null
+    let font_index = 0
+    while font_index < font_paths.length and native_font == null {
+        try {
+            native_font = tgpu.NativeFont.load(font_paths[font_index], 0, 24, 4, 256, 4096)
+        } catch (error) {
+            native_font = null
+        }
+        font_index = font_index + 1
+    }
+    if native_font == null {
+        throw "no usable font found"
+    }
+    app.font = native_font
+
+    let syncAtlas = || {
+        let font = app.font
+        let changed = 0
+        if font != null and font.atlas != null and font.version != atlas_version {
+            let pages = font.atlasPageCount
+            if pages != atlas_page_count {
+                changed = 1
+            }
+            let page = 0
+            while page < pages {
+                let generation = font.atlasGenerationOf(page)
+                let width = font.atlasWidthOf(page)
+                let height = font.atlasHeightOf(page)
+                let previous_generation = if page < atlas_generations.length { atlas_generations[page] } else { -1 }
+                let previous_width = if page < atlas_widths.length { atlas_widths[page] } else { 0 }
+                let previous_height = if page < atlas_heights.length { atlas_heights[page] } else { 0 }
+                if generation != previous_generation or width != previous_width or height != previous_height {
+                    let image = tgpu.textureCreate(
+                        queue,
+                        gpu.device,
+                        tgpu.viewImageDesc({
+                            image: tgpu.imageDesc({
+                                format: tgpu.Format.rgba8Unorm
+                                width,
+                                height,
+                                usage: tgpu.ImageUsage.sampled ||| tgpu.ImageUsage.copyDst
+                                memory: tgpu.MemoryPreset.gpuOnly
+                                hostAccess: tgpu.HostAccess.none
+                                initialLayout: tgpu.ImageLayout.null
+                            })
+                            sampler: tgpu.samplerDesc({
+                                mag: tgpu.Filter.linear
+                                min: tgpu.Filter.linear
+                                mipmap: tgpu.SamplerMipmapMode.nearest
+                                addressU: tgpu.SamplerAddressMode.clampToEdge
+                                addressV: tgpu.SamplerAddressMode.clampToEdge
+                                addressW: tgpu.SamplerAddressMode.clampToEdge
+                            })
+                        }),
+                        font.atlasData(page),
+                        width * height * 4
+                    )
+                    if page < atlas_handles.length {
+                        gpu.bindlessUpdateSampledImage({
+                            bindless,
+                            handle: atlas_handles[page]
+                            image
+                            layout: tgpu.ImageLayout.fragment
+                        })
+                        font.setAtlasHandle(page, atlas_handles[page])
+                    } else {
+                        let handle = gpu.bindlessAddSampledImage({
+                            bindless,
+                            image
+                            layout: tgpu.ImageLayout.fragment
+                        })
+                        if atlas_handles.length == 0 {
+                            ui_push.sampler = gpu.bindlessAddSampler({ bindless, image })
+                        }
+                        atlas_handles.push(handle)
+                        font.setAtlasHandle(page, handle)
+                    }
+                    gpu.track({ dispose: { tgpu.viewImageDestroy(image) } })
+                    if page < atlas_generations.length {
+                        atlas_generations[page] = generation
+                        atlas_widths[page] = width
+                        atlas_heights[page] = height
+                    } else {
+                        atlas_generations.push(generation)
+                        atlas_widths.push(width)
+                        atlas_heights.push(height)
+                    }
+                    changed = 1
+                }
+                page = page + 1
+            }
+            atlas_page_count = pages
+        }
+        changed
+    }
+
     let pipeline = gpu.renderPipeline({
         shader,
         vertexEntry: "vertexMain"
@@ -123,12 +590,82 @@ let run = |options| {
         blend: tgpu.Blend.alpha
     })
 
+    let composite_shader = gpu.shaderSlang("kette/examples/ui/composite.slang")
+    let composite_push = gpu.pushConstants(CompositePush)
+    let composite_pipeline = gpu.renderPipeline({
+        shader: composite_shader
+        vertexEntry: "vertexMain"
+        fragmentEntry: "fragmentMain"
+        colorFormats: [color_format]
+        bindless,
+        pushConstants: composite_push
+        cull: tgpu.CullMode.none
+        blend: tgpu.Blend.disabled
+    })
+
+    // The UI renders into a persistent offscreen image. Damage rectangles
+    // scissor the redraw; the composite pass copies the image to the swapchain.
+    let offscreen = null
+    let empty_data = ffi.array(ffi.u8, 4).new()
+    let offscreen_sampled = -1
+    let offscreen_width = 0
+    let offscreen_height = 0
+    let makeOffscreen = |w, h| {
+        if offscreen != null {
+            gpu.deviceWaitIdle()
+            tgpu.viewImageDestroy(offscreen)
+        }
+        offscreen = tgpu.textureCreate(
+            queue,
+            gpu.device,
+            tgpu.viewImageDesc({
+                image: tgpu.imageDesc({
+                    format: color_format
+                    width: w
+                    height: h
+                    usage: tgpu.ImageUsage.sampled ||| tgpu.ImageUsage.colorAttachment
+                    memory: tgpu.MemoryPreset.gpuOnly
+                    hostAccess: tgpu.HostAccess.none
+                    initialLayout: tgpu.ImageLayout.null
+                })
+                sampler: tgpu.samplerDesc({
+                    mag: tgpu.Filter.linear
+                    min: tgpu.Filter.linear
+                    mipmap: tgpu.SamplerMipmapMode.nearest
+                    addressU: tgpu.SamplerAddressMode.clampToEdge
+                    addressV: tgpu.SamplerAddressMode.clampToEdge
+                    addressW: tgpu.SamplerAddressMode.clampToEdge
+                })
+            }),
+            empty_data,
+            0
+        )
+        if offscreen_sampled < 0 {
+            offscreen_sampled = gpu.bindlessAddSampledImage({
+                bindless,
+                image: offscreen,
+                layout: tgpu.ImageLayout.fragment
+            })
+        } else {
+            gpu.bindlessUpdateSampledImage({
+                bindless,
+                handle: offscreen_sampled,
+                image: offscreen,
+                layout: tgpu.ImageLayout.fragment
+            })
+        }
+        offscreen_width = w
+        offscreen_height = h
+    }
+    makeOffscreen(width, height)
+
     let space = try {
         loadScene(width, height)
     } catch (error) {
         sceneError(error)
         failedScene(width, height)
     }
+    app.space = space
     let wake = || {
         window.postEmptyEvent()
     }
@@ -146,7 +683,7 @@ let run = |options| {
 
     let installShortcuts = |s| {
         s.setWaker(wake)
-        s.on(KeyDownEvent, |e| {
+        s.on(ui.KeyDownEvent, |e| {
             if !e.isRepeated {
                 match e.key {
                     :escape => {
@@ -168,7 +705,9 @@ let run = |options| {
     let reload = {
         let next = null
         try {
+            let saved_font = app.font
             std.packages.reload("app")
+            app.font = saved_font
             let size = window.framebufferSize()
             next = loadScene(size.width, size.height)
         } catch (error) {
@@ -176,13 +715,14 @@ let run = |options| {
         }
         if next != null {
             space = next
+            app.space = space
             installShortcuts(space)
         }
     }
 
     let addWindow = |title, x, y, w, h| {
-        let content = Widgets.Box(0, 0, rgb(70, 110, 90))
-        let window_node = Widgets.Window(title, x, y, w, h, content)
+        let content = ui.Widgets.Box(0, 0, ui.rgb(70, 110, 90))
+        let window_node = ui.Widgets.Window(title, x, y, w, h, content)
         space.root.addChild(window_node)
     }
 
@@ -190,14 +730,23 @@ let run = |options| {
     actions.addWindow = addWindow
     installShortcuts(space)
 
-    window.onKey(|key, scanCode, action, mods| {
-        let type = if action == :release { KeyUpEvent } else { KeyDownEvent }
+    window.onKey(|key, scanCode, action, mods, text| {
+        let type = if action == :release { ui.KeyUpEvent } else { ui.KeyDownEvent }
         space.enqueueEvent(type.create({
             key,
+            text,
+            ime: tgpu.inputIsIme()
             scanCode,
             modifiers: mods
             isRepeated: action == :repeat
         }))
+    })
+
+    window.onChar(|code| {
+        let text = codepointText(code)
+        if text != null and text != "" {
+            space.enqueueEvent(ui.TextInputEvent.create({ text }))
+        }
     })
 
     window.onCursorFramebuffer(|x, y| {
@@ -207,7 +756,7 @@ let run = |options| {
         pointer.y = y
         pointer.screenX = position.x + Math.floor(cursor.x)
         pointer.screenY = position.y + Math.floor(cursor.y)
-        space.enqueueEvent(MouseMoveEvent.create({
+        space.enqueueEvent(ui.MouseMoveEvent.create({
             x,
             y,
             screenX: pointer.screenX
@@ -217,7 +766,7 @@ let run = |options| {
     })
 
     window.onMouseButton(|button, action, mods| {
-        let type = if action == :press { MouseDownEvent } else { MouseUpEvent }
+        let type = if action == :press { ui.MouseDownEvent } else { ui.MouseUpEvent }
         space.enqueueEvent(type.create({
             x: pointer.x
             y: pointer.y
@@ -230,10 +779,10 @@ let run = |options| {
 
     window.onRefresh(|| {
         exposed = 1
-        space.enqueueEvent(SpaceRefreshEvent.create({}))
+        space.enqueueEvent(ui.SpaceRefreshEvent.create({}))
     })
 
-    let instances = ffi.array(ffi.f32, CAPACITY * FLOATS).new()
+    let segment_data = ffi.array(ffi.f32, CAPACITY * FLOATS).new()
     let attachments = gpu.array(tgpu.ColorAttachment, 1)
     let render_info = gpu.own(tgpu.renderDesc({ colorCount: 1, colors: attachments }))
     ui_push.instances = instance_index
@@ -248,10 +797,15 @@ let run = |options| {
 
     let lastOps = null
     let lastTime = 0
+    let instanceCount = 0
+    let instancePlan = []
+    let group_data = ffi.array(ffi.f32, GROUP_CAPACITY * GROUP_FLOATS).new()
 
     while window.isOpen() {
         if space.isPulseRequested() or exposed == 1 {
-            window.poll()
+            // Short run-loop wait services the macOS input method; pure polling
+            // starves it while animations keep requesting frames.
+            window.waitEventsTimeout(0.001)
         } else {
             window.waitEventsTimeout(IDLE_WAIT)
         }
@@ -271,46 +825,75 @@ let run = |options| {
             gpu.swapchainSetExtent(swapchain, extent)
             gpu.swapchainRecreate({ swapchain, })
 
-            space.enqueueEvent(SpaceResizeEvent.create({
+            space.enqueueEvent(ui.SpaceResizeEvent.create({
                 width: frame_width
                 height: frame_height
             }))
         }
 
         let ops = space.pulse()
+        if syncAtlas() {
+            space.invalidatePaint()
+            ops = space.pulse()
+        }
 
-        if ops != lastOps or resized or exposed == 1 {
+        if ops != lastOps or resized or exposed == 1 or space.animating == 1 {
             let acquired = gpu.acquireFrame(swapchain)
             let frame = acquired.frame
             extent = acquired.extent
 
-            let count = fillInstances(ops, instances)
-            if count > 0 {
-                tgpu.bufferWrite(
-                    instance_buffer,
-                    0,
-                    instances.cast(ffi.u8),
-                    count * INSTANCE_BYTES
-                )
+            if offscreen == null or offscreen_width != extent.width or offscreen_height != extent.height {
+                makeOffscreen(extent.width, extent.height)
+                space.invalidatePaint()
+                ops = space.pulse()
             }
+
+            let synced = syncInstances(
+                ops,
+                instancePlan,
+                segment_data,
+                instance_buffer,
+                space,
+                extent.width,
+                extent.height
+            )
+            instancePlan = synced.plan
+            instanceCount = synced.count
+
+            syncGroups(space, group_data, extent.width, extent.height)
+            let groupCount = if space.nextGroup < GROUP_CAPACITY { space.nextGroup } else { GROUP_CAPACITY }
+            tgpu.bufferWrite(
+                group_buffer,
+                0,
+                group_data.cast(ffi.u8),
+                groupCount * GROUP_BYTES
+            )
 
             ui_push.screen_width = extent.width
             ui_push.screen_height = extent.height
+            ui_push.time = window.time()
+
+            let full = if space.damageFull == 1 or resized or exposed == 1 or
+                space.animating == 1 or space.damage == null {
+                1
+            } else {
+                0
+            }
+            let damage = space.damage
 
             let recorder = gpu.recorderBegin({ queue, })
-            gpu.recorderTransitionFrame({
+            gpu.recorderTransitionImage({
                 recorder,
-                swapchain,
-                frame,
+                image: offscreen,
                 layout: tgpu.ImageLayout.color
             })
 
             gpu.writeColorAttachment({
                 attachments,
                 index: 0
-                view: gpu.swapchainView({ swapchain, frame })
+                view: tgpu.viewImageView(offscreen)
                 layout: tgpu.ImageLayout.color
-                load: tgpu.LoadOp.clear
+                load: if full == 1 { tgpu.LoadOp.clear } else { tgpu.LoadOp.load }
                 store: tgpu.StoreOp.store
                 clearColor: [0.05, 0.05, 0.06, 1.0]
             })
@@ -325,14 +908,68 @@ let run = |options| {
                 bindless,
                 pushConstants: ui_push
             }, |recorder| {
+                if full == 0 {
+                    gpu.recorderScissor({
+                        recorder,
+                        x: damage.x0
+                        y: damage.y0
+                        width: damage.x1 - damage.x0
+                        height: damage.y1 - damage.y0
+                    })
+                }
                 gpu.recorderDraw({
                     recorder,
                     firstVertex: 0
                     vertexCount: 6
                     firstInstance: 0
-                    instanceCount: count
+                    instanceCount: instanceCount
                 })
             })
+
+            gpu.recorderTransitionImage({
+                recorder,
+                image: offscreen,
+                layout: tgpu.ImageLayout.fragment
+            })
+            gpu.recorderTransitionFrame({
+                recorder,
+                swapchain,
+                frame,
+                layout: tgpu.ImageLayout.color
+            })
+
+            composite_push.image = offscreen_sampled
+            composite_push.sampler = ui_push.sampler
+
+            gpu.writeColorAttachment({
+                attachments,
+                index: 0
+                view: gpu.swapchainView({ swapchain, frame })
+                layout: tgpu.ImageLayout.color
+                load: tgpu.LoadOp.dontCare
+                store: tgpu.StoreOp.store
+                clearColor: [0.05, 0.05, 0.06, 1.0]
+            })
+
+            render_info.width = extent.width
+            render_info.height = extent.height
+
+            gpu.render({
+                recorder,
+                desc: render_info
+                pipeline: composite_pipeline
+                bindless,
+                pushConstants: composite_push
+            }, |recorder| {
+                gpu.recorderDraw({
+                    recorder,
+                    firstVertex: 0
+                    vertexCount: 3
+                    firstInstance: 0
+                    instanceCount: 1
+                })
+            })
+
             gpu.recorderTransitionFrame({
                 recorder,
                 swapchain,
@@ -348,8 +985,13 @@ let run = |options| {
                 command,
             })
 
+            space.clearDamage()
             lastOps = ops
             exposed = 0
+        }
+
+        if space.animating == 1 {
+            space.requestPulse()
         }
 
         let now = window.time()
@@ -366,7 +1008,15 @@ let run = |options| {
     MainThread.setWaker(null)
     space.setWaker(null)
 
-    instances.free()
+    if app.font != null and app.font.destroy != null {
+        app.font.destroy()
+    }
+    if offscreen != null {
+        gpu.deviceWaitIdle()
+        tgpu.viewImageDestroy(offscreen)
+    }
+    segment_data.free()
+    empty_data.free()
     gpu.dispose()
     window.dispose()
 }

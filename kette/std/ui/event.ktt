@@ -145,8 +145,14 @@ let DragEventValue = defineFields(MouseEventValue, {
 
 let KeyEventValue = defineFields(UIEventValue, {
     key: 0
+    text: null
+    ime: false
     scanCode: 0
     isRepeated: false
+})
+
+let TextInputValue = defineFields(Event, {
+    text: null
 })
 
 let SpaceEventValue = defineFields(Event, {
@@ -170,6 +176,7 @@ let DragEndEvent = EventType.new("drag_end", MouseEvent, DragEventValue)
 let KeyEvent = EventType.new("key", EventType, KeyEventValue)
 let KeyDownEvent = EventType.new("key_down", KeyEvent, KeyEventValue)
 let KeyUpEvent = EventType.new("key_up", KeyEvent, KeyEventValue)
+let TextInputEvent = EventType.new("text_input", EventType, TextInputValue)
 let SpaceEvent = EventType.new("space", EventType, SpaceEventValue)
 let SpaceResizeEvent = EventType.new("space_resize", SpaceEvent, SpaceEventValue)
 let SpaceRefreshEvent = EventType.new("space_refresh", SpaceEvent, SpaceEventValue)
@@ -285,6 +292,8 @@ let EventDispatch = {
     MouseEventValue,
     DragEventValue,
     KeyEventValue,
+    TextInputValue,
+    TextInputEvent,
     SpaceEventValue,
     MouseEvent,
     MouseDownEvent,

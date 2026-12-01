@@ -25,6 +25,26 @@ let utf8View = |text| {
     }
 }
 
+let copyText = |text| {
+    if name != "macos" and name != "linux" {
+        return false
+    }
+    let command = if name == "macos" { "pbcopy" } else { "xclip -selection clipboard" }
+    let c_command = cstring(command)
+    let c_mode = cstring("w")
+    let pipe = raw.popen(c_command, c_mode)
+    c_command.free()
+    c_mode.free()
+    if ffi.isNull(pipe) {
+        return false
+    }
+    let data = cstring(text)
+    let size = raw.strlen(data)
+    raw.fwrite(data, 1, size, pipe)
+    data.free()
+    raw.pclose(pipe) == 0
+}
+
 let writeStderr = |text| {
     let data = cstring(text)
     let size = backend.raw.strlen(data)
@@ -69,6 +89,7 @@ let lib = |name| {
     lib,
     utf8Length,
     utf8View,
+    copyText,
     writeStderr,
     getcwd,
     chdir,

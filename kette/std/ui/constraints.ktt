@@ -1,54 +1,244 @@
-// Layout constraints and layout strategies.
-let SIZE_FIXED = 0
-let SIZE_FILL = 1
-let SIZE_FIT = 2
+// Layout constraints, measurement specs, and layout strategies.
 let MAX_SIZE = 1000000
 
-// Layout strategies keep Node one flat shape.
+// Insets are used for both margin (outside) and padding (inside).
+let Insets = {
+    l: 0
+    t: 0
+    r: 0
+    b: 0
+    width>>: { self.l + self.r }
+    height>>: { self.t + self.b }
+    all: |n| {
+        let i = self.clone()
+        i.l = n
+        i.t = n
+        i.r = n
+        i.b = n
+        i
+    }
+    xy: |x, y| {
+        let i = self.clone()
+        i.l = x
+        i.t = y
+        i.r = x
+        i.b = y
+        i
+    }
+    new: |l, t, r, b| {
+        let i = self.clone()
+        i.l = l
+        i.t = t
+        i.r = r
+        i.b = b
+        i
+    }
+}
+
+// One axis: what a child asks its parent for.
+// All resizers share one shape so measure/arrange stay monomorphic.
+let Resizer = {
+    kind: :fit
+    value: 0
+    fit>>: {
+        let r = self.clone()
+        r.kind = :fit
+        r.value = 0
+        r
+    }
+    matchParent>>: {
+        let r = self.clone()
+        r.kind = :matchParent
+        r.value = 0
+        r
+    }
+    exact: |n| {
+        let r = self.clone()
+        r.kind = :exact
+        r.value = n
+        r
+    }
+    fitLimited: |n| {
+        let r = self.clone()
+        r.kind = :fitLimited
+        r.value = n
+        r
+    }
+}
+
+// What a parent may impose while measuring a child.
+let Spec = {
+    exact: |n| { { mode: :exact, size: n } }
+    atMost: |n| { { mode: :atMost, size: n } }
+    unbounded: |n| { { mode: :unbounded, size: n } }
+}
+
+// Result of a measure pass.
+let Measure = {
+    new: {
+        { w: 0, h: 0, baseline: 0, minW: 0, maxW: 0, minH: 0, maxH: 0 }
+    }
+}
+
+let Constraints = {
+    width: Resizer.fit
+    height: Resizer.fit
+    minW: 0
+    maxW: MAX_SIZE
+    minH: 0
+    maxH: MAX_SIZE
+    margin: Insets.all(0)
+    padding: Insets.all(0)
+    position: { x: 0, y: 0 }
+    linear: { weight: 0, cross: :auto }
+    frame: { h: :center, v: :center }
+
+    new: {
+        let c = self.clone()
+        c.width = Resizer.fit
+        c.height = Resizer.fit
+        c.minW = 0
+        c.maxW = MAX_SIZE
+        c.minH = 0
+        c.maxH = MAX_SIZE
+        c.margin = Insets.all(0)
+        c.padding = Insets.all(0)
+        c.position = { x: 0, y: 0 }
+        c.linear = { weight: 0, cross: :auto }
+        c.frame = { h: :center, v: :center }
+        c
+    }
+
+    copy: {
+        let c = self.clone()
+        c.width = self.width.clone()
+        c.height = self.height.clone()
+        c.margin = self.margin.clone()
+        c.padding = self.padding.clone()
+        c.position = { x: self.position.x, y: self.position.y }
+        c.linear = { weight: self.linear.weight, cross: self.linear.cross }
+        c.frame = { h: self.frame.h, v: self.frame.v }
+        c
+    }
+}
+
+// Shared layout helpers. Layouts are polymorphic; node/constraints/spec/measure
+// stay monomorphic data shapes.
 let LayoutTraits = {
-    pick: |mode, declared, content, avail| {
-        if mode == SIZE_FILL {
-            avail
-        } else if mode == SIZE_FIT or declared == 0 {
-            content
+    resolve: |content, spec| {
+        if spec.mode == :exact {
+            spec.size
+        } else if spec.mode == :atMost {
+            Math.min(content, spec.size)
         } else {
-            declared
+            content
         }
     }
 
-    measure: |n, aw, ah| {
-        let baseW = if n.wMode == SIZE_FIXED and n.w > 0 { n.w } else { aw }
-        let baseH = if n.hMode == SIZE_FIXED and n.h > 0 { n.h } else { ah }
-        let innerW = baseW - n.pad - n.pad
-        let innerH = baseH - n.pad - n.pad
-        if innerW < 0 { innerW = 0 }
-        if innerH < 0 { innerH = 0 }
-        let contentW = 0
-        let contentH = 0
-        let* visit = |i| {
-            if i < n.children.length {
-                let c = n.children[i]
-                c.measure(innerW, innerH)
-                if c.x + c.mw > contentW { contentW = c.x + c.mw }
-                if c.y + c.mh > contentH { contentH = c.y + c.mh }
-                visit(i + 1)
+    clampW: |n, value| {
+        let v = value
+        if v < n.constraints.minW { v = n.constraints.minW }
+        if v > n.constraints.maxW { v = n.constraints.maxW }
+        v
+    }
+
+    clampH: |n, value| {
+        let v = value
+        if v < n.constraints.minH { v = n.constraints.minH }
+        if v > n.constraints.maxH { v = n.constraints.maxH }
+        v
+    }
+
+    limitW: |n, value, spec| {
+        let v = self.clampW(n, value)
+        if spec.mode == :atMost and v > spec.size { v = spec.size }
+        v
+    }
+
+    limitH: |n, value, spec| {
+        let v = self.clampH(n, value)
+        if spec.mode == :atMost and v > spec.size { v = spec.size }
+        v
+    }
+
+    // Bloc's measurementSpecFor:usedSize:resizer: mapping.
+    childSpec: |parentSpec, resizer, used| {
+        let avail = Math.max(0, parentSpec.size - used)
+        if resizer.kind == :exact {
+            Spec.exact(resizer.value)
+        } else if resizer.kind == :matchParent {
+            if parentSpec.mode == :exact {
+                Spec.exact(avail)
+            } else if parentSpec.mode == :atMost {
+                Spec.atMost(avail)
+            } else {
+                Spec.unbounded(avail)
             }
+        } else if resizer.kind == :fitLimited {
+            if parentSpec.mode == :unbounded {
+                Spec.unbounded(avail)
+            } else {
+                Spec.atMost(avail)
+            }
+        } else if parentSpec.mode == :unbounded {
+            Spec.unbounded(avail)
+        } else {
+            Spec.unbounded(0)
         }
-        visit(0)
-        contentW = contentW + n.pad + n.pad
-        contentH = contentH + n.pad + n.pad
-        n.mw = self.pick(n.wMode, n.w, contentW, aw)
-        n.mh = self.pick(n.hMode, n.h, contentH, ah)
-        if n.mw < 0 { n.mw = 0 }
-        if n.mh < 0 { n.mh = 0 }
-        if n.mw < n.minW { n.mw = n.minW }
-        if n.mw > n.maxW { n.mw = n.maxW }
-        if n.mh < n.minH { n.mh = n.minH }
-        if n.mh > n.maxH { n.mh = n.maxH }
-        n.mAw = aw
-        n.mAh = ah
-        n.mValid = true
-        n
+    }
+}
+
+// Free layout: leaves have no content; children keep their requested positions.
+let LeafLayoutTraits = {
+    parent*: LayoutTraits
+
+    measure: |n, wSpec, hSpec| {
+        let pad = n.constraints.padding
+        let innerW = if wSpec.mode == :unbounded { 0 } else { Math.max(0, wSpec.size - pad.width) }
+        let innerH = if hSpec.mode == :unbounded { 0 } else { Math.max(0, hSpec.size - pad.height) }
+        let innerWSpec = if wSpec.mode == :unbounded {
+            Spec.unbounded(0)
+        } else if wSpec.mode == :exact {
+            Spec.exact(innerW)
+        } else {
+            Spec.atMost(innerW)
+        }
+        let innerHSpec = if hSpec.mode == :unbounded {
+            Spec.unbounded(0)
+        } else if hSpec.mode == :exact {
+            Spec.exact(innerH)
+        } else {
+            Spec.atMost(innerH)
+        }
+        let contentW = pad.l + pad.r
+        let contentH = pad.t + pad.b
+        let count = n.children.length
+        if count > 0 {
+            let* visit = |i| {
+                if i < count {
+                    let c = n.children[i]
+                    let m = c.measure(
+                        self.childSpec(innerWSpec, c.constraints.width, c.constraints.margin.width),
+                        self.childSpec(innerHSpec, c.constraints.height, c.constraints.margin.height)
+                    )
+                    let right = pad.l + c.constraints.position.x + c.constraints.margin.l + m.w
+                    let bottom = pad.t + c.constraints.position.y + c.constraints.margin.t + m.h
+                    if right > contentW { contentW = right }
+                    if bottom > contentH { contentH = bottom }
+                    visit(i + 1)
+                }
+            }
+            visit(0)
+        }
+        let m = Measure.new()
+        m.w = self.limitW(n, self.resolve(contentW, wSpec), wSpec)
+        m.h = self.limitH(n, self.resolve(contentH, hSpec), hSpec)
+        m.minW = contentW
+        m.maxW = contentW
+        m.minH = contentH
+        m.maxH = contentH
+        n.measured = m
+        m
     }
 
     arrange: |n, x, y, w, h| {
@@ -56,12 +246,24 @@ let LayoutTraits = {
         n.y = y
         n.w = w
         n.h = h
+        let pad = n.constraints.padding
+        let innerW = Math.max(0, w - pad.width)
+        let innerH = Math.max(0, h - pad.height)
+        let count = n.children.length
         let* visit = |i| {
-            if i < n.children.length {
+            if i < count {
                 let c = n.children[i]
-                let cw = if c.w > 0 { c.w } else { c.mw }
-                let ch = if c.h > 0 { c.h } else { c.mh }
-                c.arrange(c.x, c.y, cw, ch)
+                let mg = c.constraints.margin
+                let mw = c.measure(
+                    self.childSpec(Spec.exact(innerW), c.constraints.width, mg.width),
+                    self.childSpec(Spec.exact(innerH), c.constraints.height, mg.height)
+                )
+                c.arrange(
+                    pad.l + c.constraints.position.x + mg.l,
+                    pad.t + c.constraints.position.y + mg.t,
+                    mw.w,
+                    mw.h
+                )
                 visit(i + 1)
             }
         }
@@ -71,54 +273,69 @@ let LayoutTraits = {
 }
 
 let LeafLayout = {
-    traits*: LayoutTraits
+    traits*: LeafLayoutTraits
 }
 
-let RowLayoutTraits = {
+// Frame layout: children are aligned in the parent's content box.
+let FrameLayoutTraits = {
     parent*: LayoutTraits
 
-    measure: |n, aw, ah| {
-        let baseW = if n.wMode == SIZE_FIXED and n.w > 0 { n.w } else { aw }
-        let baseH = if n.hMode == SIZE_FIXED and n.h > 0 { n.h } else { ah }
-        let innerW = baseW - n.pad - n.pad
-        let innerH = baseH - n.pad - n.pad
-        if innerW < 0 { innerW = 0 }
-        if innerH < 0 { innerH = 0 }
-        let contentW = 0
-        let contentH = 0
-        let hasFill = 0
+    measure: |n, wSpec, hSpec| {
+        let pad = n.constraints.padding
+        let innerW = if wSpec.mode == :unbounded { 0 } else { Math.max(0, wSpec.size - pad.width) }
+        let innerH = if hSpec.mode == :unbounded { 0 } else { Math.max(0, hSpec.size - pad.height) }
+        let innerWSpec = if wSpec.mode == :unbounded {
+            Spec.unbounded(0)
+        } else if wSpec.mode == :exact {
+            Spec.exact(innerW)
+        } else {
+            Spec.atMost(innerW)
+        }
+        let innerHSpec = if hSpec.mode == :unbounded {
+            Spec.unbounded(0)
+        } else if hSpec.mode == :exact {
+            Spec.exact(innerH)
+        } else {
+            Spec.atMost(innerH)
+        }
+        let maxOuterW = 0
+        let maxOuterH = 0
+        let maxBaseline = 0
+        let count = n.children.length
         let* visit = |i| {
-            if i < n.children.length {
+            if i < count {
                 let c = n.children[i]
-                c.measure(innerW, innerH)
-                if c.wMode == SIZE_FILL {
-                    hasFill = 1
+                let mg = c.constraints.margin
+                let cw = if c.constraints.frame.h == :stretch and wSpec.mode != :unbounded {
+                    Spec.exact(Math.max(0, innerW - mg.width))
                 } else {
-                    contentW = contentW + c.mw
+                    self.childSpec(innerWSpec, c.constraints.width, mg.width)
                 }
-                if c.mh > contentH { contentH = c.mh }
+                let ch = if c.constraints.frame.v == :stretch and hSpec.mode != :unbounded {
+                    Spec.exact(Math.max(0, innerH - mg.height))
+                } else {
+                    self.childSpec(innerHSpec, c.constraints.height, mg.height)
+                }
+                let m = c.measure(cw, ch)
+                let outerW = m.w + mg.width
+                let outerH = m.h + mg.height
+                if outerW > maxOuterW { maxOuterW = outerW }
+                if outerH > maxOuterH { maxOuterH = outerH }
+                if m.baseline + mg.t > maxBaseline { maxBaseline = m.baseline + mg.t }
                 visit(i + 1)
             }
         }
         visit(0)
-        if n.children.length > 1 {
-            contentW = contentW + n.gap * (n.children.length - 1)
-        }
-        if hasFill == 1 { contentW = innerW }
-        contentW = contentW + n.pad + n.pad
-        contentH = contentH + n.pad + n.pad
-        n.mw = self.pick(n.wMode, n.w, contentW, aw)
-        n.mh = self.pick(n.hMode, n.h, contentH, ah)
-        if n.mw < 0 { n.mw = 0 }
-        if n.mh < 0 { n.mh = 0 }
-        if n.mw < n.minW { n.mw = n.minW }
-        if n.mw > n.maxW { n.mw = n.maxW }
-        if n.mh < n.minH { n.mh = n.minH }
-        if n.mh > n.maxH { n.mh = n.maxH }
-        n.mAw = aw
-        n.mAh = ah
-        n.mValid = true
-        n
+        let m = Measure.new()
+        m.w = self.limitW(n, self.resolve(maxOuterW + pad.width, wSpec), wSpec)
+        m.h = self.limitH(n, self.resolve(maxOuterH + pad.height, hSpec), hSpec)
+        m.minW = m.w
+        m.maxW = m.w
+        m.minH = m.h
+        m.maxH = m.h
+        m.baseline = maxBaseline + pad.t
+        n.measured = m
+        m
     }
 
     arrange: |n, x, y, w, h| {
@@ -126,46 +343,381 @@ let RowLayoutTraits = {
         n.y = y
         n.w = w
         n.h = h
-        let innerW = n.w - n.pad - n.pad
-        let innerH = n.h - n.pad - n.pad
+        let pad = n.constraints.padding
+        let innerW = Math.max(0, w - pad.width)
+        let innerH = Math.max(0, h - pad.height)
         let count = n.children.length
-        let fixed = 0
-        let fills = 0
-        let* countFills = |i| {
+        let* visit = |i| {
             if i < count {
                 let c = n.children[i]
-                if c.wMode == SIZE_FILL {
-                    fills = fills + 1
+                let mg = c.constraints.margin
+                let mw = c.measured.w
+                let mh = c.measured.h
+                let hAlign = c.constraints.frame.h
+                let vAlign = c.constraints.frame.v
+                let cx = if hAlign == :center {
+                    pad.l + mg.l + Math.floor((innerW - mw - mg.width) / 2)
+                } else if hAlign == :end {
+                    pad.l + innerW - mw - mg.r
                 } else {
-                    fixed = fixed + c.mw
+                    pad.l + mg.l
                 }
-                countFills(i + 1)
+                let cy = if vAlign == :center {
+                    pad.t + mg.t + Math.floor((innerH - mh - mg.height) / 2)
+                } else if vAlign == :end {
+                    pad.t + innerH - mh - mg.b
+                } else {
+                    pad.t + mg.t
+                }
+                c.arrange(cx, cy, mw, mh)
+                visit(i + 1)
             }
         }
-        countFills(0)
-        let gaps = if count > 1 { n.gap * (count - 1) } else { 0 }
-        let remaining = innerW - fixed - gaps
-        let share = if fills > 0 { Math.floor(remaining / fills) } else { 0 }
-        let extra = if fills > 0 { remaining - share * fills } else { 0 }
-        let cx = n.pad
+        visit(0)
+        n
+    }
+}
+
+let FrameLayout = {
+    traits*: FrameLayoutTraits
+}
+
+let LinearLayoutTraits = {
+    parent*: LayoutTraits
+    orientation: :horizontal
+    gap: 0
+    mainAlign: :start
+
+    isHorizontal: { self.orientation == :horizontal }
+
+    paddingMain: |n| {
+        if self.isHorizontal() {
+            n.constraints.padding.width
+        } else {
+            n.constraints.padding.height
+        }
+    }
+
+    paddingCross: |n| {
+        if self.isHorizontal() {
+            n.constraints.padding.height
+        } else {
+            n.constraints.padding.width
+        }
+    }
+
+    marginMain: |c| {
+        if self.isHorizontal() {
+            c.constraints.margin.width
+        } else {
+            c.constraints.margin.height
+        }
+    }
+
+    marginCross: |c| {
+        if self.isHorizontal() {
+            c.constraints.margin.height
+        } else {
+            c.constraints.margin.width
+        }
+    }
+
+    mainResizer: |c| {
+        if self.isHorizontal() {
+            c.constraints.width
+        } else {
+            c.constraints.height
+        }
+    }
+
+    crossResizer: |c| {
+        if self.isHorizontal() {
+            c.constraints.height
+        } else {
+            c.constraints.width
+        }
+    }
+
+    mainOf: |w, h| {
+        if self.isHorizontal() {
+            w
+        } else {
+            h
+        }
+    }
+
+    crossOf: |w, h| {
+        if self.isHorizontal() {
+            h
+        } else {
+            w
+        }
+    }
+
+    innerMain: |n, spec| {
+        let size = if spec.mode == :unbounded {
+            0
+        } else {
+            spec.size - self.paddingMain(n)
+        }
+        if size < 0 { 0 } else { size }
+    }
+
+    innerCross: |n, spec| {
+        let size = if spec.mode == :unbounded {
+            0
+        } else {
+            spec.size - self.paddingCross(n)
+        }
+        if size < 0 { 0 } else { size }
+    }
+
+    innerMainSpec: |n, spec| {
+        let size = self.innerMain(n, spec)
+        if spec.mode == :exact {
+            Spec.exact(size)
+        } else if spec.mode == :atMost {
+            Spec.atMost(size)
+        } else {
+            Spec.unbounded(0)
+        }
+    }
+
+    innerCrossSpec: |n, spec| {
+        let size = self.innerCross(n, spec)
+        if spec.mode == :exact {
+            Spec.exact(size)
+        } else if spec.mode == :atMost {
+            Spec.atMost(size)
+        } else {
+            Spec.unbounded(0)
+        }
+    }
+
+    crossChildSpec: |n, crossSpec, child| {
+        let align = child.constraints.linear.cross
+        if align == :stretch and crossSpec.mode != :unbounded {
+            let size = Math.max(0, self.innerCross(n, crossSpec) - self.marginCross(child))
+            Spec.exact(size)
+        } else {
+            self.childSpec(
+                self.innerCrossSpec(n, crossSpec),
+                self.crossResizer(child),
+                self.marginCross(child)
+            )
+        }
+    }
+
+    measureChild: |n, child, mainSpec, crossSpec, usedMain| {
+        let main = self.childSpec(
+            self.innerMainSpec(n, mainSpec),
+            self.mainResizer(child),
+            usedMain + self.marginMain(child)
+        )
+        let cross = self.crossChildSpec(n, crossSpec, child)
+        if self.isHorizontal() {
+            child.measure(main, cross)
+        } else {
+            child.measure(cross, main)
+        }
+    }
+
+    measureWeighted: |n, child, mainSpec, crossSpec, share| {
+        let main = Spec.exact(Math.max(0, share - self.marginMain(child)))
+        let cross = self.crossChildSpec(n, crossSpec, child)
+        if self.isHorizontal() {
+            child.measure(main, cross)
+        } else {
+            child.measure(cross, main)
+        }
+    }
+
+    measure: |n, wSpec, hSpec| {
+        let horizontal = self.isHorizontal()
+        let mainSpec = if horizontal { wSpec } else { hSpec }
+        let crossSpec = if horizontal { hSpec } else { wSpec }
+        let count = n.children.length
+        let gapTotal = if count > 1 { self.gap * (count - 1) } else { 0 }
+        let fixed = 0
+        let totalWeight = 0
+
+        let* visitFixed = |i| {
+            if i < count {
+                let child = n.children[i]
+                let weight = child.constraints.linear.weight
+                if weight > 0 {
+                    totalWeight = totalWeight + weight
+                } else {
+                    self.measureChild(n, child, mainSpec, crossSpec, fixed + self.gap * i)
+                    fixed = fixed + self.mainOf(child.measured.w, child.measured.h) + self.marginMain(child)
+                }
+                visitFixed(i + 1)
+            }
+        }
+        visitFixed(0)
+
+        if totalWeight > 0 {
+            if mainSpec.mode == :unbounded {
+                let* visitWeighted = |i| {
+                    if i < count {
+                        let child = n.children[i]
+                        if child.constraints.linear.weight > 0 {
+                            self.measureChild(n, child, mainSpec, crossSpec, 0)
+                        }
+                        visitWeighted(i + 1)
+                    }
+                }
+                visitWeighted(0)
+            } else {
+                let avail = Math.max(0, self.innerMain(n, mainSpec) - fixed - gapTotal)
+                let* visitWeighted = |i| {
+                    if i < count {
+                        let child = n.children[i]
+                        let weight = child.constraints.linear.weight
+                        if weight > 0 {
+                            let share = Math.floor(avail * weight / totalWeight)
+                            self.measureWeighted(n, child, mainSpec, crossSpec, share)
+                        }
+                        visitWeighted(i + 1)
+                    }
+                }
+                visitWeighted(0)
+
+                // Distribute the integer remainder to the last weighted child.
+                let allocated = 0
+                let lastWeighted = -1
+                let* sumWeighted = |i| {
+                    if i < count {
+                        let child = n.children[i]
+                        if child.constraints.linear.weight > 0 {
+                            allocated = allocated +
+                                self.mainOf(child.measured.w, child.measured.h) +
+                                self.marginMain(child)
+                            lastWeighted = i
+                        }
+                        sumWeighted(i + 1)
+                    }
+                }
+                sumWeighted(0)
+                let remainder = Math.floor(avail - allocated)
+                if remainder > 0 and lastWeighted >= 0 {
+                    let child = n.children[lastWeighted]
+                    let share = self.mainOf(child.measured.w, child.measured.h) + remainder
+                    self.measureWeighted(n, child, mainSpec, crossSpec, share)
+                }
+            }
+        }
+
+        // Final content size from all measured children.
+        let usedMain = 0
+        let maxCross = 0
+        let maxBaseline = 0
+        let* finalize = |i| {
+            if i < count {
+                let child = n.children[i]
+                let m = child.measured
+                usedMain = usedMain + self.mainOf(m.w, m.h) + self.marginMain(child)
+                let cross = self.crossOf(m.w, m.h) + self.marginCross(child)
+                if cross > maxCross { maxCross = cross }
+                if horizontal and m.baseline + child.constraints.margin.t > maxBaseline {
+                    maxBaseline = m.baseline + child.constraints.margin.t
+                }
+                finalize(i + 1)
+            }
+        }
+        finalize(0)
+
+        let contentMain = usedMain + gapTotal + self.paddingMain(n)
+        let contentCross = maxCross + self.paddingCross(n)
+        let m = Measure.new()
+        if horizontal {
+            m.w = self.limitW(n, self.resolve(contentMain, wSpec), wSpec)
+            m.h = self.limitH(n, self.resolve(contentCross, hSpec), hSpec)
+            m.baseline = maxBaseline + n.constraints.padding.t
+        } else {
+            m.w = self.limitW(n, self.resolve(contentCross, wSpec), wSpec)
+            m.h = self.limitH(n, self.resolve(contentMain, hSpec), hSpec)
+        }
+        m.minW = m.w
+        m.maxW = m.w
+        m.minH = m.h
+        m.maxH = m.h
+        n.measured = m
+        m
+    }
+
+    arrange: |n, x, y, w, h| {
+        let horizontal = self.isHorizontal()
+        n.x = x
+        n.y = y
+        n.w = w
+        n.h = h
+
+        let padMain = if horizontal { n.constraints.padding.l } else { n.constraints.padding.t }
+        let padCross = if horizontal { n.constraints.padding.t } else { n.constraints.padding.l }
+        let innerMain = if horizontal { w - n.constraints.padding.width } else { h - n.constraints.padding.height }
+        let innerCross = if horizontal { h - n.constraints.padding.height } else { w - n.constraints.padding.width }
+        let count = n.children.length
+        let gapTotal = if count > 1 { self.gap * (count - 1) } else { 0 }
+
+        let used = 0
+        let* sum = |i| {
+            if i < count {
+                let child = n.children[i]
+                used = used + self.mainOf(child.measured.w, child.measured.h) + self.marginMain(child)
+                sum(i + 1)
+            }
+        }
+        sum(0)
+
+        let extra = innerMain - used - gapTotal
+        let start = if extra > 0 {
+            if self.mainAlign == :center {
+                Math.floor(extra / 2)
+            } else if self.mainAlign == :end {
+                extra
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+        let extraGap = if extra > 0 and self.mainAlign == :spaceBetween and count > 1 {
+            extra / (count - 1)
+        } else {
+            0
+        }
+
+        let cursor = padMain + start
         let* place = |i| {
             if i < count {
-                let c = n.children[i]
-                let cw = if c.wMode == SIZE_FILL {
-                    let value = share
-                    if extra > 0 {
-                        extra = extra - 1
-                        value + 1
-                    } else {
-                        value
-                    }
+                let child = n.children[i]
+                let mw = child.measured.w
+                let mh = child.measured.h
+                let mainPos = cursor + (
+                    if horizontal { child.constraints.margin.l } else { child.constraints.margin.t }
+                )
+                let crossSize = self.crossOf(mw, mh)
+                let crossExtra = Math.max(0, innerCross - crossSize - self.marginCross(child))
+                let align = child.constraints.linear.cross
+                let crossOffset = if align == :center {
+                    Math.floor(crossExtra / 2)
+                } else if align == :end {
+                    crossExtra
                 } else {
-                    c.mw
+                    0
                 }
-                if c.wMode == SIZE_FILL { c.measure(cw, innerH) }
-                let ch = if c.hMode == SIZE_FIT { c.mh } else { innerH }
-                c.arrange(cx, n.pad, cw, ch)
-                cx = cx + cw + n.gap
+                let crossPos = padCross + (
+                    if horizontal { child.constraints.margin.t } else { child.constraints.margin.l }
+                ) + crossOffset
+                if horizontal and align == :baseline {
+                    child.arrange(mainPos, n.measured.baseline - child.measured.baseline, mw, mh)
+                } else if horizontal {
+                    child.arrange(mainPos, crossPos, mw, mh)
+                } else {
+                    child.arrange(crossPos, mainPos, mw, mh)
+                }
+                cursor = cursor + self.mainOf(mw, mh) + self.marginMain(child) + self.gap + extraGap
                 place(i + 1)
             }
         }
@@ -174,142 +726,256 @@ let RowLayoutTraits = {
     }
 }
 
-let RowLayout = {
-    traits*: RowLayoutTraits
-}
+let LinearLayout = {
+    traits*: LinearLayoutTraits
+    orientation: :horizontal
+    gap: 0
+    mainAlign: :start
 
-let ColLayoutTraits = {
-    parent*: LayoutTraits
-
-    measure: |n, aw, ah| {
-        let baseW = if n.wMode == SIZE_FIXED and n.w > 0 { n.w } else { aw }
-        let baseH = if n.hMode == SIZE_FIXED and n.h > 0 { n.h } else { ah }
-        let innerW = baseW - n.pad - n.pad
-        let innerH = baseH - n.pad - n.pad
-        if innerW < 0 { innerW = 0 }
-        if innerH < 0 { innerH = 0 }
-        let contentW = 0
-        let contentH = 0
-        let hasFill = 0
-        let* visit = |i| {
-            if i < n.children.length {
-                let c = n.children[i]
-                c.measure(innerW, innerH)
-                if c.mw > contentW { contentW = c.mw }
-                if c.hMode == SIZE_FILL {
-                    hasFill = 1
-                } else {
-                    contentH = contentH + c.mh
-                }
-                visit(i + 1)
-            }
-        }
-        visit(0)
-        if n.children.length > 1 {
-            contentH = contentH + n.gap * (n.children.length - 1)
-        }
-        if hasFill == 1 { contentH = innerH }
-        contentW = contentW + n.pad + n.pad
-        contentH = contentH + n.pad + n.pad
-        n.mw = self.pick(n.wMode, n.w, contentW, aw)
-        n.mh = self.pick(n.hMode, n.h, contentH, ah)
-        if n.mw < 0 { n.mw = 0 }
-        if n.mh < 0 { n.mh = 0 }
-        if n.mw < n.minW { n.mw = n.minW }
-        if n.mw > n.maxW { n.mw = n.maxW }
-        if n.mh < n.minH { n.mh = n.minH }
-        if n.mh > n.maxH { n.mh = n.maxH }
-        n.mAw = aw
-        n.mAh = ah
-        n.mValid = true
-        n
+    horizontal: |gap| {
+        let l = self.clone()
+        l.orientation = :horizontal
+        l.gap = gap
+        l
     }
 
-    arrange: |n, x, y, w, h| {
-        n.x = x
-        n.y = y
-        n.w = w
-        n.h = h
-        let innerW = n.w - n.pad - n.pad
-        let innerH = n.h - n.pad - n.pad
-        let count = n.children.length
-        let fixed = 0
-        let fills = 0
-        let* countFills = |i| {
-            if i < count {
-                let c = n.children[i]
-                if c.hMode == SIZE_FILL {
-                    fills = fills + 1
-                } else {
-                    fixed = fixed + c.mh
-                }
-                countFills(i + 1)
-            }
-        }
-        countFills(0)
-        let gaps = if count > 1 { n.gap * (count - 1) } else { 0 }
-        let remaining = innerH - fixed - gaps
-        let share = if fills > 0 { Math.floor(remaining / fills) } else { 0 }
-        let extra = if fills > 0 { remaining - share * fills } else { 0 }
-        let cy = n.pad
-        let* place = |i| {
-            if i < count {
-                let c = n.children[i]
-                let ch = if c.hMode == SIZE_FILL {
-                    let value = share
-                    if extra > 0 {
-                        extra = extra - 1
-                        value + 1
-                    } else {
-                        value
-                    }
-                } else {
-                    c.mh
-                }
-                if c.hMode == SIZE_FILL { c.measure(innerW, ch) }
-                let cw = if c.wMode == SIZE_FIT { c.mw } else { innerW }
-                c.arrange(n.pad, cy, cw, ch)
-                cy = cy + ch + n.gap
-                place(i + 1)
-            }
-        }
-        place(0)
-        n
+    vertical: |gap| {
+        let l = self.clone()
+        l.orientation = :vertical
+        l.gap = gap
+        l
     }
-}
-
-let ColLayout = {
-    traits*: ColLayoutTraits
 }
 
 let TextLayoutTraits = {
     parent*: LayoutTraits
 
-    measure: |n, aw, ah| {
-        let t = n.data
-        let natural = t.text.length * t.cw
-        let avail = aw - n.pad - n.pad
-        if avail < 1 { avail = 1 }
-        let width = if n.wMode == SIZE_FIXED and n.w > 0 {
-            n.w
-        } else if n.wMode == SIZE_FILL {
-            avail
-        } else if natural < avail {
-            natural
-        } else {
-            avail
+    // Counts wrapped lines and widths without allocating line strings.
+    wrapCount: |text, cw, maxChars| {
+        let lineChars = 0
+        let maxLineChars = 0
+        let minWordChars = 0
+        let wordChars = 0
+        let lines = 1
+        let lastSpace = -1
+        let i = 0
+        while i < text.length {
+            let ch = text[i]
+            if ch == "\n" {
+                if lineChars > maxLineChars { maxLineChars = lineChars }
+                if wordChars > minWordChars { minWordChars = wordChars }
+                wordChars = 0
+                lineChars = 0
+                lastSpace = -1
+                lines = lines + 1
+                i = i + 1
+            } else if ch == " " {
+                if wordChars > minWordChars { minWordChars = wordChars }
+                wordChars = 0
+                lastSpace = lineChars
+                lineChars = lineChars + 1
+                i = i + 1
+            } else {
+                wordChars = wordChars + 1
+                if lineChars + 1 > maxChars and lineChars > 0 {
+                    if lastSpace >= 0 {
+                        lineChars = lineChars - lastSpace - 1
+                        lines = lines + 1
+                        lastSpace = -1
+                    } else {
+                        lineChars = 0
+                        lines = lines + 1
+                    }
+                }
+                lineChars = lineChars + 1
+                if lineChars > maxLineChars { maxLineChars = lineChars }
+                i = i + 1
+            }
         }
-        if width < n.minW { width = n.minW }
-        if width > n.maxW { width = n.maxW }
-        if width < 1 { width = 1 }
-        let lines = Math.floor((natural + width - 1) / width)
-        n.mw = width
-        n.mh = if n.hMode == SIZE_FIXED and n.h > 0 { n.h } else { lines * t.ch }
-        if n.mh < n.minH { n.mh = n.minH }
-        if n.mh > n.maxH { n.mh = n.maxH }
-        n.mAw = aw
-        n.mAh = ah
-        n.mValid = true
+        if lineChars > maxLineChars { maxLineChars = lineChars }
+        if wordChars > minWordChars { minWordChars = wordChars }
+        { lines, maxLineChars, minWordChars }
+    }
+
+    // Closing punctuation may hang at the line end instead of starting a line.
+    isNoStartPunct: |ch| {
+        ch == "。" or ch == "、" or ch == "，" or ch == "．" or
+            ch == "！" or ch == "？" or ch == "：" or ch == "；" or
+            ch == "）" or ch == "］" or ch == "｝" or ch == "」" or
+            ch == "』" or ch == "】" or ch == "〕" or ch == "〉" or
+            ch == "》" or ch == "!" or ch == "?" or ch == "," or
+            ch == "." or ch == ":" or ch == ";"
+    }
+
+    // Cache per-character advances, break flags and glyphs for the current text.
+    ensureMetrics: |t| {
+        if t.font == null {
+            return t
+        }
+        if t.advances != null and t.metricsText == t.text and t.metricsFont == t.font {
+            return t
+        }
+        let count = t.text.length
+        let advances = []
+        advances.length = count
+        let flags = []
+        flags.length = count
+        let glyphs = []
+        glyphs.length = count
+        let i = 0
+        while i < count {
+            let ch = t.text[i]
+            advances[i] = t.font.advanceChar(ch)
+            glyphs[i] = t.font.glyphForChar(ch)
+            flags[i] = if ch == "\n" {
+                2
+            } else if ch == " " {
+                1
+            } else if self.isNoStartPunct(ch) {
+                3
+            } else {
+                0
+            }
+            i = i + 1
+        }
+        t.advances = advances
+        t.flags = flags
+        t.glyphs = glyphs
+        t.metricsText = t.text
+        t.metricsFont = t.font
+        t
+    }
+
+    // Greedy word wrap; CJK text falls back to character wrapping.
+    layoutFont: |count, advances, flags, maxWidth| {
+        let lines = []
+        let lineStart = 0
+        let lineWidth = 0
+        let lastSpace = -1
+        let widthBeforeSpace = 0
+        let widthAtSpace = 0
+        let maxLineWidth = 0
+        let maxCharWidth = 0
+        let naturalWidth = 0
+        let paragraphWidth = 0
+        let i = 0
+        while i < count {
+            let flag = flags[i]
+            if flag == 2 {
+                lines.push({ start: lineStart, end: i, width: lineWidth })
+                if lineWidth > maxLineWidth { maxLineWidth = lineWidth }
+                if paragraphWidth > naturalWidth { naturalWidth = paragraphWidth }
+                lineWidth = 0
+                paragraphWidth = 0
+                lineStart = i + 1
+                lastSpace = -1
+                i = i + 1
+            } else {
+                let advance = advances[i]
+                paragraphWidth = paragraphWidth + advance
+                if advance > maxCharWidth { maxCharWidth = advance }
+                if flag == 1 {
+                    widthBeforeSpace = lineWidth
+                    lastSpace = i
+                    lineWidth = lineWidth + advance
+                    widthAtSpace = lineWidth
+                    i = i + 1
+                } else {
+                    if lineWidth + advance > maxWidth and lineWidth > 0 and flag != 3 {
+                        if lastSpace >= lineStart {
+                            lines.push({ start: lineStart, end: lastSpace, width: widthBeforeSpace })
+                            if widthBeforeSpace > maxLineWidth { maxLineWidth = widthBeforeSpace }
+                            lineStart = lastSpace + 1
+                            lineWidth = lineWidth - widthAtSpace
+                            lastSpace = -1
+                        } else {
+                            lines.push({ start: lineStart, end: i, width: lineWidth })
+                            if lineWidth > maxLineWidth { maxLineWidth = lineWidth }
+                            lineStart = i
+                            lineWidth = 0
+                        }
+                    }
+                    lineWidth = lineWidth + advance
+                    i = i + 1
+                }
+            }
+        }
+        lines.push({ start: lineStart, end: count, width: lineWidth })
+        if lineWidth > maxLineWidth { maxLineWidth = lineWidth }
+        if paragraphWidth > naturalWidth { naturalWidth = paragraphWidth }
+        { lines, maxLineWidth, minWordWidth: maxCharWidth, naturalWidth }
+    }
+
+    // Character index at a point local to the text content.
+    indexAt: |t, x, y| {
+        if t.lines == null or t.lines.length == 0 {
+            return 0
+        }
+        self.ensureMetrics(t)
+        let lineIndex = Math.floor(y / t.font.lineHeight)
+        if lineIndex < 0 { lineIndex = 0 }
+        if lineIndex >= t.lines.length { lineIndex = t.lines.length - 1 }
+        let line = t.lines[lineIndex]
+        let pen = 0
+        let i = line.start
+        while i < line.end {
+            let advance = t.advances[i]
+            if x < pen + advance / 2 {
+                return i
+            }
+            pen = pen + advance
+            i = i + 1
+        }
+        line.end
+    }
+
+    measure: |n, wSpec, hSpec| {
+        let t = n.data
+        let padW = n.constraints.padding.width
+        let padH = n.constraints.padding.height
+        let specWidth = if wSpec.mode == :unbounded { MAX_SIZE } else { Math.max(1, wSpec.size - padW) }
+        let maxWidth = Math.max(1, Math.min(specWidth, n.constraints.maxW - padW))
+        let m = Measure.new()
+        if t.font != null {
+            self.ensureMetrics(t)
+            let layout = self.layoutFont(t.text.length, t.advances, t.flags, maxWidth)
+            let contentW = layout.maxLineWidth + padW
+            let contentH = layout.lines.length * t.font.lineHeight + padH
+            m.w = self.limitW(n, self.resolve(contentW, wSpec), wSpec)
+            m.h = self.limitH(n, self.resolve(contentH, hSpec), hSpec)
+            m.minW = layout.minWordWidth + padW
+            m.maxW = layout.naturalWidth + padW
+            m.minH = t.font.lineHeight + padH
+            m.maxH = contentH
+            m.baseline = t.font.ascender + n.constraints.padding.t
+            t.lines = layout.lines
+            t.lineCount = layout.lines.length
+        } else {
+            let maxChars = Math.max(1, Math.floor(maxWidth / t.cw))
+            let wrapped = self.wrapCount(t.text, t.cw, maxChars)
+            let natural = self.wrapCount(t.text, t.cw, Math.floor(MAX_SIZE / t.cw))
+            let contentW = wrapped.maxLineChars * t.cw + padW
+            let contentH = wrapped.lines * t.ch + padH
+            let naturalW = natural.maxLineChars * t.cw + padW
+            m.w = self.limitW(n, self.resolve(contentW, wSpec), wSpec)
+            m.h = self.limitH(n, self.resolve(contentH, hSpec), hSpec)
+            m.minW = wrapped.minWordChars * t.cw + padW
+            m.maxW = naturalW
+            m.minH = t.ch + padH
+            m.maxH = contentH
+            m.baseline = t.ch * 0.8 + n.constraints.padding.t
+            t.lines = null
+            t.lineCount = wrapped.lines
+        }
+        n.measured = m
+        m
+    }
+
+    arrange: |n, x, y, w, h| {
+        n.x = x
+        n.y = y
+        n.w = w
+        n.h = h
         n
     }
 }
@@ -318,19 +984,19 @@ let TextLayout = {
     traits*: TextLayoutTraits
 }
 
-
-
 {
-    SIZE_FIXED,
-    SIZE_FILL,
-    SIZE_FIT,
     MAX_SIZE,
+    Insets,
+    Resizer,
+    Spec,
+    Measure,
+    Constraints,
     LayoutTraits,
     LeafLayout,
-    RowLayoutTraits,
-    RowLayout,
-    ColLayoutTraits,
-    ColLayout,
-    TextLayoutTraits,
+    FrameLayout,
+    FrameLayoutTraits,
+    LinearLayout,
+    LinearLayoutTraits,
     TextLayout,
+    TextLayoutTraits,
 }

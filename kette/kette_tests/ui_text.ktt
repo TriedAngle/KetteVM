@@ -1,0 +1,111 @@
+std.packages.ensure("std.ui")
+std.packages.ensure("std.sys")
+
+let { DragEvent, Font, Insets, KeyDownEvent, MouseDownEvent, OP_GLYPH, Paint, Resizer, Space, Splitter, Widgets, rgb, ... } = std.ui
+
+let json = JSON.parse(std.sys.file.File.open("kette/kette_tests/assets/atlas.json").readText())
+let font = Font.fromJson(json, 20)
+
+Test.assert(Math.round(font.lineHeight), 29)
+Test.assert(Math.round(font.ascender), 23)
+Test.assert(Math.round(font.advanceChar("A")), 12)
+Test.assert(font.advanceChar("你"), 20)
+Test.assert(font.glyphForChar("你") != null, true)
+Test.assert(font.glyphForChar("!") != null, true)
+
+let space = Space.new(400, 200)
+let text = Widgets.Text("Hello 你好", rgb(1, 2, 3))
+text.data.font = font
+space.root.addChild(text)
+let ops = Paint.flatten(space.pulse())
+
+Test.assert(text.data.lineCount, 1)
+Test.assert(text.data.lines.length, 1)
+Test.assert(text.measured.h > 0, true)
+Test.assert(text.measured.w > 0, true)
+
+let glyphs = 0
+let i = 0
+while i < ops.length {
+    if ops[i] == OP_GLYPH {
+        glyphs = glyphs + 1
+        i = i + 11
+    } else if ops[i] == 1 {
+        i = i + 6
+    } else {
+        i = i + 1
+    }
+}
+Test.assert(glyphs, 7)
+
+// The text node is retained as a shaped run; glyphs are expanded only by consumers.
+let runOps = 0
+space.list.forEach(|item| {
+    if item.run != null {
+        runOps = runOps + 1
+    }
+})
+Test.assert(runOps, 1)
+
+// Selection hit testing and select-all.
+let hit = text.layout.indexAt(text.data, 0, 1)
+Test.assert(hit, 0)
+let endHit = text.layout.indexAt(text.data, text.measured.w, 1)
+Test.assert(endHit, text.data.text.length)
+space.keyboard.focus(text)
+space.enqueueEvent(KeyDownEvent.create({ key: 65, modifiers: 8 }))
+space.pulse()
+Test.assert(text.data.selectionStart, 0)
+Test.assert(text.data.selectionEnd, text.data.text.length)
+
+text.dispatchEvent(MouseDownEvent.create({ x: 0, y: 1 }))
+text.dispatchEvent(DragEvent.create({ x: 20, y: 1 }))
+Test.assert(text.data.selectionEnd > 0, true)
+
+// Latin text wraps at spaces before falling back to characters.
+let words = Widgets.Text("hello world again", rgb(1, 2, 3))
+words.data.font = font
+words.constraints.width = Resizer.exact(50)
+space.root.addChild(words)
+space.pulse()
+Test.assert(words.data.lineCount > 1, true)
+Test.assert(words.data.lines[0].end, 5)
+Test.assert(words.data.lines[1].start, 6)
+
+// Narrow width forces character wrapping for CJK text.
+let narrow = Widgets.Text("你好世界", rgb(1, 2, 3))
+narrow.data.font = font
+narrow.constraints.width = Resizer.exact(45)
+space.root.addChild(narrow)
+space.pulse()
+Test.assert(narrow.data.lineCount, 2)
+Test.assert(narrow.measured.h > font.lineHeight, true)
+
+// Closing punctuation does not start a new line.
+let punct = Widgets.Text("你好世界!", rgb(1, 2, 3))
+punct.data.font = font
+punct.constraints.width = Resizer.exact(85)
+space.root.addChild(punct)
+space.pulse()
+Test.assert(punct.data.lineCount, 1)
+
+// Dragging the splitter resizes the text and reflows it.
+let splitSpace = Space.new(400, 200)
+let splitText = Widgets.Text("hello world again", rgb(1, 2, 3))
+splitText.data.font = font
+splitText.constraints.width = Resizer.exact(100)
+let splitRow = Splitter.row(
+    Insets.all(0),
+    0,
+    splitText,
+    Widgets.Box(0, 0, rgb(1, 2, 3)),
+    rgb(4, 5, 6)
+)
+let splitWin = Widgets.Window("w", 0, 0, 300, 120, splitRow)
+splitSpace.root.addChild(splitWin)
+splitSpace.pulse()
+let linesBefore = splitText.data.lineCount
+Splitter.resize(splitRow.children[1], -50)
+splitSpace.pulse()
+Test.assert(splitText.constraints.width.value, 50)
+Test.assert(splitText.data.lineCount > linesBefore, true)

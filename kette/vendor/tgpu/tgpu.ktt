@@ -1,4 +1,5 @@
 let { ffi, sys, ... } = std
+let Map = std.collections.map.Map
 let { Ptr, struct, void, bool, i32, u32, f32, u8, u64, CString, ... } = ffi
 
 let tgpu_path = match sys.name {
@@ -62,9 +63,11 @@ let StoreOp = ffi.enum({
     store: 0,
 })
 let Filter = ffi.enum({
+    nearest: 0,
     linear: 1,
 })
 let SamplerMipmapMode = ffi.enum({
+    nearest: 0,
     linear: 1,
 })
 let SamplerAddressMode = ffi.enum({
@@ -72,6 +75,13 @@ let SamplerAddressMode = ffi.enum({
 })
 let Format = ffi.enum({
     null: 0,
+    r8Unorm: 9,
+    rg8Unorm: 16,
+    rgb8Unorm: 23,
+    rgba8Unorm: 37,
+    rgba8UnormSrgb: 43,
+    bgra8Unorm: 44,
+    bgra8UnormSrgb: 50,
 })
 let CompareOp = ffi.enum({
     never: 0,
@@ -276,6 +286,39 @@ let PushConstants = struct({
     pad: f32,
 })
 
+let FontMetrics = struct({
+    em_size: f32,
+    ascender: f32,
+    descender: f32,
+    line_height: f32,
+})
+
+let GlyphMetrics = struct({
+    width: u32,
+    height: u32,
+    advance: f32,
+    plane_left: f32,
+    plane_top: f32,
+    plane_right: f32,
+    plane_bottom: f32,
+    px_range: f32,
+})
+
+let AtlasGlyph = struct({
+    page: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    advance: f32,
+    plane_left: f32,
+    plane_top: f32,
+    plane_right: f32,
+    plane_bottom: f32,
+    px_range: f32,
+    generation: u32,
+})
+
 let raw = {
     lib,
     instance_create: lib.fn("tgpu_instance_create", [Ptr], Ptr),
@@ -339,7 +382,22 @@ let raw = {
     queue_submit: lib.fn("tgpu_queue_submit", [Ptr, Ptr, u64, Ptr], i32),
     queue_wait: lib.fn("tgpu_queue_wait", [Ptr, u64], i32),
     recorder_end_render: lib.fn("tgpu_recorder_end_render", [Ptr], i32),
+    recorder_scissor: lib.fn("tgpu_recorder_scissor", [Ptr, i32, i32, u32, u32], i32),
+    input_is_ime: lib.fn("tgpu_input_is_ime", [], u32),
     recorder_finish: lib.fn("tgpu_recorder_finish", [Ptr], Ptr),
+    font_create: lib.fn("tgpu_font_create", [CString, u32], Ptr),
+    font_destroy: lib.fn("tgpu_font_destroy", [Ptr], void),
+    font_metrics: lib.fn("tgpu_font_metrics", [Ptr, Ptr], i32),
+    font_advance_utf8: lib.fn("tgpu_font_advance_utf8", [Ptr, CString, f32], f32),
+    font_glyph: lib.fn("tgpu_font_glyph", [Ptr, u32, f32, f32, Ptr, u64, Ptr, Ptr], i32),
+    atlas_create: lib.fn("tgpu_atlas_create", [u32, u32], Ptr),
+    atlas_destroy: lib.fn("tgpu_atlas_destroy", [Ptr], void),
+    atlas_glyph: lib.fn("tgpu_atlas_glyph", [Ptr, Ptr, CString, f32, f32, Ptr], i32),
+    atlas_page_count: lib.fn("tgpu_atlas_page_count", [Ptr], u32),
+    atlas_width: lib.fn("tgpu_atlas_width", [Ptr, u32], u32),
+    atlas_height: lib.fn("tgpu_atlas_height", [Ptr, u32], u32),
+    atlas_generation: lib.fn("tgpu_atlas_generation", [Ptr, u32], u32),
+    atlas_data: lib.fn("tgpu_atlas_data", [Ptr, u32], Ptr),
     command_buffer_destroy: lib.fn("tgpu_command_buffer_destroy", [Ptr], void),
     last_error: lib.fn("tgpu_last_error", [Ptr, u64], i32),
 }
@@ -835,6 +893,9 @@ let createRenderPipeline = { |device, options|
             "tgpu_recorder_copy_image_to_buffer"
         )
     }
+    let inputIsIme = { ||
+        raw.input_is_ime() != 0
+    }
     let bufferWrite = { |buffer, offset, data, len|
         ensureStatus(raw.buffer_write(buffer, offset, data, len), "tgpu_buffer_write")
     }
@@ -863,6 +924,12 @@ let createRenderPipeline = { |device, options|
     }
     let queueWait = { |queue, value|
         ensureStatus(raw.queue_wait(queue, value), "tgpu_queue_wait")
+    }
+    let recorderScissor = { |recorder, x, y, width, height|
+        ensureStatus(
+            raw.recorder_scissor(recorder, x, y, width, height),
+            "tgpu_recorder_scissor"
+        )
     }
     let recorderEndRender = { |recorder|
         ensureStatus(raw.recorder_end_render(recorder), "tgpu_recorder_end_render")
@@ -1295,6 +1362,18 @@ let createRenderPipeline = { |device, options|
                 "tgpu_recorder_begin_render"
             )
         }
+        recorderScissor: |options| {
+            ensureStatus(
+                raw.recorder_scissor(
+                    options.recorder,
+                    options.x,
+                    options.y,
+                    options.width,
+                    options.height
+                ),
+                "tgpu_recorder_scissor"
+            )
+        }
         recorderEndRender: |options| {
             ensureStatus(
                 raw.recorder_end_render(options.recorder),
@@ -1349,6 +1428,176 @@ let createRenderPipeline = { |device, options|
             self.resources = []
         }
     }
+
+// Native OpenType + MSDF font with a lazily-growing RGBA8 atlas.
+let NativeFont = {
+    handle: null
+    atlas: null
+    size: 0.0
+    pxRange: 0.0
+    lineHeight: 0.0
+    ascender: 0.0
+    descender: 0.0
+    atlasWidth: 0
+    atlasHeight: 0
+    atlasPageCount: 0
+    generation: 0
+    version: 0
+    chars: null
+    advances: null
+    pageWidths: null
+    pageHeights: null
+    atlasHandles: null
+
+    load: |path, faceIndex, size, pxRange, initialSize, maxSize| {
+        let font = self.clone()
+        font.handle = with(ffi.cstring(path), |value| {
+            raw.font_create(value, faceIndex)
+        })
+        if font.handle == null {
+            ensureLast("tgpu_font_create")
+        }
+        let metrics = FontMetrics.new()
+        ensureStatus(raw.font_metrics(font.handle, metrics), "tgpu_font_metrics")
+        font.size = size
+        font.pxRange = pxRange
+        font.lineHeight = metrics.line_height * size
+        font.ascender = metrics.ascender * size
+        font.descender = metrics.descender * size
+        font.atlas = raw.atlas_create(initialSize, maxSize)
+        if font.atlas == null {
+            ensureLast("tgpu_atlas_create")
+        }
+        font.atlasWidth = raw.atlas_width(font.atlas, 0)
+        font.atlasHeight = raw.atlas_height(font.atlas, 0)
+        font.atlasPageCount = raw.atlas_page_count(font.atlas)
+        font.generation = raw.atlas_generation(font.atlas, 0)
+        font.chars = Map.new()
+        font.advances = Map.new()
+        font.pageWidths = [font.atlasWidth]
+        font.pageHeights = [font.atlasHeight]
+        font.atlasHandles = []
+        font
+    }
+
+    advanceChar: |ch| {
+        let cached = self.advances.lookup(ch)
+        if cached != null {
+            cached
+        } else {
+            let advance = with(ffi.cstring(ch), |value| {
+                raw.font_advance_utf8(self.handle, value, self.size)
+            })
+            self.advances.set(ch, advance)
+            advance
+        }
+    }
+
+    ensureGlyph: |ch| {
+        let cached = self.chars.lookup(ch)
+        if cached != null {
+            cached
+        } else {
+            let glyph = AtlasGlyph.new()
+            with(ffi.cstring(ch), |value| {
+                ensureStatus(
+                    raw.atlas_glyph(self.atlas, self.handle, value, self.size, self.pxRange, glyph),
+                    "tgpu_atlas_glyph"
+                )
+            })
+            let page = glyph.page
+            let result = {
+                advance: glyph.advance
+                planeL: glyph.plane_left
+                planeT: glyph.plane_top
+                planeR: glyph.plane_right
+                planeB: glyph.plane_bottom
+                atlasL: glyph.x
+                atlasT: glyph.y
+                atlasR: glyph.x + glyph.width
+                atlasB: glyph.y + glyph.height
+                atlasPage: page
+            }
+            let pageWidth = raw.atlas_width(self.atlas, page)
+            let pageHeight = raw.atlas_height(self.atlas, page)
+            if page < self.pageWidths.length {
+                self.pageWidths[page] = pageWidth
+                self.pageHeights[page] = pageHeight
+            } else {
+                self.pageWidths.push(pageWidth)
+                self.pageHeights.push(pageHeight)
+            }
+            self.atlasWidth = raw.atlas_width(self.atlas, 0)
+            self.atlasHeight = raw.atlas_height(self.atlas, 0)
+            self.atlasPageCount = raw.atlas_page_count(self.atlas)
+            self.generation = raw.atlas_generation(self.atlas, page)
+            self.version = self.version + 1
+            self.chars.set(ch, result)
+            result
+        }
+    }
+
+    prepareText: |lines, text| {
+        lines.forEach(|line| {
+            let i = line.start
+            while i < line.end {
+                self.ensureGlyph(text[i])
+                i = i + 1
+            }
+        })
+        self
+    }
+
+    glyphForChar: |ch| {
+        self.ensureGlyph(ch)
+    }
+
+    atlasHandleOf: |page| {
+        if page < self.atlasHandles.length {
+            self.atlasHandles[page]
+        } else {
+            page
+        }
+    }
+
+    setAtlasHandle: |page, handle| {
+        while self.atlasHandles.length <= page {
+            self.atlasHandles.push(self.atlasHandles.length)
+        }
+        self.atlasHandles[page] = handle
+        self
+    }
+
+    atlasWidthOf: |page| {
+        if page < self.pageWidths.length {
+            self.pageWidths[page]
+        } else {
+            raw.atlas_width(self.atlas, page)
+        }
+    }
+
+    atlasHeightOf: |page| {
+        if page < self.pageHeights.length {
+            self.pageHeights[page]
+        } else {
+            raw.atlas_height(self.atlas, page)
+        }
+    }
+
+    atlasGenerationOf: |page| {
+        raw.atlas_generation(self.atlas, page)
+    }
+
+    atlasData: |page| {
+        raw.atlas_data(self.atlas, page)
+    }
+
+    destroy: {
+        raw.atlas_destroy(self.atlas)
+        raw.font_destroy(self.handle)
+        self
+    }
+}
 
 {
     INVALID_HANDLE,
@@ -1406,6 +1655,23 @@ let createRenderPipeline = { |device, options|
     Frame,
     Extent2D,
     PushConstants,
+    NativeFont,
+    FontMetrics,
+    GlyphMetrics,
+    AtlasGlyph,
+    fontCreate: raw.font_create,
+    fontDestroy: raw.font_destroy,
+    fontMetrics: raw.font_metrics,
+    fontAdvanceUtf8: raw.font_advance_utf8,
+    fontGlyph: raw.font_glyph,
+    atlasCreate: raw.atlas_create,
+    atlasDestroy: raw.atlas_destroy,
+    atlasGlyph: raw.atlas_glyph,
+    atlasPageCount: raw.atlas_page_count,
+    atlasWidth: raw.atlas_width,
+    atlasHeight: raw.atlas_height,
+    atlasGeneration: raw.atlas_generation,
+    atlasData: raw.atlas_data,
     instanceCreate,
     instanceDestroy,
     deviceCreate,
@@ -1467,6 +1733,8 @@ let createRenderPipeline = { |device, options|
     queueSubmit,
     queueWait,
     recorderEndRender,
+    recorderScissor,
+    inputIsIme,
     recorderFinish,
     commandBufferDestroy,
     GPU,

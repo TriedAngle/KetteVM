@@ -18,6 +18,8 @@ let raw = {
     ftell: lib.fn("ftell", [Ptr], i64),
     fread: lib.fn("fread", [Ptr, u64, u64, Ptr], u64),
     fwrite: lib.fn("fwrite", [Ptr, u64, u64, Ptr], u64),
+    popen: lib.fn("popen", [CString, CString], Ptr),
+    pclose: lib.fn("pclose", [Ptr], i32),
     fputs: lib.fn("fputs", [CString, Ptr], i32),
     fflush: lib.fn("fflush", [Ptr], i32),
     srand: lib.fn("srand", [u32], void),

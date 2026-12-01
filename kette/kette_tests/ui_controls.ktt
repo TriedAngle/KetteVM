@@ -1,0 +1,70 @@
+std.packages.ensure("std.ui")
+std.packages.ensure("std.sys")
+
+let { ClickEvent, Font, KeyDownEvent, MouseDownEvent, Paint, Space, TextInputEvent, Widgets, rgb, ... } = std.ui
+
+let json = JSON.parse(std.sys.file.File.open("kette/kette_tests/assets/atlas.json").readText())
+let font = Font.fromJson(json, 20)
+
+let space = Space.new(400, 200)
+let submitted = { value: null }
+let input = Widgets.TextInput(font, "hi", 140, |value| {
+    submitted.value = value
+})
+space.root.addChild(input)
+space.pulse()
+space.enqueueEvent(MouseDownEvent.create({ x: 20, y: 20 }))
+space.pulse()
+Test.assert(space.keyboard.focusOwner == input, true)
+
+Test.assert(input.data.value, "hi")
+space.enqueueEvent(TextInputEvent.create({ text: "X" }))
+space.pulse()
+Test.assert(input.data.value, "hiX")
+
+space.enqueueEvent(TextInputEvent.create({ text: "你" }))
+space.pulse()
+Test.assert(input.data.value, "hiX你")
+
+// Non-IME key text inserts immediately; the matching char event is skipped.
+space.enqueueEvent(KeyDownEvent.create({ key: 89, text: "Y", ime: false }))
+space.pulse()
+Test.assert(input.data.value, "hiX你Y")
+space.enqueueEvent(TextInputEvent.create({ text: "Y" }))
+space.pulse()
+Test.assert(input.data.value, "hiX你Y")
+
+// IME key text is ignored; only the committed text event inserts.
+space.enqueueEvent(KeyDownEvent.create({ key: 78, text: "n", ime: true }))
+space.pulse()
+Test.assert(input.data.value, "hiX你Y")
+space.enqueueEvent(TextInputEvent.create({ text: "你" }))
+space.pulse()
+Test.assert(input.data.value, "hiX你Y你")
+
+space.enqueueEvent(KeyDownEvent.create({ key: :backspace }))
+space.pulse()
+Test.assert(input.data.value, "hiX你Y")
+
+space.enqueueEvent(KeyDownEvent.create({ key: :enter }))
+space.pulse()
+Test.assert(submitted.value, "hiX你Y")
+
+let clicks = { value: 0 }
+let button = Widgets.Button(font, "go", 60, 30, || {
+    clicks.value = clicks.value + 1
+})
+space.root.addChild(button)
+space.pulse()
+button.dispatchEvent(ClickEvent.create({}))
+Test.assert(clicks.value, 1)
+
+let hidden = Widgets.Box(20, 20, rgb(1, 2, 3))
+space.root.addChild(hidden)
+space.pulse()
+let painted = Paint.flatten(space.list)
+let before = painted.length
+hidden.setVisible(0)
+space.pulse()
+let after = Paint.flatten(space.list).length
+Test.assert(after < before, true)

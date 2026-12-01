@@ -4,9 +4,12 @@ let Queue = std.collections.queue.Queue
 let IllegalStateError = std.error.IllegalStateError
 let { Condition, Mutex, ... } = std.sync
 let Thread = std.threads.Thread
-let { ColLayout, ColLayoutTraits, LeafLayout, LayoutTraits, MAX_SIZE, RowLayout, RowLayoutTraits, SIZE_FILL, SIZE_FIXED, SIZE_FIT, TextLayout, TextLayoutTraits, ... } = std.ui
-let { ClickEvent, DoubleClickEvent, DragEndEvent, DragEvent, DragEventValue, DragStartEvent, Event, EventDispatch, EventTargetTraits, EventTraits, EventType, EventTypeTraits, KeyDownEvent, KeyEvent, KeyEventValue, KeyUpEvent, MouseDownEvent, MouseEnterEvent, MouseEvent, MouseEventValue, MouseLeaveEvent, MouseMoveEvent, MouseUpEvent, SpaceEvent, SpaceEventValue, SpaceRefreshEvent, SpaceResizeEvent, UIEventValue, defineFields, ... } = std.ui
-let { Node, NodeTraits, OP_CLIP, OP_CLIP_POP, OP_RECT, OP_SHADOW, Paint, RectVisual, Splitter, VisualTraits, Widgets, Windows, rgb, ... } = std.ui
+let { Resizer, Spec, ... } = std.ui
+let { ClickEvent, DoubleClickEvent, DragEndEvent, DragEvent, DragEventValue, DragStartEvent, Event, EventDispatch, EventTargetTraits, EventTraits, EventType, EventTypeTraits, KeyDownEvent, KeyEvent, KeyEventValue, KeyUpEvent, MouseDownEvent, MouseEnterEvent, MouseEvent, MouseEventValue, MouseLeaveEvent, MouseMoveEvent, MouseUpEvent, SpaceEvent, SpaceEventValue, SpaceRefreshEvent, SpaceResizeEvent, TextInputEvent, UIEventValue, defineFields, ... } = std.ui
+let { Node, NodeTraits, OP_ARITY, OP_CLIP, OP_CLIP_POP, OP_GLYPH, OP_RECT, OP_SHADOW, Paint, RectVisual, Splitter, VisualTraits, Widgets, Windows, rgb, ... } = std.ui
+
+let DAMAGE_LIMIT = 64
+let DAMAGE_FULL_RATIO = 0.6
 
 // Remove the first matching value in place, preserving order.
 let removeValue = |list, value| {
@@ -262,7 +265,15 @@ let KeyboardProcessorTraits = {
     }
 
     handle: |event| {
-        if event.type == KeyDownEvent {
+        if event.type == TextInputEvent {
+            let target = self.targetNode()
+            if event.timestamp == 0 {
+                event.timestamp = self.space.time
+            }
+            event.target = target
+            event.source = target
+            target.dispatchEvent(event)
+        } else if event.type == KeyDownEvent {
             if !event.isRepeated and self.buffer.includes(event.key) {
                 return event
             }
@@ -309,6 +320,8 @@ let SpaceTraits = {
         root.w = w
         root.h = h
         root.color = rgb(32, 32, 36)
+        root.constraints.width = Resizer.matchParent
+        root.constraints.height = Resizer.matchParent
         let s = self.clone()
         s.root = root
         s.list = []
@@ -323,6 +336,9 @@ let SpaceTraits = {
         s.settleWaiters = Condition.new()
         s.layoutDirty = []
         s.paintDirty = []
+        s.damages = []
+        s.damageQueued = []
+        s.damageFull = 1
         s.keyboard = KeyboardProcessor.new(s)
         s.mouse = MouseProcessor.new(s)
         s.filter(MouseEvent, |e| {
@@ -332,6 +348,12 @@ let SpaceTraits = {
             }
         })
         s.filter(KeyEvent, |e| {
+            if e.target == s {
+                s.keyboard.handle(e)
+                e.consume()
+            }
+        })
+        s.filter(TextInputEvent, |e| {
             if e.target == s {
                 s.keyboard.handle(e)
                 e.consume()
@@ -462,8 +484,10 @@ let SpaceTraits = {
     extractRoots: |list| {
         let out = []
         list.forEach(|n| {
-            if n.dirtyLayout == 1 and !self.hasAncestorIn(n, list) {
-                out.push(n)
+            if n.dirtyLayout == 1 {
+                if self.hasAncestorIn(n, list) == false {
+                    out.push(n)
+                }
             }
         })
         out
@@ -523,11 +547,15 @@ let SpaceTraits = {
                 let r = roots[i]
                 r.layoutQueued = 0
                 if r.dirtyLayout == 1 {
-                    r.measure(r.w, r.h)
+                    let w = r.w
+                    let h = r.h
+                    if r.constraints.width.kind == :exact { w = r.constraints.width.value }
+                    if r.constraints.height.kind == :exact { h = r.constraints.height.value }
+                    let m = r.measure(Spec.exact(w), Spec.exact(h))
                     if r == self.root {
-                        r.arrange(0, 0, r.w, r.h)
+                        r.arrange(0, 0, m.w, m.h)
                     } else {
-                        r.arrange(r.x, r.y, r.w, r.h)
+                        r.arrange(r.x, r.y, m.w, m.h)
                     }
                     self.clearLayout(r)
                 }
@@ -548,12 +576,105 @@ let SpaceTraits = {
         self
     }
 
+    invalidatePaint: {
+        self.damageFull = 1
+        self.root.invalidatePaintTree()
+        self.paintDirty = []
+        self.root.paintQueued = 0
+        self.root.markPaint()
+        self
+    }
+
+    // Bounds are computed after layout, so queue the node instead of a rect.
+    queueDamage: |node| {
+        if node.damageQueued == 0 {
+            node.damageQueued = 1
+            self.damageQueued.push(node)
+        }
+        self
+    }
+
+    // Record an explicit damaged rectangle in space coordinates.
+    damageRect: |x0, y0, x1, y1| {
+        let l = Math.max(0, Math.floor(x0))
+        let t = Math.max(0, Math.floor(y0))
+        let r = Math.min(self.root.w, Math.ceil(x1))
+        let b = Math.min(self.root.h, Math.ceil(y1))
+        if r <= l or b <= t {
+            return self
+        }
+        self.damages.push({ x0: l, y0: t, x1: r, y1: b })
+        if self.damage == null {
+            self.damage = { x0: l, y0: t, x1: r, y1: b }
+        } else {
+            if l < self.damage.x0 { self.damage.x0 = l }
+            if t < self.damage.y0 { self.damage.y0 = t }
+            if r > self.damage.x1 { self.damage.x1 = r }
+            if b > self.damage.y1 { self.damage.y1 = b }
+        }
+        if self.damages.length > DAMAGE_LIMIT {
+            self.damageFull = 1
+        }
+        let area = (self.damage.x1 - self.damage.x0) * (self.damage.y1 - self.damage.y0)
+        if area > self.root.w * self.root.h * DAMAGE_FULL_RATIO {
+            self.damageFull = 1
+        }
+        self
+    }
+
+    // Union the old (last painted) and new bounds of every invalidated node.
+    flushDamage: {
+        let i = 0
+        while i < self.damageQueued.length {
+            let node = self.damageQueued[i]
+            node.damageQueued = 0
+            let clip = node.clipInSpace()
+            let b = node.boundsInSpace()
+            let l = if b.x0 > clip.x0 { b.x0 } else { clip.x0 }
+            let t = if b.y0 > clip.y0 { b.y0 } else { clip.y0 }
+            let r = if b.x1 < clip.x1 { b.x1 } else { clip.x1 }
+            let bb = if b.y1 < clip.y1 { b.y1 } else { clip.y1 }
+            self.damageRect(l, t, r, bb)
+            if node.lastValid == 1 {
+                let lx0 = if node.lastX > clip.x0 { node.lastX } else { clip.x0 }
+                let ly0 = if node.lastY > clip.y0 { node.lastY } else { clip.y0 }
+                let lx1 = if node.lastX + node.lastW < clip.x1 {
+                    node.lastX + node.lastW
+                } else {
+                    clip.x1
+                }
+                let ly1 = if node.lastY + node.lastH < clip.y1 {
+                    node.lastY + node.lastH
+                } else {
+                    clip.y1
+                }
+                self.damageRect(lx0, ly0, lx1, ly1)
+            }
+            i = i + 1
+        }
+        self.damageQueued = []
+        self
+    }
+
+    clearDamage: {
+        self.damage = null
+        self.damages = []
+        self.damageFull = 0
+        self
+    }
+
     runPaint: {
-        if self.paintDirty.length > 0 or self.root.dirtyPaint == 1 {
+        self.flushDamage()
+        let rootDirty = self.root.dirtyPaint
+        if self.paintDirty.length > 0 or rootDirty == 1 {
             self.list = []
             self.root.paint(0, 0, self.list)
             self.root.dirtyPaint = 0
             self.clearPaintQueue()
+            if rootDirty == 1 {
+                self.paintVersion = self.paintVersion + 1
+                self.rootRevision = self.rootRevision + 1
+            }
         }
         self
     }
@@ -619,6 +740,15 @@ let Space = {
     settleWaiters: null
     layoutDirty: null
     paintDirty: null
+    paintVersion: 0
+    rootRevision: 0
+    animating: 0
+    // Damage in space coordinates: merged rectangle, raw list and full fallback.
+    damage: null
+    damages: null
+    damageFull: 0
+    damageQueued: null
+    nextGroup: 1
     waker: null
 }
 
@@ -627,30 +757,34 @@ let Dump = {
         let pad = Array(depth).fill("  ").join("")
         let x = ox + n.x
         let y = oy + n.y
-        print(pad + n.name + " " + x + "," + y + " " + n.w + "x" + n.h + " m" + n.mw + "x" + n.mh)
+        print(pad + n.name + " " + x + "," + y + " " + n.w + "x" + n.h + " m" + n.measured.w + "x" + n.measured.h)
         n.children.forEach(|child| {
             self.tree(child, depth + 1, x, y)
         })
     }
 
     list: |ops| {
+        let flat = Paint.flatten(ops)
         let* visit = |i| {
-            if i < ops.length {
-                let op = ops[i]
+            if i < flat.length {
+                let op = flat[i]
                 if op == OP_RECT {
-                    print("rect " + ops[i + 1] + " " + ops[i + 2] + " " + ops[i + 3] + " " + ops[i + 4] + " #" + ops[i + 5])
+                    print("rect " + flat[i + 1] + " " + flat[i + 2] + " " + flat[i + 3] + " " + flat[i + 4] + " #" + flat[i + 5])
                     visit(i + 6)
                 } else if op == OP_SHADOW {
-                    print("shadow " + ops[i + 1] + " " + ops[i + 2] + " " + ops[i + 3] + " " + ops[i + 4])
+                    print("shadow " + flat[i + 1] + " " + flat[i + 2] + " " + flat[i + 3] + " " + flat[i + 4])
                     visit(i + 6)
                 } else if op == OP_CLIP {
-                    print("clip " + ops[i + 1] + " " + ops[i + 2] + " " + ops[i + 3] + " " + ops[i + 4])
+                    print("clip " + flat[i + 1] + " " + flat[i + 2] + " " + flat[i + 3] + " " + flat[i + 4])
                     visit(i + 5)
+                } else if op == OP_GLYPH {
+                    print("glyph " + flat[i + 1] + " " + flat[i + 2] + " " + flat[i + 3] + " " + flat[i + 4])
+                    visit(i + 12)
                 } else if op == OP_CLIP_POP {
                     print("pop")
                     visit(i + 1)
                 } else {
-                    visit(i + 1)
+                    visit(i + OP_ARITY[op])
                 }
             }
         }
@@ -689,23 +823,22 @@ let TermTraits = {
     }
 
     render: |ops, sceneW, sceneH, cols, rows, mode| {
+        let flat = Paint.flatten(ops)
         let c = self.new(sceneW, sceneH, cols, rows, mode)
         let* visit = |i| {
-            if i < ops.length {
-                let op = ops[i]
+            if i < flat.length {
+                let op = flat[i]
                 if op == OP_RECT {
-                    c.rect(ops[i + 1], ops[i + 2], ops[i + 3], ops[i + 4], ops[i + 5])
-                    visit(i + 6)
-                } else if op == OP_SHADOW {
+                    c.rect(flat[i + 1], flat[i + 2], flat[i + 3], flat[i + 4], flat[i + 5])
                     visit(i + 6)
                 } else if op == OP_CLIP {
-                    c.clip(ops[i + 1], ops[i + 2], ops[i + 3], ops[i + 4])
+                    c.clip(flat[i + 1], flat[i + 2], flat[i + 3], flat[i + 4])
                     visit(i + 5)
                 } else if op == OP_CLIP_POP {
                     c.pop()
                     visit(i + 1)
                 } else {
-                    visit(i + 1)
+                    visit(i + OP_ARITY[op])
                 }
             }
         }

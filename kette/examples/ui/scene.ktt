@@ -1,36 +1,122 @@
-let { Splitter, Space, Widgets, rgb, ... } = std.ui
+let ui = std.ui
 
 
-    let build = |width, height| {
-        let space = Space.new(width, height)
+let build = |width, height, font| {
+    let space = ui.Space.new(width, height)
 
-        let toolbar = Splitter.row(
-            8,
-            8,
-            Widgets.Box(60, 44, rgb(200, 80, 80)),
-            Widgets.Box(0, 44, rgb(80, 160, 80)),
-            rgb(120, 120, 140)
+    let toolbar = ui.Splitter.row(
+        ui.Insets.all(8),
+        8,
+        ui.Widgets.Box(60, 44, ui.rgb(200, 80, 80)),
+        ui.Widgets.Box(0, 44, ui.rgb(80, 160, 80)),
+        ui.rgb(120, 120, 140)
+    )
+    let inspector = ui.Widgets.Window("Inspector", 60, 60, 360, 200, toolbar)
+
+    let transcript_body = || {
+        ui.Splitter.row(
+            ui.Insets.all(6),
+            6,
+            ui.Widgets.Box(120, 0, ui.rgb(90, 90, 110)),
+            ui.Widgets.Box(0, 0, ui.rgb(60, 60, 90)),
+            ui.rgb(183, 183, 42)
         )
-        let inspector = Widgets.Window("Inspector", 60, 60, 360, 200, toolbar)
-
-        let transcript_body = || {
-            Splitter.row(
-                6,
-                6,
-                Widgets.Box(120, 0, rgb(90, 90, 110)),
-                Widgets.Box(0, 0, rgb(60, 60, 90)),
-                rgb(183, 183, 42)
-            )
-        }
-        let transcript = Widgets.Window("Transcript", 240, 180, 380, 250, transcript_body())
-        let transcript2 = Widgets.Window("Transcript2", 640, 180, 580, 250, transcript_body())
-
-        space.root.addChild(inspector)
-        space.root.addChild(transcript)
-        space.root.addChild(transcript2)
-
-        space
     }
+    let transcript = ui.Widgets.Window("Transcript", 240, 180, 380, 250, transcript_body())
+    let transcript2 = ui.Widgets.Window("Transcript2", 640, 180, 580, 250, transcript_body())
+
+    let text = ui.Widgets.Text(
+        "Hello 你好世界 中文渲染. The quick brown fox jumps over the lazy dog. 中文字符也会换行。",
+        ui.rgb(24, 24, 24)
+    )
+    text.data.font = font
+    text.constraints.width = ui.Resizer.exact(220)
+    let text_side = ui.Widgets.Box(0, 0, ui.rgb(90, 90, 110))
+    let text_body = ui.Splitter.row(
+        ui.Insets.all(6),
+        6,
+        text,
+        text_side,
+        ui.rgb(183, 183, 42)
+    )
+    let text_window = ui.Widgets.Window("Text", 60, 420, 420, 220, text_body)
+
+    let cjk = ui.Widgets.Text("Hello 一丁丂七丄丅丆万丈三上下丌不与丏丐丑丒专且丕世丗丘丙业丛东丝丞丟丠両丢丣两严並丧丨丩个丫丬中丮丯丰丱串丳临丵丶丷丸丹为主丼丽举丿乀乁乂乃乄久乆乇么义乊之乌乍乎乏", ui.rgb(24, 24, 24))
+    cjk.data.font = font
+    let cjk_window = ui.Widgets.Window("CJK", 420, 420, 360, 160, cjk)
+
+    let status = ui.Widgets.Text("status: ready", ui.rgb(70, 70, 80))
+    status.data.font = font
+    let controls_input = ui.Widgets.TextInput(font, "Hello Kette", 240, |value| {
+        status.data.text = "submitted: " + value
+        status.markLayout()
+    })
+    let controls_button = ui.Widgets.Button(font, "Say hello", 120, 32, || {
+        controls_input.data.setValue("Hello, Kette!")
+        status.data.text = "button clicked"
+        status.markLayout()
+    })
+    let controls_body = ui.Widgets.Col(
+        ui.Insets.all(10),
+        8,
+        [controls_input, controls_button, status]
+    )
+    let controls_window = ui.Widgets.Window("Controls", 60, 660, 320, 210, controls_body)
+
+    let wobble_text = ui.Widgets.Text(
+        "Wobbly MSDF text ~ 波浪文字 ~ wobble wobble",
+        ui.rgb(210, 120, 50)
+    )
+    wobble_text.data.font = font
+    wobble_text.data.wobble = 3
+    let wobble_window = ui.Widgets.Window("Wobble", 760, 660, 360, 160, wobble_text)
+
+    let hint = ui.Widgets.Text("Click to fill the input.", ui.rgb(24, 24, 24))
+    hint.data.font = font
+    let popup = ui.Widgets.Col(ui.Insets.all(10), 0, [hint])
+    popup.name = "hint"
+    popup.color = ui.rgb(250, 250, 250)
+    popup.clip = 1
+    popup.constraints.width = ui.Resizer.exact(260)
+    popup.constraints.height = ui.Resizer.exact(64)
+    popup.visible = 0
+    popup.mouseEnabled = 1
+
+    controls_button.on(ui.MouseEnterEvent, |e| {
+        ui.Windows.raise(space.root, popup)
+        popup.setVisible(1)
+        popup.constraints.position.x = Math.floor(e.x) + 12
+        popup.constraints.position.y = Math.floor(e.y) + 12
+        popup.x = popup.constraints.position.x
+        popup.y = popup.constraints.position.y
+        popup.requestPaint()
+    })
+    controls_button.on(ui.MouseLeaveEvent, |e| {
+        let inside = e.x >= popup.x and e.x < popup.x + popup.w and
+            e.y >= popup.y and e.y < popup.y + popup.h
+        if !inside {
+            popup.setVisible(0)
+        }
+    })
+    popup.on(ui.MouseLeaveEvent, |e| {
+        popup.setVisible(0)
+    })
+
+    space.root.addChild(inspector)
+    space.root.addChild(transcript)
+    space.root.addChild(transcript2)
+    space.root.addChild(text_window)
+    space.root.addChild(cjk_window)
+    space.root.addChild(controls_window)
+    space.root.addChild(wobble_window)
+    space.root.addChild(popup)
+    space.animating = 1
+    space.defer(|| {
+        space.keyboard.focus(controls_input)
+    })
+
+    space
+}
 
 {
     build,

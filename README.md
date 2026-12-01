@@ -24,7 +24,7 @@ Example Run (Deltablue):
 
 UI sketch demo (layout tree and terminal preview):
 
-    cargo run -q -p vm -- kette/std/startup.ktt kette/examples/ui/demo.ktt
+    cargo run -q --release -p vm -- kette/std/startup.ktt kette/examples/ui/demo.ktt
 
 The Kette suite runs with:
 

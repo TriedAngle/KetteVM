@@ -1,32 +1,38 @@
 // Builds a layout tree and prints it with a terminal paint preview.
-// Run: cargo run -- kette/examples/ui/demo.ktt
+// Run: cargo run --release -- kette/examples/ui/demo.ktt
 
 KetteTools.evalFile("kette/std/startup.ktt")
 
 std.packages.ensure("std.ui")
 
-let { Dump, MouseDownEvent, Node, NodeTraits, Widgets, rgb, SIZE_FILL, Space, Term, ... } = std.ui
+let ui = std.ui
 
 let SHOW_OPS = 0
 // 0 off, 1 ascii, 2 ansi
 let TERMINAL = 2
 
-let space = Space.new(800, 600)
+let space = ui.Space.new(800, 600)
 
-let toolbar = Widgets.Row(8, 8, [
-    Widgets.Box(60, 44, rgb(200, 80, 80)),
-    Widgets.Box(0, 44, rgb(80, 160, 80)),
+let toolbar = ui.Widgets.Row(ui.Insets.all(8), 8, [
+    ui.Widgets.Box(60, 44, ui.rgb(200, 80, 80)),
+    ui.Widgets.Box(0, 44, ui.rgb(80, 160, 80)),
 ])
-toolbar.children[1].wMode = SIZE_FILL
+toolbar.children.forEach(|child| {
+    child.constraints.linear.cross = :stretch
+})
+toolbar.children[1].constraints.linear.weight = 1
 
-let inspector = Widgets.Window("Inspector", 60, 60, 360, 200, toolbar)
+let inspector = ui.Widgets.Window("Inspector", 60, 60, 360, 200, toolbar)
 
-let transcriptBody = Widgets.Row(6, 6, [
-    Widgets.Box(120, 0, rgb(90, 90, 110)),
-    Widgets.Box(0, 0, rgb(60, 60, 90)),
+let transcriptBody = ui.Widgets.Row(ui.Insets.all(6), 6, [
+    ui.Widgets.Box(120, 0, ui.rgb(90, 90, 110)),
+    ui.Widgets.Box(0, 0, ui.rgb(60, 60, 90)),
 ])
-transcriptBody.children[1].wMode = SIZE_FILL
-let transcript = Widgets.Window("Transcript", 240, 180, 380, 240, transcriptBody)
+transcriptBody.children.forEach(|child| {
+    child.constraints.linear.cross = :stretch
+})
+transcriptBody.children[1].constraints.linear.weight = 1
+let transcript = ui.Widgets.Window("Transcript", 240, 180, 380, 240, transcriptBody)
 
 space.root.addChild(inspector)
 space.root.addChild(transcript)
@@ -36,12 +42,12 @@ print("ops: " + ops.length)
 
 print("hit transcript: " + (space.pick(300, 220) == transcriptBody.children[0]))
 
-let down = MouseDownEvent.create({ x: 300, y: 220 })
+let down = ui.MouseDownEvent.create({ x: 300, y: 220 })
 space.enqueueEvent(down)
 space.pulse()
 print("transcript raised: " + (space.root.children[space.root.children.length - 1] == transcript))
 
-let down2 = MouseDownEvent.create({ x: 100, y: 100 })
+let down2 = ui.MouseDownEvent.create({ x: 100, y: 100 })
 space.enqueueEvent(down2)
 space.pulse()
 print("inspector raised: " + (space.root.children[space.root.children.length - 1] == inspector))
@@ -51,24 +57,24 @@ let clean1 = space.pulse()
 let clean2 = space.pulse()
 print("reused list: " + (clean1 == clean2))
 
-toolbar.children[1].color = rgb(80, 200, 120)
+toolbar.children[1].color = ui.rgb(80, 200, 120)
 toolbar.children[1].markPaint()
 let repainted = space.pulse()
 print("repainted: " + (repainted != ops))
 
-toolbar.children[0].on(MouseDownEvent, |e| {
+toolbar.children[0].on(ui.MouseDownEvent, |e| {
     print("clicked box w=" + e.currentTarget.w)
 })
-let down3 = MouseDownEvent.create({ x: 80, y: 100 })
+let down3 = ui.MouseDownEvent.create({ x: 80, y: 100 })
 space.enqueueEvent(down3)
 space.pulse()
 
-print("is node: " + Object.isType(inspector, Node))
+print("is node: " + Object.isType(inspector, ui.Node))
 print("same type: " + Object.isType(inspector, transcript))
-print("is traits: " + Object.isType(inspector, NodeTraits))
+print("is traits: " + Object.isType(inspector, ui.NodeTraits))
 print("is number: " + Object.isType(inspector, 1))
 
 let finalOps = space.pulse()
-Dump.tree(space.root, 0, 0, 0)
-if TERMINAL > 0 { Term.render(finalOps, 800, 600, 80, 30, TERMINAL) }
-if SHOW_OPS == 1 { Dump.list(finalOps) }
+ui.Dump.tree(space.root, 0, 0, 0)
+if TERMINAL > 0 { ui.Term.render(finalOps, 800, 600, 80, 30, TERMINAL) }
+if SHOW_OPS == 1 { ui.Dump.list(finalOps) }

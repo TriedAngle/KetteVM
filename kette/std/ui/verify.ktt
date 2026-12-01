@@ -1,4 +1,4 @@
-let { ColLayout, OP_CLIP, OP_CLIP_POP, OP_RECT, OP_SHADOW, RowLayout, SIZE_FILL, SIZE_FIT, ... } = std.ui
+let { OP_CLIP, OP_CLIP_POP, OP_GLYPH, OP_RECT, OP_SHADOW, ... } = std.ui
 
 let Expect = {
     checks: 0
@@ -7,6 +7,14 @@ let Expect = {
     eq: |actual, expected, label| {
         self.checks = self.checks + 1
         if actual != expected {
+            self.failures = self.failures + 1
+            print("FAIL " + label + ": " + actual + " != " + expected)
+        }
+    }
+
+    near: |actual, expected, label| {
+        self.checks = self.checks + 1
+        if Math.abs(actual - expected) > 0.01 {
             self.failures = self.failures + 1
             print("FAIL " + label + ": " + actual + " != " + expected)
         }
@@ -57,134 +65,131 @@ let LayoutCheck = {
     node: |n, path, out| {
         if n.w < 0 { out.push(path + " negative-width " + n.w) }
         if n.h < 0 { out.push(path + " negative-height " + n.h) }
-        if n.pad + n.pad > n.w { out.push(path + " pad-width") }
-        if n.pad + n.pad > n.h { out.push(path + " pad-height") }
-        if n.layout == RowLayout { self.row(n, path, out) }
-        else if n.layout == ColLayout { self.col(n, path, out) }
+        let padding = n.constraints.padding
+        if padding.width > n.w { out.push(path + " pad-width") }
+        if padding.height > n.h { out.push(path + " pad-height") }
+        if n.measured != null {
+            if Math.abs(n.measured.w - n.w) > 0.01 {
+                out.push(path + " measured-w " + n.measured.w + " != " + n.w)
+            }
+            if Math.abs(n.measured.h - n.h) > 0.01 {
+                out.push(path + " measured-h " + n.measured.h + " != " + n.h)
+            }
+        }
+        if n.layout.orientation == :horizontal { self.linear(n, path, out, true) }
+        else if n.layout.orientation == :vertical { self.linear(n, path, out, false) }
         n.children.forEach(|c, i| {
             if c.owner != n { out.push(path + "." + i + " owner") }
             self.node(c, path + "." + i, out)
         })
     }
 
-    row: |n, path, out| {
-        let inner = n.w - n.pad - n.pad
+    linear: |n, path, out, horizontal| {
+        let pad = n.constraints.padding
+        let innerMain = if horizontal { n.w - pad.width } else { n.h - pad.height }
+        let innerCross = if horizontal { n.h - pad.height } else { n.w - pad.width }
         let count = n.children.length
-        let sum = 0
-        let fills = 0
+        let gap = n.layout.gap
+        let gaps = if count > 1 { gap * (count - 1) } else { 0 }
+        let used = 0
+        let weighted = 0
         let* visit = |i| {
             if i < count {
                 let c = n.children[i]
-                if c.y != n.pad { out.push(path + "." + i + " row-y " + c.y) }
-                let eh = if c.hMode == SIZE_FIT { c.mh } else { n.h - n.pad - n.pad }
-                if c.h != eh {
-                    out.push(path + "." + i + " row-h " + c.h + " != " + eh)
+                let m = c.measured
+                if Math.abs(c.w - m.w) > 0.01 {
+                    out.push(path + "." + i + " w " + c.w + " != " + m.w)
                 }
-                if c.wMode != SIZE_FILL {
-                    if c.w != c.mw {
-                        out.push(path + "." + i + " row-w " + c.w + " != " + c.mw)
+                if Math.abs(c.h - m.h) > 0.01 {
+                    out.push(path + "." + i + " h " + c.h + " != " + m.h)
+                }
+                let mm = if horizontal { c.constraints.margin.width } else { c.constraints.margin.height }
+                let mainStart = if horizontal { c.constraints.margin.l } else { c.constraints.margin.t }
+                let crossStart = if horizontal { c.constraints.margin.t } else { c.constraints.margin.l }
+                let actualMain = if horizontal { c.x } else { c.y }
+                let actualCross = if horizontal { c.y } else { c.x }
+                if n.layout.mainAlign == :start {
+                    let expected = if i == 0 {
+                        (if horizontal { pad.l } else { pad.t }) + mainStart
+                    } else {
+                        let p = n.children[i - 1]
+                        let pMargin = if horizontal { p.constraints.margin.r } else { p.constraints.margin.b }
+                        (if horizontal { p.x } else { p.y }) +
+                            (if horizontal { p.w } else { p.h }) + pMargin + gap + mainStart
+                    }
+                    if Math.abs(actualMain - expected) > 0.01 {
+                        out.push(path + "." + i + " main-pos " + actualMain + " != " + expected)
                     }
                 }
-                if i > 0 {
-                    let p = n.children[i - 1]
-                    let expected = p.x + p.w + n.gap
-                    if c.x != expected {
-                        out.push(path + "." + i + " row-x " + c.x + " != " + expected)
+                let align = c.constraints.linear.cross
+                if align == :auto or align == :start {
+                    let expected = (if horizontal { pad.t } else { pad.l }) + crossStart
+                    if Math.abs(actualCross - expected) > 0.01 {
+                        out.push(path + "." + i + " cross-pos " + actualCross + " != " + expected)
                     }
                 }
-                sum = sum + c.w
-                if c.wMode == SIZE_FILL { fills = fills + 1 }
+                if align == :center or align == :end {
+                    let cross = if horizontal { c.h } else { c.w }
+                    let marginCross = if horizontal {
+                        c.constraints.margin.height
+                    } else {
+                        c.constraints.margin.width
+                    }
+                    if cross + marginCross > innerCross + 0.01 {
+                        out.push(path + "." + i + " cross-overflow")
+                    }
+                }
+                used = used + (if horizontal { c.w } else { c.h }) + mm
+                if c.constraints.linear.weight > 0 { weighted = weighted + 1 }
                 visit(i + 1)
             }
         }
         visit(0)
-        let gaps = if count > 1 { n.gap * (count - 1) } else { 0 }
-        if fills > 0 and sum + gaps != inner {
-            out.push(path + " row-sum " + (sum + gaps) + " != " + inner)
-        }
-        if fills == 0 and sum + gaps > inner {
-            out.push(path + " row-overflow")
-        }
-        if count > 0 {
-            if n.children[0].x != n.pad {
-                out.push(path + ".0 row-start")
+        if weighted > 0 {
+            if Math.abs(used + gaps - innerMain) > 1.01 {
+                out.push(path + " weighted-sum " + (used + gaps) + " != " + innerMain)
             }
-        }
-    }
-
-    col: |n, path, out| {
-        let inner = n.h - n.pad - n.pad
-        let count = n.children.length
-        let sum = 0
-        let fills = 0
-        let* visit = |i| {
-            if i < count {
-                let c = n.children[i]
-                if c.x != n.pad { out.push(path + "." + i + " col-x " + c.x) }
-                let ew = if c.wMode == SIZE_FIT { c.mw } else { n.w - n.pad - n.pad }
-                if c.w != ew {
-                    out.push(path + "." + i + " col-w " + c.w + " != " + ew)
-                }
-                if c.hMode != SIZE_FILL {
-                    if c.h != c.mh {
-                        out.push(path + "." + i + " col-h " + c.h + " != " + c.mh)
-                    }
-                }
-                if i > 0 {
-                    let p = n.children[i - 1]
-                    let expected = p.y + p.h + n.gap
-                    if c.y != expected {
-                        out.push(path + "." + i + " col-y " + c.y + " != " + expected)
-                    }
-                }
-                sum = sum + c.h
-                if c.hMode == SIZE_FILL { fills = fills + 1 }
-                visit(i + 1)
-            }
-        }
-        visit(0)
-        let gaps = if count > 1 { n.gap * (count - 1) } else { 0 }
-        if fills > 0 and sum + gaps != inner {
-            out.push(path + " col-sum " + (sum + gaps) + " != " + inner)
-        }
-        if fills == 0 and sum + gaps > inner {
-            out.push(path + " col-overflow")
-        }
-        if count > 0 {
-            if n.children[0].y != n.pad {
-                out.push(path + ".0 col-start")
-            }
+        } else if used + gaps > innerMain + 0.01 {
+            out.push(path + " overflow " + (used + gaps) + " > " + innerMain)
         }
     }
 }
 
 let PaintCheck = {
     list: |ops| {
+        let flat = Paint.flatten(ops)
         let out = []
         let* visit = |i, depth| {
-            if i < ops.length {
-                let op = ops[i]
+            if i < flat.length {
+                let op = flat[i]
                 if op == OP_RECT {
-                    if i + 5 >= ops.length {
+                    if i + 5 >= flat.length {
                         out.push("rect-truncated " + i)
-                        visit(ops.length, depth)
+                        visit(flat.length, depth)
                     } else {
-                        if ops[i + 3] < 0 or ops[i + 4] < 0 {
+                        if flat[i + 3] < 0 or flat[i + 4] < 0 {
                             out.push("rect-negative " + i)
                         }
                         visit(i + 6, depth)
                     }
                 } else if op == OP_SHADOW {
-                    if i + 5 >= ops.length {
+                    if i + 5 >= flat.length {
                         out.push("shadow-truncated " + i)
-                        visit(ops.length, depth)
+                        visit(flat.length, depth)
                     } else {
                         visit(i + 6, depth)
                     }
+                } else if op == OP_GLYPH {
+                    if i + 11 >= flat.length {
+                        out.push("glyph-truncated " + i)
+                        visit(flat.length, depth)
+                    } else {
+                        visit(i + 12, depth)
+                    }
                 } else if op == OP_CLIP {
-                    if i + 4 >= ops.length {
+                    if i + 4 >= flat.length {
                         out.push("clip-truncated " + i)
-                        visit(ops.length, depth)
+                        visit(flat.length, depth)
                     } else {
                         visit(i + 5, depth + 1)
                     }
