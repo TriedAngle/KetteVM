@@ -1,11 +1,12 @@
 use crate::{
-    AccessorPair, Atom, CValue, CallableInfoObject, ContextObject, Convert, DETAILS_ACCESSOR,
-    DETAILS_CONFIGURABLE, DETAILS_DATA, DETAILS_ENUMERABLE, DETAILS_WRITABLE, DenseString,
-    EdgeVisitable, ElementsKind, FixedArray, Float, FunctionKind, GcSlot, Handle, HandleScope,
-    HandleSlice, Header, Heap, HeapObject, Hint, HostCtx, Key, Map, MapInit, MapKind, NativeIndex,
-    NumberDictionary, NumberDictionaryInit, ObjectKind, PropertyDescriptor, Prototype, Result,
-    ShapeChange, SiblingChange, SlotName, Smi, StringRef, Symbol, Tagged, ThreadState, Transition,
-    VM, Value, Visitor, VmError, WrapperKind, bail, errors::Errors, raise_runtime,
+    AccessorPair, Atom, AtomicGcSlot, CValue, CallableInfoObject, ContextObject, Convert,
+    DETAILS_ACCESSOR, DETAILS_CONFIGURABLE, DETAILS_DATA, DETAILS_ENUMERABLE, DETAILS_WRITABLE,
+    DenseString, EdgeVisitable, ElementsKind, FixedArray, Float, FunctionKind, GcSlot, Handle,
+    HandleScope, HandleSlice, Header, Heap, HeapObject, Hint, HostCtx, Key, Map, MapInit, MapKind,
+    NameDictionary, NativeIndex, NumberDictionary, NumberDictionaryInit, ObjectKind,
+    PropertyDescriptor, Prototype, Result, ShapeChange, SiblingChange, SlotName, Smi, StringRef,
+    Symbol, Tagged, ThreadState, Transition, VM, Value, Visitor, VmError, WrapperKind, bail,
+    errors::Errors, raise_runtime,
 };
 use core::alloc::Layout;
 
@@ -25,6 +26,8 @@ pub struct Object {
     /// `NumberDictionary`. The map's elements kind selects the shape.
     pub elements: GcSlot<Value>,
     pub length: GcSlot<Smi>,
+    /// Lazily assigned identity hash (`Smi`). Zero means unset.
+    pub identity_hash: AtomicGcSlot<Smi>,
 }
 
 impl Object {
@@ -94,6 +97,20 @@ impl Object {
     #[inline(always)]
     pub fn slots<'a>(&self, heap: &'a Heap) -> Tagged<'a, FixedArray> {
         self.slots.get(heap)
+    }
+
+    /// Whether named properties use a `NameDictionary`.
+    #[inline(always)]
+    pub fn is_slow_properties(&self, heap: &Heap) -> bool {
+        self.map(heap).kind().is_properties_dictionary()
+    }
+
+    #[inline(always)]
+    pub fn property_dictionary<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, NameDictionary>> {
+        if !self.is_slow_properties(heap) {
+            return None;
+        }
+        self.slots(heap).at(heap, 0).get_as::<NameDictionary>(heap)
     }
 
     /// The raw elements backing store word. Dense receivers hold a
@@ -311,6 +328,13 @@ impl<'a> Tagged<'a, Value> {
     /// elements live only on the instance itself).
     pub fn private_find(self, heap: &'a Heap, key: Tagged<'a, Value>) -> Option<&'a GcSlot> {
         let o = self.as_heap_object()?;
+        if let Some(dict) = o.property_dictionary(heap) {
+            let entry = dict.as_ref().find(heap, key.as_name())?;
+            if dict.as_ref().is_accessor_at(heap, entry) {
+                return None;
+            }
+            return Some(dict.as_ref().value_slot(entry));
+        }
         let map = o.map(heap);
         for d in map.descriptors() {
             if d.name(heap).ptr_eq(key.as_name()) && !d.flags().is_accessor() {
@@ -1095,6 +1119,7 @@ impl Object {
         self.elements.set(heap, host, elements.erase());
         self.length
             .init_tagged(Tagged::<Smi>::from(Smi::new(length as i64)));
+        self.identity_hash.store_word(0);
     }
 }
 
@@ -1179,6 +1204,14 @@ impl Object {
             },
             scope,
         );
+        if let Some(dictionary) = source.as_tagged(heap).property_dictionary(heap) {
+            let dictionary = scope.handle(dictionary);
+            let dictionary = NameDictionary::clone_shallow(heap, scope, &dictionary);
+            clone
+                .as_tagged(heap)
+                .slots(heap)
+                .set(heap, 0, dictionary.as_tagged(heap).erase());
+        }
         if kind.is_dictionary_elements() {
             if let Some(dictionary) = source.as_tagged(heap).element_dictionary(heap) {
                 let dictionary = scope.handle(dictionary);

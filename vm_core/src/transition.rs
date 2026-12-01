@@ -1,9 +1,41 @@
 use crate::{
-    AccessorPair, AllocToken, Compare, ElementsKind, FixedArray, Handle, HandleScope, Heap, Key,
-    Map, MapInit, MapKind, MaybeWeak, Object, Prototype, Result, ShapeChange, SlotFlags, SlotName,
-    Smi, Symbol, Tagged, ThreadState, VM, Value, VmError, WeakFixedArray, WeakFixedArrayInit, bail,
+    AccessorInfo, AccessorPair, AllocToken, Compare, DETAILS_ACCESSOR, DETAILS_CONFIGURABLE,
+    DETAILS_ENUMERABLE, DETAILS_WRITABLE, ElementsKind, FixedArray, Handle, HandleScope, Heap, Key,
+    Map, MapInit, MapKind, MaybeWeak, NameDictionary, NameDictionaryInit, Object, Prototype,
+    Result, ShapeChange, SlotFlags, SlotName, Smi, Symbol, Tagged, ThreadState, VM, Value, VmError,
+    WeakFixedArray, WeakFixedArrayInit, bail,
 };
 use core::alloc::Layout;
+
+/// Above this many named descriptors, ordinary objects use a name dictionary.
+const MAX_FAST_PROPERTIES: usize = 1024;
+
+fn slow_details(flags: SlotFlags) -> i64 {
+    let mut details = 0;
+    if flags.is_accessor() {
+        details |= DETAILS_ACCESSOR;
+    } else if flags.is_writable() {
+        details |= DETAILS_WRITABLE;
+    }
+    if flags.is_enumerable() {
+        details |= DETAILS_ENUMERABLE;
+    }
+    if flags.is_configurable() {
+        details |= DETAILS_CONFIGURABLE;
+    }
+    details
+}
+
+fn supports_slow_properties(kind: MapKind) -> bool {
+    kind.kind() == crate::ObjectKind::Object
+        && !kind.contains(MapKind::CALLABLE)
+        && !kind.contains(MapKind::CLASS_CONSTRUCTOR)
+        && !kind.contains(MapKind::BOUND)
+        && !kind.contains(MapKind::ARGUMENTS)
+        && !kind.contains(MapKind::PRIMITIVE_WRAPPER)
+        && !kind.contains(MapKind::DATE)
+        && !kind.contains(MapKind::ERROR)
+}
 
 pub enum SiblingChange<'s> {
     Prototype(Handle<'s, Value>),
@@ -841,6 +873,132 @@ impl<'s> PropertyDescriptor<'s> {
 }
 
 impl Object {
+    fn can_migrate_to_slow(heap: &Heap, receiver: Tagged<'_, Object>) -> bool {
+        let map = receiver.map(heap);
+        if !supports_slow_properties(map.kind()) {
+            return false;
+        }
+        map.descriptors().iter().all(|d| {
+            !(d.flags().is_accessor() && d.value.get(heap).get_as::<AccessorInfo>(heap).is_some())
+        })
+    }
+
+    fn migrate_to_slow(heap: &mut Heap, scope: &HandleScope<'_>, receiver: Handle<Object>) {
+        let (old_map, kind, prototype, rows) = {
+            let obj = receiver.as_tagged(heap);
+            let map = obj.map(heap);
+            let rows: Vec<(Handle<'_, SlotName>, SlotFlags, Handle<'_, Value>)> = map
+                .descriptors()
+                .iter()
+                .map(|d| {
+                    let value = if d.flags().is_accessor() {
+                        d.value.get(heap)
+                    } else {
+                        obj.slot(heap, d.offset()).get(heap)
+                    };
+                    (scope.handle(d.name(heap)), d.flags(), scope.handle(value))
+                })
+                .collect();
+            (
+                scope.handle(map),
+                map.kind(),
+                scope.handle(map.prototype.get(heap)),
+                rows,
+            )
+        };
+        let new_kind = kind.union(MapKind::PROPERTIES_DICTIONARY);
+        let map = heap.allocate_handle::<Map>(
+            MapInit {
+                kind: new_kind,
+                value_slot_count: 0,
+                descriptors: &[],
+                prototype,
+            },
+            scope,
+        );
+        let mut dict = heap.allocate_handle::<NameDictionary>(
+            NameDictionaryInit {
+                capacity: NameDictionary::compute_capacity(rows.len()),
+            },
+            scope,
+        );
+        for (name, flags, value) in &rows {
+            dict = NameDictionary::insert(heap, scope, &dict, *name, *value, slow_details(*flags));
+        }
+        let slots = heap.allocate_hole_array(1).as_handle(scope);
+        slots
+            .as_tagged(heap)
+            .set(heap, 0, dict.as_tagged(heap).erase());
+        let obj = receiver.as_tagged(heap);
+        let host = obj.erase();
+        obj.slots.set(heap, host, slots.as_tagged(heap));
+        Prototype::shape_changed(heap, old_map.as_tagged(heap), ShapeChange::INVALIDATE_ONLY);
+        obj.header.set_map(heap, host, map.as_tagged(heap));
+    }
+
+    fn slow_add(
+        heap: &mut Heap,
+        scope: &HandleScope<'_>,
+        receiver: Handle<Object>,
+        name: Handle<SlotName>,
+        desc: PropertyDescriptor<'_>,
+    ) {
+        let dict = scope.handle(
+            receiver
+                .as_tagged(heap)
+                .property_dictionary(heap)
+                .expect("slow receiver has a property dictionary"),
+        );
+        let (value, details) = match desc {
+            PropertyDescriptor::Data {
+                value,
+                writable,
+                enumerable,
+                configurable,
+            } => {
+                let mut flags = SlotFlags::VALUE;
+                if writable {
+                    flags = flags.union(SlotFlags::WRITABLE);
+                }
+                if enumerable {
+                    flags = flags.union(SlotFlags::ENUMERABLE);
+                }
+                if configurable {
+                    flags = flags.union(SlotFlags::CONFIGURABLE);
+                }
+                (value, slow_details(flags))
+            }
+            PropertyDescriptor::Accessor {
+                get,
+                set,
+                enumerable,
+                configurable,
+            } => {
+                let pair = heap.allocate_handle::<AccessorPair>((get, set), scope);
+                let mut flags = SlotFlags::ACCESSOR;
+                if enumerable {
+                    flags = flags.union(SlotFlags::ENUMERABLE);
+                }
+                if configurable {
+                    flags = flags.union(SlotFlags::CONFIGURABLE);
+                }
+                (pair.erase(), slow_details(flags))
+            }
+        };
+        let table = NameDictionary::insert(heap, scope, &dict, name, value, details);
+        if table.as_tagged(heap) != dict.as_tagged(heap) {
+            receiver
+                .as_tagged(heap)
+                .slots(heap)
+                .set(heap, 0, table.as_tagged(heap).erase());
+        }
+        Prototype::shape_changed(
+            heap,
+            receiver.as_tagged(heap).map(heap),
+            ShapeChange::INVALIDATE_ONLY,
+        );
+    }
+
     pub fn add_own_property(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
@@ -857,6 +1015,13 @@ impl Object {
             }
             return Self::define_element(heap, scope, receiver, i, desc, None);
         }
+        if receiver.as_tagged(heap).is_slow_properties(heap) {
+            if !receiver.as_tagged(heap).is_extendable(heap) {
+                return false;
+            }
+            Self::slow_add(heap, scope, receiver, name, desc);
+            return true;
+        }
         debug_assert!(
             !receiver
                 .as_tagged(heap)
@@ -866,9 +1031,16 @@ impl Object {
                 .any(|d| d.name(heap).ptr_eq(name.as_tagged(heap))),
             "add_own_property requires the name to be absent from the receiver's own map"
         );
-        let cond_7 = receiver.as_tagged(heap).is_extendable(heap);
-        if !cond_7 {
+        if !receiver.as_tagged(heap).is_extendable(heap) {
             return false;
+        }
+        let receiver_ref = receiver.as_tagged(heap);
+        if receiver_ref.map(heap).descriptor_count() >= MAX_FAST_PROPERTIES
+            && Self::can_migrate_to_slow(heap, receiver_ref)
+        {
+            Self::migrate_to_slow(heap, scope, receiver);
+            Self::slow_add(heap, scope, receiver, name, desc);
+            return true;
         }
         Transition::define(heap, scope, receiver, name, desc, Change::Append);
         true

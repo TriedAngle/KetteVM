@@ -5,8 +5,8 @@ use vm_core::{
     HandleScope, HandleSlice, Heap, HostCtx, Key, Map, MapInit, MapKind, NativeIndex, Object,
     ObjectKind, OwnProperty, OwnPropertyLocation, PartialDescriptor, PropertyDescriptor, Prototype,
     Runtime, RuntimeId, SetupError, ShapeChange, ShouldThrow, Smi, StringRef, Symbol, Tagged,
-    ThreadState, VM, Value, Visitor, VmError, intrinsics::declare_globals, raise, raise_runtime,
-    request_shutdown, rt_try, tools::KetteTools,
+    ThreadState, VM, Value, Visitor, VmError, intrinsics::declare_globals, key_hash, raise,
+    raise_runtime, request_shutdown, rt_try, tools::KetteTools,
 };
 
 pub mod bitops;
@@ -50,6 +50,7 @@ impl Runtime for KetteRuntime {
         let print = vm.register_native(console_print);
         let write = vm.register_native(console_write);
         let is_type = vm.register_native(object_is_type);
+        let key_hash = vm.register_native(object_key_hash);
         let add_parent = vm.register_native(object_add_parent);
         let add_parent_uncached = state.add_parent_uncached;
         let delete_property = state.delete_property;
@@ -416,6 +417,15 @@ impl Runtime for KetteRuntime {
                         heap,
                         &scope,
                         object_ctor,
+                        "keyHash",
+                        key_hash,
+                        1,
+                    );
+                    Object::add_method(
+                        thread_vm,
+                        heap,
+                        &scope,
+                        object_ctor,
                         "addParent",
                         add_parent,
                         3,
@@ -727,6 +737,13 @@ fn object_clone<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged
         };
         clone.as_tagged(heap).erase()
     })
+}
+
+/// `Object.keyHash(value)`: hash consistent with Kette `==`.
+fn object_key_hash<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+    let HostCtx { heap, .. } = ctx;
+    let value = args.get(heap, 0);
+    Smi::new(key_hash(heap, value) as i64).into_tagged()
 }
 
 /// `Object.isType(object, type)` — map identity, the VM's notion of type.

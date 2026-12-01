@@ -1,6 +1,6 @@
 use crate::{
-    DenseString, EdgeVisitable, GcSlot, Handle, HandleScope, Header, Heap, HeapObject, ObjectKind,
-    Tagged, Value, Visitor,
+    AtomicGcSlot, DenseString, EdgeVisitable, GcSlot, Handle, HandleScope, Header, Heap,
+    HeapObject, ObjectKind, Smi, Tagged, Value, Visitor,
 };
 use core::alloc::Layout;
 
@@ -9,6 +9,7 @@ pub struct Symbol {
     pub header: Header,
     /// `[[Description]]`: a String or `undefined`.
     pub description: GcSlot<Value>,
+    pub identity_hash: AtomicGcSlot<Smi>,
 }
 
 impl Symbol {
@@ -44,6 +45,7 @@ impl HeapObject for Symbol {
             .map
             .set(heap, host, heap.known().symbol_map.get(heap));
         self.description.set(heap, host, config.as_tagged(heap));
+        self.identity_hash.store_word(0);
     }
 
     fn header(&self) -> &Header {

@@ -1,0 +1,234 @@
+let { Collection, ... } = std.collections.traits
+let { NoSuchElementError, ... } = std.error
+
+let MapTraits = {
+    parent*: Collection
+
+    new: {
+        self.newWithCapacity(8)
+    }
+    newWithCapacity: |capacity| {
+        let size = 4
+        while size < capacity {
+            size = size * 2
+        }
+        let map = self.clone()
+        map.capacity = size
+        map.slots = []
+        map.slots.length = size * 3
+        map.slots.fill(0)
+        map.count = 0
+        map.deleted = 0
+        map.version = 0
+        map
+    }
+    size: {
+        self.count
+    }
+    emptyCopy: {
+        Map.new()
+    }
+    iterator: {
+        let entries = []
+        self.forEachWithKey(|value, key| { entries.push([key, value]) })
+        {
+            entries: entries,
+            index: 0,
+            hasNext: { self.index < self.entries.length }
+            next: {
+                let pair = self.entries[self.index]
+                self.index = self.index + 1
+                pair[1]
+            }
+            nextKeyed: {
+                let pair = self.entries[self.index]
+                self.index = self.index + 1
+                pair
+            }
+        }
+    }
+    forEach: |block| {
+        let slots = self.slots
+        let mask = self.capacity - 1
+        let index = 0
+        while index <= mask {
+            let base = index * 3
+            if slots[base] == 1 {
+                block(slots[base + 2])
+            }
+            index = index + 1
+        }
+        self
+    }
+    forEachWithKey: |block| {
+        let slots = self.slots
+        let mask = self.capacity - 1
+        let index = 0
+        while index <= mask {
+            let base = index * 3
+            if slots[base] == 1 {
+                block(slots[base + 2], slots[base + 1])
+            }
+            index = index + 1
+        }
+        self
+    }
+    add: |value| {
+        self.set(value, value)
+    }
+    addWithKey: |value, key| {
+        self.set(key, value)
+    }
+    get: |key| {
+        self.getOrElse(key, {
+            throw NoSuchElementError("key not found")
+        })
+    }
+    get?: |key| {
+        self.getOrElse(key, { null })
+    }
+    getOrElse: |key, block| {
+        let mask = self.capacity - 1
+        let index = Object.keyHash(key) &&& mask
+        let slots = self.slots
+        while true {
+            let base = index * 3
+            let state = slots[base]
+            if state == 0 {
+                return block()
+            } else if state == 1 and slots[base + 1] == key {
+                return slots[base + 2]
+            }
+            index = (index + 1) &&& mask
+        }
+    }
+    has: |key| {
+        let mask = self.capacity - 1
+        let index = Object.keyHash(key) &&& mask
+        let slots = self.slots
+        while true {
+            let base = index * 3
+            let state = slots[base]
+            if state == 0 {
+                return false
+            } else if state == 1 and slots[base + 1] == key {
+                return true
+            }
+            index = (index + 1) &&& mask
+        }
+    }
+    set: |key, value| {
+        if (self.count + self.deleted + 1) * 4 >= self.capacity * 3 {
+            self.rehash(self.capacity * 2)
+        }
+        let mask = self.capacity - 1
+        let index = Object.keyHash(key) &&& mask
+        let firstDeleted = -1
+        let slots = self.slots
+        while true {
+            let base = index * 3
+            let state = slots[base]
+            if state == 0 {
+                if firstDeleted >= 0 {
+                    base = firstDeleted * 3
+                    self.deleted = self.deleted - 1
+                }
+                slots[base] = 1
+                slots[base + 1] = key
+                slots[base + 2] = value
+                self.count = self.count + 1
+                self.version = self.version + 1
+                return self
+            } else if state == 1 {
+                if slots[base + 1] == key {
+                    slots[base + 2] = value
+                    return self
+                }
+            } else if firstDeleted < 0 {
+                firstDeleted = index
+            }
+            index = (index + 1) &&& mask
+        }
+    }
+    delete: |key| {
+        let mask = self.capacity - 1
+        let index = Object.keyHash(key) &&& mask
+        let slots = self.slots
+        while true {
+            let base = index * 3
+            let state = slots[base]
+            if state == 0 {
+                return false
+            } else if state == 1 and slots[base + 1] == key {
+                slots[base] = 2
+                slots[base + 1] = null
+                slots[base + 2] = null
+                self.count = self.count - 1
+                self.deleted = self.deleted + 1
+                self.version = self.version + 1
+                if self.deleted > 16 and self.deleted > self.count {
+                    self.rehash(self.capacity)
+                }
+                return true
+            }
+            index = (index + 1) &&& mask
+        }
+    }
+    clear: {
+        self.slots.fill(0)
+        self.count = 0
+        self.deleted = 0
+        self.version = self.version + 1
+        self
+    }
+    rehash: |newCapacity| {
+        let oldSlots = self.slots
+        let oldCapacity = self.capacity
+        let slots = []
+        slots.length = newCapacity * 3
+        slots.fill(0)
+        let mask = newCapacity - 1
+        let oldIndex = 0
+        while oldIndex < oldCapacity {
+            let oldBase = oldIndex * 3
+            if oldSlots[oldBase] == 1 {
+                let key = oldSlots[oldBase + 1]
+                let value = oldSlots[oldBase + 2]
+                let index = Object.keyHash(key) &&& mask
+                while slots[index * 3] != 0 {
+                    index = (index + 1) &&& mask
+                }
+                let base = index * 3
+                slots[base] = 1
+                slots[base + 1] = key
+                slots[base + 2] = value
+            }
+            oldIndex = oldIndex + 1
+        }
+        self.slots = slots
+        self.capacity = newCapacity
+        self.deleted = 0
+        self
+    }
+    `[]`: |key| {
+        self.get(key)
+    }
+    `[]=`: |key, value| {
+        self.set(key, value)
+        value
+    }
+}
+
+let Map = {
+    traits*: MapTraits
+    slots: null,
+    capacity: null,
+    count: null,
+    deleted: null,
+    version: 0,
+}
+
+{
+    Map,
+    MapTraits,
+}

@@ -7,10 +7,18 @@ use crate::HeapPtr;
 /// [`LocalHeap::allocate_slow`](crate::LocalHeap::allocate_slow). Every
 /// window starts [`Tlab::ALIGN`]-aligned and is consumed in multiples of
 /// that alignment, so `try_alloc` never needs to realign the cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlabKind {
+    Young,
+    Old,
+    Large,
+}
+
 #[derive(Debug)]
 pub struct Tlab {
     cursor: Option<HeapPtr<u8>>,
     end: usize,
+    kind: TlabKind,
 }
 
 impl Tlab {
@@ -22,18 +30,29 @@ impl Tlab {
         Self {
             cursor: None,
             end: 0,
+            kind: TlabKind::Young,
         }
     }
 
     /// A window covering `[start, start + len)`. `start` must be
     /// `ALIGN`-aligned and `len` a multiple of it.
     pub fn new(start: HeapPtr<u8>, len: usize) -> Self {
+        Self::with_kind(start, len, TlabKind::Young)
+    }
+
+    pub fn with_kind(start: HeapPtr<u8>, len: usize, kind: TlabKind) -> Self {
         debug_assert_eq!(start.addr() % Self::ALIGN, 0);
         debug_assert_eq!(len % Self::ALIGN, 0);
         Self {
             cursor: Some(start),
             end: start.addr() + len,
+            kind,
         }
+    }
+
+    #[inline(always)]
+    pub fn kind(&self) -> TlabKind {
+        self.kind
     }
 
     /// Reserve `size` bytes (a multiple of `ALIGN`) from the window, or
@@ -55,5 +74,6 @@ impl Tlab {
     pub fn invalidate(&mut self) {
         self.cursor = None;
         self.end = 0;
+        self.kind = TlabKind::Young;
     }
 }

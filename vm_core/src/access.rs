@@ -1,9 +1,10 @@
 use crate::{
-    AccessorInfo, Args, CallInfo, Change, DETAILS_CONFIGURABLE, DETAILS_ENUMERABLE, DenseString,
-    FixedArray, Handle, HandleScope, Heap, HostCtx, Key, LanguageMode, NativeIndex, Object,
-    PartialDescriptor, PropertyDescriptor, Prototype, Result, SetApplied, SlotFlags, SlotName, Smi,
-    StringOwn, StringRef, Symbol, Tagged, ThreadState, Thrown, VM, Value, VmError, bail,
-    lookup::Hit, lookup::Lookup, proxy::Proxy, transition::Transition,
+    AccessorInfo, Args, CallInfo, Change, DETAILS_ACCESSOR, DETAILS_CONFIGURABLE,
+    DETAILS_ENUMERABLE, DETAILS_WRITABLE, DenseString, FixedArray, Handle, HandleScope, Heap,
+    HostCtx, Key, LanguageMode, NativeIndex, Object, PartialDescriptor, PropertyDescriptor,
+    Prototype, Result, SetApplied, SlotFlags, SlotName, Smi, StringOwn, StringRef, Symbol, Tagged,
+    ThreadState, Thrown, VM, Value, VmError, bail, lookup::Hit, lookup::Lookup, proxy::Proxy,
+    transition::Transition,
 };
 
 /// Store semantics:
@@ -25,6 +26,7 @@ pub enum ShouldThrow {
 /// Storage location of an own property, for apply without a second lookup.
 pub enum OwnPropertyLocation<'s> {
     MapSlot(usize),
+    Dictionary(usize),
     Element(usize),
     NativeAccessor {
         index: usize,
@@ -64,6 +66,22 @@ fn reject_ordinary(
             Ok(false)
         }
     }
+}
+
+fn details_from_flags(flags: SlotFlags) -> i64 {
+    let mut details = 0;
+    if flags.is_accessor() {
+        details |= DETAILS_ACCESSOR;
+    } else if flags.is_writable() {
+        details |= DETAILS_WRITABLE;
+    }
+    if flags.is_enumerable() {
+        details |= DETAILS_ENUMERABLE;
+    }
+    if flags.is_configurable() {
+        details |= DETAILS_CONFIGURABLE;
+    }
+    details
 }
 
 impl Object {
@@ -106,6 +124,7 @@ impl Object {
                     Proxy::get(vm, heap, state, proxy, receiver, name)
                 }
                 Hit::Data { value, .. }
+                | Hit::DictionaryData { value, .. }
                 | Hit::Element { value, .. }
                 | Hit::Parent { value, .. } => {
                     let value = scope.handle(value);
@@ -124,7 +143,7 @@ impl Object {
                     };
                     Ok(value.as_tagged(heap))
                 }
-                Hit::Accessor { pair, .. } => {
+                Hit::Accessor { pair, .. } | Hit::DictionaryAccessor { pair, .. } => {
                     let undefined = heap.known().undefined.get_handle(heap, &scope).erase();
                     let getter = scope.handle(pair.get.get(heap));
                     if getter.as_tagged(heap) == undefined.as_tagged(heap) {
@@ -177,15 +196,18 @@ impl Object {
     ) -> Tagged<'a, Value> {
         let hit = Lookup::new(heap, scope, start, key, false).next(heap, scope);
         match hit {
-            Hit::Data { value, .. } | Hit::Element { value, .. } | Hit::Parent { value, .. } => {
-                value
-            }
+            Hit::Data { value, .. }
+            | Hit::DictionaryData { value, .. }
+            | Hit::Element { value, .. }
+            | Hit::Parent { value, .. } => value,
             Hit::NativeAccessor { holder, .. } => holder
                 .array_length(heap, key.as_tagged(heap).as_name())
                 .unwrap_or_else(|| heap.known().undefined.get(heap).erase()),
-            Hit::Accessor { .. } | Hit::Proxy(_) | Hit::StringOwn { .. } | Hit::Miss => {
-                heap.known().undefined.get(heap).erase()
-            }
+            Hit::Accessor { .. }
+            | Hit::DictionaryAccessor { .. }
+            | Hit::Proxy(_)
+            | Hit::StringOwn { .. }
+            | Hit::Miss => heap.known().undefined.get(heap).erase(),
         }
     }
 
@@ -230,7 +252,7 @@ impl Object {
                     }
                 }
                 Hit::StringOwn { .. } => Ok(SetApplied::Rejected),
-                Hit::Accessor { pair, .. } => {
+                Hit::Accessor { pair, .. } | Hit::DictionaryAccessor { pair, .. } => {
                     let undefined = heap.known().undefined.get(heap).erase();
                     let setter = scope.handle(pair.set.get(heap));
                     if setter.as_tagged(heap) == undefined {
@@ -282,6 +304,36 @@ impl Object {
                                 heap,
                                 host,
                                 value.as_tagged(heap),
+                            );
+                            Ok(SetApplied::Done)
+                        }
+                    }
+                }
+                Hit::DictionaryData {
+                    holder,
+                    entry,
+                    flags,
+                    ..
+                } => {
+                    if !flags.is_writable() {
+                        Ok(SetApplied::Rejected)
+                    } else if !receiver_is_object {
+                        Ok(SetApplied::Rejected)
+                    } else {
+                        let inherited = !holder.erase().ptr_eq(receiver.as_tagged(heap));
+                        if inherited && semantics == StoreSemantics::Shadow {
+                            define_on_receiver(vm, heap, state, &scope, receiver, key, value)
+                        } else {
+                            let holder = scope.handle(holder);
+                            let dict = holder
+                                .as_tagged(heap)
+                                .property_dictionary(heap)
+                                .expect("slow holder has a dictionary");
+                            dict.set_entry(
+                                heap,
+                                entry,
+                                value.as_tagged(heap),
+                                dict.details_at(heap, entry),
                             );
                             Ok(SetApplied::Done)
                         }
@@ -556,6 +608,31 @@ impl Object {
                     configurable: flags.is_configurable(),
                 },
                 location: Some(OwnPropertyLocation::MapSlot(index)),
+            }),
+            Hit::DictionaryData {
+                entry,
+                value,
+                flags,
+                ..
+            } => Some(OwnProperty {
+                desc: PropertyDescriptor::Data {
+                    value: scope.handle(value),
+                    writable: flags.is_writable(),
+                    enumerable: flags.is_enumerable(),
+                    configurable: flags.is_configurable(),
+                },
+                location: Some(OwnPropertyLocation::Dictionary(entry)),
+            }),
+            Hit::DictionaryAccessor {
+                entry, pair, flags, ..
+            } => Some(OwnProperty {
+                desc: PropertyDescriptor::Accessor {
+                    get: scope.handle(pair.get.get(heap)),
+                    set: scope.handle(pair.set.get(heap)),
+                    enumerable: flags.is_enumerable(),
+                    configurable: flags.is_configurable(),
+                },
+                location: Some(OwnPropertyLocation::Dictionary(entry)),
             }),
             Hit::Accessor {
                 index, pair, flags, ..
@@ -926,6 +1003,60 @@ impl Object {
                 }
                 Ok(true)
             }
+            Some(OwnPropertyLocation::Dictionary(entry)) => {
+                let same = match (&current.desc, &full) {
+                    (
+                        PropertyDescriptor::Accessor {
+                            get: cg, set: cs, ..
+                        },
+                        PropertyDescriptor::Accessor {
+                            get: fg, set: fs, ..
+                        },
+                    ) => {
+                        full.flags() == current.desc.flags()
+                            && cg.as_tagged(heap).ptr_eq(fg.as_tagged(heap))
+                            && cs.as_tagged(heap).ptr_eq(fs.as_tagged(heap))
+                    }
+                    (PropertyDescriptor::Data { .. }, PropertyDescriptor::Data { .. }) => {
+                        full.flags() == current.desc.flags()
+                    }
+                    _ => false,
+                };
+                let dict = scope.handle(
+                    receiver
+                        .as_tagged(heap)
+                        .property_dictionary(heap)
+                        .expect("slow receiver has a dictionary"),
+                );
+                if same {
+                    if let Some(value) = partial.value {
+                        let details = dict.as_tagged(heap).details_at(heap, entry);
+                        dict.as_tagged(heap)
+                            .set_entry(heap, entry, value.as_tagged(heap), details);
+                    }
+                } else {
+                    let (value, details) = match &full {
+                        PropertyDescriptor::Data { value, .. } => {
+                            (value.as_tagged(heap), details_from_flags(full.flags()))
+                        }
+                        PropertyDescriptor::Accessor { get, set, .. } => {
+                            let pair =
+                                heap.allocate_handle::<crate::AccessorPair>((*get, *set), scope);
+                            (
+                                pair.as_tagged(heap).erase(),
+                                details_from_flags(full.flags()),
+                            )
+                        }
+                    };
+                    dict.as_tagged(heap).set_entry(heap, entry, value, details);
+                    Prototype::shape_changed(
+                        heap,
+                        receiver.as_tagged(heap).map(heap),
+                        crate::ShapeChange::INVALIDATE_ONLY,
+                    );
+                }
+                Ok(true)
+            }
             Some(OwnPropertyLocation::NativeAccessor { index, info, flags }) => {
                 let PropertyDescriptor::Data {
                     value,
@@ -1145,6 +1276,21 @@ impl Object {
         receiver: Handle<Object>,
         name: Handle<SlotName>,
     ) -> bool {
+        if let Some(dict) = receiver.as_tagged(heap).property_dictionary(heap) {
+            let Some(entry) = dict.find(heap, name.as_tagged(heap)) else {
+                return true;
+            };
+            if dict.details_at(heap, entry) & DETAILS_CONFIGURABLE == 0 {
+                return false;
+            }
+            dict.delete(heap, name.as_tagged(heap));
+            Prototype::shape_changed(
+                heap,
+                receiver.as_tagged(heap).map(heap),
+                crate::ShapeChange::INVALIDATE_ONLY,
+            );
+            return true;
+        }
         let configurable = receiver
             .as_tagged(heap)
             .map(heap)
@@ -1168,6 +1314,27 @@ fn push_named_own_keys<'s>(
     keys: &mut Vec<Handle<'s, Value>>,
 ) {
     let length = heap.known().strings.length.get(heap);
+    if let Some(dict) = object.property_dictionary(heap) {
+        let mut entries: Vec<(usize, Tagged<'_, SlotName>)> = Vec::new();
+        dict.for_each_entry(heap, |name, _, _, order| entries.push((order, name)));
+        entries.sort_unstable_by_key(|(order, _)| *order);
+        for symbols in [false, true] {
+            for (_, name) in &entries {
+                let name = name.erase();
+                if name.get_as::<Symbol>(heap).is_some() != symbols {
+                    continue;
+                }
+                if skip_length && name.ptr_eq(length.erase()) {
+                    continue;
+                }
+                if matches!(name.classify_key(heap), Some(Key::Element(_))) {
+                    continue;
+                }
+                keys.push(scope.handle(name));
+            }
+        }
+        return;
+    }
     for symbols in [false, true] {
         for descriptor in object.map(heap).descriptors() {
             let name = descriptor.name(heap).erase();

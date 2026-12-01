@@ -23,6 +23,19 @@ pub enum Hit<'h> {
         pair: Tagged<'h, AccessorPair>,
         flags: SlotFlags,
     },
+    /// Named data property in a name dictionary.
+    DictionaryData {
+        holder: Tagged<'h, Object>,
+        entry: usize,
+        value: Tagged<'h, Value>,
+        flags: SlotFlags,
+    },
+    DictionaryAccessor {
+        holder: Tagged<'h, Object>,
+        entry: usize,
+        pair: Tagged<'h, AccessorPair>,
+        flags: SlotFlags,
+    },
     NativeAccessor {
         holder: Tagged<'h, Object>,
         index: usize,
@@ -212,6 +225,51 @@ impl<'s> Lookup<'s> {
                     flags: SlotFlags::WRITABLE
                         .union(SlotFlags::ENUMERABLE)
                         .union(SlotFlags::CONFIGURABLE),
+                });
+            }
+            return None;
+        }
+
+        if o.is_slow_properties(heap) {
+            let dict = o
+                .property_dictionary(heap)
+                .expect("slow object has a property dictionary");
+            if let Some(entry) = dict.find(heap, name) {
+                let details = dict.details_at(heap, entry);
+                let mut flags = SlotFlags::VALUE;
+                if details & DETAILS_WRITABLE != 0 {
+                    flags = flags.union(SlotFlags::WRITABLE);
+                }
+                if details & DETAILS_ENUMERABLE != 0 {
+                    flags = flags.union(SlotFlags::ENUMERABLE);
+                }
+                if details & DETAILS_CONFIGURABLE != 0 {
+                    flags = flags.union(SlotFlags::CONFIGURABLE);
+                }
+                if details & DETAILS_ACCESSOR != 0 {
+                    let pair = dict
+                        .value_at(heap, entry)
+                        .get_as::<AccessorPair>(heap)
+                        .expect("accessor dictionary entry holds a pair");
+                    return Some(Hit::DictionaryAccessor {
+                        holder: o,
+                        entry,
+                        pair,
+                        flags: flags.union(SlotFlags::ACCESSOR),
+                    });
+                }
+                return Some(Hit::DictionaryData {
+                    holder: o,
+                    entry,
+                    value: dict.value_at(heap, entry),
+                    flags,
+                });
+            }
+            if let Some((slot, value)) = o.parent_name(heap, name) {
+                return Some(Hit::Parent {
+                    holder: o,
+                    slot,
+                    value,
                 });
             }
             return None;

@@ -1,8 +1,8 @@
 use crate::{
     AllocError, FixedArray, Float, GcHost, Handle, HandleScope, HandleSlice, HeapBackend,
     HeapObject, HeapStats, LocalHeap, Map, MaybeWeak, MaybeWeakStore, Object, ObjectInit,
-    ObjectSlotsInit, PrototypeRegistry, RawCell, STRONG_PTR, SharedHeap, Smi, Tagged, Tlab, Value,
-    Visitor, WEAK_PTR, WeakFixedArray, Word, bootstrap::WellKnown,
+    ObjectSlotsInit, PrototypeRegistry, RawCell, STRONG_PTR, SharedHeap, Smi, Tagged, Tlab,
+    TlabKind, Value, Visitor, WEAK_PTR, WeakFixedArray, Word, bootstrap::WellKnown,
 };
 use core::{
     alloc::Layout, cell::Cell, marker::PhantomData, ops::FnOnce, ptr::NonNull,
@@ -14,6 +14,7 @@ pub struct AllocToken<'heap> {
     heap: &'heap mut Heap,
     next: Cell<*mut u8>,
     end: *mut u8,
+    kind: TlabKind,
 }
 
 impl<'heap> AllocToken<'heap> {
@@ -22,11 +23,17 @@ impl<'heap> AllocToken<'heap> {
     /// `heap` for the token's whole lifetime, aligned to `total.align()`.
     /// `total` must match the summed layouts of every
     /// [`AllocToken::allocate`] call made on the returned token.
-    pub unsafe fn new(heap: &'heap mut Heap, raw: NonNull<u8>, total: Layout) -> Self {
+    pub unsafe fn new(
+        heap: &'heap mut Heap,
+        raw: NonNull<u8>,
+        total: Layout,
+        kind: TlabKind,
+    ) -> Self {
         Self {
             heap,
             next: Cell::new(raw.as_ptr()),
             end: unsafe { raw.as_ptr().add(total.size()) },
+            kind,
         }
     }
 
@@ -46,7 +53,9 @@ impl<'heap> AllocToken<'heap> {
         unsafe { ptr.as_mut() }.init(self.heap(), &config);
         // Safety: fresh strong pointer; the token's heap borrow is the
         // anchor and no GC can run while it is outstanding.
-        unsafe { Tagged::from_raw_ptr(ptr) }
+        let object = unsafe { Tagged::from_raw_ptr(ptr) };
+        self.heap.init_object_metadata(object, self.kind);
+        object
     }
 
     /// [`AllocToken::allocate`] with the value rooted in `scope`.
@@ -981,6 +990,18 @@ impl Heap {
         local.exclusive(&mut || (work.take().expect("exclusive work runs once"))(heap));
     }
 
+    /// Old and large objects record the header-map slot; young objects are
+    /// scanned directly by minor GC.
+    #[inline(always)]
+    fn init_object_metadata<T: HeapObject>(&self, object: Tagged<'_, T>, kind: TlabKind) {
+        if kind == TlabKind::Young {
+            return;
+        }
+        let header = object.header();
+        let map = header.map(self);
+        self.write_barrier(object.erase(), header.map.as_raw(), map.erase());
+    }
+
     /// Allocate a fresh `T`. The returned `Tagged` is anchored at this
     /// borrow: any further allocation (or anything else requiring
     /// `&mut Heap`) requires rooting it first.
@@ -998,7 +1019,9 @@ impl Heap {
         // (the &mut borrow is still outstanding).
         unsafe { ptr.as_mut() }.init(self, &config);
         // Safety: fresh strong pointer, anchored at this borrow.
-        unsafe { Tagged::from_raw_ptr(ptr) }
+        let object = unsafe { Tagged::from_raw_ptr(ptr) };
+        self.init_object_metadata(object, self.tlab.kind());
+        object
     }
 
     #[inline]
@@ -1042,7 +1065,9 @@ impl Heap {
             obj.element_slot(i).as_raw().store_raw(fill.to_bits());
         }
         // Safety: fresh strong pointer, anchored at this borrow.
-        unsafe { Tagged::from_raw_ptr(ptr) }
+        let object = unsafe { Tagged::from_raw_ptr(ptr) };
+        self.init_object_metadata(object, self.tlab.kind());
+        object
     }
 
     /// [`Heap::allocate_hole_array`] for a weak array: every entry is a
@@ -1075,7 +1100,9 @@ impl Heap {
             obj.element_slot(i).store_word(fill, Ordering::Relaxed);
         }
         // Safety: fresh strong pointer, anchored at this borrow.
-        unsafe { Tagged::from_raw_ptr(ptr) }
+        let object = unsafe { Tagged::from_raw_ptr(ptr) };
+        self.init_object_metadata(object, self.tlab.kind());
+        object
     }
 
     // TODO: potentially remove this in favor of a better allocate function
@@ -1305,8 +1332,9 @@ impl Heap {
         let raw = self
             .allocate_raw(layout)
             .expect("heap allocation failed (out of memory)");
+        let kind = self.tlab.kind();
         // Safety: `raw` is the freshly reserved region of exactly `layout`.
-        unsafe { AllocToken::new(self, raw, total) }
+        unsafe { AllocToken::new(self, raw, total, kind) }
     }
 
     pub fn allocate_token_enter_heap<R>(

@@ -1,4 +1,6 @@
-use crate::{EdgeVisitable, GcSlot, Header, Heap, HeapObject, ObjectKind, Smi, Visitor};
+use crate::{
+    AtomicGcSlot, EdgeVisitable, GcSlot, Header, Heap, HeapObject, ObjectKind, Smi, Visitor,
+};
 use core::alloc::Layout;
 
 #[repr(C)]
@@ -8,6 +10,7 @@ pub struct Range {
     pub end: GcSlot<Smi>,
     pub current: GcSlot<Smi>,
     pub inclusive: GcSlot<Smi>,
+    pub identity_hash: AtomicGcSlot<Smi>,
 }
 
 pub struct RangeInit {
@@ -98,6 +101,7 @@ impl HeapObject for Range {
         self.current.set(heap, host, Smi::new(config.current));
         self.inclusive
             .set(heap, host, Smi::new(if config.inclusive { 1 } else { 0 }));
+        self.identity_hash.store_word(0);
     }
 
     fn header(&self) -> &Header {

@@ -156,6 +156,7 @@ pub struct WellKnown {
     pub holey_transition_symbol: GcSlot<Symbol>,
     pub dictionary_transition_symbol: GcSlot<Symbol>,
     pub number_dictionary_map: GcSlot<Map>,
+    pub name_dictionary_map: GcSlot<Map>,
     /// Hidden for-in enumerator: slots [level, keys, index, visited]
     /// Proxy maps (kind PROXY + capability bits copied from the target;
     /// 0 descriptors, null prototype — a proxy owns nothing directly).
@@ -314,6 +315,7 @@ impl WellKnown {
             cell_map: smi_slot::<Map>(),
             prototype_info_map: smi_slot::<Map>(),
             number_dictionary_map: smi_slot::<Map>(),
+            name_dictionary_map: smi_slot::<Map>(),
             handler_map_0: smi_slot::<Map>(),
             handler_map_1: smi_slot::<Map>(),
             handler_map_2: smi_slot::<Map>(),
@@ -467,6 +469,7 @@ impl EdgeVisitable for WellKnown {
         visitor.visit(self.proxy_callable_map.as_raw());
         visitor.visit(self.proxy_constructor_map.as_raw());
         visitor.visit(self.number_dictionary_map.as_raw());
+        visitor.visit(self.name_dictionary_map.as_raw());
         self.strings.visit_edges(visitor);
         self.ffi_types.visit_edges(visitor);
     }
@@ -722,6 +725,7 @@ pub fn bootstrap_basics(heap: &mut Heap) {
     let handler_map_2 = alloc_map_with_slots(heap, &scope, MapKind::DATA_HANDLER, 2);
     let handler_map_3 = alloc_map_with_slots(heap, &scope, MapKind::DATA_HANDLER, 3);
     let number_dictionary_map = alloc_map(heap, &scope, MapKind::NUMBER_DICTIONARY);
+    let name_dictionary_map = alloc_map(heap, &scope, MapKind::NAME_DICTIONARY);
 
     let function_map = heap.allocate_handle::<Map>(
         MapInit {
@@ -813,6 +817,9 @@ pub fn bootstrap_basics(heap: &mut Heap) {
     known
         .number_dictionary_map
         .init(number_dictionary_map.as_tagged(heap));
+    known
+        .name_dictionary_map
+        .init(name_dictionary_map.as_tagged(heap));
     known.handler_map_1.init(handler_map_1.as_tagged(heap));
     known.handler_map_2.init(handler_map_2.as_tagged(heap));
     known.handler_map_3.init(handler_map_3.as_tagged(heap));

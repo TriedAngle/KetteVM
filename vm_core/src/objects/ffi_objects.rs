@@ -1,9 +1,9 @@
 use crate::ffi::memory::{copy_in, copy_out};
 use crate::ffi::{CallPlan, FfiError, FfiResult, TypeId, TypeKind};
 use crate::{
-    CallableInfoObject, DenseString, EdgeVisitable, FixedArray, FixedByteArray, GcSlot, Handle,
-    Header, Heap, HeapObject, Map, ObjectKind, OptionGcSlot, Smi, StringData, Tagged, Value,
-    Visitor,
+    AtomicGcSlot, CallableInfoObject, DenseString, EdgeVisitable, FixedArray, FixedByteArray,
+    GcSlot, Handle, Header, Heap, HeapObject, Map, ObjectKind, OptionGcSlot, Smi, StringData,
+    Tagged, Value, Visitor,
 };
 use core::alloc::Layout;
 
@@ -66,6 +66,7 @@ pub struct CValue {
     pub slots: GcSlot<FixedArray>,
     pub elements: GcSlot<Value>,
     pub length: GcSlot<Smi>,
+    pub identity_hash: AtomicGcSlot<Smi>,
 
     pub ty: GcSlot<TypeInfo>,
     pub address: GcSlot<Smi>,
@@ -172,6 +173,7 @@ impl HeapObject for CValue {
         self.slots.set(heap, host, empty);
         self.elements.set(heap, host, empty.erase());
         self.length.init_tagged(Smi::new(0).into());
+        self.identity_hash.store_word(0);
         self.ty.set(heap, host, config.ty.as_tagged(heap));
         self.address
             .init_tagged(Smi::new(config.address as usize as i64).into());

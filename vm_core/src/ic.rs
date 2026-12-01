@@ -759,10 +759,12 @@ fn analyze_load<'s>(
             }
             mk(PlanKind::ParentName, slot, None, Some(holder), false)
         }
-        // strings/elements/proxies stay on the slow path
-        Hit::StringOwn { .. } | Hit::Element { .. } | Hit::Proxy(_) => {
-            mk(PlanKind::Slow, 0, None, None, false)
-        }
+        // strings/elements/proxies/dictionaries stay on the slow path
+        Hit::StringOwn { .. }
+        | Hit::DictionaryData { .. }
+        | Hit::DictionaryAccessor { .. }
+        | Hit::Element { .. }
+        | Hit::Proxy(_) => mk(PlanKind::Slow, 0, None, None, false),
         Hit::Miss => {
             let own = !has_parents(heap, receiver_map.as_tagged(heap));
             mk(PlanKind::NonExistent, 0, None, None, own)

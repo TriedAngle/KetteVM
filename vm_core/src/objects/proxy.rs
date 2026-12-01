@@ -1,6 +1,6 @@
 use crate::{
-    Args, Compare, Convert, EdgeVisitable, FixedArray, GcSlot, Handle, HandleScope, Header, Heap,
-    HeapObject, HostCtx, Key, LanguageMode, Map, Object, ObjectKind, OwnProperty,
+    Args, AtomicGcSlot, Compare, Convert, EdgeVisitable, FixedArray, GcSlot, Handle, HandleScope,
+    Header, Heap, HeapObject, HostCtx, Key, LanguageMode, Map, Object, ObjectKind, OwnProperty,
     PartialDescriptor, PropertyDescriptor, Prototype, Result, SetApplied, ShapeChange, ShouldThrow,
     SlotName, Smi, StoreSemantics, StringRef, Symbol, Tagged, ThreadState, Transition, VM, Value,
     Visitor, VmError, bail,
@@ -14,6 +14,7 @@ pub struct ProxyObject {
     pub header: Header,
     pub target: GcSlot,
     pub handler: GcSlot,
+    pub identity_hash: AtomicGcSlot<Smi>,
 }
 
 pub struct ProxyInit<'a> {
@@ -53,6 +54,7 @@ impl HeapObject for ProxyObject {
             .set(heap, host, config.target.as_tagged(heap).erase());
         self.handler
             .set(heap, host, config.handler.as_tagged(heap).erase());
+        self.identity_hash.store_word(0);
     }
 
     fn header(&self) -> &Header {

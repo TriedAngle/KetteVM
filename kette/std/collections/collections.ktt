@@ -1,5 +1,7 @@
-let errors = std.error
-let { ElementDoesNotExist, IndexOutOfBounds, UnimplementedError, ConcurrentModificationError, NoSuchElementError, IllegalStateError, ... } = errors
+let { 
+    ElementDoesNotExist, IndexOutOfBounds, UnimplementedError, 
+    ConcurrentModificationError, NoSuchElementError, IllegalStateError, ... 
+} = std.error
 
 let Collection = {
     size: { throw UnimplementedError("size") }
@@ -220,19 +222,14 @@ let Collection = {
         result
     }
     countBy: |key| {
+        let positions = std.collections.map.Map.new()
         let keys = []
         let counts = []
         self.forEach(|value| {
             let item = key(value)
-            let index = 0
-            let found = -1
-            while index < keys.length and found < 0 {
-                if keys[index] == item {
-                    found = index
-                }
-                index = index + 1
-            }
+            let found = positions.getOrElse(item, { -1 })
             if found < 0 {
+                positions.set(item, keys.length)
                 keys.push(item)
                 counts.push(1)
             } else {

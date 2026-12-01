@@ -441,12 +441,24 @@ pub fn op_load_own_slot_or_hole(frame: Frame) {
     let hole = heap.known().the_hole.get(heap).erase();
     let mut result = hole;
     if let Some(object) = value.as_heap_object() {
-        for descriptor in object.as_ref().map(heap).descriptors() {
-            if descriptor.name(heap).ptr_eq(name) {
-                if descriptor.flags().is_enumerable() && !descriptor.flags().is_accessor() {
-                    result = object.as_ref().slot(heap, descriptor.offset()).get(heap);
+        let object_ref = object.as_ref();
+        if let Some(dict) = object_ref.property_dictionary(heap) {
+            if let Some(entry) = dict.find(heap, name) {
+                let details = dict.details_at(heap, entry);
+                if details & vm_core::DETAILS_ENUMERABLE != 0
+                    && details & vm_core::DETAILS_ACCESSOR == 0
+                {
+                    result = dict.value_at(heap, entry);
                 }
-                break;
+            }
+        } else {
+            for descriptor in object_ref.map(heap).descriptors() {
+                if descriptor.name(heap).ptr_eq(name) {
+                    if descriptor.flags().is_enumerable() && !descriptor.flags().is_accessor() {
+                        result = object_ref.slot(heap, descriptor.offset()).get(heap);
+                    }
+                    break;
+                }
             }
         }
     }
@@ -461,17 +473,30 @@ pub fn op_own_slot_count(frame: Frame) {
     let count = value
         .as_heap_object()
         .map(|object| {
-            object
-                .as_ref()
-                .map(heap)
-                .descriptors()
-                .iter()
-                .filter(|descriptor| {
-                    descriptor.flags().is_enumerable()
-                        && !descriptor.flags().is_accessor()
-                        && descriptor.name(heap).as_index().is_none()
-                })
-                .count()
+            let object = object.as_ref();
+            if let Some(dict) = object.property_dictionary(heap) {
+                let mut count = 0;
+                dict.for_each_entry(heap, |name, _, details, _| {
+                    if details & vm_core::DETAILS_ENUMERABLE != 0
+                        && details & vm_core::DETAILS_ACCESSOR == 0
+                        && name.as_index().is_none()
+                    {
+                        count += 1;
+                    }
+                });
+                count
+            } else {
+                object
+                    .map(heap)
+                    .descriptors()
+                    .iter()
+                    .filter(|descriptor| {
+                        descriptor.flags().is_enumerable()
+                            && !descriptor.flags().is_accessor()
+                            && descriptor.name(heap).as_index().is_none()
+                    })
+                    .count()
+            }
         })
         .unwrap_or(0);
     frame.set_acc(Smi::new(count as i64).into_tagged());
@@ -552,13 +577,25 @@ pub fn op_load_indexed_or_hole(frame: Frame) {
             value
         } else {
             let name = key.as_name();
+            let object_ref = object.as_ref();
             let mut found = hole;
-            for descriptor in object.as_ref().map(heap).descriptors() {
-                if descriptor.name(heap).ptr_eq(name) {
-                    if descriptor.flags().is_enumerable() && !descriptor.flags().is_accessor() {
-                        found = object.as_ref().slot(heap, descriptor.offset()).get(heap);
+            if let Some(dict) = object_ref.property_dictionary(heap) {
+                if let Some(entry) = dict.find(heap, name) {
+                    let details = dict.details_at(heap, entry);
+                    if details & vm_core::DETAILS_ENUMERABLE != 0
+                        && details & vm_core::DETAILS_ACCESSOR == 0
+                    {
+                        found = dict.value_at(heap, entry);
                     }
-                    break;
+                }
+            } else {
+                for descriptor in object_ref.map(heap).descriptors() {
+                    if descriptor.name(heap).ptr_eq(name) {
+                        if descriptor.flags().is_enumerable() && !descriptor.flags().is_accessor() {
+                            found = object_ref.slot(heap, descriptor.offset()).get(heap);
+                        }
+                        break;
+                    }
                 }
             }
             found

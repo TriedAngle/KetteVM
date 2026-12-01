@@ -1,4 +1,5 @@
 let { Indexable, ... } = std.collections.traits
+let { Map, ... } = std.collections.map
 
 let arrayCollection = {
     parent*: Indexable
@@ -90,8 +91,6 @@ Object.addParent(String.prototype, "text", {
     }
 })
 
-{}
-
 let* inspect = |value, depth| {
     if value == null {
         "null"
@@ -122,3 +121,6 @@ let nativePrint = print
 globalThis.print = |value| {
     nativePrint(inspect(value, 4))
 }
+
+let exports = { Map: Map, }
+exports

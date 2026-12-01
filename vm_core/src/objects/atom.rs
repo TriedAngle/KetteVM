@@ -1,6 +1,6 @@
 use crate::{
-    DenseString, EdgeVisitable, FixedArray, GcSlot, Handle, HandleScope, Header, Heap, HeapObject,
-    ObjectKind, Smi, Tagged, Visitor,
+    AtomicGcSlot, DenseString, EdgeVisitable, FixedArray, GcSlot, Handle, HandleScope, Header,
+    Heap, HeapObject, ObjectKind, Smi, Tagged, Visitor,
 };
 use core::alloc::Layout;
 
@@ -12,6 +12,7 @@ pub struct Atom {
     pub name: GcSlot<DenseString>,
     /// Stable intern order used by atom switches.
     pub id: Smi,
+    pub identity_hash: AtomicGcSlot<Smi>,
 }
 
 impl Atom {
@@ -87,6 +88,7 @@ impl HeapObject for Atom {
             .set(heap, host, heap.known().atom_map.get(heap));
         self.name.set(heap, host, config.0.as_tagged(heap));
         self.id = Smi::new(config.1 as i64);
+        self.identity_hash.store_word(0);
     }
 
     fn header(&self) -> &Header {

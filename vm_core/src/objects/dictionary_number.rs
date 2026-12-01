@@ -81,8 +81,7 @@ impl NumberDictionary {
         self.flags.to_smi_unchecked().value() & FLAG_SLOW_ELEMENTS != 0
     }
 
-    /// The largest index ever inserted (monotonic, like V8's
-    /// `max_number_key`). Deletions do not lower it.
+    /// The largest index ever inserted (monotonic). Deletions do not lower it.
     pub fn max_number_key(&self) -> usize {
         (self.flags.to_smi_unchecked().value() >> MAX_KEY_SHIFT) as usize
     }

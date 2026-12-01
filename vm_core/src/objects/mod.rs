@@ -9,10 +9,12 @@ pub mod code;
 pub mod context;
 pub mod data_handler;
 pub mod descriptor;
-pub mod dictionary;
+pub mod dictionary_name;
+pub mod dictionary_number;
 pub mod feedback;
 pub mod ffi_objects;
 pub mod float;
+pub mod hash;
 mod helpers;
 mod js_array;
 pub mod map;
@@ -40,7 +42,8 @@ pub use context::{
     info_mode,
 };
 pub use data_handler::{DataHandler, DataHandlerInit};
-pub use dictionary::{
+pub use dictionary_name::{NameDictionary, NameDictionaryInit};
+pub use dictionary_number::{
     DETAILS_ACCESSOR, DETAILS_CONFIGURABLE, DETAILS_DATA, DETAILS_ENUMERABLE, DETAILS_WRITABLE,
     NumberDictionary, NumberDictionaryInit,
 };
@@ -50,6 +53,7 @@ pub use ffi_objects::{
     TypeInfo, TypeInfoInit,
 };
 pub use float::Float;
+pub use hash::key_hash;
 pub use helpers::WrapperKind;
 pub use map::{
     AccessorInfo, AccessorInfoInit, AccessorPair, ElementsKind, Key, Map, MapInit, MapKind,
@@ -160,62 +164,63 @@ pub enum ObjectKind {
     FeedbackVector = 12,
     BuiltinEnd = 13,
 
-    // Internal values and primitives. They are never property receivers and
-    // stay below the receiver range so `is_receiver` is the spec Object test
-    // (V8's `LAST_PRIMITIVE_HEAP_OBJECT_TYPE == ODDBALL_TYPE` invariant).
+    // Internal values and primitives are never property receivers and stay
+    // below the receiver range so `is_receiver` matches the spec Object test.
     Cell = 14,
     PrototypeInfo = 15,
     DataHandler = 16,
     /// Sparse-array elements backing store (internal, never a receiver)
     NumberDictionary = 17,
+    /// Sparse named-property backing store (internal, never a receiver)
+    NameDictionary = 18,
     /// Compiled code: the instruction bytes.
-    Code = 18,
+    Code = 19,
     /// Native accessor backing: registry indices for a native getter/setter.
-    AccessorInfo = 19,
+    AccessorInfo = 20,
     /// One loaded script's lexical context and its name index.
-    ScriptContextTable = 20,
+    ScriptContextTable = 21,
     /// Internal name -> script-context-index hash table.
-    NameToIndexHashTable = 21,
+    NameToIndexHashTable = 22,
     /// A loaded foreign library: dynamic-loader handle and path.
-    ForeignLibrary = 22,
+    ForeignLibrary = 23,
     /// A C type descriptor: kind, layout, related types, call plan.
-    TypeInfo = 23,
+    TypeInfo = 24,
     /// A Valid UTF-8 string with inline bytes (non-ECma representation).
-    Utf8String = 24,
+    Utf8String = 25,
     /// A string whose payload lives in host memory, kept alive by `owner`.
-    ExternalString = 25,
+    ExternalString = 26,
     /// A globally interned symbolic name (Kette atom).
-    Atom = 26,
+    Atom = 27,
     /// An immutable bit string (inline bytes or a view into a root).
-    BitArray = 27,
+    BitArray = 28,
     /// An integer range with an iteration cursor.
-    Range = 28,
+    Range = 29,
     /// Sentinel and odd heap values (`undefined`, `null`, booleans, the hole).
     /// Not ECMAScript Objects.
-    Oddball = 29,
+    Oddball = 30,
 
     // Property receivers. Every kind in this range must either start with the
     // `Object` layout prefix or have an explicitly guarded lookup path.
     /// `elements` points to the well-known `empty_fixed_array`, `len` is 0
-    Object = 30,
+    Object = 31,
     /// `elements` points to a `FixedArray`
-    Array = 31,
+    Array = 32,
     /// `elements` points to a `FixedByteArray`.
-    ByteArray = 32,
+    ByteArray = 33,
     /// `elements` points to a `DenseString`.
-    String = 33,
+    String = 34,
     /// A Proxy exotic object (`ProxyObject`): no own properties, all
     /// internal methods dispatch through handler traps.
-    Proxy = 34,
+    Proxy = 35,
     /// Storage for a C aggregate value (struct, union, array).
-    CValue = 35,
+    CValue = 36,
     /// A guest `Thread` object; host execution state lives in `VmCore`.
-    ThreadObject = 36,
+    ThreadObject = 37,
     /// A shared 64-bit atomic cell.
-    AtomicI64Object = 37,
+    AtomicI64Object = 38,
     /// A shared atomic reference cell.
-    AtomicRefObject = 38,
-    ReceiverEnd = 39,
+    AtomicRefObject = 39,
+    ReceiverEnd = 40,
 }
 
 impl ObjectKind {
@@ -266,6 +271,7 @@ pub unsafe fn object_layout(addr: ObjectAddr) -> Layout {
             ObjectKind::PrototypeInfo => (*addr.cast::<PrototypeInfo>().as_ptr()).layout(),
             ObjectKind::DataHandler => (*addr.cast::<DataHandler>().as_ptr()).layout(),
             ObjectKind::NumberDictionary => (*addr.cast::<NumberDictionary>().as_ptr()).layout(),
+            ObjectKind::NameDictionary => (*addr.cast::<NameDictionary>().as_ptr()).layout(),
             ObjectKind::Code => (*addr.cast::<Code>().as_ptr()).layout(),
             ObjectKind::AccessorInfo => (*addr.cast::<AccessorInfo>().as_ptr()).layout(),
             ObjectKind::ScriptContextTable => {
@@ -335,6 +341,9 @@ pub unsafe fn visit_object(addr: ObjectAddr, visitor: &mut dyn Visitor) {
             ObjectKind::DataHandler => (*addr.cast::<DataHandler>().as_ptr()).visit_edges(visitor),
             ObjectKind::NumberDictionary => {
                 (*addr.cast::<NumberDictionary>().as_ptr()).visit_edges(visitor)
+            }
+            ObjectKind::NameDictionary => {
+                (*addr.cast::<NameDictionary>().as_ptr()).visit_edges(visitor)
             }
             ObjectKind::Code => (*addr.cast::<Code>().as_ptr()).visit_edges(visitor),
             ObjectKind::AccessorInfo => {

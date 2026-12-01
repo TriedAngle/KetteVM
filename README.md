@@ -50,8 +50,6 @@ TSan (nightly):
     target/aarch64-apple-darwin/debug/kettevm \
       kette/examples/threads.ktt
 
-The fast interpreter is unsupported under TSan: `preserve-none` has an open ARMv8 sanitizer bug ([LLVM #177519](https://github.com/llvm/llvm-project/issues/177519)).
-
 Kette tgpu particles example (build `tgpu-native` first; needs `slangc` and libglfw):
 
     cargo run -q -p vm -- kette/examples/tgpu/particles.ktt

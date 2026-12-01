@@ -1,11 +1,12 @@
 use crate::{
     block::ALIGN, block::need_for, chunk::Chunk, chunk::ChunkHeader, chunk::ChunkedHeap,
-    chunk::Reservation,
+    chunk::HEADER_SIZE, chunk::Reservation, large::LARGE_OBJECT_THRESHOLD, large::LargePage,
+    large::LargeSpace,
 };
 use core::alloc::Layout;
 use heap_api::{
     AllocError, CLEARED, CellRef, GcHost, HeapBackend, HeapPtr, HeapStats, LocalHeap, ObjectAddr,
-    RawCell, STRONG_PTR, SharedHeap, TAG_MASK, Tlab, Visitor, WEAK_PTR, Word,
+    RawCell, STRONG_PTR, SharedHeap, TAG_MASK, Tlab, TlabKind, Visitor, WEAK_PTR, Word,
 };
 use heap_utils::{LocalNode, Safepoint};
 use std::{
@@ -34,6 +35,8 @@ const MAX_YOUNG_CHUNKS: usize = 32;
 pub struct MarkSweepState {
     reservation: Reservation,
     heap: ChunkedHeap,
+    large: LargeSpace,
+    large_threshold: usize,
     safepoint: Safepoint,
     host: Mutex<Option<GcHost>>,
     mark_job: Mutex<Option<Arc<MarkJob>>>,
@@ -132,9 +135,13 @@ impl MarkSweepState {
     pub fn new(config: MarkSweepConfig) -> Result<Arc<Self>, AllocError> {
         let heap = ChunkedHeap::new(config.heap_size)?;
         let reservation = heap.reservation();
+        let large_threshold =
+            LARGE_OBJECT_THRESHOLD.min(heap.chunk_size().saturating_sub(HEADER_SIZE));
         let this = Arc::new(Self {
             reservation,
             heap,
+            large: LargeSpace::new(config.heap_size),
+            large_threshold,
             safepoint: Safepoint::new(),
             host: Mutex::new(None),
             mark_job: Mutex::new(None),
@@ -187,21 +194,35 @@ impl MarkSweepState {
         self.reservation.header(addr)
     }
 
-    pub fn is_young_addr(&self, addr: usize) -> bool {
-        debug_assert!(
-            self.reservation.contains(addr),
-            "young-check on a non-heap address {addr:#x}"
-        );
-        self.header_of(addr).young()
+    pub fn large_threshold(&self) -> usize {
+        self.large_threshold
     }
 
-    pub fn write_barrier(&self, slot: &RawCell, value: Word) {
+    pub fn is_young_addr(&self, addr: usize) -> bool {
+        self.reservation.contains(addr) && self.header_of(addr).young()
+    }
+
+    pub fn write_barrier(&self, host: Word, slot: &RawCell, value: Word) {
         let value_addr = (value & !TAG_MASK) as usize;
-        debug_assert!(self.reservation.contains(value_addr));
+        let value_young =
+            self.reservation.contains(value_addr) && self.header_of(value_addr).young();
+        if !value_young {
+            return;
+        }
+
         let slot_addr = slot as *const RawCell as usize;
-        let slot_header = self.header_of(slot_addr);
-        if !slot_header.young() && self.header_of(value_addr).young() {
-            slot_header.remember(slot_addr);
+        if self.reservation.contains(slot_addr) {
+            let slot_header = self.header_of(slot_addr);
+            if !slot_header.young() {
+                slot_header.remember(slot_addr);
+            }
+            return;
+        }
+
+        // Large pages are old; the object starts at the page base.
+        let host_addr = (host & !TAG_MASK) as usize;
+        if let Some(page) = self.large.find(host_addr) {
+            page.remember(slot_addr);
         }
     }
 
@@ -222,11 +243,17 @@ impl MarkSweepState {
     }
 
     pub fn contains(&self, addr: usize) -> bool {
-        self.heap.in_heap(addr)
+        self.heap.in_heap(addr) || self.large.contains(addr)
     }
 
     pub fn stats(&self) -> HeapStats {
-        self.heap.stats()
+        let chunks = self.heap.stats();
+        let large = self.large.stats();
+        HeapStats {
+            used: chunks.used + large.used,
+            capacity: chunks.capacity + large.capacity,
+            free: chunks.free + large.free,
+        }
     }
 
     pub fn collect_now(&self) {
@@ -254,6 +281,7 @@ impl MarkSweepState {
             std::thread::yield_now();
         }
         self.mark(&self.heap, host);
+        self.large.sweep();
         self.heap.flag_all_pending();
         self.heap.take_completed_live()
     }
@@ -308,7 +336,8 @@ impl MarkSweepState {
             let mut scanner = MinorScanner { job: &mut job };
             (host.visit_roots)(host.ctx, &mut scanner);
         }
-        let remembered = self.heap.remembered_slots();
+        let mut remembered = self.heap.remembered_slots();
+        remembered.extend(self.large.remembered_slots());
         for cell in remembered {
             let mut scanner = MinorScanner { job: &mut job };
             // Safety: remembered slots live in collector memory.
@@ -340,6 +369,7 @@ impl MarkSweepState {
         }
         self.heap.remove_chunks(&young);
         self.heap.clear_remembered_sets();
+        self.large.clear_remembered();
         let survivors = job.survivors;
         self.update_young_limit(survivors, self.heap.chunk_size());
         self.minor_cycles.fetch_add(1, Ordering::Relaxed);
@@ -362,6 +392,7 @@ impl MarkSweepState {
                 // Empty the nursery before marking.
                 self.collect_minor_stw(&host, false);
                 self.mark(&self.heap, &host);
+                self.large.sweep();
                 self.heap.flag_all_pending();
                 let completed = self.heap.take_completed_live();
                 if let Some(live) = completed {
@@ -429,6 +460,7 @@ impl MarkSweepState {
     }
 
     fn update_threshold(&self, live: usize) {
+        let live = live.saturating_add(self.large.live_bytes());
         let threshold = (live * 2)
             .max(MIN_GC_THRESHOLD)
             .min(self.heap.reserve_size());
@@ -451,6 +483,7 @@ impl MarkSweepState {
                 executed = true;
                 self.wait_for_chunk_boundary();
                 self.mark(&self.heap, &host);
+                self.large.sweep();
                 self.heap.flag_all_pending();
                 loop {
                     self.heap.finish_pending(&host);
@@ -522,7 +555,8 @@ impl MarkSweepState {
         self.gc_allocated.store(0, Ordering::Relaxed);
         // Old mark bits may belong to an unfinished cycle.
         heap.clear_marks();
-        let job = Arc::new(MarkJob::new(heap, *host));
+        self.large.clear_marks();
+        let job = Arc::new(MarkJob::new(heap, *host, self.large.snapshot()));
         *self.mark_job.lock().unwrap() = Some(Arc::clone(&job));
         self.safepoint.publish_work();
         {
@@ -626,6 +660,7 @@ const ASSIST_SPINS: usize = 256;
 
 struct MarkJob {
     reservation: Reservation,
+    large: Arc<Vec<Arc<LargePage>>>,
     host: GcHost,
     worklist: Mutex<Vec<ObjectAddr>>,
     /// Weak cells settled after the closure.
@@ -636,9 +671,10 @@ struct MarkJob {
 }
 
 impl MarkJob {
-    fn new(heap: &ChunkedHeap, host: GcHost) -> Self {
+    fn new(heap: &ChunkedHeap, host: GcHost, large: Arc<Vec<Arc<LargePage>>>) -> Self {
         Self {
             reservation: heap.reservation(),
+            large,
             host,
             worklist: Mutex::new(Vec::new()),
             deferred_weak: Mutex::new(Vec::new()),
@@ -648,8 +684,12 @@ impl MarkJob {
         }
     }
 
-    fn in_heap(&self, addr: usize) -> bool {
-        self.reservation.contains(addr)
+    fn large_page(&self, addr: usize) -> Option<&LargePage> {
+        let index = self
+            .large
+            .partition_point(|page| page.object_base() <= addr);
+        let page = self.large.get(index.checked_sub(1)?)?;
+        page.contains(addr).then_some(page)
     }
 
     fn header_of(&self, addr: usize) -> &ChunkHeader {
@@ -661,10 +701,17 @@ impl MarkJob {
             return None;
         }
         let addr = (word & !TAG_MASK) as usize;
-        if !self.in_heap(addr) || !self.header_of(addr).mark_set(addr) {
+        if self.reservation.contains(addr) {
+            if !self.header_of(addr).mark_set(addr) {
+                return None;
+            }
+            return Some(self.reservation.object(addr));
+        }
+        let page = self.large_page(addr)?;
+        if page.object_base() != addr || !page.try_mark() {
             return None;
         }
-        Some(self.reservation.object(addr))
+        Some(unsafe { ObjectAddr::from_addr(addr) })
     }
 
     fn claim(&self, cell: &RawCell) -> Option<ObjectAddr> {
@@ -699,8 +746,13 @@ impl MarkJob {
             let word = cell.load();
             if word & TAG_MASK == WEAK_PTR && word != CLEARED {
                 let addr = (word & !TAG_MASK) as usize;
-                let dead = !self.in_heap(addr) || !self.header_of(addr).mark_is_set(addr);
-                if dead {
+                let marked = if self.reservation.contains(addr) {
+                    self.header_of(addr).mark_is_set(addr)
+                } else {
+                    self.large_page(addr)
+                        .is_some_and(|page| page.object_base() == addr && page.is_marked())
+                };
+                if !marked {
                     cell.store_raw(CLEARED);
                 }
             }
@@ -811,6 +863,16 @@ impl MinorJob<'_> {
         if header & TAG_MASK == FORWARD_TAG {
             return self.state.reservation.object((header & !TAG_MASK) as usize);
         }
+        // Resolve a forwarded map before `layout_of` reads it.
+        if header & TAG_MASK == STRONG_PTR {
+            let map_addr = (header & !TAG_MASK) as usize;
+            let map_header = unsafe { *(map_addr as *const Word) };
+            if map_header & TAG_MASK == FORWARD_TAG {
+                let new_map = map_header & !TAG_MASK;
+                // Safety: `addr` is a live young object.
+                unsafe { addr.set_header_word(new_map | STRONG_PTR) };
+            }
+        }
         let layout = (self.host.layout_of)(addr);
         let size = need_for(layout);
         let new = self.promote_alloc(size);
@@ -822,6 +884,19 @@ impl MinorJob<'_> {
                 layout.size(),
             );
             addr.set_header_word(new.addr() as Word | FORWARD_TAG);
+        }
+        // Evacuate a young map so the copy points at the promoted object.
+        let map_word = new.header_word();
+        if map_word & TAG_MASK == STRONG_PTR {
+            let map_addr = (map_word & !TAG_MASK) as usize;
+            if self.is_young(map_addr) {
+                let map = self.state.reservation.object(map_addr);
+                let promoted_map = self.evacuate(map);
+                // Safety: `new` is the fresh promotion copy.
+                unsafe {
+                    new.set_header_word(promoted_map.addr() as Word | STRONG_PTR);
+                }
+            }
         }
         self.survivors += size;
         self.worklist.push(new);
@@ -920,6 +995,9 @@ impl MarkSweepLocal {
     /// Slow allocation; returns a TLAB of at least `min_size`.
     pub fn allocate_slow(&self, min_size: usize) -> Result<Tlab, AllocError> {
         self.park_if_requested();
+        if min_size > self.state.large_threshold() {
+            return self.allocate_large(min_size);
+        }
         let layout = Layout::from_size_align(min_size, ALIGN).expect("allocation layout");
         if self.state.should_minor_gc() {
             self.collect_minor();
@@ -932,7 +1010,7 @@ impl MarkSweepLocal {
         }
         for _ in 0..TRANSIENT_ATTEMPTS {
             if let Some(ptr) = self.state.alloc_slow(layout, false) {
-                return Ok(Tlab::new(ptr, min_size));
+                return Ok(self.tlab_for(ptr, min_size));
             }
             if self.state.should_minor_gc() {
                 self.collect_minor();
@@ -944,11 +1022,11 @@ impl MarkSweepLocal {
         }
         loop {
             if let Some(ptr) = self.state.alloc_slow(layout, false) {
-                return Ok(Tlab::new(ptr, min_size));
+                return Ok(self.tlab_for(ptr, min_size));
             }
             match self.state.collect_terminal(Some(self), layout) {
                 TerminalAllocation::Done(Some(ptr)) => {
-                    return Ok(Tlab::new(ptr, min_size));
+                    return Ok(self.tlab_for(ptr, min_size));
                 }
                 TerminalAllocation::Done(None) => {
                     return Err(AllocError::OutOfMemory(layout));
@@ -956,6 +1034,41 @@ impl MarkSweepLocal {
                 TerminalAllocation::Absorbed => continue,
             }
         }
+    }
+
+    fn allocate_large(&self, min_size: usize) -> Result<Tlab, AllocError> {
+        let layout = Layout::from_size_align(min_size, ALIGN).expect("large allocation layout");
+        if self.state.should_minor_gc() {
+            self.collect_minor();
+        }
+        if self.state.used_exceeds_threshold() {
+            self.collect();
+        }
+        for _ in 0..=TRANSIENT_ATTEMPTS {
+            match self.state.large.allocate(min_size) {
+                Ok(page) => {
+                    self.state
+                        .gc_allocated
+                        .fetch_add(min_size, Ordering::Relaxed);
+                    return Ok(Tlab::with_kind(
+                        page.object_base_ptr(),
+                        min_size,
+                        TlabKind::Large,
+                    ));
+                }
+                Err(_) => self.collect(),
+            }
+        }
+        Err(AllocError::OutOfMemory(layout))
+    }
+
+    fn tlab_for(&self, ptr: HeapPtr<u8>, min_size: usize) -> Tlab {
+        let kind = if self.state.is_young_addr(ptr.addr()) {
+            TlabKind::Young
+        } else {
+            TlabKind::Old
+        };
+        Tlab::with_kind(ptr, min_size, kind)
     }
 
     fn park_if_requested(&self) -> bool {
@@ -973,7 +1086,7 @@ impl MarkSweepLocal {
         for &size in &TLAB_SIZES {
             let layout = Layout::from_size_align(size, ALIGN).unwrap();
             if let Some(block) = self.state.alloc_slow(layout, true) {
-                return Some(Tlab::new(block, size));
+                return Some(self.tlab_for(block, size));
             }
         }
         None
@@ -1007,8 +1120,8 @@ impl LocalHeap for MarkSweepLocal {
         self.allocate_slow(min_size)
     }
 
-    fn write_barrier(&self, _host: Word, slot: &RawCell, value: Word) {
-        self.state.write_barrier(slot, value);
+    fn write_barrier(&self, host: Word, slot: &RawCell, value: Word) {
+        self.state.write_barrier(host, slot, value);
     }
 
     fn collection_requested(&self) -> bool {

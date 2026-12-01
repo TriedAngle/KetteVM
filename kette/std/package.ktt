@@ -7,6 +7,7 @@
         { file: "poller.ktt", into: "std.poller" },
         { file: "ffi.ktt", into: "std.ffi" },
         { file: "collections/collections.ktt", into: "std.collections.traits" },
+        { file: "collections/map.ktt", into: "std.collections.map" },
         { file: "collections/native.ktt", into: "std.collections" },
         { file: "collections/sequence.ktt", into: "std.collections.sequence" },
         { file: "collections/channel.ktt", into: "std.collections.channel" },

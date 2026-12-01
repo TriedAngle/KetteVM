@@ -58,6 +58,7 @@ pub struct ThreadObject {
     pub slots: GcSlot<FixedArray>,
     pub elements: GcSlot<Value>,
     pub length: GcSlot<Smi>,
+    pub identity_hash: AtomicGcSlot<Smi>,
     /// Stable guest id; also the VM thread-state key.
     pub tid: GcSlot<Smi>,
     /// Platform or virtual.
@@ -161,6 +162,7 @@ impl HeapObject for ThreadObject {
         self.slots.set(heap, host, empty);
         self.elements.set(heap, host, empty.erase());
         self.length.init_tagged(Smi::new(0).into());
+        self.identity_hash.store_word(0);
         self.tid.init_tagged(Smi::new(config.tid).into());
         self.kind.init_tagged(Smi::new(config.kind as i64).into());
         self.target.set(heap, host, config.target.as_tagged(heap));

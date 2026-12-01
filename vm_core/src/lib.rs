@@ -94,15 +94,15 @@ pub use objects::{
     FixedArray, FixedByteArray, Float, ForeignLibrary, ForeignLibraryInit, FunctionKind,
     GlobalLexicalBinding, HandlerEntry, HandlerEntryInit, HandlerTable, HandlerTableInit, Header,
     HeapObject, INFO_GLOBAL, INFO_MODE_MASK, Key, MODE_CLASS, MODE_CONST, MODE_LET, MODE_VAR, Map,
-    MapInit, MapKind, NameToIndexHashTable, NameToIndexHashTableInit, NumberDictionary,
-    NumberDictionaryInit, Object, ObjectInit, ObjectKind, ObjectSlotsInit, PrototypeInfo,
-    ProxyInit, ProxyObject, Range, RangeInit, SCOPE_DECLARATION, SCOPE_REPL, SCOPE_SCRIPT,
-    ScopeInfo, ScopeInfoInit, ScriptContextTable, ScriptContextTableInit, SiteRead, SlotDescriptor,
-    SlotFlags, SlotName, StringData, StringOwn, StringRef, Symbol, ThreadKind, ThreadObject,
-    ThreadObjectInit, ThreadStatus, TypeInfo, TypeInfoInit, Utf8String, WeakFixedArray,
-    WeakFixedArrayInit, WrapperKind, decode_wtf8, flatten, info_is_immutable, info_is_lexical,
-    info_mode, object_kind, object_layout, string_content_hash, string_content_hash_units,
-    visit_object,
+    MapInit, MapKind, NameDictionary, NameDictionaryInit, NameToIndexHashTable,
+    NameToIndexHashTableInit, NumberDictionary, NumberDictionaryInit, Object, ObjectInit,
+    ObjectKind, ObjectSlotsInit, PrototypeInfo, ProxyInit, ProxyObject, Range, RangeInit,
+    SCOPE_DECLARATION, SCOPE_REPL, SCOPE_SCRIPT, ScopeInfo, ScopeInfoInit, ScriptContextTable,
+    ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags, SlotName, StringData, StringOwn,
+    StringRef, Symbol, ThreadKind, ThreadObject, ThreadObjectInit, ThreadStatus, TypeInfo,
+    TypeInfoInit, Utf8String, WeakFixedArray, WeakFixedArrayInit, WrapperKind, decode_wtf8,
+    flatten, info_is_immutable, info_is_lexical, info_mode, key_hash, object_kind, object_layout,
+    string_content_hash, string_content_hash_units, visit_object,
 };
 pub use prototype::{Prototype, PrototypeRegistry, ShapeChange};
 pub use source::{SourceFunction, SourceUnit, hash_source};
@@ -116,7 +116,7 @@ pub use value::{
 
 pub use heap_api::{
     AllocError, CellRef, GcHost, HeapBackend, HeapPtr, HeapStats, LocalHeap, ObjectAddr, RawCell,
-    SharedHeap, Tlab, Visitor,
+    SharedHeap, Tlab, TlabKind, Visitor,
 };
 
 pub type Local<'scope, T> = Handle<'scope, T>;
@@ -1209,6 +1209,8 @@ impl VM {
         bootstrap_basics(&mut local);
         intern_well_known_strings(&mut local, &shared.interner);
         bootstrap_well_known(&mut local);
+        // Promote the bootstrap graph: old-direct objects skip the header barrier.
+        local.collect_minor();
         Ok(Self { shared })
     }
 
