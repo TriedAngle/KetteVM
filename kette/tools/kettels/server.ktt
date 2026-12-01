@@ -329,12 +329,19 @@ let evaluations = 0
 let imageEpoch = 0
 let started = Thread.nanoTime()
 globalThis.KETTE_TRANSCRIPT = []
+let inspect = |value| {
+    if globalThis.inspect != null {
+        globalThis.inspect(value, 4)
+    } else {
+        "" + value
+    }
+}
 globalThis.print = |value| {
-    globalThis.KETTE_TRANSCRIPT.push("" + value)
+    globalThis.KETTE_TRANSCRIPT.push(inspect(value))
 }
 if globalThis.Console != null {
     Console.print = |value| {
-        globalThis.KETTE_TRANSCRIPT.push("" + value)
+        globalThis.KETTE_TRANSCRIPT.push(inspect(value))
     }
     Console.write = |value| {
         globalThis.KETTE_TRANSCRIPT.push("" + value)

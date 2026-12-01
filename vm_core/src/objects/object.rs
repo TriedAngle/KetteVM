@@ -569,12 +569,13 @@ impl Object {
             dict.as_tagged(heap)
                 .set_entry(heap, entry, value.as_tagged(heap), details);
         } else {
+            // `ShouldConvertToFastElements`: an array is bounded by its
+            // length, every other receiver by the highest key it ever held.
             let cap_words = dict.as_tagged(heap).capacity() * NumberDictionary::ENTRY_SIZE;
-            // only arrays have a logical length to preserve when densifying
             let needed = if is_array {
                 new_len.max(length)
             } else {
-                new_len
+                new_len.max(dict.as_tagged(heap).max_number_key() + 1)
             };
             if dict.as_tagged(heap).can_densify() && needed <= cap_words * 2 && needed < (1 << 26) {
                 Self::densify_elements(heap, scope, receiver, needed);
@@ -870,14 +871,19 @@ impl Object {
         }
         let map = scope.handle(map);
         let mut entries: Vec<(usize, Handle<'_, Value>)> = Vec::new();
+        let mut highest = None;
         let obj = receiver.as_tagged(heap);
         if let Some(dict) = obj.element_dictionary(heap) {
             dict.for_each_entry(heap, |k, v, _| {
-                if k < capacity {
-                    entries.push((k, scope.handle(v)));
-                }
+                entries.push((k, scope.handle(v)));
+                highest = Some(highest.map_or(k, |h: usize| h.max(k)));
             });
         }
+        // never drop an entry: the dense store must cover every index
+        let capacity = match highest {
+            Some(k) => capacity.max(k.saturating_add(1)),
+            None => capacity,
+        };
         let elements = heap.allocate_hole_array(capacity).as_handle(scope);
         for (k, v) in &entries {
             elements.as_tagged(heap).set(heap, *k, v.as_tagged(heap));

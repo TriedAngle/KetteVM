@@ -85,7 +85,8 @@ let FileTraits = {
         }
         let text = null
         try {
-            text = ffi.string_at(data)
+            // Copy the native-backed text into a VM-owned string.
+            text = "" + ffi.string_at(data)
         } catch (e) {
             data.free()
             throw e

@@ -69,6 +69,10 @@ let SequenceTraits = {
         self.items[self.start + index] = value
         value
     }
+    remove: |value| {
+        let index = self.indexOf(value)
+        self.removeAt(index)
+    }
     add: |value| { self.addLast(value) }
     addFirst: |value| {
         self.ensureHead(1)

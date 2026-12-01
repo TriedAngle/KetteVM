@@ -1,0 +1,40 @@
+// Advent of Types 2026 runner
+// https://x.com/typememetics/status/2127593050553942284
+// usage: kettevm kette/examples/aot2026/run.ktt -- <day 1..25>
+
+KetteTools.evalFile("kette/std/startup.ktt")
+std.packages.ensure("std.sys")
+
+let Test = {
+    passed: 0
+    failed: 0
+
+    assert: |name, condition| {
+        self.passed = self.passed + 1
+        if !condition {
+            self.failed = self.failed + 1
+            print("FAIL " + name)
+        }
+    }
+
+    summary: {
+        print("aot: " + self.passed + " assertions, " + self.failed + " failed")
+        if self.failed > 0 {
+            std.sys.exit(1)
+        }
+    }
+}
+
+let base = "kette/examples/aot2026"
+let args = std.sys.env.arguments
+let dayNumber = if args.length > 0 { args[0] * 1 } else { 0 }
+if dayNumber < 1 or dayNumber > 25 {
+    print("usage: kettevm kette/examples/aot2026/run.ktt -- <day 1..25>")
+    std.sys.exit(1)
+}
+
+let day = if dayNumber < 10 { "0" + dayNumber } else { "" + dayNumber }
+let challenge = KetteTools.evalFile(base + "/day" + day + ".ktt")
+print("advent of types day " + challenge.day + ": " + challenge.title)
+challenge.run(Test)
+Test.summary()

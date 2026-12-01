@@ -1,0 +1,50 @@
+// Advent of Types 2026 day 1
+// https://x.com/typememetics/status/2127593050553942284
+
+let Left = |v| { { left: v } }
+let Right = |v| { { right: v } }
+
+let distribute = match |pair| {
+    [a, { left: b }] => Left([a, b])
+    [a, { right: c }] => Right([a, c])
+}
+
+let undistribute = match |either| {
+    { left: [a, b] } => [a, Left(b)]
+    { right: [a, c] } => [a, Right(c)]
+}
+
+{
+    day: 1
+    title: "product over coproduct"
+
+    run: |test| {
+        let payloads = [0, 1, -2, 40, "kette", true, false]
+
+        let inverseLeft = true
+        let inverseRight = true
+        let distributeLeft = true
+        let distributeRight = true
+
+        payloads.forEach(|a| {
+            payloads.forEach(|x| {
+                let backLeft = undistribute(distribute([a, Left(x)]))
+                inverseLeft = inverseLeft and backLeft[0] == a and backLeft[1].left == x and backLeft[1].right == null
+
+                let backRight = undistribute(distribute([a, Right(x)]))
+                inverseRight = inverseRight and backRight[0] == a and backRight[1].right == x and backRight[1].left == null
+
+                let eitherLeft = distribute(undistribute(Left([a, x])))
+                distributeLeft = distributeLeft and eitherLeft.left != null and eitherLeft.left[0] == a and eitherLeft.left[1] == x and eitherLeft.right == null
+
+                let eitherRight = distribute(undistribute(Right([a, x])))
+                distributeRight = distributeRight and eitherRight.right != null and eitherRight.right[0] == a and eitherRight.right[1] == x and eitherRight.left == null
+            })
+        })
+
+        test.assert("undistribute(distribute(pair)) = pair on Left", inverseLeft)
+        test.assert("undistribute(distribute(pair)) = pair on Right", inverseRight)
+        test.assert("distribute(undistribute(either)) = either on Left", distributeLeft)
+        test.assert("distribute(undistribute(either)) = either on Right", distributeRight)
+    }
+}

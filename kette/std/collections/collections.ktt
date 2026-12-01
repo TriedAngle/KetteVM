@@ -162,25 +162,96 @@ let Collection = {
         collection.forEach(|item| { result.add(item) })
         result
     }
-    map: |into, block| {
+    mapInto: |into, block| {
         self.forEachWithKey(|value, key| {
             into.addWithKey(block(value, key), key)
         })
         into
     }
-    filter: |into, block| {
+    map: |block| {
+        self.mapInto(self.emptyCopy(), block)
+    }
+    filterInto: |into, predicate| {
         self.forEachWithKey(|value, key| {
-            if block(value, key) {
+            if predicate(value, key) {
                 into.addWithKey(value, key)
             }
         })
         into
     }
-    copyMappedBy: |block| {
-        self.map(self.emptyCopy(), block)
+    filter: |predicate| {
+        self.filterInto(self.emptyCopy(), predicate)
     }
-    copyFilteredBy: |block| {
-        self.filter(self.emptyCopy(), block)
+    fold: |initial, block| {
+        let result = initial
+        self.forEach(|value| {
+            result = block(result, value)
+        })
+        result
+    }
+    take: |count| {
+        let result = self.emptyCopy()
+        let index = 0
+        self.forEach(|value| {
+            if index < count {
+                result.addWithKey(value, index)
+                index = index + 1
+            }
+        })
+        result
+    }
+    sortBy: |key| {
+        let values = self.intoArray()
+        let index = 1
+        while index < values.length {
+            let value = values[index]
+            let position = index
+            while position > 0 and key(values[position - 1]) > key(value) {
+                values[position] = values[position - 1]
+                position = position - 1
+            }
+            values[position] = value
+            index = index + 1
+        }
+        let result = self.emptyCopy()
+        values.forEach(|value| {
+            result.addWithKey(value, result.size())
+        })
+        result
+    }
+    countBy: |key| {
+        let keys = []
+        let counts = []
+        self.forEach(|value| {
+            let item = key(value)
+            let index = 0
+            let found = -1
+            while index < keys.length and found < 0 {
+                if keys[index] == item {
+                    found = index
+                }
+                index = index + 1
+            }
+            if found < 0 {
+                keys.push(item)
+                counts.push(1)
+            } else {
+                counts[found] = counts[found] + 1
+            }
+        })
+        let result = self.emptyCopy()
+        let index = 0
+        while index < keys.length {
+            result.addWithKey({ key: keys[index], count: counts[index] }, result.size())
+            index = index + 1
+        }
+        result
+    }
+    copyMappedBy: |block| {
+        self.map(block)
+    }
+    copyFilteredBy: |predicate| {
+        self.filter(predicate)
     }
     asSequence: { std.collections.sequence.Sequence.from(self) }
 }
@@ -201,29 +272,25 @@ let MutableCollection = {
         self
     }
     mapSelf: |block| {
-        let values = std.collections.sequence.Sequence.new()
-        let keys = std.collections.sequence.Sequence.new()
+        let pairs = []
         self.forEachWithKey(|value, key| {
-            values.add(value)
-            keys.add(key)
+            pairs.push([key, value])
         })
         self.clear()
-        values.forEachWithKey(|value, i| {
-            self.addWithKey(block(value, keys.get(i)), keys.get(i))
+        pairs.forEach(|pair| {
+            self.addWithKey(block(pair[1], pair[0]), pair[0])
         })
         self
     }
-    filterSelf: |block| {
-        let values = std.collections.sequence.Sequence.new()
-        let keys = std.collections.sequence.Sequence.new()
+    filterSelf: |predicate| {
+        let pairs = []
         self.forEachWithKey(|value, key| {
-            values.add(value)
-            keys.add(key)
+            pairs.push([key, value])
         })
         self.clear()
-        values.forEachWithKey(|value, i| {
-            if block(value, keys.get(i)) {
-                self.addWithKey(value, keys.get(i))
+        pairs.forEach(|pair| {
+            if predicate(pair[1], pair[0]) {
+                self.addWithKey(pair[1], pair[0])
             }
         })
         self
@@ -232,7 +299,6 @@ let MutableCollection = {
 
 let Indexable = {
     parent*: Collection
-    version>>: { throw UnimplementedError("version") }
     get: |index| { throw UnimplementedError("get") }
     `[]`: |index| { self.get(index) }
     first: {
@@ -288,7 +354,7 @@ let Indexable = {
         }
     }
     keys: {
-        self.map(std.collections.sequence.Sequence.new(), |value, key| { key })
+        self.map(|value, key| { key })
     }
     indexOf: |value| {
         let iterator = self.iterator()
@@ -421,6 +487,7 @@ let Indexable = {
 
 let MutableIndexable = {
     parent*: Indexable
+    version>>: { throw UnimplementedError("version") }
     setAt: |index, value| { throw UnimplementedError("setAt") }
     `[]=`: |index, value| { self.setAt(index, value) }
     addWithKey: |value, key| { self.insert(self.size(), value) }
@@ -440,25 +507,6 @@ let MutableIndexable = {
         } else {
             self.removeAt(index)
         }
-    }
-    remove: |value| {
-        let* find = |i| {
-            if i < self.size() {
-                if self.get(i) == value {
-                    i
-                } else {
-                    find(i + 1)
-                }
-            } else {
-                -1
-            }
-        }
-        let index = find(0)
-        if index < 0 {
-            throw ElementDoesNotExist("element not found")
-        }
-        self.removeAt(index)
-        self
     }
     remove?: |value| {
         let* find = |i| {

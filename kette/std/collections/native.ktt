@@ -1,0 +1,124 @@
+let { Indexable, ... } = std.collections.traits
+
+let arrayCollection = {
+    parent*: Indexable
+    size: { self.length }
+    get: |index| { self[index] }
+    emptyCopy: { [] }
+    add: |value| {
+        self.push(value)
+        self
+    }
+    addWithKey: |value, key| {
+        self.push(value)
+        self
+    }
+    setAt: |index, value| {
+        self[index] = value
+        value
+    }
+    insert: |index, value| {
+        let position = self.length
+        self.length = position + 1
+        while position > index {
+            self[position] = self[position - 1]
+            position = position - 1
+        }
+        self[index] = value
+        value
+    }
+    removeAt: |index| {
+        let value = self[index]
+        let position = index
+        while position < self.length - 1 {
+            self[position] = self[position + 1]
+            position = position + 1
+        }
+        self.length = self.length - 1
+        value
+    }
+    remove: |value| {
+        let index = self.indexOf(value)
+        self.removeAt(index)
+    }
+    clear: {
+        self.length = 0
+        self
+    }
+}
+
+let stringCollection = {
+    parent*: Indexable
+    size: { self.length }
+    get: |index| { self[index] }
+    emptyCopy: { [] }
+    copy: { self }
+}
+
+Object.addParent(Array.prototype, "collection", arrayCollection)
+Object.addParent(String.prototype, "collection", stringCollection)
+
+Object.addParent(String.prototype, "text", {
+    toInt: {
+        let value = Number.fromString(self)
+        if value == null {
+            throw "not an integer: " + self
+        }
+        value
+    }
+
+    lines: {
+        let text = "" + self
+        let result = []
+        let current = ""
+        let index = 0
+        while index < text.length {
+            let ch = text[index]
+            if ch == "\r" {
+            } else if ch == "\n" {
+                result.push(current)
+                current = ""
+            } else {
+                current = current + ch
+            }
+            index = index + 1
+        }
+        if current.length > 0 {
+            result.push(current)
+        }
+        result
+    }
+})
+
+{}
+
+let* inspect = |value, depth| {
+    if value == null {
+        "null"
+    } else if Array.isArray(value) {
+        if depth <= 0 {
+            "[...]"
+        } else {
+            let parts = value.map(|item| { inspect(item, depth - 1) })
+            "[" + parts.join(", ") + "]"
+        }
+    } else if Object.getPrototypeOf(value) == Object.prototype {
+        if depth <= 0 {
+            "{...}"
+        } else {
+            let names = Object.getOwnPropertyNames(value)
+            let parts = names.map(|name| {
+                name + ": " + inspect(value[name], depth - 1)
+            })
+            "{" + parts.join(", ") + "}"
+        }
+    } else {
+        "" + value
+    }
+}
+
+globalThis.inspect = inspect
+let nativePrint = print
+globalThis.print = |value| {
+    nativePrint(inspect(value, 4))
+}

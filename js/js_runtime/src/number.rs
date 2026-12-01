@@ -17,6 +17,7 @@ crate::register_natives! {
     number_to_fixed,
     number_to_locale_string,
     number_to_precision,
+    number_from_string,
 }
 
 /// `Number ( value )`
@@ -54,6 +55,51 @@ fn number_constructor<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> T
             )
         ));
         obj.as_tagged(heap).erase()
+    })
+}
+
+/// `Number.fromString ( string )`
+/// Kette extension: parse a strict base-10 integer string.
+/// Returns `null` for empty, fractional, or non-digit input.
+fn number_from_string<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
+    let input = args.get_handle(heap, 0);
+    state.handle_scope(|scope| {
+        let text = scope.handle(rt_try!(heap, Object::to_string(vm, heap, state, input)));
+        let Some(dense) = text.as_tagged(heap).get_as::<DenseString>(heap) else {
+            return heap.known().null.get(heap).erase();
+        };
+        let text = dense.to_rust_string(heap);
+        let bytes = text.as_bytes();
+        if bytes.is_empty() {
+            return heap.known().null.get(heap).erase();
+        }
+        let mut index = 0;
+        let mut negative = false;
+        if bytes[0] == b'-' || bytes[0] == b'+' {
+            negative = bytes[0] == b'-';
+            index = 1;
+        }
+        if index == bytes.len() {
+            return heap.known().null.get(heap).erase();
+        }
+        let mut value: i64 = 0;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if !byte.is_ascii_digit() {
+                return heap.known().null.get(heap).erase();
+            }
+            let digit = i64::from(byte - b'0');
+            let Some(next) = value.checked_mul(10).and_then(|n| n.checked_add(digit)) else {
+                return heap.known().null.get(heap).erase();
+            };
+            value = next;
+            index += 1;
+        }
+        let value = if negative { -value } else { value };
+        heap.new_number(value as f64)
     })
 }
 

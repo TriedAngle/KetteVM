@@ -23,7 +23,9 @@ pub struct NumberDictionary {
     pub nod: GcSlot<Smi>,
     /// bit 0: `requires_slow_elements` (sticky; never densify back).
     /// bit 1: an entry carries non-default attributes (sticky; densifying
-    ///        would drop them). The remaining bits are reserved.
+    ///        would drop them). Bits 2..: the monotonic maximum element
+    ///        index, so densification can size the dense store to keep
+    ///        every entry without scanning the table.
     pub flags: GcSlot<Smi>,
     pub entries: [GcSlot<Value>; 0],
 }
@@ -40,6 +42,8 @@ pub const DETAILS_DATA: i64 = DETAILS_WRITABLE | DETAILS_ENUMERABLE | DETAILS_CO
 
 const FLAG_SLOW_ELEMENTS: i64 = 1;
 const FLAG_ATTRIBUTE_ENTRIES: i64 = 1 << 1;
+const FLAG_MASK: i64 = FLAG_SLOW_ELEMENTS | FLAG_ATTRIBUTE_ENTRIES;
+const MAX_KEY_SHIFT: i64 = 2;
 
 const REQUIRES_SLOW_LIMIT: usize = (1 << 29) - 1;
 
@@ -77,10 +81,16 @@ impl NumberDictionary {
         self.flags.to_smi_unchecked().value() & FLAG_SLOW_ELEMENTS != 0
     }
 
+    /// The largest index ever inserted (monotonic, like V8's
+    /// `max_number_key`). Deletions do not lower it.
+    pub fn max_number_key(&self) -> usize {
+        (self.flags.to_smi_unchecked().value() >> MAX_KEY_SHIFT) as usize
+    }
+
     /// Whether a dense backing store can represent every entry: no
     /// accessor/large-index entry, and no entry with non-default attributes.
     pub fn can_densify(&self) -> bool {
-        self.flags.to_smi_unchecked().value() & (FLAG_SLOW_ELEMENTS | FLAG_ATTRIBUTE_ENTRIES) == 0
+        self.flags.to_smi_unchecked().value() & FLAG_MASK == 0
     }
 
     fn set_flag(&self, heap: &Heap, flag: i64) {
@@ -104,8 +114,18 @@ impl NumberDictionary {
 
     /// Update the flags after inserting `index`.
     pub fn note_index(&self, heap: &Heap, index: usize) {
-        if index > REQUIRES_SLOW_LIMIT && !self.requires_slow_elements() {
+        let flags = self.flags.to_smi_unchecked().value();
+        if flags & FLAG_SLOW_ELEMENTS != 0 {
+            return;
+        }
+        if index > REQUIRES_SLOW_LIMIT {
             self.set_requires_slow_elements(heap);
+            return;
+        }
+        let current = (flags >> MAX_KEY_SHIFT) as usize;
+        if index > current {
+            let updated = (flags & FLAG_MASK) | ((index as i64) << MAX_KEY_SHIFT);
+            self.flags.set(heap, self.tagged(heap), Smi::new(updated));
         }
     }
 

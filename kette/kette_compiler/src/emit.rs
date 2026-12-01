@@ -2010,6 +2010,8 @@ impl<'a> FunctionGen<'a> {
                     }
                     if !tailed {
                         self.expr(other)?;
+                    }
+                    if self.b.is_live() {
                         self.b.store(result);
                     }
                 }

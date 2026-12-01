@@ -1,0 +1,35 @@
+// usage: kettevm kette/examples/aoc2026/run.ktt -- <day> [--sample]
+
+KetteTools.evalFile("kette/std/startup.ktt")
+std.packages.ensure("std.sys")
+
+let File = std.sys.file.File
+let args = std.sys.env.arguments
+let dayNumber = if args.length > 0 { args[0] * 1 } else { 0 }
+if dayNumber < 1 or dayNumber > 25 {
+    print("usage: kettevm kette/examples/aoc2026/run.ktt -- <day 1..25> [--sample]")
+    std.sys.exit(1)
+}
+
+let day = if dayNumber < 10 { "0" + dayNumber } else { "" + dayNumber }
+let folder = if args.includes("--sample") { "sample" } else { "input" }
+let base = "kette/examples/aoc2026"
+
+let input = with(File.open(base + "/" + folder + "/day" + day + ".txt", "rb"), |file| {
+    file.readText()
+})
+let solution = KetteTools.evalFile(base + "/day" + day + ".ktt")
+
+let part1 = solution.part1(input)
+let part2 = solution.part2(input)
+print("day " + day + " part 1: " + part1)
+print("day " + day + " part 2: " + part2)
+
+if folder == "sample" {
+    if solution.sample1 != null {
+        print("  expected part 1: " + solution.sample1 + (if part1 == solution.sample1 { " PASS" } else { " FAIL" }))
+    }
+    if solution.sample2 != null {
+        print("  expected part 2: " + solution.sample2 + (if part2 == solution.sample2 { " PASS" } else { " FAIL" }))
+    }
+}

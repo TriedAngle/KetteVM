@@ -169,6 +169,7 @@ pub struct BuiltinIndices {
     pub math_pow: NativeIndex,
     pub number_to_fixed: NativeIndex,
     pub number_to_precision: NativeIndex,
+    pub number_from_string: NativeIndex,
     pub date: NativeIndex,
     pub date_now: NativeIndex,
     pub date_value_of: NativeIndex,
@@ -440,6 +441,15 @@ pub fn install_builtins(vm: &mut VM, state: &mut JSRuntime) {
             number_fn,
             "isSafeInteger",
             idx.number_is_safe_integer,
+            1,
+        );
+        Object::add_method(
+            thread_vm,
+            heap,
+            &scope,
+            number_fn,
+            "fromString",
+            idx.number_from_string,
             1,
         );
         for (name, value) in [("parseFloat", parse_float_fn), ("parseInt", parse_int_fn)] {

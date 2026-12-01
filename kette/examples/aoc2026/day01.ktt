@@ -1,0 +1,29 @@
+let part1 = |input| {
+    input.lines()
+        .map(|line| { line.toInt() })
+        .countBy(|id| { id })
+        .sortBy(|pair| { -pair.count })
+        .take(3)
+        .map(|pair| { pair.key })
+        .fold(1, |prod, id| { prod *= id } )
+}
+
+let part2 = |input| {
+    input.lines()
+        .map(|line| { line.toInt() })
+        .countBy(|id| { id })
+        .sortBy(|pair| { pair.count })
+        .take(3)
+        .map(|pair| { pair.key })
+        .fold(1, |prod, id| { prod *= id } )
+}
+
+let sample1 = 186276
+let sample2 = 193050
+
+{
+    part1,
+    part2,
+    sample1,
+    sample2,
+}
