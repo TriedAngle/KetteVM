@@ -3,7 +3,7 @@
 
 KetteTools.evalFile("kette/std/startup.ktt")
 
-use ui { Dump, Node, NodeTraits, rgb, SIZE_FILL, Space, Term, Windows }
+use ui { Dump, MouseDownEvent, Node, NodeTraits, Widgets, rgb, SIZE_FILL, Space, Term }
 
 let SHOW_OPS = 0
 // 0 off, 1 ascii, 2 ansi
@@ -11,53 +11,62 @@ let TERMINAL = 2
 
 let space = Space.new(800, 600)
 
-let toolbar = Node.Row(8, 8, [
-    Node.Box(60, 44, rgb(200, 80, 80)),
-    Node.Box(0, 44, rgb(80, 160, 80)),
+let toolbar = Widgets.Row(8, 8, [
+    Widgets.Box(60, 44, rgb(200, 80, 80)),
+    Widgets.Box(0, 44, rgb(80, 160, 80)),
 ])
 toolbar.children[1].wMode = SIZE_FILL
 
-let inspector = Node.Window("Inspector", 60, 60, 360, 200, toolbar)
+let inspector = Widgets.Window("Inspector", 60, 60, 360, 200, toolbar)
 
-let transcriptBody = Node.Row(6, 6, [
-    Node.Box(120, 0, rgb(90, 90, 110)),
-    Node.Box(0, 0, rgb(60, 60, 90)),
+let transcriptBody = Widgets.Row(6, 6, [
+    Widgets.Box(120, 0, rgb(90, 90, 110)),
+    Widgets.Box(0, 0, rgb(60, 60, 90)),
 ])
 transcriptBody.children[1].wMode = SIZE_FILL
-let transcript = Node.Window("Transcript", 240, 180, 380, 240, transcriptBody)
+let transcript = Widgets.Window("Transcript", 240, 180, 380, 240, transcriptBody)
 
 space.root.addChild(inspector)
 space.root.addChild(transcript)
 
-let ops = space.frame()
+let ops = space.pulse()
 print("ops: " + ops.length)
 
-let hit = Windows.press(space, 300, 220)
-print("hit transcript: " + (hit == transcriptBody.children[0]))
+print("hit transcript: " + (space.pick(300, 220) == transcriptBody.children[0]))
+
+let down = MouseDownEvent.create({ x: 300, y: 220 })
+space.enqueueEvent(down)
+space.pulse()
 print("transcript raised: " + (space.root.children[space.root.children.length - 1] == transcript))
 
-Windows.press(space, 100, 100)
+let down2 = MouseDownEvent.create({ x: 100, y: 100 })
+space.enqueueEvent(down2)
+space.pulse()
 print("inspector raised: " + (space.root.children[space.root.children.length - 1] == inspector))
 
-space.frame()
-let clean1 = space.frame()
-let clean2 = space.frame()
+space.pulse()
+let clean1 = space.pulse()
+let clean2 = space.pulse()
 print("reused list: " + (clean1 == clean2))
 
 toolbar.children[1].color = rgb(80, 200, 120)
 toolbar.children[1].markPaint()
-let repainted = space.frame()
+let repainted = space.pulse()
 print("repainted: " + (repainted != ops))
 
-toolbar.children[0].handler = |n, x, y| { print("clicked box w=" + n.w) }
-Windows.press(space, 80, 100)
+toolbar.children[0].on(MouseDownEvent, |e| {
+    print("clicked box w=" + e.currentTarget.w)
+})
+let down3 = MouseDownEvent.create({ x: 80, y: 100 })
+space.enqueueEvent(down3)
+space.pulse()
 
 print("is node: " + Object.isType(inspector, Node))
 print("same type: " + Object.isType(inspector, transcript))
 print("is traits: " + Object.isType(inspector, NodeTraits))
 print("is number: " + Object.isType(inspector, 1))
 
-let finalOps = space.frame()
+let finalOps = space.pulse()
 Dump.tree(space.root, 0, 0, 0)
 if TERMINAL > 0 { Term.render(finalOps, 800, 600, 80, 30, TERMINAL) }
 if SHOW_OPS == 1 { Dump.list(finalOps) }

@@ -5,6 +5,7 @@ use threads { Thread }
 let tasks = Queue.new()
 let owner = null
 let installed = 0
+let waker = null
 
 let install = {
     owner = Thread.current()
@@ -15,8 +16,19 @@ let isMain = {
     installed == 1 and Thread.current() == owner
 }
 
+let setWaker = |target| {
+    waker = target
+}
+
+let wake = {
+    if waker != null {
+        waker()
+    }
+}
+
 let run = |task| {
     tasks.push(task)
+    wake()
 }
 
 let runSync = |task| {
@@ -39,6 +51,7 @@ let runSync = |task| {
         condition.signal()
         lock.unlock()
     })
+    wake()
     lock.lock()
     while !finished {
         condition.await(lock)
@@ -71,6 +84,7 @@ let MainThread = {
     run: run
     runSync: runSync
     pump: pump
+    setWaker: setWaker
 }
 
 mod main_thread {

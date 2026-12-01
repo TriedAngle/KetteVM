@@ -1,0 +1,154 @@
+use ui { Event, EventType, KeyDownEvent, KeyEvent, MouseDownEvent, MouseEvent, MouseEventValue, Space, Widgets }
+
+let event = MouseDownEvent.create({ x: 10, y: 20 })
+Test.assert(Object.isType(event, MouseEventValue), true)
+Test.assert(event.type == MouseDownEvent, true)
+Test.assert(event.screenX, 0)
+Test.assert(event.modifiers, 0)
+Test.assert(event.position().x, 10)
+event.screenX = 100
+event.screenY = 200
+event.deltaX = 3
+event.deltaY = 4
+event.modifiers = 5
+Test.assert(event.screenPosition().x, 100)
+Test.assert(event.screenPosition().y, 200)
+Test.assert(event.delta().x, 3)
+Test.assert(event.delta().y, 4)
+Test.assert(event.modifiers, 5)
+Test.assert(MouseDownEvent.isA(MouseEvent), true)
+Test.assert(MouseDownEvent.isA(EventType), true)
+Test.assert(MouseDownEvent.isA(KeyEvent), false)
+
+let keyEvent = KeyDownEvent.create({ scanCode: 42, modifiers: 1 })
+Test.assert(keyEvent.scanCode, 42)
+Test.assert(keyEvent.modifiers, 1)
+Test.assert(keyEvent.isRepeated, false)
+
+let TestEvent = EventType.new("test", EventType)
+let customEvent = TestEvent.create({})
+Test.assert(customEvent.type, TestEvent)
+
+let localNode = Widgets.Box(100, 100, 0)
+localNode.x = 10
+localNode.y = 20
+let localEvent = Event.new(MouseDownEvent)
+localEvent.x = 15
+localEvent.y = 25
+localEvent.currentTarget = localNode
+Test.assert(localEvent.localPosition().x, 5)
+Test.assert(localEvent.localPosition().y, 5)
+
+let space = Space.new(400, 300)
+let parent = Widgets.Box(200, 100, 0)
+let child = Widgets.Box(100, 50, 0)
+parent.addChild(child)
+space.root.addChild(parent)
+
+let order = []
+space.filter(TestEvent, |e| {
+    order.push("space-capture")
+})
+parent.filter(TestEvent, |e| {
+    order.push("parent-capture")
+})
+child.filter(TestEvent, |e| {
+    order.push("child-capture")
+})
+child.on(TestEvent, |e| {
+    order.push("child-target")
+})
+parent.on(TestEvent, |e| {
+    order.push("parent-bubble")
+})
+space.on(TestEvent, |e| {
+    order.push("space-bubble")
+})
+
+let dispatched = Event.new(TestEvent)
+child.dispatchEvent(dispatched)
+Test.assert(dispatched.source == child, true)
+Test.assert(order.length, 6)
+Test.assert(order[0], "space-capture")
+Test.assert(order[1], "parent-capture")
+Test.assert(order[2], "child-capture")
+Test.assert(order[3], "child-target")
+Test.assert(order[4], "parent-bubble")
+Test.assert(order[5], "space-bubble")
+
+let consumedSpace = Space.new(400, 300)
+let consumedParent = Widgets.Box(200, 100, 0)
+let consumedChild = Widgets.Box(100, 50, 0)
+consumedParent.addChild(consumedChild)
+consumedSpace.root.addChild(consumedParent)
+
+let consumedOrder = []
+consumedParent.on(TestEvent, |e| {
+    consumedOrder.push("parent")
+})
+consumedSpace.on(TestEvent, |e| {
+    consumedOrder.push("space")
+})
+consumedChild.on(TestEvent, |e| {
+    consumedOrder.push("child")
+    e.consume()
+})
+
+consumedChild.dispatchEvent(Event.new(TestEvent))
+Test.assert(consumedOrder.length, 1)
+Test.assert(consumedOrder[0], "child")
+
+let localSpace = Space.new(400, 300)
+let localParent = Widgets.Box(200, 100, 0)
+let localChild = Widgets.Box(100, 50, 0)
+localParent.addChild(localChild)
+localSpace.root.addChild(localParent)
+
+let localOrder = []
+localSpace.filter(TestEvent, |e| {
+    localOrder.push("space-capture")
+})
+localSpace.on(TestEvent, |e| {
+    localOrder.push("space-bubble")
+})
+localParent.filter(TestEvent, |e| {
+    localOrder.push("parent-capture")
+})
+localParent.on(TestEvent, |e| {
+    localOrder.push("parent-bubble")
+})
+localChild.filter(TestEvent, |e| {
+    localOrder.push("child-capture")
+})
+localChild.on(TestEvent, |e| {
+    localOrder.push("child-target")
+})
+
+let localEvent = Event.new(TestEvent)
+localEvent.canBePropagated = false
+localChild.dispatchEvent(localEvent)
+Test.assert(localOrder.length, 2)
+Test.assert(localOrder[0], "child-capture")
+Test.assert(localOrder[1], "child-target")
+
+let queueSpace = Space.new(200, 200)
+let queueNode = Widgets.Box(50, 50, 0)
+queueSpace.root.addChild(queueNode)
+let called = 0
+queueNode.on(TestEvent, |e| {
+    called = called + 1
+})
+let queuedEvent = Event.new(TestEvent)
+queuedEvent.target = queueNode
+queueSpace.enqueueEvent(queuedEvent)
+queueSpace.pulse()
+Test.assert(called, 1)
+Test.assert(queueSpace.isSettled(), true)
+
+let spaceEventCalled = 0
+queueSpace.on(TestEvent, |e| {
+    spaceEventCalled = spaceEventCalled + 1
+})
+queueSpace.enqueueEvent(Event.new(TestEvent))
+queueSpace.pulse()
+Test.assert(spaceEventCalled, 1)

@@ -76,8 +76,12 @@ let raw = {
     should_close: lib.fn("glfwWindowShouldClose", [Ptr], i32),
     set_should_close: lib.fn("glfwSetWindowShouldClose", [Ptr, i32], void),
     poll_events: lib.fn("glfwPollEvents", [], void),
+    wait_events_timeout: lib.fn("glfwWaitEventsTimeout", [f64], void),
+    post_empty_event: lib.fn("glfwPostEmptyEvent", [], void),
+    set_window_refresh_callback: lib.fn("glfwSetWindowRefreshCallback", [Ptr, Ptr], void),
     framebuffer_size: lib.fn("glfwGetFramebufferSize", [Ptr, Ptr, Ptr], void),
     window_size: lib.fn("glfwGetWindowSize", [Ptr, Ptr, Ptr], void),
+    window_pos: lib.fn("glfwGetWindowPos", [Ptr, Ptr, Ptr], void),
     time: lib.fn("glfwGetTime", [], f64),
     set_cursor_pos_callback: lib.fn("glfwSetCursorPosCallback", [Ptr, Ptr], void),
     set_mouse_button_callback: lib.fn("glfwSetMouseButtonCallback", [Ptr, Ptr], void),
@@ -152,6 +156,7 @@ let WindowTraits = {
         window.keyCallback = null
         window.cursorCallback = null
         window.mouseCallback = null
+        window.refreshCallback = null
         state.windows = state.windows + 1
         window
     }
@@ -174,6 +179,16 @@ let WindowTraits = {
         self
     }
 
+    waitEventsTimeout: |seconds| {
+        raw.wait_events_timeout(seconds)
+        self
+    }
+
+    postEmptyEvent: {
+        raw.post_empty_event()
+        self
+    }
+
     framebufferSize: {
         let size = ffi.array(i32, 2).new()
         raw.framebuffer_size(self.handle, size.add(0), size.add(1))
@@ -193,6 +208,17 @@ let WindowTraits = {
             height: size.get(1),
         }
         size.free()
+        result
+    }
+
+    position: {
+        let position = ffi.array(i32, 2).new()
+        raw.window_pos(self.handle, position.add(0), position.add(1))
+        let result = {
+            x: position.get(0),
+            y: position.get(1),
+        }
+        position.free()
         result
     }
 
@@ -229,7 +255,7 @@ let WindowTraits = {
                 if key_name == undefined {
                     key_name = key
                 }
-                callback(key_name, Action.fromValue(action), mods)
+                callback(key_name, scancode, Action.fromValue(action), mods)
             }
         )
         self.keyCallback = wrapped
@@ -263,6 +289,15 @@ let WindowTraits = {
         })
         self.mouseCallback = wrapped
         raw.set_mouse_button_callback(self.handle, wrapped)
+        self
+    }
+
+    onRefresh: |callback| {
+        let wrapped = ffi.callback([Ptr], void, |handle| {
+            callback()
+        })
+        self.refreshCallback = wrapped
+        raw.set_window_refresh_callback(self.handle, wrapped)
         self
     }
 
@@ -314,6 +349,7 @@ let WindowTraits = {
         self.keyCallback = null
         self.cursorCallback = null
         self.mouseCallback = null
+        self.refreshCallback = null
         raw.destroy_window(self.handle)
         self.handle = null
         state.windows = state.windows - 1
@@ -332,6 +368,7 @@ let Window = {
     keyCallback: null
     cursorCallback: null
     mouseCallback: null
+    refreshCallback: null
 }
 
 mod vendor.glfw {

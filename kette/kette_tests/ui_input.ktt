@@ -1,0 +1,237 @@
+use ui {
+    ClickEvent,
+    DoubleClickEvent,
+    DragEvent,
+    DragEndEvent,
+    DragStartEvent,
+    Event,
+    KeyDownEvent,
+    KeyUpEvent,
+    MouseDownEvent,
+    MouseEnterEvent,
+    MouseLeaveEvent,
+    MouseMoveEvent,
+    MouseUpEvent,
+    Widgets,
+    Space,
+    Splitter,
+    rgb
+}
+
+let hitSpace = Space.new(200, 200)
+let outer = Widgets.Box(100, 100, rgb(10, 20, 30))
+let inner = Widgets.Box(50, 50, rgb(40, 50, 60))
+inner.x = 10
+inner.y = 10
+outer.addChild(inner)
+let clipped = Widgets.Box(50, 50, rgb(70, 80, 90))
+clipped.x = 120
+outer.addChild(clipped)
+outer.clip = 1
+hitSpace.root.addChild(outer)
+hitSpace.pulse()
+
+Test.assert(hitSpace.pick(20, 20) == inner, true)
+Test.assert(hitSpace.pick(150, 150) == hitSpace.root, true)
+Test.assert(hitSpace.pick(130, 10) == hitSpace.root, true)
+inner.mouseEnabled = 0
+Test.assert(hitSpace.pick(20, 20) == outer, true)
+
+let hoverSpace = Space.new(200, 100)
+let leftBox = Widgets.Box(50, 50, rgb(1, 2, 3))
+let rightBox = Widgets.Box(50, 50, rgb(4, 5, 6))
+rightBox.x = 60
+hoverSpace.root.addChild(leftBox)
+hoverSpace.root.addChild(rightBox)
+hoverSpace.pulse()
+
+let enters = 0
+let leaves = 0
+leftBox.on(MouseEnterEvent, |e| {
+    enters = enters + 1
+})
+leftBox.on(MouseLeaveEvent, |e| {
+    leaves = leaves + 1
+})
+
+let move1 = Event.new(MouseMoveEvent)
+move1.x = 10
+move1.y = 10
+hoverSpace.enqueueEvent(move1)
+hoverSpace.pulse()
+Test.assert(enters, 1)
+
+let move2 = Event.new(MouseMoveEvent)
+move2.x = 70
+move2.y = 10
+hoverSpace.enqueueEvent(move2)
+hoverSpace.pulse()
+Test.assert(leaves, 1)
+
+let clickSpace = Space.new(200, 200)
+let clickBox = Widgets.Box(100, 100, rgb(1, 2, 3))
+clickSpace.root.addChild(clickBox)
+clickSpace.pulse()
+
+let clicks = 0
+let doubles = 0
+clickBox.on(ClickEvent, |e| {
+    clicks = clicks + 1
+})
+clickBox.on(DoubleClickEvent, |e| {
+    doubles = doubles + 1
+})
+
+let clickDown = Event.new(MouseDownEvent)
+clickDown.x = 50
+clickDown.y = 50
+let clickUp = Event.new(MouseUpEvent)
+clickUp.x = 50
+clickUp.y = 50
+clickSpace.enqueueEvent(clickDown)
+clickSpace.enqueueEvent(clickUp)
+clickSpace.pulse()
+Test.assert(clicks, 1)
+Test.assert(doubles, 0)
+
+clickSpace.tick(100)
+let clickDown2 = Event.new(MouseDownEvent)
+clickDown2.x = 50
+clickDown2.y = 50
+let clickUp2 = Event.new(MouseUpEvent)
+clickUp2.x = 50
+clickUp2.y = 50
+clickSpace.enqueueEvent(clickDown2)
+clickSpace.enqueueEvent(clickUp2)
+clickSpace.pulse()
+Test.assert(clicks, 1)
+Test.assert(doubles, 1)
+
+let dragSpace = Space.new(200, 200)
+let dragBox = Widgets.Box(100, 100, rgb(1, 2, 3))
+dragSpace.root.addChild(dragBox)
+dragSpace.pulse()
+
+let dragEvents = []
+dragBox.on(DragStartEvent, |e| {
+    dragEvents.push("start")
+    e.consume()
+})
+dragBox.on(DragEvent, |e| {
+    dragEvents.push("drag")
+    dragEvents.push(e.x)
+})
+dragBox.on(DragEndEvent, |e| {
+    dragEvents.push("end")
+    e.consume()
+})
+
+let dragDown = Event.new(MouseDownEvent)
+dragDown.x = 50
+dragDown.y = 50
+let dragSmall = Event.new(MouseMoveEvent)
+dragSmall.x = 51
+dragSmall.y = 50
+let dragStartMove = Event.new(MouseMoveEvent)
+dragStartMove.x = 60
+dragStartMove.y = 50
+let dragMove = Event.new(MouseMoveEvent)
+dragMove.x = 70
+dragMove.y = 50
+let dragUp = Event.new(MouseUpEvent)
+dragUp.x = 70
+dragUp.y = 50
+dragSpace.enqueueEvent(dragDown)
+dragSpace.enqueueEvent(dragSmall)
+dragSpace.enqueueEvent(dragStartMove)
+dragSpace.enqueueEvent(dragMove)
+dragSpace.enqueueEvent(dragUp)
+dragSpace.pulse()
+
+Test.assert(dragEvents.length, 6)
+Test.assert(dragEvents[0], "start")
+Test.assert(dragEvents[1], "drag")
+Test.assert(dragEvents[2], 60)
+Test.assert(dragEvents[3], "drag")
+Test.assert(dragEvents[4], 70)
+Test.assert(dragEvents[5], "end")
+
+let keySpace = Space.new(200, 200)
+let keyBox = Widgets.Box(100, 100, rgb(1, 2, 3))
+keySpace.root.addChild(keyBox)
+keySpace.pulse()
+
+let keyTargets = 0
+keyBox.on(KeyDownEvent, |e| {
+    keyTargets = keyTargets + 1
+})
+let spaceKeys = 0
+keySpace.on(KeyDownEvent, |e| {
+    spaceKeys = spaceKeys + 1
+})
+
+let focusDown = Event.new(MouseDownEvent)
+focusDown.x = 10
+focusDown.y = 10
+keySpace.enqueueEvent(focusDown)
+keySpace.pulse()
+Test.assert(keySpace.keyboard.focusOwner == keyBox, true)
+
+let keyA = Event.new(KeyDownEvent)
+keyA.key = :a
+keySpace.enqueueEvent(keyA)
+keySpace.pulse()
+Test.assert(keyTargets, 1)
+Test.assert(spaceKeys, 1)
+Test.assert(keySpace.keyboard.buffer.length, 1)
+
+let keyARepeat = Event.new(KeyDownEvent)
+keyARepeat.key = :a
+keySpace.enqueueEvent(keyARepeat)
+keySpace.pulse()
+Test.assert(keyTargets, 1)
+Test.assert(spaceKeys, 1)
+
+let keyAUp = Event.new(KeyUpEvent)
+keyAUp.key = :a
+keySpace.enqueueEvent(keyAUp)
+keySpace.pulse()
+Test.assert(keySpace.keyboard.buffer.length, 0)
+
+let windowSpace = Space.new(800, 600)
+let windowContent = Widgets.Box(0, 0, rgb(10, 20, 30))
+let windowNode = Widgets.Window("W", 60, 60, 360, 200, windowContent)
+windowSpace.root.addChild(windowNode)
+windowSpace.pulse()
+
+let windowDown = Event.new(MouseDownEvent)
+windowDown.x = 100
+windowDown.y = 70
+let windowMove = Event.new(MouseMoveEvent)
+windowMove.x = 150
+windowMove.y = 90
+windowSpace.enqueueEvent(windowDown)
+windowSpace.enqueueEvent(windowMove)
+windowSpace.pulse()
+Test.assert(windowNode.x, 110)
+Test.assert(windowNode.y, 80)
+
+let splitSpace = Space.new(800, 600)
+let splitLeft = Widgets.Box(60, 44, rgb(200, 80, 80))
+let splitRight = Widgets.Box(0, 44, rgb(80, 160, 80))
+let splitRow = Splitter.row(8, 8, splitLeft, splitRight, rgb(120, 120, 140))
+let splitWindow = Widgets.Window("W", 60, 60, 360, 200, splitRow)
+splitSpace.root.addChild(splitWindow)
+splitSpace.pulse()
+Test.assert(splitSpace.pick(139, 100).name, "splitter")
+
+let splitDown = Event.new(MouseDownEvent)
+splitDown.x = 139
+splitDown.y = 100
+let splitMove = Event.new(MouseMoveEvent)
+splitMove.x = 150
+splitMove.y = 100
+splitSpace.enqueueEvent(splitDown)
+splitSpace.enqueueEvent(splitMove)
+splitSpace.pulse()
+Test.assert(splitLeft.w, 71)

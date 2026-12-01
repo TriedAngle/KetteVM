@@ -36,7 +36,7 @@ window.onCursorFramebuffer(|x, y| {
     mouse.y = window.framebufferSize().height - y
 })
 
-window.onKey(|key, action, mods| {
+window.onKey(|key, scanCode, action, mods| {
     match [action, key] {
         [:press, :escape] => {
             window.setShouldClose(true)

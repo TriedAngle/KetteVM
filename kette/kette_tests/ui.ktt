@@ -1,0 +1,92 @@
+use threads { Thread }
+use ui { OP_RECT, SIZE_FILL, Space, Widgets, rgb }
+
+let space = Space.new(800, 600)
+let order = []
+space.defer(|| {
+    order.push(1)
+})
+space.defer(|| {
+    order.push(2)
+})
+space.pulse()
+
+Test.assert(order.length, 2)
+Test.assert(order[0], 1)
+Test.assert(order[1], 2)
+
+let same = space.pulse()
+Test.assert(same == space.list, true)
+Test.assert(space.frameId, 1)
+
+let nested = []
+space.defer(|| {
+    nested.push(1)
+    space.defer(|| {
+        nested.push(2)
+    })
+})
+space.pulse()
+Test.assert(nested.length, 1)
+Test.assert(space.frameId, 2)
+space.pulse()
+Test.assert(nested.length, 2)
+Test.assert(space.frameId, 3)
+
+let layoutSpace = Space.new(800, 600)
+let first = Widgets.Box(40, 20, rgb(1, 2, 3))
+let second = Widgets.Box(0, 20, rgb(4, 5, 6))
+second.wMode = SIZE_FILL
+let row = Widgets.Row(0, 0, [first, second])
+row.w = 100
+row.h = 20
+layoutSpace.root.addChild(row)
+
+let ops = layoutSpace.pulse()
+let found = false
+let index = 0
+while index < ops.length {
+    if ops[index] == OP_RECT {
+        if ops[index + 1] == 40 and ops[index + 3] == 60 and ops[index + 4] == 20 {
+            found = true
+        }
+        index = index + 6
+    } else {
+        index = index + 1
+    }
+}
+Test.assert(found, true)
+Test.assert(second.w, 60)
+Test.assert(ops.length > 0, true)
+
+let textSpace = Space.new(800, 600)
+let text = Widgets.Text("hello", rgb(1, 2, 3))
+textSpace.root.addChild(text)
+textSpace.pulse()
+Test.assert(text.mw, 40)
+Test.assert(text.mh, 16)
+
+let settleSpace = Space.new(100, 100)
+settleSpace.pulse()
+let ran = { value: 0 }
+let done = { value: 0 }
+let worker = Thread.newPlatform("ui-settle-test", {
+    settleSpace.defer(|| {
+        ran.value = 1
+    })
+    settleSpace.settle()
+    done.value = 1
+})
+worker.start()
+
+let spins = 0
+while done.value == 0 and spins < 2000 {
+    settleSpace.pulse()
+    Thread.sleep(1)
+    spins = spins + 1
+}
+worker.join()
+
+Test.assert(ran.value, 1)
+Test.assert(done.value, 1)
+Test.assert(settleSpace.isSettled(), true)

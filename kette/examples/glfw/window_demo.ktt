@@ -24,7 +24,7 @@ let GL_COLOR_BUFFER_BIT = 16384
 
 with(glfw.Window.new("kette + glfw", 640, 480), |window| {
     window.makeContextCurrent()
-    window.onKey(|key, action, mods| {
+    window.onKey(|key, scanCode, action, mods| {
         match [action, key] {
             [:press, :escape] => {
                 window.setShouldClose(true)

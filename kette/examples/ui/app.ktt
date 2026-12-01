@@ -2,7 +2,21 @@
 KetteTools.evalFile("kette/std/main_thread.ktt")
 
 use ffi
-use ui { Hit, K_SPLITTER, Node, OP_CLIP, OP_CLIP_POP, OP_RECT, OP_SHADOW, rgb, Space, Splitter, Windows }
+use ui {
+    KeyDownEvent,
+    KeyUpEvent,
+    MouseDownEvent,
+    MouseMoveEvent,
+    MouseUpEvent,
+    Widgets,
+    OP_CLIP,
+    OP_RECT,
+    OP_SHADOW,
+    SpaceRefreshEvent,
+    SpaceResizeEvent,
+    Space,
+    rgb
+}
 use main_thread { MainThread }
 use vendor.glfw
 use vendor.tgpu
@@ -12,6 +26,7 @@ let { struct, u32, f32, ... } = ffi
 let CAPACITY = 4096
 let FLOATS = 8
 let INSTANCE_BYTES = FLOATS * 4
+let IDLE_WAIT = 0.5
 
 let UiPush = struct({
     instances: u32
@@ -134,15 +149,40 @@ let run = |options| {
         sceneError(error)
         failedScene(width, height)
     }
-    let mouse = { x: 0, y: 0 }
-    let drag = {
-        active: 0
-        mode: 0
-        window: null
-        splitter: null
-        dx: 0
-        dy: 0
-        startX: 0
+    let wake = || {
+        window.postEmptyEvent()
+    }
+    MainThread.setWaker(wake)
+    let pointer = window.cursorFramebuffer()
+    let initialPosition = window.position()
+    let initialCursor = window.cursor()
+    pointer.screenX = initialPosition.x + Math.floor(initialCursor.x)
+    pointer.screenY = initialPosition.y + Math.floor(initialCursor.y)
+    let exposed = 0
+    let actions = {
+        reload: null
+        addWindow: null
+    }
+
+    let installShortcuts = |s| {
+        s.setWaker(wake)
+        s.on(KeyDownEvent, |e| {
+            if !e.isRepeated {
+                match e.key {
+                    :escape => {
+                        window.setShouldClose(true)
+                    }
+                    :r => {
+                        actions.reload()
+                    }
+                    :n => {
+                        actions.addWindow("Third", 420, 320, 300, 180)
+                    }
+                    _ => {}
+                }
+            }
+        })
+        s
     }
 
     let reload = {
@@ -155,85 +195,61 @@ let run = |options| {
         }
         if next != null {
             space = next
-            drag.active = 0
-            drag.mode = 0
-            drag.window = null
-            drag.splitter = null
-            space.frame()
+            installShortcuts(space)
         }
     }
 
     let addWindow = |title, x, y, w, h| {
-        let content = Node.Box(0, 0, rgb(70, 110, 90))
-        let window_node = Node.Window(title, x, y, w, h, content)
+        let content = Widgets.Box(0, 0, rgb(70, 110, 90))
+        let window_node = Widgets.Window(title, x, y, w, h, content)
         space.root.addChild(window_node)
-        space.frame()
     }
 
-    window.onKey(|key, action, mods| {
-        match [action, key] {
-            [:press, :escape] => {
-                window.setShouldClose(true)
-            }
-            [:press, :r] => {
-                reload()
-            }
-            [:press, :n] => {
-                addWindow("Third", 420, 320, 300, 180)
-            }
-            _ => {}
-        }
+    actions.reload = reload
+    actions.addWindow = addWindow
+    installShortcuts(space)
+
+    window.onKey(|key, scanCode, action, mods| {
+        let type = if action == :release { KeyUpEvent } else { KeyDownEvent }
+        space.enqueueEvent(type.create({
+            key: key
+            scanCode: scanCode
+            modifiers: mods
+            isRepeated: action == :repeat
+        }))
     })
 
     window.onCursorFramebuffer(|x, y| {
-        let mouse_x = x
-        let mouse_y = y
-        mouse.x = mouse_x
-        mouse.y = mouse_y
-        if drag.active == 1 {
-            if drag.mode == 2 and drag.splitter != null {
-                let delta = mouse_x - drag.startX
-                drag.startX = mouse_x
-                Splitter.resize(drag.splitter, delta)
-            } else if drag.mode == 1 and drag.window != null {
-                drag.window.x = Math.floor(mouse_x - drag.dx)
-                drag.window.y = Math.floor(mouse_y - drag.dy)
-                drag.window.markPaint()
-            }
-        }
+        let position = window.position()
+        let cursor = window.cursor()
+        pointer.x = x
+        pointer.y = y
+        pointer.screenX = position.x + Math.floor(cursor.x)
+        pointer.screenY = position.y + Math.floor(cursor.y)
+        space.enqueueEvent(MouseMoveEvent.create({
+            x: x
+            y: y
+            screenX: pointer.screenX
+            screenY: pointer.screenY
+            modifiers: 0
+        }))
     })
 
     window.onMouseButton(|button, action, mods| {
-        match [button, action] {
-            [0, :press] => {
-                let hit = Hit.test(space.root, mouse.x, mouse.y)
-                if hit != null {
-                    let window_node = Windows.rootOf(hit)
-                    if window_node != null {
-                        Windows.raise(space.root, window_node)
-                    }
-                    if hit.kind == K_SPLITTER {
-                        drag.active = 1
-                        drag.mode = 2
-                        drag.splitter = hit
-                        drag.startX = mouse.x
-                    } else if window_node != null {
-                        drag.active = 1
-                        drag.mode = 1
-                        drag.window = window_node
-                        drag.dx = mouse.x - window_node.x
-                        drag.dy = mouse.y - window_node.y
-                    }
-                }
-            }
-            [0, :release] => {
-                drag.active = 0
-                drag.mode = 0
-                drag.window = null
-                drag.splitter = null
-            }
-            _ => {}
-        }
+        let type = if action == :press { MouseDownEvent } else { MouseUpEvent }
+        space.enqueueEvent(type.create({
+            x: pointer.x
+            y: pointer.y
+            screenX: pointer.screenX
+            screenY: pointer.screenY
+            button: button
+            modifiers: mods
+        }))
+    })
+
+    window.onRefresh(|| {
+        exposed = 1
+        space.enqueueEvent(SpaceRefreshEvent.create({}))
     })
 
     let instances = ffi.array(ffi.f32, CAPACITY * FLOATS).new()
@@ -249,99 +265,125 @@ let run = |options| {
         })
     }
 
+    let lastOps = null
+    let lastTime = 0
+
     while window.isOpen() {
-        window.poll()
+        if space.isPulseRequested() or exposed == 1 {
+            window.poll()
+        } else {
+            window.waitEventsTimeout(IDLE_WAIT)
+        }
         MainThread.pump()
 
         let { width: frame_width, height: frame_height } = window.framebufferSize()
 
         if frame_width <= 0 or frame_height <= 0 {
+            exposed = 0
+            window.waitEventsTimeout(IDLE_WAIT)
             continue
         }
-        if frame_width != extent.width or frame_height != extent.height {
+        let resized = frame_width != extent.width or frame_height != extent.height
+        if resized {
             extent.width = frame_width
             extent.height = frame_height
             gpu.swapchainSetExtent(swapchain, extent)
             gpu.swapchainRecreate({ swapchain: swapchain })
-            space.root.w = frame_width
-            space.root.h = frame_height
-            space.root.markLayout()
+
+            space.enqueueEvent(SpaceResizeEvent.create({
+                width: frame_width
+                height: frame_height
+            }))
         }
 
-        let { frame, extent: current, resized } = gpu.acquireFrame(swapchain)
-        extent = current
+        let ops = space.pulse()
 
-        let ops = space.frame()
-        let count = fillInstances(ops, instances)
-        if count > 0 {
-            tgpu.bufferWrite(
-                instance_buffer,
-                0,
-                instances.cast(ffi.u8),
-                count * INSTANCE_BYTES
-            )
-        }
+        if ops != lastOps or resized or exposed == 1 {
+            let acquired = gpu.acquireFrame(swapchain)
+            let frame = acquired.frame
+            extent = acquired.extent
 
-        ui_push.screen_width = extent.width
-        ui_push.screen_height = extent.height
+            let count = fillInstances(ops, instances)
+            if count > 0 {
+                tgpu.bufferWrite(
+                    instance_buffer,
+                    0,
+                    instances.cast(ffi.u8),
+                    count * INSTANCE_BYTES
+                )
+            }
 
-        let recorder = gpu.recorderBegin({ queue: queue })
-        gpu.recorderTransitionFrame({
-            recorder: recorder
-            swapchain: swapchain
-            frame: frame
-            layout: tgpu.ImageLayout.color
-        })
+            ui_push.screen_width = extent.width
+            ui_push.screen_height = extent.height
 
-        gpu.writeColorAttachment({
-            attachments: attachments
-            index: 0
-            view: gpu.swapchainView({ swapchain: swapchain, frame: frame })
-            layout: tgpu.ImageLayout.color
-            load: tgpu.LoadOp.clear
-            store: tgpu.StoreOp.store
-            clearColor: [0.05, 0.05, 0.06, 1.0]
-        })
-
-        render_info.width = extent.width
-        render_info.height = extent.height
-
-        gpu.render({
-            recorder: recorder
-            desc: render_info
-            pipeline: pipeline
-            bindless: bindless
-            pushConstants: ui_push
-        }, |recorder| {
-            gpu.recorderDraw({
+            let recorder = gpu.recorderBegin({ queue: queue })
+            gpu.recorderTransitionFrame({
                 recorder: recorder
-                firstVertex: 0
-                vertexCount: 6
-                firstInstance: 0
-                instanceCount: count
+                swapchain: swapchain
+                frame: frame
+                layout: tgpu.ImageLayout.color
             })
-        })
-        gpu.recorderTransitionFrame({
-            recorder: recorder
-            swapchain: swapchain
-            frame: frame
-            layout: tgpu.ImageLayout.present
-        })
 
-        let command = gpu.recorderFinish({ recorder: recorder })
-        gpu.swapchainEndFrame({
-            queue: queue
-            swapchain: swapchain
-            frame: frame
-            command: command
-        })
+            gpu.writeColorAttachment({
+                attachments: attachments
+                index: 0
+                view: gpu.swapchainView({ swapchain: swapchain, frame: frame })
+                layout: tgpu.ImageLayout.color
+                load: tgpu.LoadOp.clear
+                store: tgpu.StoreOp.store
+                clearColor: [0.05, 0.05, 0.06, 1.0]
+            })
 
-        space.tick(16)
+            render_info.width = extent.width
+            render_info.height = extent.height
+
+            gpu.render({
+                recorder: recorder
+                desc: render_info
+                pipeline: pipeline
+                bindless: bindless
+                pushConstants: ui_push
+            }, |recorder| {
+                gpu.recorderDraw({
+                    recorder: recorder
+                    firstVertex: 0
+                    vertexCount: 6
+                    firstInstance: 0
+                    instanceCount: count
+                })
+            })
+            gpu.recorderTransitionFrame({
+                recorder: recorder
+                swapchain: swapchain
+                frame: frame
+                layout: tgpu.ImageLayout.present
+            })
+
+            let command = gpu.recorderFinish({ recorder: recorder })
+            gpu.swapchainEndFrame({
+                queue: queue
+                swapchain: swapchain
+                frame: frame
+                command: command
+            })
+
+            lastOps = ops
+            exposed = 0
+        }
+
+        let now = window.time()
+        if lastTime > 0 {
+            space.tick(Math.floor((now - lastTime) * 1000))
+        }
+        lastTime = now
     }
 
     if options.onClose != undefined and options.onClose != null {
         options.onClose()
     }
+
+    MainThread.setWaker(null)
+    space.setWaker(null)
 
     instances.free()
     gpu.dispose()
