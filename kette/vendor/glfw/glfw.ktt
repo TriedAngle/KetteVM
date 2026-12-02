@@ -26,6 +26,18 @@ let Action = ffi.enum({
     press: 1,
     repeat: 2,
 })
+let Cursor = ffi.enum({
+    arrow: 221185
+    text: 221186
+    crosshair: 221187
+    hand: 221188
+    ew: 221189
+    ns: 221190
+    nwse: 221191
+    nesw: 221192
+    all: 221193
+    notAllowed: 221194
+})
 
 let glfw_path = match sys.name {
     "macos" => "libglfw.dylib"
@@ -98,6 +110,9 @@ let raw = {
     get_mouse_button: lib.fn("glfwGetMouseButton", [Ptr, i32], i32),
     set_key_callback: lib.fn("glfwSetKeyCallback", [Ptr, Ptr], void),
     set_char_callback: lib.fn("glfwSetCharCallback", [Ptr, Ptr], void),
+    create_standard_cursor: lib.fn("glfwCreateStandardCursor", [i32], Ptr),
+    set_cursor: lib.fn("glfwSetCursor", [Ptr, Ptr], void),
+    destroy_cursor: lib.fn("glfwDestroyCursor", [Ptr], void),
     glfwGetCocoaWindow,
     glfwGetX11Display,
     glfwGetX11Window,
@@ -327,6 +342,46 @@ let WindowTraits = {
         raw.get_mouse_button(self.handle, button) == Action.value(:press)
     }
 
+    setCursorName: |name| {
+        if self.cursorName == name {
+            return self
+        }
+        self.cursorName = name
+        if self.cursorHandles == null {
+            self.cursorHandles = {}
+            self.cursorList = []
+        }
+        let shape = if name == "text" {
+            Cursor.value(:text)
+        } else if name == "hand" {
+            Cursor.value(:hand)
+        } else if name == "ew" {
+            Cursor.value(:ew)
+        } else if name == "ns" {
+            Cursor.value(:ns)
+        } else if name == "nwse" {
+            Cursor.value(:nwse)
+        } else if name == "nesw" {
+            Cursor.value(:nesw)
+        } else if name == "move" {
+            Cursor.value(:all)
+        } else {
+            0
+        }
+        if shape == 0 {
+            raw.set_cursor(self.handle, null)
+        } else {
+            let cursor = self.cursorHandles[name]
+            if cursor == null {
+                cursor = raw.create_standard_cursor(shape)
+                self.cursorHandles[name] = cursor
+                self.cursorList.push(cursor)
+            }
+            raw.set_cursor(self.handle, cursor)
+        }
+        self
+    }
+
     onKey: |callback| {
         let wrapped = ffi.callback(
             [Ptr, i32, i32, i32, i32],
@@ -445,6 +500,13 @@ let WindowTraits = {
         self.keyCallback = null
         self.charCallback = null
         self.cursorCallback = null
+        if self.cursorList != null {
+            self.cursorList.forEach(|cursor| {
+                raw.destroy_cursor(cursor)
+            })
+            self.cursorList = null
+            self.cursorHandles = null
+        }
         self.mouseCallback = null
         self.refreshCallback = null
         raw.destroy_window(self.handle)
@@ -465,6 +527,8 @@ let Window = {
     keyCallback: null
     charCallback: null
     cursorCallback: null
+    cursorName: null
+    cursorHandles: null
     mouseCallback: null
     refreshCallback: null
 }

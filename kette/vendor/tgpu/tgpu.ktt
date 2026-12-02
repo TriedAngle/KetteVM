@@ -398,6 +398,8 @@ let raw = {
     atlas_height: lib.fn("tgpu_atlas_height", [Ptr, u32], u32),
     atlas_generation: lib.fn("tgpu_atlas_generation", [Ptr, u32], u32),
     atlas_data: lib.fn("tgpu_atlas_data", [Ptr, u32], Ptr),
+    text_instances: lib.fn("tgpu_text_instances", [Ptr, Ptr, u32, Ptr, u32, Ptr, u32, f32, f32, f32, f32, f32, u32, u32, u32, f32, f32, f32, f32, Ptr, u32, u32], u32),
+    text_layout: lib.fn("tgpu_text_layout", [Ptr, Ptr, u32, f32, Ptr, u32, Ptr], u32),
     command_buffer_destroy: lib.fn("tgpu_command_buffer_destroy", [Ptr], void),
     last_error: lib.fn("tgpu_last_error", [Ptr, u64], i32),
 }
@@ -1438,6 +1440,7 @@ let NativeFont = {
     lineHeight: 0.0
     ascender: 0.0
     descender: 0.0
+    fallbackAdvance: 0.0
     atlasWidth: 0
     atlasHeight: 0
     atlasPageCount: 0
@@ -1448,6 +1451,9 @@ let NativeFont = {
     pageWidths: null
     pageHeights: null
     atlasHandles: null
+    handleData: null
+    handleCapacity: 0
+    handleCount: 0
 
     load: |path, faceIndex, size, pxRange, initialSize, maxSize| {
         let font = self.clone()
@@ -1464,6 +1470,7 @@ let NativeFont = {
         font.lineHeight = metrics.line_height * size
         font.ascender = metrics.ascender * size
         font.descender = metrics.descender * size
+        font.fallbackAdvance = size * 0.5
         font.atlas = raw.atlas_create(initialSize, maxSize)
         if font.atlas == null {
             ensureLast("tgpu_atlas_create")
@@ -1477,6 +1484,9 @@ let NativeFont = {
         font.pageWidths = [font.atlasWidth]
         font.pageHeights = [font.atlasHeight]
         font.atlasHandles = []
+        font.handleData = ffi.array(ffi.u32, 8).new()
+        font.handleCapacity = 8
+        font.handleCount = 0
         font
     }
 
@@ -1537,17 +1547,6 @@ let NativeFont = {
         }
     }
 
-    prepareText: |lines, text| {
-        lines.forEach(|line| {
-            let i = line.start
-            while i < line.end {
-                self.ensureGlyph(text[i])
-                i = i + 1
-            }
-        })
-        self
-    }
-
     glyphForChar: |ch| {
         self.ensureGlyph(ch)
     }
@@ -1565,6 +1564,25 @@ let NativeFont = {
             self.atlasHandles.push(self.atlasHandles.length)
         }
         self.atlasHandles[page] = handle
+        if page >= self.handleCapacity {
+            let next = if self.handleCapacity > 0 { self.handleCapacity } else { 8 }
+            while page >= next {
+                next = next * 2
+            }
+            let data = ffi.array(ffi.u32, next).new()
+            let i = 0
+            while i < self.handleCount {
+                data[i] = self.handleData[i]
+                i = i + 1
+            }
+            self.handleData.free()
+            self.handleData = data
+            self.handleCapacity = next
+        }
+        self.handleData[page] = handle
+        if page + 1 > self.handleCount {
+            self.handleCount = page + 1
+        }
         self
     }
 
@@ -1592,11 +1610,56 @@ let NativeFont = {
         raw.atlas_data(self.atlas, page)
     }
 
+    layoutText: |glyphs, flags, count, maxWidth, lines, capacity, metrics| {
+        raw.text_layout(
+            glyphs.cast(ffi.f32),
+            flags.cast(ffi.u8),
+            count,
+            maxWidth,
+            lines.cast(ffi.u32),
+            capacity,
+            metrics.cast(ffi.f32)
+        )
+    }
+
     destroy: {
         raw.atlas_destroy(self.atlas)
         raw.font_destroy(self.handle)
+        if self.handleData != null {
+            self.handleData.free()
+            self.handleData = null
+        }
         self
     }
+}
+
+// Expands a laid-out text run into UI instance floats in one native call.
+let textInstances = |font, glyphs, glyphCount, lines, lineCount, originX, originY, color, wobble, group,
+     clipX0, clipY0, clipX1, clipY1, out, start, capacity| {
+    raw.text_instances(
+        font.atlas,
+        glyphs.cast(ffi.f32),
+        glyphCount,
+        lines.cast(ffi.u32),
+        lineCount,
+        font.handleData.cast(ffi.u32),
+        font.handleCount,
+        originX,
+        originY,
+        font.ascender,
+        font.lineHeight,
+        font.pxRange,
+        color,
+        wobble,
+        group,
+        clipX0,
+        clipY0,
+        clipX1,
+        clipY1,
+        out.cast(ffi.f32),
+        start,
+        capacity
+    )
 }
 
 {
@@ -1656,6 +1719,7 @@ let NativeFont = {
     Extent2D,
     PushConstants,
     NativeFont,
+    textInstances,
     FontMetrics,
     GlyphMetrics,
     AtlasGlyph,

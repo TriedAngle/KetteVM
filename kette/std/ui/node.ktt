@@ -9,18 +9,34 @@ let OP_CLIP = 2
 let OP_CLIP_POP = 3
 let OP_SHADOW = 4
 let OP_GLYPH = 5
+let OP_ROUND_RECT = 6
+let OP_ROUND_TOP = 7
 
 // Paint op metadata: arity and the indices of x/y payloads.
-let OP_ARITY = [0, 6, 5, 1, 6, 12]
-let OP_X = [0, 1, 1, 0, 1, 1]
-let OP_Y = [0, 2, 2, 0, 2, 2]
+let OP_ARITY = [0, 6, 5, 1, 12, 12, 7, 7]
+let OP_X = [0, 1, 1, 0, 1, 1, 1, 1]
+let OP_Y = [0, 2, 2, 0, 2, 2, 2, 2]
 
 let rgb = |r, g, b| { r * 65536 + g * 256 + b }
 
 let VisualTraits = {
     paint: |node, list, x, y| {
         if node.color != 0 {
-            Paint.rect(list, x, y, node.w, node.h, node.color)
+            if node.roundTop > 0 {
+                Paint.roundTop(list, x, y, node.w, node.h, node.roundTop, node.color)
+            } else if node.borderWidth > 0 and node.borderColor != 0 {
+                Paint.roundRect(list, x, y, node.w, node.h, node.radius, node.borderColor)
+                let bw = node.borderWidth
+                let innerRadius = if node.radius > bw { node.radius - bw } else { 0 }
+                Paint.roundRect(
+                    list, x + bw, y + bw, node.w - bw * 2, node.h - bw * 2,
+                    innerRadius, node.color
+                )
+            } else if node.radius > 0 {
+                Paint.roundRect(list, x, y, node.w, node.h, node.radius, node.color)
+            } else {
+                Paint.rect(list, x, y, node.w, node.h, node.color)
+            }
         }
         node
     }
@@ -93,6 +109,23 @@ let TextVisual = {
     }
 }
 
+let SplitterVisual = {
+    traits*: VisualTraits
+    paint: |node, list, x, y| {
+        let data = node.data
+        let color = if data.hover == 1 { data.hoverColor } else { data.color }
+        let cx = x + Math.floor((node.w - 6) / 2)
+        Paint.rect(list, cx, y, 6, node.h, color)
+        if node.h > 28 {
+            let dy = y + Math.floor(node.h / 2) - 8
+            Paint.rect(list, cx - 1, dy, 8, 2, color)
+            Paint.rect(list, cx - 1, dy + 7, 8, 2, color)
+            Paint.rect(list, cx - 1, dy + 14, 8, 2, color)
+        }
+        node
+    }
+}
+
 let NodeTraits = {
     parent*: EventTargetTraits
 
@@ -145,101 +178,198 @@ let NodeTraits = {
         self.layout.measure(self, wSpec, hSpec)
     }
 
-    arrange: |x, y, w, h| {
-        self.layout.arrange(self, x, y, w, h)
+    // World position and ancestor clip are cached and refreshed lazily for
+    // invalidated subtrees only.
+    ensureSpatial: {
+        if self.spatialValid == 1 {
+            return self
+        }
+        let parent = self.owner
+        if parent == null {
+            self.worldX = self.x
+            self.worldY = self.y
+            self.clipX0 = self.worldX
+            self.clipY0 = self.worldY
+            self.clipX1 = self.worldX + self.w
+            self.clipY1 = self.worldY + self.h
+        } else {
+            parent.ensureSpatial()
+            self.worldX = parent.worldX + self.x
+            self.worldY = parent.worldY + self.y
+            let x0 = parent.clipX0
+            let y0 = parent.clipY0
+            let x1 = parent.clipX1
+            let y1 = parent.clipY1
+            if parent.clip == 1 {
+                if parent.worldX > x0 { x0 = parent.worldX }
+                if parent.worldY > y0 { y0 = parent.worldY }
+                if parent.worldX + parent.w < x1 { x1 = parent.worldX + parent.w }
+                if parent.worldY + parent.h < y1 { y1 = parent.worldY + parent.h }
+            }
+            self.clipX0 = x0
+            self.clipY0 = y0
+            self.clipX1 = x1
+            self.clipY1 = y1
+        }
+        self.spatialValid = 1
+        self
+    }
+
+    invalidateSpatial: {
+        self.spatialValid = 0
+        self.invalidValid = 0
+        self.children.forEach(|child| {
+            child.invalidateSpatial()
+        })
+        let n = self.owner
+        while n != null {
+            n.invalidValid = 0
+            n = n.owner
+        }
+        self
+    }
+
+    // Invalidation bounds in local coordinates. Children only contribute when
+    // they are not clipped by this node.
+    ensureInvalidLocal: {
+        if self.invalidValid == 1 {
+            return self
+        }
+        let extent = self.shadowExtent
+        let x0 = -extent
+        let y0 = -extent
+        let x1 = self.w + extent
+        let y1 = self.h + extent
+        if self.clip == 0 {
+            self.children.forEach(|child| {
+                child.ensureInvalidLocal()
+                let cx0 = child.x + child.invalidX0
+                let cy0 = child.y + child.invalidY0
+                let cx1 = child.x + child.invalidX1
+                let cy1 = child.y + child.invalidY1
+                if cx0 < x0 { x0 = cx0 }
+                if cy0 < y0 { y0 = cy0 }
+                if cx1 > x1 { x1 = cx1 }
+                if cy1 > y1 { y1 = cy1 }
+            })
+        }
+        self.invalidX0 = x0
+        self.invalidY0 = y0
+        self.invalidX1 = x1
+        self.invalidY1 = y1
+        self.invalidValid = 1
+        self
+    }
+
+    invalidationBoundsInSpace: {
+        self.ensureSpatial()
+        self.ensureInvalidLocal()
+        {
+            x0: self.worldX + self.invalidX0
+            y0: self.worldY + self.invalidY0
+            x1: self.worldX + self.invalidX1
+            y1: self.worldY + self.invalidY1
+        }
     }
 
     rememberBounds: {
-        let x = 0
-        let y = 0
-        let n = self
-        while n != null {
-            x = x + n.x
-            y = y + n.y
-            n = n.owner
-        }
-        self.lastX = x
-        self.lastY = y
-        self.lastW = self.w
-        self.lastH = self.h
+        self.ensureSpatial()
+        let extent = self.shadowExtent
+        self.lastX = self.worldX - extent
+        self.lastY = self.worldY - extent
+        self.lastW = self.w + extent * 2
+        self.lastH = self.h + extent * 2
         self.lastValid = 1
         self
     }
 
-    refreshLastBounds: |ox, oy| {
-        let x = ox + self.x
-        let y = oy + self.y
-        self.lastX = x
-        self.lastY = y
-        self.lastW = self.w
-        self.lastH = self.h
-        self.lastValid = 1
+    refreshLastBounds: {
+        self.ensureSpatial()
+        self.rememberBounds()
         self.children.forEach(|child| {
-            child.refreshLastBounds(x, y)
+            child.refreshLastBounds()
         })
         self
     }
 
-    // World bounds of this node including its children.
-    boundsInSpace: {
-        let ox = 0
-        let oy = 0
-        let n = self.owner
-        while n != null {
-            ox = ox + n.x
-            oy = oy + n.y
-            n = n.owner
+    registerGroup: {
+        if self.pGroup < 0 {
+            self.space.registerGroup(self)
         }
-        let x = ox + self.x
-        let y = oy + self.y
-        if self.clip == 1 {
-            return { x0: x, y0: y, x1: x + self.w, y1: y + self.h }
-        }
-        let acc = { x0: 1000000000, y0: 1000000000, x1: -1000000000, y1: -1000000000 }
-        self.growBounds(acc, self, ox, oy)
-        acc
+        self
     }
 
-    growBounds: |acc, node, ox, oy| {
-        let x = ox + node.x
-        let y = oy + node.y
-        if x < acc.x0 { acc.x0 = x }
-        if y < acc.y0 { acc.y0 = y }
-        if x + node.w > acc.x1 { acc.x1 = x + node.w }
-        if y + node.h > acc.y1 { acc.y1 = y + node.h }
-        node.children.forEach(|child| {
-            self.growBounds(acc, child, x, y)
-        })
-    }
-
-    // Clip imposed by clipping ancestors, in world coordinates.
-    clipInSpace: {
-        let path = []
+    rebuildLayer: {
+        self.pList = []
+        self.paintBody(0, 0, self.pList)
+        self.pValid = true
+        self.space.paintVersion = self.space.paintVersion + 1
+        self.pInstanceRevision = self.pInstanceRevision + 1
+        self.space.queueSegment(self)
         let n = self.owner
         while n != null {
-            path.push(n)
-            n = n.owner
-        }
-        let x = 0
-        let y = 0
-        let x0 = -1000000000
-        let y0 = -1000000000
-        let x1 = 1000000000
-        let y1 = 1000000000
-        let i = path.length - 1
-        while i >= 0 {
-            let node = path[i]
-            x = x + node.x
-            y = y + node.y
-            if node.clip == 1 {
-                if x > x0 { x0 = x }
-                if y > y0 { y0 = y }
-                if x + node.w < x1 { x1 = x + node.w }
-                if y + node.h < y1 { y1 = y + node.h }
+            if n.paintBoundary == 1 {
+                n.pInstanceRevision = n.pInstanceRevision + 1
+                self.space.queueSegment(n)
             }
-            i = i - 1
+            n = n.owner
         }
-        { x0, y0, x1, y1 }
+        if self.pItem != null {
+            self.pItem.ops = self.pList
+        }
+        self
+    }
+
+    // Repaint a cached boundary in place, without rebuilding the root list.
+    repaintBoundary: {
+        self.dirtyPaint = 0
+        self.registerGroup()
+        if !self.pValid {
+            self.rebuildLayer()
+        }
+        if self.pMoved == 1 {
+            self.pMoved = 0
+            self.children.forEach(|child| {
+                child.refreshLastBounds()
+            })
+        }
+        self.ensureSpatial()
+        let originX = 0
+        let originY = 0
+        let n = self.owner
+        while n != null {
+            if n.paintBoundary == 1 {
+                n.ensureSpatial()
+                originX = n.worldX
+                originY = n.worldY
+                break
+            }
+            n = n.owner
+        }
+        if self.pItem != null {
+            self.pItem.ops = self.pList
+            self.pItem.x = self.worldX - originX
+            self.pItem.y = self.worldY - originY
+        } else {
+            self.space.root.markPaint()
+        }
+        self.rememberBounds()
+        self
+    }
+
+    arrange: |x, y, w, h| {
+        let changed = self.x != x or self.y != y or self.w != w or self.h != h
+        self.layout.arrange(self, x, y, w, h)
+        if changed {
+            self.invalidateSpatial()
+            if self.space != null {
+                if self.paintBoundary == 1 {
+                    self.space.queueGroup(self)
+                }
+                self.space.markSubtreeGroups(self)
+            }
+        }
+        self
     }
 
     paint: |ox, oy, list| {
@@ -252,31 +382,19 @@ let NodeTraits = {
         self.dirtyPaint = 0
         self.rememberBounds()
         if self.paintBoundary == 1 {
-            if self.pGroup < 0 {
-                self.pGroup = self.space.nextGroup
-                self.space.nextGroup = self.space.nextGroup + 1
-            }
+            self.registerGroup()
             if !self.pValid {
-                self.pList = []
-                self.paintBody(0, 0, self.pList)
-                self.pValid = true
-                self.space.paintVersion = self.space.paintVersion + 1
-                self.pInstanceRevision = self.pInstanceRevision + 1
-                let n = self.owner
-                while n != null {
-                    if n.paintBoundary == 1 {
-                        n.pInstanceRevision = n.pInstanceRevision + 1
-                    }
-                    n = n.owner
-                }
+                self.rebuildLayer()
             }
             if self.pMoved == 1 {
                 self.pMoved = 0
                 self.children.forEach(|child| {
-                    child.refreshLastBounds(x, y)
+                    child.refreshLastBounds()
                 })
             }
-            list.push({ ops: self.pList, x, y, node: self })
+            let item = { ops: self.pList, x, y, node: self }
+            self.pItem = item
+            list.push(item)
         } else {
             self.paintBody(x, y, list)
         }
@@ -286,8 +404,10 @@ let NodeTraits = {
     // Repaint a moved boundary without rebuilding it. A moved child inside a
     // cached boundary must invalidate that boundary instead.
     requestPaint: {
+        self.invalidateSpatial()
         if self.space != null {
             self.space.queueDamage(self)
+            self.space.markSubtreeGroups(self)
         }
         let* boundaryOf = |n| {
             if n == null {
@@ -305,6 +425,9 @@ let NodeTraits = {
             }
         } else if boundary == self {
             self.pMoved = 1
+            if self.space != null {
+                self.space.queueGroup(self)
+            }
             let parent = boundaryOf(self.owner)
             if parent != null {
                 parent.markPaint()
@@ -321,7 +444,20 @@ let NodeTraits = {
 
     paintBody: |x, y, list| {
         if self.shadow == 1 {
-            Paint.shadow(list, x + 4, y + 4, self.w, self.h, rgb(0, 0, 0))
+            Paint.shadow(
+                list, x, y, self.w, self.h,
+                self.shadowRadius,
+                4, 0, 0.25,
+                self.shadowColor,
+                0, 2
+            )
+            Paint.shadow(
+                list, x, y, self.w, self.h,
+                self.shadowRadius,
+                self.shadowBlur, 0, 0.12,
+                self.shadowColor,
+                0, self.shadowOffset
+            )
         }
         self.visuals.paint(self, list, x, y)
         if self.clip == 1 {
@@ -351,6 +487,7 @@ let NodeTraits = {
     }
 
     markLayout: {
+        self.invalidateSpatial()
         let* visit = |n, root| {
             if n != null {
                 n.dirtyLayout = 1
@@ -452,6 +589,7 @@ let Node = {
     data: null
     mouseEnabled: 1
     visible: 1
+    cursor: null
     x: 0
     y: 0
     w: 0
@@ -461,7 +599,16 @@ let Node = {
     layout: null
     visuals: null
     clip: 0
+    radius: 0
+    roundTop: 0
+    borderColor: 0
+    borderWidth: 0
     shadow: 0
+    shadowColor: 0
+    shadowRadius: 8
+    shadowBlur: 20
+    shadowOffset: 8
+    shadowExtent: 0
     color: 0
     dirtyLayout: 1
     dirtyPaint: 1
@@ -473,6 +620,22 @@ let Node = {
     pList: null
     pValid: false
     pGroup: -1
+    pItem: null
+    groupQueued: 0
+    pSegment: null
+    segmentQueued: 0
+    worldX: 0
+    worldY: 0
+    clipX0: -1000000000
+    clipY0: -1000000000
+    clipX1: 1000000000
+    clipY1: 1000000000
+    spatialValid: 0
+    invalidX0: 0
+    invalidY0: 0
+    invalidX1: 0
+    invalidY1: 0
+    invalidValid: 0
     lastX: 0
     lastY: 0
     lastW: 0
@@ -543,7 +706,13 @@ let Widgets = {
                 lines: null
                 advances: null
                 flags: null
+                flagData: null
                 glyphs: null
+                glyphData: null
+                glyphCount: 0
+                lineData: null
+                lineCapacity: 0
+                layoutMetrics: null
                 metricsText: null
                 metricsFont: null
                 selectionStart: 0
@@ -555,6 +724,7 @@ let Widgets = {
         })
         n.constraints.width = Resizer.fitLimited(MAX_SIZE)
         n.constraints.height = Resizer.fit
+        n.cursor = "text"
 
         let selectionIndex = |e| {
             let p = e.localPosition()
@@ -626,7 +796,9 @@ let Widgets = {
         })
         n.constraints.width = Resizer.exact(w)
         n.constraints.height = Resizer.exact(h)
+        n.radius = 6
         n.clip = 1
+        n.cursor = "hand"
         let text = self.Text(label, rgb(250, 250, 250))
         text.data.font = font
         text.constraints.frame.h = :center
@@ -665,7 +837,9 @@ let Widgets = {
         let row = self.Row(Insets.all(8), 0, [text, caret])
         row.name = "textinput"
         row.color = rgb(250, 250, 250)
+        row.radius = 6
         row.clip = 1
+        row.cursor = "text"
         row.constraints.width = Resizer.exact(width)
         row.constraints.height = Resizer.exact(caretHeight + 16)
         row.data = { value, text, caret, onSubmit, keyText: null }
@@ -719,9 +893,17 @@ let Widgets = {
     Window: |title, x, y, w, h, content| {
         let n = Node.create({
             name: title
-            layout: LinearLayout.vertical(0)
+            layout: FrameLayout
             color: rgb(245, 245, 245)
+            radius: 0
+            shadowRadius: 8
+            borderColor: 0
+            borderWidth: 0
             shadow: 1
+            shadowColor: rgb(0, 0, 0)
+            shadowBlur: 20
+            shadowOffset: 8
+            shadowExtent: 30
             clip: 1
             boundary: 1
             paintBoundary: 1
@@ -736,6 +918,8 @@ let Widgets = {
 
         let bar = self.Box(w, 24, rgb(62, 92, 140))
         bar.name = "titlebar"
+        bar.roundTop = 0
+        bar.cursor = null
         bar.constraints.width = Resizer.matchParent
         let move = { active: 0, dx: 0, dy: 0 }
         bar.on(DragStartEvent, |e| {
@@ -743,6 +927,10 @@ let Widgets = {
             move.active = 1
             move.dx = e.x - n.x
             move.dy = e.y - n.y
+            bar.cursor = "move"
+            if n.space != null {
+                n.space.cursor = "move"
+            }
         })
         bar.on(DragEvent, |e| {
             if move.active == 1 {
@@ -758,6 +946,10 @@ let Widgets = {
             if move.active == 1 {
                 e.consume()
                 move.active = 0
+                bar.cursor = null
+                if n.space != null {
+                    n.space.cursor = "arrow"
+                }
             }
         })
         n.filter(MouseDownEvent, |e| {
@@ -765,23 +957,146 @@ let Widgets = {
                 Windows.raise(n.space.root, n)
             }
         })
-        n.addChild(bar)
+
+        let body = self.Col(Insets.all(0), 0, [])
+        body.name = "window-body"
+        body.constraints.frame.h = :stretch
+        body.constraints.frame.v = :stretch
+        body.addChild(bar)
 
         content.constraints.width = Resizer.matchParent
         content.constraints.height = Resizer.fit
         content.constraints.linear.weight = 1
-        n.addChild(content)
+        body.addChild(content)
+        n.addChild(body)
+
+        let resize = {
+            active: 0
+            left: 0
+            right: 0
+            top: 0
+            bottom: 0
+            startX: 0
+            startY: 0
+            startW: 0
+            startH: 0
+            winX: 0
+            winY: 0
+            minW: 180
+            minH: 120
+        }
+        let addHandle = |edge, cursor, hAlign, vAlign, hw, hh| {
+            let handle = self.Box(hw, hh, 0)
+            handle.name = "resize-" + edge
+            handle.cursor = cursor
+            handle.constraints.frame.h = hAlign
+            handle.constraints.frame.v = vAlign
+            handle.constraints.width = Resizer.exact(hw)
+            handle.constraints.height = Resizer.exact(hh)
+            handle.on(DragStartEvent, |e| {
+                e.consume()
+                resize.active = 1
+                resize.left = if edge == "left" or edge == "tl" or edge == "bl" { 1 } else { 0 }
+                resize.right = if edge == "right" or edge == "tr" or edge == "br" { 1 } else { 0 }
+                resize.top = if edge == "top" or edge == "tl" or edge == "tr" { 1 } else { 0 }
+                resize.bottom = if edge == "bottom" or edge == "bl" or edge == "br" { 1 } else { 0 }
+                resize.startX = e.x
+                resize.startY = e.y
+                resize.startW = n.w
+                resize.startH = n.h
+                resize.winX = n.x
+                resize.winY = n.y
+            })
+            handle.on(DragEvent, |e| {
+                if resize.active == 1 {
+                    e.consume()
+                    let dx = e.x - resize.startX
+                    let dy = e.y - resize.startY
+                    let ww = resize.startW
+                    let hh = resize.startH
+                    let xx = resize.winX
+                    let yy = resize.winY
+                    if resize.right == 1 { ww = resize.startW + dx }
+                    if resize.bottom == 1 { hh = resize.startH + dy }
+                    if resize.left == 1 {
+                        ww = resize.startW - dx
+                        xx = resize.winX + dx
+                    }
+                    if resize.top == 1 {
+                        hh = resize.startH - dy
+                        yy = resize.winY + dy
+                    }
+                    if ww < resize.minW {
+                        if resize.left == 1 {
+                            xx = resize.winX + resize.startW - resize.minW
+                        }
+                        ww = resize.minW
+                    }
+                    if hh < resize.minH {
+                        if resize.top == 1 {
+                            yy = resize.winY + resize.startH - resize.minH
+                        }
+                        hh = resize.minH
+                    }
+                    n.constraints.width = Resizer.exact(ww)
+                    n.constraints.height = Resizer.exact(hh)
+                    n.constraints.position.x = xx
+                    n.constraints.position.y = yy
+                    n.x = xx
+                    n.y = yy
+                    n.w = ww
+                    n.h = hh
+                    if content.data != null and content.data.onResize != null {
+                        content.data.onResize(ww, hh)
+                    }
+                    n.markLayout()
+                }
+            })
+            handle.on(DragEndEvent, |e| {
+                if resize.active == 1 {
+                    resize.active = 0
+                    e.consume()
+                }
+            })
+            n.addChild(handle)
+        }
+        addHandle("left", "ew", :start, :stretch, 8, 0)
+        addHandle("right", "ew", :end, :stretch, 8, 0)
+        addHandle("top", "ns", :stretch, :start, 0, 8)
+        addHandle("bottom", "ns", :stretch, :end, 0, 8)
+        addHandle("tl", "nwse", :start, :start, 22, 22)
+        addHandle("tr", "nesw", :end, :start, 22, 22)
+        addHandle("bl", "nesw", :start, :end, 22, 22)
+        addHandle("br", "nwse", :end, :end, 22, 22)
         n
     }
 }
 
 let Splitter = {
     new: |left, right, color| {
-        let s = Widgets.Box(6, 0, color)
+        let s = Widgets.Box(8, 0, 0)
         s.name = "splitter"
-        s.constraints.width = Resizer.exact(6)
+        s.cursor = "ew"
+        s.visuals = SplitterVisual
+        s.constraints.width = Resizer.exact(8)
         s.constraints.height = Resizer.matchParent
-        s.data = { left: left, right: right, minLeft: 40, minRight: 40 }
+        s.data = {
+            left: left
+            right: right
+            color: color
+            hoverColor: rgb(183, 183, 42)
+            hover: 0
+            minLeft: 40
+            minRight: 40
+        }
+        s.on(MouseEnterEvent, |e| {
+            s.data.hover = 1
+            s.markPaint()
+        })
+        s.on(MouseLeaveEvent, |e| {
+            s.data.hover = 0
+            s.markPaint()
+        })
         let drag = { active: 0, lastX: 0 }
         s.on(DragStartEvent, |e| {
             e.consume()
@@ -814,7 +1129,7 @@ let Splitter = {
         if right.constraints.linear.cross == :auto {
             right.constraints.linear.cross = :stretch
         }
-        let row = Widgets.Row(padding, gap, [left, self.new(left, right, color), right])
+        let row = Widgets.Row(padding, 0, [left, self.new(left, right, color), right])
         row.constraints.width = Resizer.matchParent
         row.constraints.height = Resizer.fit
         row
@@ -849,14 +1164,42 @@ let Paint = {
         list[i + 5] = color
     }
 
-    shadow: |list, x, y, w, h, color| {
+    shadow: |list, x, y, w, h, radius, blur, spread, alpha, color, offsetX, offsetY| {
         let i = list.length
         list[i] = OP_SHADOW
         list[i + 1] = x
         list[i + 2] = y
         list[i + 3] = w
         list[i + 4] = h
-        list[i + 5] = color
+        list[i + 5] = radius
+        list[i + 6] = blur
+        list[i + 7] = spread
+        list[i + 8] = alpha
+        list[i + 9] = color
+        list[i + 10] = offsetX
+        list[i + 11] = offsetY
+    }
+
+    roundRect: |list, x, y, w, h, radius, color| {
+        let i = list.length
+        list[i] = OP_ROUND_RECT
+        list[i + 1] = x
+        list[i + 2] = y
+        list[i + 3] = w
+        list[i + 4] = h
+        list[i + 5] = radius
+        list[i + 6] = color
+    }
+
+    roundTop: |list, x, y, w, h, radius, color| {
+        let i = list.length
+        list[i] = OP_ROUND_TOP
+        list[i + 1] = x
+        list[i + 2] = y
+        list[i + 3] = w
+        list[i + 4] = h
+        list[i + 5] = radius
+        list[i + 6] = color
     }
 
     clip: |list, x, y, w, h| {
@@ -992,12 +1335,15 @@ let Windows = {
     OP_CLIP_POP,
     OP_SHADOW,
     OP_GLYPH,
+    OP_ROUND_RECT,
+    OP_ROUND_TOP,
     OP_ARITY,
     OP_X,
     OP_Y,
     rgb,
     VisualTraits,
     RectVisual,
+    SplitterVisual,
     TextVisual,
     NodeTraits,
     Node,

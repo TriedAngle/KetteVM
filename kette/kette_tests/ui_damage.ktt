@@ -21,10 +21,11 @@ win.requestPaint()
 space.pulse()
 Test.assert(space.damageFull, 0)
 Test.assert(space.damages.length, 2)
-Test.assert(space.damage.x0, 10)
-Test.assert(space.damage.y0, 10)
-Test.assert(space.damage.x1, 150)
-Test.assert(space.damage.y1, 120)
+// Window shadows extend the damaged area beyond the window rectangle.
+Test.assert(space.damage.x0, 0)
+Test.assert(space.damage.y0, 0)
+Test.assert(space.damage.x1, 180)
+Test.assert(space.damage.y1, 150)
 
 // A content change only damages the changed subtree.
 space.clearDamage()

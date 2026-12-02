@@ -49,6 +49,10 @@ cbuffer PC {
 struct VertexOutput {
     float4 position : SV_Position;
     float2 uv;
+    float2 local;
+    float2 size;
+    float2 shape;
+    float2 inset;
     float2 world;
     float4 color;
     float4 clip;
@@ -85,8 +89,8 @@ VertexOutput vertexMain(uint vertex_id : SV_VertexID, uint instance_id : SV_Inst
     uint atlas = (packed_atlas >> 4) & 511u;
     uint wobble = (packed_atlas >> 13) & 7u;
     uint packed_mode = uint(instance.group_mode + 0.5);
-    uint mode = packed_mode & 1u;
-    uint group_id = packed_mode >> 1;
+    uint mode = packed_mode & 7u;
+    uint group_id = packed_mode >> 3;
     uint rgba = uint(instance.color_lo + 0.5) | (uint(instance.color_hi + 0.5) << 16);
     float4 color = float4(
         float((rgba >> 16) & 255u),
@@ -116,6 +120,10 @@ VertexOutput vertexMain(uint vertex_id : SV_VertexID, uint instance_id : SV_Inst
     VertexOutput output;
     output.position = float4(ndc, 0.0, 1.0);
     output.uv = instance.uv0 + corner * (instance.uv1 - instance.uv0);
+    output.local = corner * instance.size;
+    output.size = instance.size;
+    output.shape = instance.uv1;
+    output.inset = instance.uv0;
     output.world = p;
     output.color = color;
     output.clip = clip;
@@ -130,6 +138,26 @@ float4 fragmentMain(VertexOutput input) : SV_Target0 {
     if (input.world.x < input.clip.x || input.world.y < input.clip.y ||
         input.world.x >= input.clip.z || input.world.y >= input.clip.w) {
         discard;
+    }
+
+    if (input.mode > 1.5) {
+        float2 inset = input.inset;
+        float2 inner = max(input.size - inset * 2.0, float2(0.0, 0.0));
+        float2 halfSize = inner * 0.5;
+        float2 p = input.local - inset - halfSize;
+        float radius = clamp(input.shape.x, 0.0, min(halfSize.x, halfSize.y));
+        if (input.mode > 3.5) {
+            radius = p.y < 0.0 ? radius : 0.0;
+        }
+        float2 q = abs(p) - (halfSize - radius);
+        float dist = length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
+        float alpha;
+        if (input.mode > 2.5) {
+            alpha = saturate(0.5 - dist);
+        } else {
+            alpha = saturate(1.0 - smoothstep(0.0, max(input.shape.y, 0.001), dist)) * input.color.a;
+        }
+        return float4(srgbToLinear(input.color.rgb), alpha);
     }
 
     if (input.mode > 0.5) {

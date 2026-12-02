@@ -1,4 +1,5 @@
 // Layout constraints, measurement specs, and layout strategies.
+let ffi = std.ffi
 let MAX_SIZE = 1000000
 
 // Insets are used for both margin (outside) and padding (inside).
@@ -822,12 +823,24 @@ let TextLayoutTraits = {
         flags.length = count
         let glyphs = []
         glyphs.length = count
+        if t.glyphData != null {
+            t.glyphData.free()
+        }
+        let glyphData = ffi.array(ffi.f32, count * 10).new()
+        if t.flagData != null {
+            t.flagData.free()
+        }
+        let flagData = ffi.array(ffi.u8, count).new()
+        let fallback = if t.font.fallbackAdvance != null { t.font.fallbackAdvance } else { 0 }
         let i = 0
         while i < count {
             let ch = t.text[i]
-            advances[i] = t.font.advanceChar(ch)
-            glyphs[i] = t.font.glyphForChar(ch)
-            flags[i] = if ch == "\n" {
+            let advance = t.font.advanceChar(ch)
+            let glyph = t.font.glyphForChar(ch)
+            let base = i * 10
+            advances[i] = advance
+            glyphs[i] = glyph
+            let flag = if ch == "\n" {
                 2
             } else if ch == " " {
                 1
@@ -836,14 +849,106 @@ let TextLayoutTraits = {
             } else {
                 0
             }
+            flags[i] = flag
+            flagData[i] = flag
+            if glyph == null {
+                glyphData[base + 0] = 0
+                glyphData[base + 1] = 0
+                glyphData[base + 2] = 0
+                glyphData[base + 3] = 0
+                glyphData[base + 4] = 0
+                glyphData[base + 5] = 0
+                glyphData[base + 6] = 0
+                glyphData[base + 7] = 0
+                glyphData[base + 8] = fallback
+                glyphData[base + 9] = 0
+            } else {
+                glyphData[base + 0] = glyph.planeL
+                glyphData[base + 1] = glyph.planeT
+                glyphData[base + 2] = glyph.planeR
+                glyphData[base + 3] = glyph.planeB
+                glyphData[base + 4] = glyph.atlasL
+                glyphData[base + 5] = glyph.atlasT
+                glyphData[base + 6] = glyph.atlasR
+                glyphData[base + 7] = glyph.atlasB
+                glyphData[base + 8] = glyph.advance
+                glyphData[base + 9] = glyph.atlasPage
+            }
             i = i + 1
         }
         t.advances = advances
         t.flags = flags
+        t.flagData = flagData
         t.glyphs = glyphs
+        t.glyphData = glyphData
+        t.glyphCount = count
         t.metricsText = t.text
         t.metricsFont = t.font
         t
+    }
+
+    // Rebuild the compact line ranges consumed by native text expansion.
+    ensureLineCapacity: |t, capacity| {
+        if t.lineData == null or t.lineCapacity < capacity {
+            if t.lineData != null {
+                t.lineData.free()
+            }
+            t.lineData = ffi.array(ffi.u32, capacity).new()
+            t.lineCapacity = capacity
+        }
+        t
+    }
+
+    ensureLineData: |t| {
+        let lines = t.lines
+        if lines == null {
+            t.lineCount = 0
+            return t
+        }
+        self.ensureLineCapacity(t, lines.length * 2)
+        let i = 0
+        while i < lines.length {
+            t.lineData[i * 2] = lines[i].start
+            t.lineData[i * 2 + 1] = lines[i].end
+            i = i + 1
+        }
+        t.lineCount = lines.length
+        t
+    }
+
+    // Line breaking runs in native code for fonts that provide it.
+    layoutNative: |t, maxWidth| {
+        let count = t.glyphCount
+        self.ensureLineCapacity(t, (count + 1) * 2)
+        if t.layoutMetrics == null {
+            t.layoutMetrics = ffi.array(ffi.f32, 3).new()
+        }
+        let lineCount = t.font.layoutText(
+            t.glyphData,
+            t.flagData,
+            count,
+            maxWidth,
+            t.lineData,
+            count + 1,
+            t.layoutMetrics
+        )
+        let lines = []
+        let i = 0
+        while i < lineCount {
+            lines.push({
+                start: t.lineData[i * 2]
+                end: t.lineData[i * 2 + 1]
+                width: 0
+            })
+            i = i + 1
+        }
+        t.lineCount = lineCount
+        {
+            lines: lines
+            maxLineWidth: t.layoutMetrics[0]
+            minWordWidth: t.layoutMetrics[1]
+            naturalWidth: t.layoutMetrics[2]
+        }
     }
 
     // Greedy word wrap; CJK text falls back to character wrapping.
@@ -938,7 +1043,12 @@ let TextLayoutTraits = {
         let m = Measure.new()
         if t.font != null {
             self.ensureMetrics(t)
-            let layout = self.layoutFont(t.text.length, t.advances, t.flags, maxWidth)
+            let nativeLayout = t.font.layoutText != null
+            let layout = if nativeLayout {
+                self.layoutNative(t, maxWidth)
+            } else {
+                self.layoutFont(t.text.length, t.advances, t.flags, maxWidth)
+            }
             let contentW = layout.maxLineWidth + padW
             let contentH = layout.lines.length * t.font.lineHeight + padH
             m.w = self.limitW(n, self.resolve(contentW, wSpec), wSpec)
@@ -950,6 +1060,9 @@ let TextLayoutTraits = {
             m.baseline = t.font.ascender + n.constraints.padding.t
             t.lines = layout.lines
             t.lineCount = layout.lines.length
+            if !nativeLayout {
+                self.ensureLineData(t)
+            }
         } else {
             let maxChars = Math.max(1, Math.floor(maxWidth / t.cw))
             let wrapped = self.wrapCount(t.text, t.cw, maxChars)

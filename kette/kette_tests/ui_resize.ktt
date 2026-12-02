@@ -1,0 +1,53 @@
+std.packages.ensure("std.ui")
+std.packages.ensure("std.sys")
+
+let { DragEvent, DragStartEvent, Font, Space, Widgets, rgb, ... } = std.ui
+
+let space = Space.new(600, 400)
+let win = Widgets.Window("w", 20, 20, 200, 150, Widgets.Box(0, 0, rgb(1, 2, 3)))
+space.root.addChild(win)
+space.pulse()
+
+let br = win.children[win.children.length - 1]
+let tl = win.children[5]
+Test.assert(br.cursor, "nwse")
+Test.assert(tl.cursor, "nwse")
+
+br.dispatchEvent(DragStartEvent.create({ x: 100, y: 100 }))
+br.dispatchEvent(DragEvent.create({ x: 160, y: 150 }))
+space.pulse()
+Test.assert(win.w, 260)
+Test.assert(win.h, 200)
+
+tl.dispatchEvent(DragStartEvent.create({ x: 100, y: 100 }))
+tl.dispatchEvent(DragEvent.create({ x: 80, y: 80 }))
+space.pulse()
+Test.assert(win.x, 0)
+Test.assert(win.y, 0)
+Test.assert(win.w, 280)
+Test.assert(win.h, 220)
+
+// Minimum size is enforced.
+br.dispatchEvent(DragStartEvent.create({ x: 100, y: 100 }))
+br.dispatchEvent(DragEvent.create({ x: -500, y: -500 }))
+space.pulse()
+Test.assert(win.w, 180)
+Test.assert(win.h, 120)
+
+// Resizing reflows text content live.
+let font = Font.fromJson(
+    JSON.parse(std.sys.file.File.open("kette/kette_tests/assets/atlas.json").readText()),
+    20
+)
+let text = Widgets.Text("hello world this is a longer sentence that should wrap more", rgb(0, 0, 0))
+text.data.font = font
+let textWin = Widgets.Window("text", 20, 200, 420, 180, text)
+space.root.addChild(textWin)
+space.pulse()
+let before = text.data.lineCount
+let textBr = textWin.children[textWin.children.length - 1]
+textBr.dispatchEvent(DragStartEvent.create({ x: 100, y: 100 }))
+textBr.dispatchEvent(DragEvent.create({ x: -240, y: 0 }))
+space.pulse()
+Test.assert(textWin.w, 180)
+Test.assert(text.data.lineCount > before, true)

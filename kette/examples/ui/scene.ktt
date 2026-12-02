@@ -39,6 +39,14 @@ let build = |width, height, font| {
         text_side,
         ui.rgb(183, 183, 42)
     )
+    text_body.data = {
+        onResize: |ww, hh| {
+            let width = Math.max(60, ww - 2 - 12 - 10 - 110)
+            text.constraints.width = ui.Resizer.exact(width)
+            text.markLayout()
+        }
+    }
+    text_body.data.onResize(420, 220)
     let text_window = ui.Widgets.Window("Text", 60, 420, 420, 220, text_body)
 
     let cjk = ui.Widgets.Text("Hello 一丁丂七丄丅丆万丈三上下丌不与丏丐丑丒专且丕世丗丘丙业丛东丝丞丟丠両丢丣两严並丧丨丩个丫丬中丮丯丰丱串丳临丵丶丷丸丹为主丼丽举丿乀乁乂乃乄久乆乇么义乊之乌乍乎乏", ui.rgb(24, 24, 24))
@@ -76,6 +84,14 @@ let build = |width, height, font| {
     let popup = ui.Widgets.Col(ui.Insets.all(10), 0, [hint])
     popup.name = "hint"
     popup.color = ui.rgb(250, 250, 250)
+    popup.radius = 8
+    popup.borderColor = 0
+    popup.borderWidth = 0
+    popup.shadow = 1
+    popup.shadowColor = ui.rgb(0, 0, 0)
+    popup.shadowBlur = 12
+    popup.shadowOffset = 4
+    popup.shadowExtent = 18
     popup.clip = 1
     popup.constraints.width = ui.Resizer.exact(260)
     popup.constraints.height = ui.Resizer.exact(64)

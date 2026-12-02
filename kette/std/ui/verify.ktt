@@ -1,4 +1,4 @@
-let { OP_CLIP, OP_CLIP_POP, OP_GLYPH, OP_RECT, OP_SHADOW, ... } = std.ui
+let { OP_CLIP, OP_CLIP_POP, OP_GLYPH, OP_RECT, OP_ROUND_RECT, OP_ROUND_TOP, OP_SHADOW, ... } = std.ui
 
 let Expect = {
     checks: 0
@@ -173,11 +173,25 @@ let PaintCheck = {
                         visit(i + 6, depth)
                     }
                 } else if op == OP_SHADOW {
-                    if i + 5 >= flat.length {
+                    if i + 11 >= flat.length {
                         out.push("shadow-truncated " + i)
                         visit(flat.length, depth)
                     } else {
-                        visit(i + 6, depth)
+                        visit(i + 12, depth)
+                    }
+                } else if op == OP_ROUND_RECT {
+                    if i + 6 >= flat.length {
+                        out.push("round-rect-truncated " + i)
+                        visit(flat.length, depth)
+                    } else {
+                        visit(i + 7, depth)
+                    }
+                } else if op == OP_ROUND_TOP {
+                    if i + 6 >= flat.length {
+                        out.push("round-top-truncated " + i)
+                        visit(flat.length, depth)
+                    } else {
+                        visit(i + 7, depth)
                     }
                 } else if op == OP_GLYPH {
                     if i + 11 >= flat.length {

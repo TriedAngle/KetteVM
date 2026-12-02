@@ -6,7 +6,7 @@ let { Condition, Mutex, ... } = std.sync
 let Thread = std.threads.Thread
 let { Resizer, Spec, ... } = std.ui
 let { ClickEvent, DoubleClickEvent, DragEndEvent, DragEvent, DragEventValue, DragStartEvent, Event, EventDispatch, EventTargetTraits, EventTraits, EventType, EventTypeTraits, KeyDownEvent, KeyEvent, KeyEventValue, KeyUpEvent, MouseDownEvent, MouseEnterEvent, MouseEvent, MouseEventValue, MouseLeaveEvent, MouseMoveEvent, MouseUpEvent, SpaceEvent, SpaceEventValue, SpaceRefreshEvent, SpaceResizeEvent, TextInputEvent, UIEventValue, defineFields, ... } = std.ui
-let { Node, NodeTraits, OP_ARITY, OP_CLIP, OP_CLIP_POP, OP_GLYPH, OP_RECT, OP_SHADOW, Paint, RectVisual, Splitter, VisualTraits, Widgets, Windows, rgb, ... } = std.ui
+let { Node, NodeTraits, OP_ARITY, OP_CLIP, OP_CLIP_POP, OP_GLYPH, OP_RECT, OP_ROUND_RECT, OP_ROUND_TOP, OP_SHADOW, Paint, RectVisual, Splitter, VisualTraits, Widgets, Windows, rgb, ... } = std.ui
 
 let DAMAGE_LIMIT = 64
 let DAMAGE_FULL_RATIO = 0.6
@@ -108,6 +108,19 @@ let MouseProcessorTraits = {
         if self.dragging {
             self.dragMove(event)
             return
+        }
+        let cursor = "arrow"
+        let node = target
+        while node != null {
+            if node.cursor != null {
+                cursor = node.cursor
+                break
+            }
+            node = node.owner
+        }
+        if self.space.cursor != cursor {
+            self.space.cursor = cursor
+            self.space.requestPulse()
         }
         if self.pressedMask != 0 and self.lastMouseDownEvent != null {
             let dx = event.x - self.lastMouseDownEvent.x
@@ -334,11 +347,35 @@ let SpaceTraits = {
         s.frameId = 0
         s.settleLock = Mutex.new()
         s.settleWaiters = Condition.new()
+        s.waker = null
+        s.root.pGroup = 0
+        s.root.spatialValid = 0
+        s.groupChanges = []
+        s.dirtyGroups = []
+        s.boundaries = []
+        s.plan = []
+        s.planVersion = 0
+        s.consumedPlanVersion = 0
+        s.segmentChanges = []
+        s.segmentDirty = []
+        s.paintVersion = 0
+        s.renderVersion = 1
+        s.groups = [{
+            id: 0
+            x: 0
+            y: 0
+            x0: 0
+            y0: 0
+            x1: w
+            y1: h
+            version: 0
+        }]
         s.layoutDirty = []
         s.paintDirty = []
         s.damages = []
         s.damageQueued = []
         s.damageFull = 1
+        s.cursor = "arrow"
         s.keyboard = KeyboardProcessor.new(s)
         s.mouse = MouseProcessor.new(s)
         s.filter(MouseEvent, |e| {
@@ -363,12 +400,15 @@ let SpaceTraits = {
             s.root.w = e.width
             s.root.h = e.height
             s.root.markLayout()
+            s.invalidatePaint()
+            s.markAllGroups()
         })
         root.space = s
         root.layoutQueued = 1
         root.paintQueued = 1
         s.layoutDirty.push(root)
         s.paintDirty.push(root)
+        s.queueGroup(root)
         s
     }
 
@@ -582,7 +622,199 @@ let SpaceTraits = {
         self.paintDirty = []
         self.root.paintQueued = 0
         self.root.markPaint()
+        self.renderVersion = self.renderVersion + 1
         self
+    }
+
+    registerGroup: |node| {
+        node.pGroup = self.boundaries.length + 1
+        self.boundaries.push(node)
+        self.groups[node.pGroup] = {
+            id: node.pGroup
+            x: 0
+            y: 0
+            x0: 0
+            y0: 0
+            x1: 0
+            y1: 0
+            version: 0
+        }
+        self.queueGroup(node)
+        self
+    }
+
+    queueGroup: |node| {
+        if node.pGroup >= 0 and node.groupQueued == 0 {
+            node.groupQueued = 1
+            self.dirtyGroups.push(node)
+        }
+        self
+    }
+
+    // Nested boundaries need their own offset when an ancestor moves.
+    markSubtreeGroups: |node| {
+        node.children.forEach(|child| {
+            if child.paintBoundary == 1 {
+                self.queueGroup(child)
+            }
+            self.markSubtreeGroups(child)
+        })
+        self
+    }
+
+    markAllGroups: {
+        self.queueGroup(self.root)
+        self.boundaries.forEach(|node| {
+            self.queueGroup(node)
+        })
+        self
+    }
+
+    // Upload only groups whose offset or clip changed.
+    syncGroups: {
+        let i = 0
+        while i < self.dirtyGroups.length {
+            let node = self.dirtyGroups[i]
+            node.groupQueued = 0
+            let group = self.groups[node.pGroup]
+            if group != null {
+                if node == self.root {
+                    group.x = 0
+                    group.y = 0
+                    group.x0 = 0
+                    group.y0 = 0
+                    group.x1 = self.root.w
+                    group.y1 = self.root.h
+                } else {
+                    node.ensureSpatial()
+                    group.x = node.worldX
+                    group.y = node.worldY
+                    group.x0 = node.clipX0
+                    group.y0 = node.clipY0
+                    group.x1 = node.clipX1
+                    group.y1 = node.clipY1
+                }
+                group.version = group.version + 1
+                self.groupChanges.push(group)
+                self.renderVersion = self.renderVersion + 1
+            }
+            i = i + 1
+        }
+        self.dirtyGroups = []
+        self
+    }
+
+    takeGroupChanges: {
+        let changes = self.groupChanges
+        self.groupChanges = []
+        changes
+    }
+
+    // Build the plan only when the root paint list structure changes.
+    buildPlan: {
+        let ops = self.list
+        self.plan.forEach(|seg| {
+            if seg.node != null {
+                seg.node.pSegment = null
+            }
+        })
+        let plan = []
+        let i = 0
+        let runStart = 0
+        while i < ops.length {
+            let item = ops[i]
+            if item.ops != null {
+                if i > runStart {
+                    plan.push({
+                        kind: 0
+                        node: null
+                        from: runStart
+                        to: i
+                        start: 0
+                        count: 0
+                        capacity: 0
+                        revision: 0
+                    })
+                }
+                item.node.pSegment = {
+                    kind: 1
+                    node: item.node
+                    from: 0
+                    to: 0
+                    start: 0
+                    count: 0
+                    capacity: 0
+                    revision: item.node.pInstanceRevision
+                }
+                plan.push(item.node.pSegment)
+                i = i + 1
+                runStart = i
+            } else {
+                let arity = OP_ARITY[item]
+                if arity == null or arity <= 0 {
+                    arity = 1
+                }
+                i = i + arity
+            }
+        }
+        if ops.length > runStart {
+            plan.push({
+                kind: 0
+                node: null
+                from: runStart
+                to: ops.length
+                start: 0
+                count: 0
+                capacity: 0
+                revision: 0
+            })
+        }
+        self.plan = plan
+        self.planVersion = self.planVersion + 1
+        self.renderVersion = self.renderVersion + 1
+        self
+    }
+
+    // Track boundary content revisions without scanning the whole plan.
+    queueSegment: |node| {
+        if node.pSegment != null and node.segmentQueued == 0 {
+            node.segmentQueued = 1
+            self.segmentDirty.push(node)
+        }
+        self
+    }
+
+    syncPlan: {
+        let i = 0
+        while i < self.segmentDirty.length {
+            let node = self.segmentDirty[i]
+            node.segmentQueued = 0
+            let seg = node.pSegment
+            if seg != null and seg.revision != node.pInstanceRevision {
+                seg.revision = node.pInstanceRevision
+                self.segmentChanges.push(seg)
+                self.renderVersion = self.renderVersion + 1
+            }
+            i = i + 1
+        }
+        self.segmentDirty = []
+        self
+    }
+
+    takeSegmentChanges: {
+        let full = self.consumedPlanVersion != self.planVersion
+        let segments = []
+        if full {
+            self.plan.forEach(|seg| {
+                segments.push(seg)
+            })
+            self.consumedPlanVersion = self.planVersion
+            self.segmentChanges = []
+        } else if self.segmentChanges.length > 0 {
+            segments = self.segmentChanges
+            self.segmentChanges = []
+        }
+        { full, segments }
     }
 
     // Bounds are computed after layout, so queue the node instead of a rect.
@@ -590,6 +822,7 @@ let SpaceTraits = {
         if node.damageQueued == 0 {
             node.damageQueued = 1
             self.damageQueued.push(node)
+            self.renderVersion = self.renderVersion + 1
         }
         self
     }
@@ -619,34 +852,35 @@ let SpaceTraits = {
         if area > self.root.w * self.root.h * DAMAGE_FULL_RATIO {
             self.damageFull = 1
         }
+        self.renderVersion = self.renderVersion + 1
         self
     }
 
-    // Union the old (last painted) and new bounds of every invalidated node.
+    // Union the cached old and new bounds of every invalidated node.
     flushDamage: {
         let i = 0
         while i < self.damageQueued.length {
             let node = self.damageQueued[i]
             node.damageQueued = 0
-            let clip = node.clipInSpace()
-            let b = node.boundsInSpace()
-            let l = if b.x0 > clip.x0 { b.x0 } else { clip.x0 }
-            let t = if b.y0 > clip.y0 { b.y0 } else { clip.y0 }
-            let r = if b.x1 < clip.x1 { b.x1 } else { clip.x1 }
-            let bb = if b.y1 < clip.y1 { b.y1 } else { clip.y1 }
+            node.ensureSpatial()
+            let b = node.invalidationBoundsInSpace()
+            let l = if b.x0 > node.clipX0 { b.x0 } else { node.clipX0 }
+            let t = if b.y0 > node.clipY0 { b.y0 } else { node.clipY0 }
+            let r = if b.x1 < node.clipX1 { b.x1 } else { node.clipX1 }
+            let bb = if b.y1 < node.clipY1 { b.y1 } else { node.clipY1 }
             self.damageRect(l, t, r, bb)
             if node.lastValid == 1 {
-                let lx0 = if node.lastX > clip.x0 { node.lastX } else { clip.x0 }
-                let ly0 = if node.lastY > clip.y0 { node.lastY } else { clip.y0 }
-                let lx1 = if node.lastX + node.lastW < clip.x1 {
+                let lx0 = if node.lastX > node.clipX0 { node.lastX } else { node.clipX0 }
+                let ly0 = if node.lastY > node.clipY0 { node.lastY } else { node.clipY0 }
+                let lx1 = if node.lastX + node.lastW < node.clipX1 {
                     node.lastX + node.lastW
                 } else {
-                    clip.x1
+                    node.clipX1
                 }
-                let ly1 = if node.lastY + node.lastH < clip.y1 {
+                let ly1 = if node.lastY + node.lastH < node.clipY1 {
                     node.lastY + node.lastH
                 } else {
-                    clip.y1
+                    node.clipY1
                 }
                 self.damageRect(lx0, ly0, lx1, ly1)
             }
@@ -665,17 +899,28 @@ let SpaceTraits = {
 
     runPaint: {
         self.flushDamage()
-        let rootDirty = self.root.dirtyPaint
-        if self.paintDirty.length > 0 or rootDirty == 1 {
+        let rebuildRoot = if self.root.dirtyPaint == 1 { 1 } else { 0 }
+        let i = 0
+        while i < self.paintDirty.length {
+            let node = self.paintDirty[i]
+            if node == self.root {
+                rebuildRoot = 1
+            } else if node.paintBoundary == 1 {
+                node.repaintBoundary()
+            } else {
+                rebuildRoot = 1
+            }
+            i = i + 1
+        }
+        self.clearPaintQueue()
+        if rebuildRoot == 1 {
             self.list = []
             self.root.paint(0, 0, self.list)
             self.root.dirtyPaint = 0
-            self.clearPaintQueue()
-            if rootDirty == 1 {
-                self.paintVersion = self.paintVersion + 1
-                self.rootRevision = self.rootRevision + 1
-            }
+            self.buildPlan()
         }
+        self.syncGroups()
+        self.syncPlan()
         self
     }
 
@@ -741,14 +986,24 @@ let Space = {
     layoutDirty: null
     paintDirty: null
     paintVersion: 0
-    rootRevision: 0
     animating: 0
+    cursor: "arrow"
     // Damage in space coordinates: merged rectangle, raw list and full fallback.
     damage: null
     damages: null
     damageFull: 0
     damageQueued: null
-    nextGroup: 1
+    // Retained groups and render plan; the renderer consumes only changes.
+    boundaries: null
+    groups: null
+    dirtyGroups: null
+    groupChanges: null
+    plan: null
+    planVersion: 0
+    consumedPlanVersion: 0
+    segmentChanges: null
+    segmentDirty: null
+    renderVersion: 1
     waker: null
 }
 
@@ -773,7 +1028,13 @@ let Dump = {
                     visit(i + 6)
                 } else if op == OP_SHADOW {
                     print("shadow " + flat[i + 1] + " " + flat[i + 2] + " " + flat[i + 3] + " " + flat[i + 4])
-                    visit(i + 6)
+                    visit(i + 12)
+                } else if op == OP_ROUND_RECT {
+                    print("round " + flat[i + 1] + " " + flat[i + 2] + " " + flat[i + 3] + " " + flat[i + 4])
+                    visit(i + 7)
+                } else if op == OP_ROUND_TOP {
+                    print("round-top " + flat[i + 1] + " " + flat[i + 2] + " " + flat[i + 3] + " " + flat[i + 4])
+                    visit(i + 7)
                 } else if op == OP_CLIP {
                     print("clip " + flat[i + 1] + " " + flat[i + 2] + " " + flat[i + 3] + " " + flat[i + 4])
                     visit(i + 5)

@@ -206,13 +206,13 @@ let splitRow = Splitter.row(Insets.all(8), 8, splitLeft, splitRight, rgb(120, 12
 let splitWindow = Widgets.Window("W", 60, 60, 360, 200, splitRow)
 splitSpace.root.addChild(splitWindow)
 splitSpace.pulse()
-Test.assert(splitSpace.pick(139, 100).name, "splitter")
+Test.assert(splitSpace.pick(134, 100).name, "splitter")
 
 let splitDown = Event.new(MouseDownEvent)
-splitDown.x = 139
+splitDown.x = 134
 splitDown.y = 100
 let splitMove = Event.new(MouseMoveEvent)
-splitMove.x = 150
+splitMove.x = 145
 splitMove.y = 100
 splitSpace.enqueueEvent(splitDown)
 splitSpace.enqueueEvent(splitMove)

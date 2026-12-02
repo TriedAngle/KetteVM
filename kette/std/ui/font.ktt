@@ -65,10 +65,6 @@ let Font = {
         f
     }
 
-    prepareText: |lines, text| {
-        self
-    }
-
     glyphForChar: |ch| {
         self.chars.lookup(ch)
     }

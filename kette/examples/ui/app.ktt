@@ -9,6 +9,7 @@ let { struct, u32, f32, ... } = ffi
 let CAPACITY = 8192
 let FLOATS = 16
 let INSTANCE_BYTES = FLOATS * 4
+let SLACK_MIN = 16
 let GROUP_CAPACITY = 4096
 let GROUP_FLOATS = 8
 let GROUP_BYTES = GROUP_FLOATS * 4
@@ -49,8 +50,8 @@ let codepointText = |code| {
     JSON.parse("\"\\u" + hex4(hi) + "\\u" + hex4(lo) + "\"")
 }
 
-let fillOps = |list, from, to, instances, startX, startY, startW, startH, startGroup| {
-    let count = 0
+let fillOps = |list, from, to, instances, startX, startY, startW, startH, startGroup, baseCount| {
+    let count = baseCount
     let group = startGroup
     let depth = 0
     let stack = []
@@ -59,7 +60,7 @@ let fillOps = |list, from, to, instances, startX, startY, startW, startH, startG
     let clipW = startW
     let clipH = startH
 
-    let write = |x, y, w, h, u0, v0, u1, v1, color, mode, pxRange, atlas, wobble| {
+    let write = |x, y, w, h, u0, v0, u1, v1, color, mode, pxRange, atlas, wobble, alpha| {
         if x + w <= clipX or y + h <= clipY or x >= clipX + clipW or y >= clipY + clipH {
             return
         }
@@ -77,11 +78,42 @@ let fillOps = |list, from, to, instances, startX, startY, startW, startH, startG
             instances[base + 9] = clipY
             instances[base + 10] = clipX + clipW
             instances[base + 11] = clipY + clipH
-            let red = Math.floor(color / 65536)
+            let red = Math.floor(color / 65536) % 256
+            let green = Math.floor(color / 256) % 256
+            let blue = color % 256
             instances[base + 12] = Math.floor(pxRange + 0.5) + atlas * 16 + wobble * 8192
-            instances[base + 13] = group * 2 + mode
-            instances[base + 14] = color - red * 65536
-            instances[base + 15] = 65280 + red
+            instances[base + 13] = group * 8 + mode
+            instances[base + 14] = green * 256 + blue
+            instances[base + 15] = alpha * 256 + red
+            count = count + 1
+        }
+    }
+
+    let writePanel = |x, y, w, h, inset, radius, blur, alpha, color, mode| {
+        if x + w <= clipX or y + h <= clipY or x >= clipX + clipW or y >= clipY + clipH {
+            return
+        }
+        if count < CAPACITY {
+            let base = count * FLOATS
+            let red = Math.floor(color / 65536) % 256
+            let green = Math.floor(color / 256) % 256
+            let blue = color % 256
+            instances[base + 0] = x
+            instances[base + 1] = y
+            instances[base + 2] = w
+            instances[base + 3] = h
+            instances[base + 4] = inset
+            instances[base + 5] = inset
+            instances[base + 6] = radius
+            instances[base + 7] = blur
+            instances[base + 8] = clipX
+            instances[base + 9] = clipY
+            instances[base + 10] = clipX + clipW
+            instances[base + 11] = clipY + clipH
+            instances[base + 12] = 0.0
+            instances[base + 13] = group * 8 + mode
+            instances[base + 14] = green * 256 + blue
+            instances[base + 15] = alpha * 256 + red
             count = count + 1
         }
     }
@@ -119,52 +151,121 @@ let fillOps = |list, from, to, instances, startX, startY, startW, startH, startG
                 let run = item.run
                 let font = run.font
                 if font != null and run.lines != null {
-                    let lineIndex = 0
-                    run.lines.forEach(|line| {
-                        let penX = item.x
-                        let baseline = item.y + font.ascender + lineIndex * font.lineHeight
-                        let k = line.start
-                        while k < line.end {
-                            let glyph = run.glyphs[k]
-                            if glyph != null {
-                                let gw = glyph.planeR - glyph.planeL
-                                let gh = glyph.planeB - glyph.planeT
-                                if gw > 0 and gh > 0 and glyph.atlasR > glyph.atlasL {
-                                    let aw = font.atlasWidthOf(glyph.atlasPage)
-                                    let ah = font.atlasHeightOf(glyph.atlasPage)
-                                    write(
-                                        penX + glyph.planeL, baseline + glyph.planeT, gw, gh,
-                                        glyph.atlasL / aw, glyph.atlasT / ah,
-                                        glyph.atlasR / aw, glyph.atlasB / ah,
-                                        item.color, 1.0, font.pxRange,
-                                        font.atlasHandleOf(glyph.atlasPage), item.wobble
-                                    )
+                    if run.glyphData != null and run.lineData != null and font.atlas != null {
+                        let n = tgpu.textInstances(
+                            font,
+                            run.glyphData,
+                            run.glyphCount,
+                            run.lineData,
+                            run.lineCount,
+                            item.x,
+                            item.y,
+                            item.color,
+                            run.wobble,
+                            group,
+                            clipX,
+                            clipY,
+                            clipX + clipW,
+                            clipY + clipH,
+                            instances,
+                            count,
+                            CAPACITY - count
+                        )
+                        count = count + n
+                    } else {
+                        let lineIndex = 0
+                        run.lines.forEach(|line| {
+                            let penX = item.x
+                            let baseline = item.y + font.ascender + lineIndex * font.lineHeight
+                            let k = line.start
+                            while k < line.end {
+                                let glyph = run.glyphs[k]
+                                if glyph != null {
+                                    let gw = glyph.planeR - glyph.planeL
+                                    let gh = glyph.planeB - glyph.planeT
+                                    if gw > 0 and gh > 0 and glyph.atlasR > glyph.atlasL {
+                                        let aw = font.atlasWidthOf(glyph.atlasPage)
+                                        let ah = font.atlasHeightOf(glyph.atlasPage)
+                                        write(
+                                            penX + glyph.planeL, baseline + glyph.planeT, gw, gh,
+                                            glyph.atlasL / aw, glyph.atlasT / ah,
+                                            glyph.atlasR / aw, glyph.atlasB / ah,
+                                            item.color, 1.0, font.pxRange,
+                                            font.atlasHandleOf(glyph.atlasPage), item.wobble, 255
+                                        )
+                                    }
+                                    penX = penX + glyph.advance
+                                } else {
+                                    penX = penX + font.fallbackAdvance
                                 }
-                                penX = penX + glyph.advance
-                            } else {
-                                penX = penX + font.fallbackAdvance
+                                k = k + 1
                             }
-                            k = k + 1
-                        }
-                        lineIndex = lineIndex + 1
-                    })
+                            lineIndex = lineIndex + 1
+                        })
+                    }
                 }
                 i = i + 1
             } else if item == ui.OP_RECT {
                 write(
                     list[i + 1], list[i + 2], list[i + 3], list[i + 4],
-                    0.0, 0.0, 0.0, 0.0, list[i + 5], 0.0, 0.0, 0.0, 0
+                    0.0, 0.0, 0.0, 0.0, list[i + 5], 0.0, 0.0, 0.0, 0, 255
                 )
                 i = i + 6
             } else if item == ui.OP_GLYPH {
                 write(
                     list[i + 1], list[i + 2], list[i + 3], list[i + 4],
                     list[i + 5], list[i + 6], list[i + 7], list[i + 8],
-                    list[i + 9], 1.0, list[i + 10], list[i + 11], 0
+                    list[i + 9], 1.0, list[i + 10], list[i + 11], 0, 255
                 )
                 i = i + 12
             } else if item == ui.OP_SHADOW {
-                i = i + 6
+                let x = list[i + 1]
+                let y = list[i + 2]
+                let w = list[i + 3]
+                let h = list[i + 4]
+                let radius = list[i + 5]
+                let blur = list[i + 6]
+                let spread = list[i + 7]
+                let alpha = Math.floor(list[i + 8] * 255)
+                let color = list[i + 9]
+                let offsetX = list[i + 10]
+                let offsetY = list[i + 11]
+                let pad = spread + blur
+                writePanel(
+                    x + offsetX - pad,
+                    y + offsetY - pad,
+                    w + pad * 2,
+                    h + pad * 2,
+                    pad,
+                    radius + spread,
+                    blur,
+                    alpha,
+                    color,
+                    2
+                )
+                i = i + 12
+            } else if item == ui.OP_ROUND_RECT {
+                writePanel(
+                    list[i + 1], list[i + 2], list[i + 3], list[i + 4],
+                    0,
+                    list[i + 5],
+                    0,
+                    255,
+                    list[i + 6],
+                    3
+                )
+                i = i + 7
+            } else if item == ui.OP_ROUND_TOP {
+                writePanel(
+                    list[i + 1], list[i + 2], list[i + 3], list[i + 4],
+                    0,
+                    list[i + 5],
+                    0,
+                    255,
+                    list[i + 6],
+                    4
+                )
+                i = i + 7
             } else if item == ui.OP_CLIP {
                 let at = depth * 4
                 stack[at] = clipX
@@ -215,180 +316,127 @@ let fillOps = |list, from, to, instances, startX, startY, startW, startH, startG
     count
 }
 
-let buildPlan = |ops| {
-    let plan = []
-    let i = 0
-    let runStart = 0
-    while i < ops.length {
-        let item = ops[i]
-        if item.ops != null {
-            if i > runStart {
-                plan.push({
-                    kind: 0, node: null, ops: null,
-                    from: runStart, to: i, start: 0, count: 0, revision: 0
-                })
-            }
-            plan.push({
-                kind: 1, node: item.node, ops: item.ops,
-                from: 0, to: item.ops.length, start: 0, count: 0, revision: 0
-            })
-            i = i + 1
-            runStart = i
-        } else {
-            let arity = ui.OP_ARITY[item]
-            if arity == null or arity <= 0 {
-                arity = 1
-            }
-            i = i + arity
-        }
-    }
-    if ops.length > runStart {
-        plan.push({
-            kind: 0, node: null, ops: null,
-            from: runStart, to: ops.length, start: 0, count: 0, revision: 0
-        })
-    }
-    plan
+let segmentInstances = |seg, space, segmentData, sceneW, sceneH, baseCount| {
+    let local = seg.kind == 1
+    let ops = if local { seg.node.pList } else { space.list }
+    let from = if local { 0 } else { seg.from }
+    let to = if local { seg.node.pList.length } else { seg.to }
+    fillOps(
+        ops,
+        from,
+        to,
+        segmentData,
+        if local { -1000000000 } else { 0 },
+        if local { -1000000000 } else { 0 },
+        if local { 2000000000 } else { sceneW },
+        if local { 2000000000 } else { sceneH },
+        if local { seg.node.pGroup } else { 0 },
+        baseCount
+    )
 }
 
-let syncInstances = |ops, plan, segmentData, instanceBuffer, space, sceneW, sceneH| {
-    let next = buildPlan(ops)
-    let structural = if next.length != plan.length { 1 } else { 0 }
-    let i = 0
-    while structural == 0 and i < next.length {
-        let a = next[i]
-        let b = plan[i]
-        if a.kind != b.kind {
-            structural = 1
-        } else if a.kind == 1 and a.node != b.node {
-            structural = 1
-        } else if a.kind == 0 and (a.from != b.from or a.to != b.to) {
-            structural = 1
+let repackSegments = |space, segmentData, instanceBuffer, sceneW, sceneH| {
+    let cursor = 0
+    space.plan.forEach(|seg| {
+        let start = cursor
+        let total = segmentInstances(seg, space, segmentData, sceneW, sceneH, start)
+        let count = total - start
+        let slack = Math.max(SLACK_MIN, Math.floor(count / 4))
+        let capacity = count + slack
+        if start + capacity > CAPACITY {
+            capacity = Math.max(count, CAPACITY - start)
         }
-        i = i + 1
+        let gap = start + count
+        let end = start + capacity
+        while gap < end {
+            let base = gap * FLOATS
+            segmentData[base + 2] = 0.0
+            segmentData[base + 3] = 0.0
+            segmentData[base + 13] = 0.0
+            gap = gap + 1
+        }
+        seg.start = start
+        seg.count = count
+        seg.capacity = capacity
+        cursor = start + capacity
+    })
+    if cursor > 0 {
+        tgpu.bufferWrite(
+            instanceBuffer,
+            0,
+            segmentData.cast(ffi.u8),
+            cursor * INSTANCE_BYTES
+        )
     }
+    cursor
+}
 
-    let rootRevision = space.rootRevision
-    if structural == 0 {
-        i = 0
-        while structural == 0 and i < next.length {
-            let seg = next[i]
-            let old = plan[i]
-            let revision = if seg.kind == 1 { seg.node.pInstanceRevision } else { rootRevision }
-            seg.start = old.start
-            seg.count = old.count
-            seg.revision = old.revision
-            if revision != old.revision {
-                let local = seg.kind == 1
-                let n = fillOps(
-                    if local { seg.ops } else { ops },
-                    seg.from,
-                    seg.to,
-                    segmentData,
-                    if local { -1000000000 } else { 0 },
-                    if local { -1000000000 } else { 0 },
-                    if local { 2000000000 } else { sceneW },
-                    if local { 2000000000 } else { sceneH },
-                    if local { seg.node.pGroup } else { 0 }
-                )
-                if n != old.count {
-                    structural = 1
-                } else {
-                    if n > 0 {
-                        tgpu.bufferWrite(
-                            instanceBuffer,
-                            old.start * INSTANCE_BYTES,
-                            segmentData.cast(ffi.u8),
-                            n * INSTANCE_BYTES
-                        )
-                    }
-                    seg.revision = revision
+// Regenerate only the segments the UI reported as changed. Slack keeps a
+// changing segment in place instead of repacking the whole plan.
+let applySegments = |space, segmentData, instanceBuffer, sceneW, sceneH, currentCount| {
+    let changes = space.takeSegmentChanges()
+    if changes.full == 1 {
+        return repackSegments(space, segmentData, instanceBuffer, sceneW, sceneH)
+    }
+    let repack = 0
+    changes.segments.forEach(|seg| {
+        let previous = seg.count
+        let count = segmentInstances(seg, space, segmentData, sceneW, sceneH, 0)
+        if count > seg.capacity {
+            repack = 1
+        } else {
+            if count < previous {
+                let i = count
+                while i < previous {
+                    let base = i * FLOATS
+                    segmentData[base + 2] = 0.0
+                    segmentData[base + 3] = 0.0
+                    i = i + 1
                 }
             }
-            i = i + 1
-        }
-    }
-
-    if structural == 1 {
-        let cursor = 0
-        i = 0
-        while i < next.length {
-            let seg = next[i]
-            let local = seg.kind == 1
-            let n = fillOps(
-                if local { seg.ops } else { ops },
-                seg.from,
-                seg.to,
-                segmentData,
-                if local { -1000000000 } else { 0 },
-                if local { -1000000000 } else { 0 },
-                if local { 2000000000 } else { sceneW },
-                if local { 2000000000 } else { sceneH },
-                if local { seg.node.pGroup } else { 0 }
-            )
-            seg.start = cursor
-            seg.count = n
-            seg.revision = if local { seg.node.pInstanceRevision } else { rootRevision }
-            if n > 0 {
+            let upload = if count > previous { count } else { previous }
+            if upload > 0 {
                 tgpu.bufferWrite(
                     instanceBuffer,
-                    cursor * INSTANCE_BYTES,
+                    seg.start * INSTANCE_BYTES,
                     segmentData.cast(ffi.u8),
-                    n * INSTANCE_BYTES
+                    upload * INSTANCE_BYTES
                 )
             }
-            cursor = cursor + n
-            i = i + 1
+            seg.count = count
         }
-        { plan: next, count: cursor }
+    })
+    if repack == 1 {
+        repackSegments(space, segmentData, instanceBuffer, sceneW, sceneH)
     } else {
-        let total = 0
-        i = 0
-        while i < next.length {
-            total = total + next[i].count
-            i = i + 1
-        }
-        { plan: next, count: total }
+        currentCount
     }
 }
 
-let syncGroups = |space, groupData, sceneW, sceneH| {
-    let* set = |id, ox, oy, cx, cy, cr, cb| {
-        if id < 0 or id >= GROUP_CAPACITY {
-            return
-        }
-        let base = id * GROUP_FLOATS
-        groupData[base + 0] = ox
-        groupData[base + 1] = oy
+// Upload only the groups whose offset or clip changed.
+let uploadGroups = |space, groupBuffer, groupData| {
+    let changes = space.takeGroupChanges()
+    if changes.length == 0 {
+        return
+    }
+    changes.forEach(|group| {
+        let base = group.id * GROUP_FLOATS
+        groupData[base + 0] = group.x
+        groupData[base + 1] = group.y
         groupData[base + 2] = 0.0
         groupData[base + 3] = 0.0
-        groupData[base + 4] = cx
-        groupData[base + 5] = cy
-        groupData[base + 6] = cr
-        groupData[base + 7] = cb
-    }
-    set(0, 0, 0, 0, 0, sceneW, sceneH)
-    let* visit = |node, ox, oy, cx, cy, cr, cb| {
-        let x = ox + node.x
-        let y = oy + node.y
-        if node.paintBoundary == 1 {
-            set(node.pGroup, x, y, cx, cy, cr, cb)
-        }
-        let nx = cx
-        let ny = cy
-        let nr = cr
-        let nb = cb
-        if node.clip == 1 {
-            nx = if x > cx { x } else { cx }
-            ny = if y > cy { y } else { cy }
-            nr = if x + node.w < cr { x + node.w } else { cr }
-            nb = if y + node.h < cb { y + node.h } else { cb }
-        }
-        node.children.forEach(|child| {
-            visit(child, x, y, nx, ny, nr, nb)
-        })
-    }
-    visit(space.root, 0, 0, 0, 0, sceneW, sceneH)
+        groupData[base + 4] = group.x0
+        groupData[base + 5] = group.y0
+        groupData[base + 6] = group.x1
+        groupData[base + 7] = group.y1
+    })
+    let count = space.groups.length
+    tgpu.bufferWrite(
+        groupBuffer,
+        0,
+        groupData.cast(ffi.u8),
+        count * GROUP_BYTES
+    )
 }
 
 let loadScene = |width, height| {
@@ -795,10 +843,10 @@ let run = |options| {
         })
     }
 
-    let lastOps = null
+    let lastRenderVersion = 0
+    let lastCursor = null
     let lastTime = 0
     let instanceCount = 0
-    let instancePlan = []
     let group_data = ffi.array(ffi.f32, GROUP_CAPACITY * GROUP_FLOATS).new()
 
     while window.isOpen() {
@@ -810,6 +858,10 @@ let run = |options| {
             window.waitEventsTimeout(IDLE_WAIT)
         }
         MainThread.pump()
+        if space.cursor != lastCursor {
+            window.setCursorName(space.cursor)
+            lastCursor = space.cursor
+        }
 
         let { width: frame_width, height: frame_height, ... } = window.framebufferSize()
 
@@ -831,13 +883,14 @@ let run = |options| {
             }))
         }
 
-        let ops = space.pulse()
+        space.pulse()
         if syncAtlas() {
             space.invalidatePaint()
-            ops = space.pulse()
+            space.pulse()
         }
 
-        if ops != lastOps or resized or exposed == 1 or space.animating == 1 {
+        if space.renderVersion != lastRenderVersion or resized or exposed == 1 or
+            space.animating == 1 {
             let acquired = gpu.acquireFrame(swapchain)
             let frame = acquired.frame
             extent = acquired.extent
@@ -845,29 +898,18 @@ let run = |options| {
             if offscreen == null or offscreen_width != extent.width or offscreen_height != extent.height {
                 makeOffscreen(extent.width, extent.height)
                 space.invalidatePaint()
-                ops = space.pulse()
+                space.pulse()
             }
 
-            let synced = syncInstances(
-                ops,
-                instancePlan,
+            instanceCount = applySegments(
+                space,
                 segment_data,
                 instance_buffer,
-                space,
                 extent.width,
-                extent.height
+                extent.height,
+                instanceCount
             )
-            instancePlan = synced.plan
-            instanceCount = synced.count
-
-            syncGroups(space, group_data, extent.width, extent.height)
-            let groupCount = if space.nextGroup < GROUP_CAPACITY { space.nextGroup } else { GROUP_CAPACITY }
-            tgpu.bufferWrite(
-                group_buffer,
-                0,
-                group_data.cast(ffi.u8),
-                groupCount * GROUP_BYTES
-            )
+            uploadGroups(space, group_buffer, group_data)
 
             ui_push.screen_width = extent.width
             ui_push.screen_height = extent.height
@@ -986,7 +1028,7 @@ let run = |options| {
             })
 
             space.clearDamage()
-            lastOps = ops
+            lastRenderVersion = space.renderVersion
             exposed = 0
         }
 
