@@ -1,0 +1,220 @@
+// Scrollable rich text editor surface.
+let ui = std.ui
+
+let buildText = || {
+    let text = ""
+    let i = 0
+    while i < 64 {
+        text = text + "The editor is a scrollable rich text surface with wrapped lines and inline embeds.\n"
+        i = i + 1
+    }
+    text
+}
+
+let build = |font| {
+    let state = {
+        rich: null
+        popup: null
+        popupText: null
+        popupHover: 0
+        activeLink: null
+    }
+
+    let hidePopup = || {
+        if state.popup != null {
+            state.popup.setVisible(0)
+        }
+    }
+
+    let hideIfIdle = || {
+        if state.activeLink == null and state.popupHover == 0 {
+            hidePopup()
+        }
+    }
+
+    let scheduleHide = || {
+        if state.rich != null and state.rich.space != null {
+            state.rich.space.defer(hideIfIdle)
+        }
+    }
+
+    let showPopup = |item, e, message| {
+        if state.popup == null and state.rich != null and state.rich.space != null {
+            let label = ui.Widgets.Text("", ui.rgb(58, 62, 74))
+            label.data.font = font
+            label.constraints.width = ui.Resizer.matchParent
+            let popup = ui.Widgets.Col(ui.Insets.all(8), 0, [label])
+            popup.name = "hover-popup"
+            popup.color = ui.rgb(250, 250, 250)
+            popup.radius = 8
+            popup.clip = 1
+            popup.shadow = 1
+            popup.shadowColor = ui.rgb(0, 0, 0)
+            popup.shadowBlur = 12
+            popup.shadowOffset = 4
+            popup.shadowExtent = 18
+            popup.constraints.width = ui.Resizer.exact(300)
+            popup.constraints.height = ui.Resizer.exact(96)
+            popup.visible = 0
+            popup.paintBoundary = 1
+            popup.boundary = 1
+            popup.on(ui.MouseEnterEvent, |e| {
+                state.popupHover = 1
+            })
+            popup.on(ui.MouseLeaveEvent, |e| {
+                state.popupHover = 0
+                scheduleHide()
+            })
+            state.rich.space.root.addChild(popup)
+            state.popup = popup
+            state.popupText = label
+        }
+        if state.popup != null {
+            let p = e.localPosition()
+            let pad = state.rich.constraints.padding
+            let rect = ui.FlowLayout.itemRect(state.rich.data, item)
+            let rootW = state.rich.space.root.w
+            let rootH = state.rich.space.root.h
+            let popupW = 300
+            let popupH = 96
+            state.popupText.data.text = message
+            state.popupText.markLayout()
+            let x = Math.floor(state.rich.worldX + p.x)
+            let y = Math.floor(state.rich.worldY + pad.t + rect.y + rect.h + 4)
+            if x + popupW > rootW - 8 {
+                x = Math.max(8, rootW - popupW - 8)
+            }
+            if y + popupH > rootH - 8 {
+                y = Math.max(8, state.rich.worldY + pad.t + rect.y - popupH - 4)
+            }
+            state.popup.constraints.position.x = x
+            state.popup.constraints.position.y = y
+            state.popup.x = x
+            state.popup.y = y
+            state.popup.setVisible(1)
+            state.popup.markLayout()
+            ui.Windows.raise(state.rich.space.root, state.popup)
+        }
+    }
+
+    let swatch = ui.Widgets.Box(28, 28, ui.rgb(210, 92, 88))
+    swatch.constraints.width = ui.Resizer.exact(28)
+    swatch.constraints.height = ui.Resizer.exact(28)
+
+    let hover = ui.Widgets.Box(86, 26, ui.rgb(70, 110, 150))
+    hover.constraints.width = ui.Resizer.exact(86)
+    hover.constraints.height = ui.Resizer.exact(26)
+    hover.cursor = "hand"
+    hover.on(ui.MouseEnterEvent, |e| {
+        hover.color = ui.rgb(110, 160, 210)
+        hover.markPaint()
+    })
+    hover.on(ui.MouseLeaveEvent, |e| {
+        hover.color = ui.rgb(70, 110, 150)
+        hover.markPaint()
+    })
+
+    let tall = ui.Widgets.Col(ui.Insets.all(4), 4, [
+        ui.Widgets.Box(0, 22, ui.rgb(90, 150, 100)),
+        ui.Widgets.Box(0, 22, ui.rgb(150, 190, 120))
+    ])
+    tall.constraints.width = ui.Resizer.exact(120)
+    tall.constraints.height = ui.Resizer.exact(56)
+    tall.children.forEach(|child| {
+        child.constraints.width = ui.Resizer.matchParent
+    })
+
+    let items = [
+        ui.Flow.text("Kette ", ui.rgb(122, 68, 180), font, 0),
+        ui.Flow.text("Editor ", ui.rgb(200, 104, 42), font, 0),
+        ui.Flow.text("is a ", ui.rgb(40, 48, 64), font, 0),
+        ui.Flow.text("scrollable ", ui.rgb(40, 132, 92), font, 0),
+        ui.Flow.text("rich text surface.\n\n", ui.rgb(40, 48, 64), font, 0),
+        ui.Flow.text(
+            "A single very long code-like line that is wider than the editor and should scroll horizontally: " +
+            "abcdefghij klmnopqrst uvwxyz 0123456789 abcdefghij klmnopqrst uvwxyz 0123456789 abcdefghij klmnopqrst uvwxyz 0123456789\n\n",
+            ui.rgb(60, 50, 40),
+            font,
+            0
+        ),
+        ui.Flow.link(
+            "hover this colored text",
+            ui.rgb(40, 90, 180),
+            ui.rgb(90, 150, 240),
+            font,
+            |item, e| {
+                state.activeLink = item
+                showPopup(item, e, "Hover popup for colored text")
+            },
+            |item, e| {
+                if state.activeLink == item {
+                    state.activeLink = null
+                }
+                scheduleHide()
+            }
+        ),
+        ui.Flow.text(" and ", ui.rgb(40, 48, 64), font, 0),
+        ui.Flow.link(
+            "this one too",
+            ui.rgb(156, 64, 132),
+            ui.rgb(214, 94, 184),
+            font,
+            |item, e| {
+                state.activeLink = item
+                showPopup(item, e, "Another hover range")
+            },
+            |item, e| {
+                if state.activeLink == item {
+                    state.activeLink = null
+                }
+                scheduleHide()
+            }
+        ),
+        ui.Flow.text(".\n\n", ui.rgb(40, 48, 64), font, 0),
+        ui.Flow.text(buildText(), ui.rgb(28, 32, 40), font, 0),
+        ui.Flow.text("\n\nInline embeds: ", ui.rgb(40, 48, 64), font, 0),
+        ui.Flow.embed(swatch),
+        ui.Flow.text("  hover: ", ui.rgb(40, 48, 64), font, 0),
+        ui.Flow.embed(hover),
+        ui.Flow.text("  taller block: ", ui.rgb(40, 48, 64), font, 0),
+        ui.Flow.embed(tall),
+        ui.Flow.text("\n\n你好世界。", ui.rgb(180, 90, 50), font, 0),
+        ui.Flow.text(
+            "滚动视图保留文本和嵌入的布局，只移动内容层。Scroll moves the retained layer instead of rebuilding every line.",
+            ui.rgb(40, 90, 80),
+            font,
+            0
+        )
+    ]
+    let rich = ui.RichText.new(items, 0)
+    state.rich = rich
+    rich.constraints.padding = ui.Insets.all(16)
+    let scroll = ui.Scroll.new(rich, 1)
+    scroll.constraints.width = ui.Resizer.matchParent
+    scroll.constraints.height = ui.Resizer.matchParent
+    scroll.constraints.linear.weight = 1
+
+    let wrapping = { value: 0 }
+    let wrapButton = null
+    wrapButton = ui.Widgets.Button(font, "Wrap: off", 120, 30, || {
+        wrapping.value = 1 - wrapping.value
+        rich.data.wrap = wrapping.value
+        scroll.data.horizontal = if wrapping.value == 1 { 0 } else { 1 }
+        scroll.data.scrollX = 0
+        rich.markLayout()
+        scroll.markLayout()
+        if wrapButton.children.length > 0 {
+            wrapButton.children[0].data.text = if wrapping.value == 1 { "Wrap: on" } else { "Wrap: off" }
+            wrapButton.children[0].markLayout()
+        }
+    })
+
+    let editor = ui.Widgets.Col(ui.Insets.all(6), 6, [wrapButton, scroll])
+    editor.constraints.width = ui.Resizer.matchParent
+    editor.constraints.height = ui.Resizer.matchParent
+    editor
+}
+
+{
+    build,
+}

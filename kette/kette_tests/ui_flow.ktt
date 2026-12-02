@@ -1,0 +1,340 @@
+std.packages.ensure("std.ui")
+std.packages.ensure("std.sys")
+
+let { Font, Flow, FlowLayout, Insets, MouseDownEvent, MouseLeaveEvent, MouseMoveEvent, DragEvent, KeyDownEvent, OP_GLYPH, OP_RECT, Paint, Resizer, RichText, Scroll, ScrollEvent, Space, Widgets, rgb, ... } = std.ui
+
+let font = Font.fromJson(
+    JSON.parse(std.sys.file.File.open("kette/kette_tests/assets/atlas.json").readText()),
+    20
+)
+
+let space = Space.new(500, 400)
+let hover = Widgets.Box(24, 24, rgb(70, 110, 150))
+hover.constraints.width = Resizer.exact(24)
+hover.constraints.height = Resizer.exact(24)
+let entered = { value: 0 }
+hover.on(std.ui.MouseEnterEvent, |e| {
+    entered.value = 1
+    hover.color = rgb(200, 50, 50)
+    hover.markPaint()
+})
+
+let text = ""
+let i = 0
+while i < 40 {
+    text = text + "wrapped rich text with 你好世界 and an inline embed. "
+    i = i + 1
+}
+let rich = RichText.new([
+    Flow.text("Rich text\n", rgb(40, 48, 64), font, 0),
+    Flow.text(text, rgb(20, 20, 20), font, 0),
+    Flow.embed(hover),
+    Flow.text(" tail after embed.", rgb(80, 40, 20), font, 0)
+])
+rich.constraints.padding = Insets.all(8)
+let scroll = Scroll.new(rich, 0)
+scroll.constraints.width = Resizer.exact(240)
+scroll.constraints.height = Resizer.exact(90)
+space.root.addChild(scroll)
+space.pulse()
+
+let initialChanges = space.takeSegmentChanges()
+Test.assert(initialChanges.full, true)
+let planNodes = []
+space.plan.forEach(|seg| {
+    let name = if seg.node != null { seg.node.name } else { "root" }
+    if !planNodes.includes(name) {
+        planNodes.push(name)
+    }
+})
+Test.assert(planNodes.includes("scroll"), true)
+Test.assert(planNodes.includes("richtext"), true)
+
+let layout = rich.data.layout
+Test.assert(layout.lineCount > 1, true)
+Test.assert(layout.runs.length > 1, true)
+Test.assert(layout.embeds.length, 1)
+Test.assert(layout.embeds[0].w, 24)
+Test.assert(layout.embeds[0].h, 24)
+Test.assert(scroll.data.contentH > scroll.data.viewportH, true)
+
+let wide = 0
+layout.lines.forEach(|line| {
+    if line.width > wide { wide = line.width }
+})
+Test.assert(wide <= 241, true)
+
+space.clearDamage()
+let revision = rich.pInstanceRevision
+let layer = rich.pList
+let planVersion = space.planVersion
+space.enqueueEvent(ScrollEvent.create({ x: 40, y: 40, deltaX: 0, deltaY: -2 }))
+space.pulse()
+Test.assert(scroll.data.scrollY > 0, true)
+Test.assert(rich.y < 0, true)
+Test.assert(space.planVersion == planVersion, true)
+Test.assert(space.damageFull, 0)
+let scrollChanges = space.takeSegmentChanges()
+Test.assert(scrollChanges.full, false)
+Test.assert(scrollChanges.segments.length > 0, true)
+let scrolledContent = 0
+scrollChanges.segments.forEach(|seg| {
+    if seg.node == rich {
+        scrolledContent = scrolledContent + 1
+    }
+})
+Test.assert(scrollChanges.segments.length > 0, true)
+
+let embed = rich.data.layout.embeds[0]
+Scroll.scrollBy(scroll, 0, embed.y - 10)
+space.pulse()
+space.clearDamage()
+space.enqueueEvent(MouseMoveEvent.create({
+    x: hover.worldX + 2
+    y: hover.worldY + 2
+    modifiers: 0
+}))
+space.pulse()
+Test.assert(entered.value, 1)
+Test.assert(hover.color, rgb(200, 50, 50))
+
+// Horizontal scrolling moves the retained content layer without repacking.
+let wideSpace = Space.new(300, 200)
+let wideContent = Widgets.Box(420, 60, rgb(30, 80, 120))
+wideContent.constraints.width = Resizer.exact(420)
+wideContent.constraints.height = Resizer.exact(60)
+let hscroll = Scroll.new(wideContent, 1)
+hscroll.constraints.width = Resizer.exact(160)
+hscroll.constraints.height = Resizer.exact(80)
+wideSpace.root.addChild(hscroll)
+wideSpace.pulse()
+Test.assert(hscroll.data.contentW, 420)
+Scroll.scrollBy(hscroll, 100, 0)
+wideSpace.pulse()
+Test.assert(hscroll.data.scrollX, 100)
+Test.assert(wideContent.x < 0, true)
+
+// Direct position/size changes from resize handles must still refresh group offsets.
+let resizeSpace = Space.new(600, 400)
+let resizeRich = RichText.new([Flow.text("resize me", rgb(20, 20, 20), font, 0)])
+resizeRich.constraints.padding = Insets.all(8)
+let resizeScroll = Scroll.new(resizeRich, 0)
+let resizeWin = Widgets.Window("resize", 40, 40, 260, 180, resizeScroll)
+resizeSpace.root.addChild(resizeWin)
+resizeSpace.pulse()
+resizeWin.x = 90
+resizeWin.y = 70
+resizeWin.w = 300
+resizeWin.h = 220
+resizeWin.constraints.position.x = 90
+resizeWin.constraints.position.y = 70
+resizeWin.constraints.width = Resizer.exact(300)
+resizeWin.constraints.height = Resizer.exact(220)
+resizeWin.markLayout()
+resizeSpace.pulse()
+let resizeGroup = resizeSpace.groups[resizeWin.pGroup]
+Test.assert(resizeGroup.x, 90)
+Test.assert(resizeGroup.y, 70)
+Test.assert(resizeScroll.data.viewportW > 240, true)
+Test.assert(resizeRich.clipX0, resizeScroll.clipX0)
+Test.assert(resizeRich.clipX1, resizeScroll.clipX1)
+let wideRevision = resizeRich.pInstanceRevision
+let wideWidth = resizeRich.data.layoutWidth
+resizeWin.w = 380
+resizeWin.constraints.width = Resizer.exact(380)
+resizeWin.markLayout()
+resizeSpace.pulse()
+Test.assert(resizeRich.data.layoutWidth > wideWidth, true)
+Test.assert(resizeRich.pInstanceRevision > wideRevision, true)
+
+// Selecting across styled text items updates the shared document range.
+let selectSpace = Space.new(400, 300)
+let selectRich = RichText.new([
+    Flow.text("hello world this is selectable text", rgb(20, 20, 20), font, 0),
+    Flow.text(" more text", rgb(80, 40, 20), font, 0)
+])
+selectRich.constraints.width = Resizer.exact(240)
+selectRich.constraints.padding = Insets.all(8)
+selectSpace.root.addChild(selectRich)
+selectSpace.pulse()
+selectRich.dispatchEvent(MouseDownEvent.create({ x: 12, y: 12 }))
+selectRich.dispatchEvent(DragEvent.create({ x: 100, y: 12 }))
+Test.assert(selectRich.data.selectionStart, 0)
+Test.assert(selectRich.data.selectionEnd > 0, true)
+Test.assert(
+    Flow.selectedText(selectRich.data, selectRich.data.selectionStart, selectRich.data.selectionEnd),
+    "hello worl"
+)
+selectRich.markPaint()
+selectSpace.pulse()
+let selectOps = Paint.flatten(selectSpace.list)
+let selectionRects = 0
+let selectIndex = 0
+while selectIndex < selectOps.length {
+    if selectOps[selectIndex] == OP_RECT {
+        if selectOps[selectIndex + 5] == selectRich.data.selectionColor {
+            selectionRects = selectionRects + 1
+        }
+        selectIndex = selectIndex + 6
+    } else {
+        selectIndex = selectIndex + 1
+    }
+}
+Test.assert(selectionRects > 0, true)
+selectSpace.keyboard.focus(selectRich)
+selectSpace.enqueueEvent(KeyDownEvent.create({ key: 65, modifiers: 8 }))
+selectSpace.pulse()
+Test.assert(selectRich.data.selectionStart, 0)
+Test.assert(selectRich.data.selectionEnd, selectRich.data.length)
+
+// Hoverable text changes color and reports enter/leave.
+let hoverSpace = Space.new(300, 200)
+let enters = { value: 0 }
+let leaves = { value: 0 }
+let link = Flow.link(
+    "hover me",
+    rgb(10, 20, 30),
+    rgb(200, 30, 40),
+    font,
+    |item, e| { enters.value = enters.value + 1 },
+    |item, e| { leaves.value = leaves.value + 1 }
+)
+let hoverRich = RichText.new([link])
+hoverRich.constraints.width = Resizer.exact(160)
+hoverRich.constraints.padding = Insets.all(8)
+hoverSpace.root.addChild(hoverRich)
+hoverSpace.pulse()
+hoverRich.dispatchEvent(MouseMoveEvent.create({ x: 12, y: 12, modifiers: 0 }))
+Test.assert(enters.value, 1)
+Test.assert(link.hover, 1)
+hoverRich.markPaint()
+hoverSpace.pulse()
+let hoverOps = Paint.flatten(hoverSpace.list)
+let hoverGlyphs = 0
+let hoverIndex = 0
+while hoverIndex < hoverOps.length {
+    if hoverOps[hoverIndex] == OP_GLYPH {
+        if hoverOps[hoverIndex + 9] == rgb(200, 30, 40) {
+            hoverGlyphs = hoverGlyphs + 1
+        }
+        hoverIndex = hoverIndex + 12
+    } else if hoverOps[hoverIndex] == OP_RECT {
+        hoverIndex = hoverIndex + 6
+    } else {
+        hoverIndex = hoverIndex + 1
+    }
+}
+Test.assert(hoverGlyphs > 0, true)
+hoverRich.dispatchEvent(MouseLeaveEvent.create({ x: 200, y: 100, modifiers: 0 }))
+Test.assert(leaves.value, 1)
+Test.assert(link.hover, 0)
+
+// Hover keeps a small bounds box around a link so the pointer can reach a popup.
+let slopLink = Flow.link("slop", rgb(10, 20, 30), rgb(200, 30, 40), font, null, null)
+let slopTail = Flow.text("\ntail", rgb(20, 20, 20), font, 0)
+let slopRich = RichText.new([slopLink, slopTail])
+slopRich.constraints.padding = Insets.all(8)
+let slopSpace = Space.new(300, 200)
+slopSpace.root.addChild(slopRich)
+slopSpace.pulse()
+slopRich.dispatchEvent(MouseMoveEvent.create({ x: 12, y: 12, modifiers: 0 }))
+Test.assert(slopLink.hover, 1)
+let slopRect = FlowLayout.itemRect(slopRich.data, slopLink)
+Test.assert(slopRect.w > 0, true)
+Test.assert(slopRect.h > 0, true)
+slopRich.dispatchEvent(MouseMoveEvent.create({
+    x: 12
+    y: 8 + font.lineHeight + 3
+    modifiers: 0
+}))
+Test.assert(slopLink.hover, 1)
+slopRich.dispatchEvent(MouseMoveEvent.create({
+    x: 12
+    y: 8 + font.lineHeight + 40
+    modifiers: 0
+}))
+Test.assert(slopLink.hover, 0)
+
+// Atom/layout cache invalidates when flow content changes.
+let cacheSpace = Space.new(300, 200)
+let cacheItem = Flow.text("short text", rgb(20, 20, 20), font, 0)
+let cacheRich = RichText.new([cacheItem])
+cacheRich.constraints.width = Resizer.exact(220)
+cacheRich.constraints.padding = Insets.all(8)
+cacheSpace.root.addChild(cacheRich)
+cacheSpace.pulse()
+let firstRuns = cacheRich.data.layout.runs.length
+cacheItem.text = "short text with a much longer tail that has to wrap on another line and change the layout"
+cacheRich.markLayout()
+cacheSpace.pulse()
+Test.assert(cacheRich.data.layout.runs.length > firstRuns, true)
+Test.assert(cacheRich.data.layout.lineCount > 1, true)
+
+// Text buffers are reused while they fit.
+let reuseText = Flow.text("short text", rgb(20, 20, 20), font, 0)
+let reuseRich = RichText.new([reuseText])
+reuseRich.constraints.width = Resizer.exact(220)
+reuseRich.constraints.padding = Insets.all(8)
+let reuseSpace = Space.new(300, 200)
+reuseSpace.root.addChild(reuseRich)
+reuseSpace.pulse()
+let reuseGlyphs = reuseText.glyphData
+reuseText.text = "tiny text!"
+reuseRich.markLayout()
+reuseSpace.pulse()
+Test.assert(reuseText.glyphData == reuseGlyphs, true)
+
+// Explicit disposal releases FFI text buffers.
+reuseRich.dispose()
+Test.assert(reuseText.glyphData, null)
+
+// No-wrap flow keeps long lines; wrapped flow breaks them.
+let longText = "one two three four five six seven eight nine ten eleven twelve thirteen"
+let wrapRich = RichText.new([Flow.text(longText, rgb(20, 20, 20), font, 0)])
+wrapRich.constraints.width = Resizer.exact(120)
+wrapRich.constraints.padding = Insets.all(8)
+let wrapSpace = Space.new(300, 200)
+wrapSpace.root.addChild(wrapRich)
+wrapSpace.pulse()
+Test.assert(wrapRich.data.layout.lineCount > 1, true)
+
+let nowrapRich = RichText.new([Flow.text(longText, rgb(20, 20, 20), font, 0)], 0)
+nowrapRich.constraints.padding = Insets.all(8)
+let nowrapScroll = Scroll.new(nowrapRich, 1)
+nowrapScroll.constraints.width = Resizer.exact(120)
+nowrapScroll.constraints.height = Resizer.exact(80)
+let nowrapSpace = Space.new(300, 200)
+nowrapSpace.root.addChild(nowrapScroll)
+nowrapSpace.pulse()
+Test.assert(nowrapRich.data.layout.lineCount, 1)
+Test.assert(nowrapRich.data.layout.width > 120, true)
+Test.assert(nowrapScroll.data.contentW > nowrapScroll.data.viewportW, true)
+
+// Removing a child detaches it and drops its boundary group.
+let removeSpace = Space.new(300, 200)
+let removeBox = Widgets.Box(20, 20, rgb(20, 30, 40))
+let removeWin = Widgets.Window("remove", 10, 10, 120, 90, removeBox)
+removeSpace.root.addChild(removeWin)
+removeSpace.pulse()
+let removeGroup = removeWin.pGroup
+Test.assert(removeGroup > 0, true)
+removeSpace.root.removeChild(removeWin)
+removeSpace.pulse()
+Test.assert(removeSpace.root.children.length, 0)
+Test.assert(removeWin.pGroup, -1)
+Test.assert(removeSpace.groups[removeGroup], null)
+
+// Leaving the window clears hover targets.
+let leaveSpace = Space.new(200, 150)
+let leaveBox = Widgets.Box(100, 100, rgb(20, 20, 20))
+let leaveState = { entered: 0, left: 0 }
+leaveBox.on(std.ui.MouseEnterEvent, |e| { leaveState.entered = 1 })
+leaveBox.on(std.ui.MouseLeaveEvent, |e| { leaveState.left = 1 })
+leaveSpace.root.addChild(leaveBox)
+leaveSpace.pulse()
+leaveSpace.enqueueEvent(MouseMoveEvent.create({ x: 10, y: 10, modifiers: 0 }))
+leaveSpace.pulse()
+Test.assert(leaveState.entered, 1)
+leaveSpace.pointerLeave()
+leaveSpace.pulse()
+Test.assert(leaveState.left, 1)

@@ -1,0 +1,23 @@
+// Minimal OS-like host that opens the editor in a window.
+let ui = std.ui
+let { Widgets, rgb, ... } = std.ui
+
+let build = |width, height, font| {
+    let space = ui.Space.new(width, height)
+    space.root.color = rgb(24, 26, 32)
+    let editor = tool.editor.build(font)
+    let win = Widgets.Window(
+        "Kette Editor",
+        48,
+        48,
+        Math.max(360, width - 96),
+        Math.max(240, height - 96),
+        editor
+    )
+    space.root.addChild(win)
+    space
+}
+
+{
+    build,
+}

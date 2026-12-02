@@ -100,11 +100,14 @@ let raw = {
     post_empty_event: lib.fn("glfwPostEmptyEvent", [], void),
     focus_window: lib.fn("glfwFocusWindow", [Ptr], void),
     set_window_refresh_callback: lib.fn("glfwSetWindowRefreshCallback", [Ptr, Ptr], void),
+    set_window_size_callback: lib.fn("glfwSetWindowSizeCallback", [Ptr, Ptr], void),
     framebuffer_size: lib.fn("glfwGetFramebufferSize", [Ptr, Ptr, Ptr], void),
     window_size: lib.fn("glfwGetWindowSize", [Ptr, Ptr, Ptr], void),
     window_pos: lib.fn("glfwGetWindowPos", [Ptr, Ptr, Ptr], void),
     time: lib.fn("glfwGetTime", [], f64),
     set_cursor_pos_callback: lib.fn("glfwSetCursorPosCallback", [Ptr, Ptr], void),
+    set_cursor_enter_callback: lib.fn("glfwSetCursorEnterCallback", [Ptr, Ptr], void),
+    set_scroll_callback: lib.fn("glfwSetScrollCallback", [Ptr, Ptr], void),
     set_mouse_button_callback: lib.fn("glfwSetMouseButtonCallback", [Ptr, Ptr], void),
     get_cursor_pos: lib.fn("glfwGetCursorPos", [Ptr, Ptr, Ptr], void),
     get_mouse_button: lib.fn("glfwGetMouseButton", [Ptr, i32], i32),
@@ -246,8 +249,11 @@ let WindowTraits = {
         window.keyCallback = null
         window.charCallback = null
         window.cursorCallback = null
+        window.cursorEnterCallback = null
+        window.scrollCallback = null
         window.mouseCallback = null
         window.refreshCallback = null
+        window.sizeCallback = null
         state.windows = state.windows + 1
         window
     }
@@ -434,6 +440,24 @@ let WindowTraits = {
         window
     }
 
+    onCursorEnter: |callback| {
+        let wrapped = ffi.callback([Ptr, i32], void, |handle, entered| {
+            callback(entered)
+        })
+        self.cursorEnterCallback = wrapped
+        raw.set_cursor_enter_callback(self.handle, wrapped)
+        self
+    }
+
+    onScroll: |callback| {
+        let wrapped = ffi.callback([Ptr, f64, f64], void, |handle, x, y| {
+            callback(x, y)
+        })
+        self.scrollCallback = wrapped
+        raw.set_scroll_callback(self.handle, wrapped)
+        self
+    }
+
     onMouseButton: |callback| {
         let wrapped = ffi.callback([Ptr, i32, i32, i32], void, |handle, button, action, mods| {
             callback(button, Action.fromValue(action), mods)
@@ -449,6 +473,15 @@ let WindowTraits = {
         })
         self.refreshCallback = wrapped
         raw.set_window_refresh_callback(self.handle, wrapped)
+        self
+    }
+
+    onSize: |callback| {
+        let wrapped = ffi.callback([Ptr, i32, i32], void, |handle, w, h| {
+            callback(w, h)
+        })
+        self.sizeCallback = wrapped
+        raw.set_window_size_callback(self.handle, wrapped)
         self
     }
 
@@ -500,6 +533,8 @@ let WindowTraits = {
         self.keyCallback = null
         self.charCallback = null
         self.cursorCallback = null
+        self.cursorEnterCallback = null
+        self.scrollCallback = null
         if self.cursorList != null {
             self.cursorList.forEach(|cursor| {
                 raw.destroy_cursor(cursor)
@@ -509,6 +544,7 @@ let WindowTraits = {
         }
         self.mouseCallback = null
         self.refreshCallback = null
+        self.sizeCallback = null
         raw.destroy_window(self.handle)
         self.handle = null
         state.windows = state.windows - 1
@@ -527,10 +563,13 @@ let Window = {
     keyCallback: null
     charCallback: null
     cursorCallback: null
+    cursorEnterCallback: null
+    scrollCallback: null
     cursorName: null
     cursorHandles: null
     mouseCallback: null
     refreshCallback: null
+    sizeCallback: null
 }
 
 

@@ -1,8 +1,8 @@
 // Flat node, visuals, widgets and paint operations.
 let IllegalStateError = std.error.IllegalStateError
 let Thread = std.threads.Thread
-let { Constraints, FrameLayout, Insets, LeafLayout, LinearLayout, MAX_SIZE, Measure, Resizer, TextLayout, ... } = std.ui
-let { ClickEvent, DragEndEvent, DragEvent, DragStartEvent, EventDispatch, EventTargetTraits, KeyDownEvent, MouseDownEvent, MouseEnterEvent, MouseLeaveEvent, TextInputEvent, setFields, ... } = std.ui
+let { Constraints, FrameLayout, Insets, LayoutTraits, LeafLayout, LinearLayout, MAX_SIZE, Measure, Resizer, Spec, TextLayout, ... } = std.ui
+let { ClickEvent, DragEndEvent, DragEvent, DragStartEvent, EventDispatch, EventTargetTraits, KeyDownEvent, MouseDownEvent, MouseEnterEvent, MouseLeaveEvent, MouseMoveEvent, ScrollEvent, TextInputEvent, setFields, ... } = std.ui
 
 let OP_RECT = 1
 let OP_CLIP = 2
@@ -137,6 +137,7 @@ let NodeTraits = {
         n.visuals = RectVisual
         n.constraints = Constraints.new()
         n.measured = Measure.new()
+        n.pSegments = []
         n
     }
 
@@ -305,15 +306,41 @@ let NodeTraits = {
         self.pValid = true
         self.space.paintVersion = self.space.paintVersion + 1
         self.pInstanceRevision = self.pInstanceRevision + 1
-        self.space.queueSegment(self)
-        let n = self.owner
-        while n != null {
-            if n.paintBoundary == 1 {
-                n.pInstanceRevision = n.pInstanceRevision + 1
-                self.space.queueSegment(n)
+        let shape = []
+        let i = 0
+        let ops = self.pList
+        while i < ops.length {
+            let item = ops[i]
+            if item.ops != null {
+                shape.push(i)
+                i = i + 1
+            } else {
+                let arity = OP_ARITY[item]
+                if arity == null or arity <= 0 {
+                    arity = 1
+                }
+                i = i + arity
             }
-            n = n.owner
         }
+        if shape.length > 0 {
+            shape.push(ops.length)
+        }
+        let changedShape = self.pPlanSig == null or self.pPlanSig.length != shape.length
+        if !changedShape {
+            let k = 0
+            while k < shape.length {
+                if self.pPlanSig[k] != shape[k] {
+                    changedShape = true
+                    break
+                }
+                k = k + 1
+            }
+        }
+        self.pPlanSig = shape
+        if changedShape {
+            self.space.planCheck = 1
+        }
+        self.space.queueSegment(self)
         if self.pItem != null {
             self.pItem.ops = self.pList
         }
@@ -350,21 +377,27 @@ let NodeTraits = {
             self.pItem.ops = self.pList
             self.pItem.x = self.worldX - originX
             self.pItem.y = self.worldY - originY
-        } else {
-            self.space.root.markPaint()
         }
         self.rememberBounds()
         self
     }
 
     arrange: |x, y, w, h| {
-        let changed = self.x != x or self.y != y or self.w != w or self.h != h
+        let resized = self.arrangeW != w or self.arrangeH != h
+        let changed = self.arrangeX != x or self.arrangeY != y or resized
         self.layout.arrange(self, x, y, w, h)
+        self.arrangeX = x
+        self.arrangeY = y
+        self.arrangeW = w
+        self.arrangeH = h
         if changed {
             self.invalidateSpatial()
             if self.space != null {
                 if self.paintBoundary == 1 {
                     self.space.queueGroup(self)
+                }
+                if resized {
+                    self.markPaint()
                 }
                 self.space.markSubtreeGroups(self)
             }
@@ -486,7 +519,38 @@ let NodeTraits = {
         child
     }
 
+    removeChild: |child| {
+        let index = self.children.indexOf(child)
+        if index < 0 {
+            return self
+        }
+        if self.space != null {
+            child.ensureSpatial()
+            let b = child.invalidationBoundsInSpace()
+            let x0 = if b.x0 > child.clipX0 { b.x0 } else { child.clipX0 }
+            let y0 = if b.y0 > child.clipY0 { b.y0 } else { child.clipY0 }
+            let x1 = if b.x1 < child.clipX1 { b.x1 } else { child.clipX1 }
+            let y1 = if b.y1 < child.clipY1 { b.y1 } else { child.clipY1 }
+            self.space.damageRect(x0, y0, x1, y1)
+            self.space.unregisterBoundary(child)
+        }
+        let i = index
+        while i < self.children.length - 1 {
+            self.children[i] = self.children[i + 1]
+            i = i + 1
+        }
+        self.children.length = self.children.length - 1
+        child.owner = null
+        child.setSpace(null)
+        self.markLayout()
+        self.markPaint()
+        self
+    }
+
     markLayout: {
+        if self.layout != null and self.layout.invalidate != null {
+            self.layout.invalidate(self)
+        }
         self.invalidateSpatial()
         let* visit = |n, root| {
             if n != null {
@@ -522,6 +586,22 @@ let NodeTraits = {
         if self.visible != value {
             self.visible = value
             self.markPaint()
+            if self.paintBoundary == 1 and self.space != null {
+                let owner = self.owner
+                let boundary = null
+                while owner != null {
+                    if owner.paintBoundary == 1 {
+                        boundary = owner
+                        break
+                    }
+                    owner = owner.owner
+                }
+                if boundary != null {
+                    boundary.markPaint()
+                } else {
+                    self.space.root.markPaint()
+                }
+            }
         }
         self
     }
@@ -577,6 +657,25 @@ let NodeTraits = {
         }
         self
     }
+
+    dispose: {
+        if self.data != null {
+            if self.data.glyphData != null {
+                TextLayout.release(self.data)
+            }
+            if self.data.items != null {
+                self.data.items.forEach(|item| {
+                    if item.kind == :text {
+                        TextLayout.release(item)
+                    }
+                })
+            }
+        }
+        self.children.forEach(|child| {
+            child.dispose()
+        })
+        self
+    }
 }
 
 let Node = {
@@ -594,6 +693,10 @@ let Node = {
     y: 0
     w: 0
     h: 0
+    arrangeX: 0
+    arrangeY: 0
+    arrangeW: 0
+    arrangeH: 0
     constraints: null
     measured: null
     layout: null
@@ -622,7 +725,8 @@ let Node = {
     pGroup: -1
     pItem: null
     groupQueued: 0
-    pSegment: null
+    pSegments: null
+    pPlanSig: null
     segmentQueued: 0
     worldX: 0
     worldY: 0
@@ -644,6 +748,573 @@ let Node = {
     damageQueued: 0
     pMoved: 0
     pInstanceRevision: 0
+}
+
+// One inline item in a rich text flow. Text and embed items share one shape.
+let FlowItem = {
+    kind: :text
+    text: ""
+    font: null
+    color: 0
+    hoverColor: 0
+    hover: 0
+    onEnter: null
+    onLeave: null
+    wobble: 0
+    embed: null
+    advances: null
+    flags: null
+    flagData: null
+    glyphs: null
+    glyphData: null
+    glyphCapacity: 0
+    glyphCount: 0
+    flagCapacity: 0
+    metricsText: null
+    metricsFont: null
+}
+
+let Flow = {
+    text: |text, color, font, wobble| {
+        let item = FlowItem.clone()
+        item.kind = :text
+        item.text = text
+        item.color = color
+        item.font = font
+        item.wobble = if wobble == null { 0 } else { wobble }
+        item
+    }
+
+    embed: |node| {
+        let item = FlowItem.clone()
+        item.kind = :embed
+        item.embed = node
+        item
+    }
+
+    link: |text, color, hoverColor, font, onEnter, onLeave| {
+        let item = self.text(text, color, font, 0)
+        item.hoverColor = hoverColor
+        item.onEnter = onEnter
+        item.onLeave = onLeave
+        item
+    }
+
+    slice: |text, start, end| {
+        let out = ""
+        let i = start
+        while i < end {
+            out = out + text[i]
+            i = i + 1
+        }
+        out
+    }
+
+    selectedText: |data, start, end| {
+        let out = ""
+        let i = 0
+        while i < data.items.length {
+            let item = data.items[i]
+            let itemStart = data.itemOffsets[i]
+            let itemEnd = itemStart + (if item.kind == :text { item.text.length } else { 1 })
+            if item.kind == :embed {
+                if itemStart >= start and itemStart < end {
+                    out = out + " "
+                }
+            } else {
+                let from = Math.max(start, itemStart)
+                let to = Math.min(end, itemEnd)
+                let k = from
+                while k < to {
+                    out = out + item.text[k - itemStart]
+                    k = k + 1
+                }
+            }
+            i = i + 1
+        }
+        out
+    }
+}
+
+let FlowLayoutTraits = {
+    parent*: LayoutTraits
+
+    invalidate: |n| {
+        n.data.atoms = null
+        n.data.layout = null
+        n.data.layoutWidth = 0
+        n
+    }
+
+    build: |n, maxWidth| {
+        let items = n.data.items
+        let itemOffsets = []
+        let length = 0
+        items.forEach(|item| {
+            itemOffsets.push(length)
+            length = length + (if item.kind == :text { item.text.length } else { 1 })
+        })
+        let itemIndex = 0
+        let cached = n.data.atoms
+        let atoms = if cached != null { cached } else { [] }
+        if cached == null {
+        let atom = null
+        let breakNext = 0
+        let closeAtom = || {
+            if atom != null {
+                atoms.push(atom)
+                atom = null
+            }
+        }
+        let ensureAtom = || {
+            if atom == null {
+                atom = {
+                    runs: []
+                    width: 0
+                    height: 0
+                    ascent: 0
+                    textHeight: 0
+                    embed: null
+                    breakBefore: breakNext
+                    newline: 0
+                }
+                breakNext = 0
+            }
+            atom
+        }
+        let appendChar = |item, itemIndex, index, advance| {
+            let a = ensureAtom()
+            let last = if a.runs.length > 0 { a.runs[a.runs.length - 1] } else { null }
+            if last != null and last.item == item and last.end == index {
+                last.end = index + 1
+                last.width = last.width + advance
+            } else {
+                a.runs.push({
+                    item: item
+                    itemIndex: itemIndex
+                    start: index
+                    end: index + 1
+                    width: advance
+                })
+            }
+            a.width = a.width + advance
+            if item.font.lineHeight > a.height { a.height = item.font.lineHeight }
+            if item.font.lineHeight > a.textHeight { a.textHeight = item.font.lineHeight }
+            if item.font.ascender > a.ascent { a.ascent = item.font.ascender }
+        }
+
+        items.forEach(|item| {
+            if item.kind == :embed {
+                closeAtom()
+                let child = item.embed
+                let cw = child.constraints.width
+                let ch = child.constraints.height
+                let wSpec = if cw.kind == :exact { Spec.exact(cw.value) } else { Spec.atMost(maxWidth) }
+                let hSpec = if ch.kind == :exact { Spec.exact(ch.value) } else { Spec.unbounded(0) }
+                let m = child.measure(wSpec, hSpec)
+                atoms.push({
+                    runs: []
+                    width: m.w
+                    height: m.h
+                    ascent: 0
+                    textHeight: 0
+                    embed: child
+                    itemIndex: itemIndex
+                    breakBefore: 1
+                    newline: 0
+                })
+                breakNext = 0
+            } else {
+                TextLayout.ensureMetrics(item)
+                let i = 0
+                while i < item.text.length {
+                    let flag = item.flags[i]
+                    let advance = item.advances[i]
+                    if flag == 2 {
+                        closeAtom()
+                        atoms.push({
+                            runs: []
+                            width: 0
+                            height: item.font.lineHeight
+                            ascent: item.font.ascender
+                            textHeight: item.font.lineHeight
+                            embed: null
+                            itemIndex: itemIndex
+                            breakBefore: 1
+                            newline: 1
+                        })
+                        breakNext = 1
+                    } else if flag == 1 {
+                        appendChar(item, itemIndex, i, advance)
+                        closeAtom()
+                        breakNext = 1
+                    } else {
+                        let atStart = atom == null or atom.width == 0
+                        appendChar(item, itemIndex, i, advance)
+                        if flag == 3 and atStart {
+                            ensureAtom().breakBefore = 0
+                        }
+                    }
+                    i = i + 1
+                }
+            }
+            itemIndex = itemIndex + 1
+        })
+        closeAtom()
+        n.data.atoms = atoms
+        }
+
+        if cached != null {
+            atoms.forEach(|a| {
+                if a.embed != null {
+                    let child = a.embed
+                    let cw = child.constraints.width
+                    let ch = child.constraints.height
+                    let wSpec = if cw.kind == :exact { Spec.exact(cw.value) } else { Spec.atMost(maxWidth) }
+                    let hSpec = if ch.kind == :exact { Spec.exact(ch.value) } else { Spec.unbounded(0) }
+                    let m = child.measure(wSpec, hSpec)
+                    a.width = m.w
+                    a.height = m.h
+                    a.ascent = 0
+                    a.textHeight = 0
+                }
+            })
+        }
+
+        // Long unbreakable words fall back to character atoms.
+        let flow = []
+        atoms.forEach(|a| {
+            if a.embed == null and a.width > maxWidth and a.runs.length > 0 {
+                let first = 1
+                a.runs.forEach(|run| {
+                    let i = run.start
+                    while i < run.end {
+                        flow.push({
+                            runs: [{
+                                item: run.item
+                                itemIndex: run.itemIndex
+                                start: i
+                                end: i + 1
+                                width: run.item.advances[i]
+                            }]
+                            width: run.item.advances[i]
+                            height: run.item.font.lineHeight
+                            ascent: run.item.font.ascender
+                            textHeight: run.item.font.lineHeight
+                            embed: null
+                            breakBefore: if first == 1 { a.breakBefore } else { 1 }
+                            newline: 0
+                        })
+                        first = 0
+                        i = i + 1
+                    }
+                })
+            } else {
+                flow.push(a)
+            }
+        })
+
+        let lines = []
+        let runs = []
+        let embeds = []
+        let contentW = 0
+        let lineY = 0
+        let line = null
+        let ensureLine = || {
+            if line == null {
+                line = { atoms: [], width: 0, height: 0, ascent: 0, textHeight: 0 }
+            }
+            line
+        }
+        let finishLine = || {
+            if line != null {
+                let extra = Math.floor((line.height - line.textHeight) / 2)
+                let baseline = lineY + extra + line.ascent
+                let penX = 0
+                let lineRuns = []
+                let lineEmbeds = []
+                let lineEntries = []
+                let endOffset = if line.atoms.length > 0 and line.atoms[0].itemIndex != null {
+                    itemOffsets[line.atoms[0].itemIndex]
+                } else {
+                    0
+                }
+                line.atoms.forEach(|a| {
+                    if a.embed != null {
+                        let embed = {
+                            kind: :embed
+                            node: a.embed
+                            itemIndex: a.itemIndex
+                            x: penX
+                            y: lineY + Math.floor((line.height - a.height) / 2)
+                            w: a.width
+                            h: a.height
+                        }
+                        embeds.push(embed)
+                        lineEmbeds.push(embed)
+                        lineEntries.push(embed)
+                        let next = itemOffsets[a.itemIndex] + 1
+                        if next > endOffset { endOffset = next }
+                        penX = penX + a.width
+                    } else {
+                        a.runs.forEach(|run| {
+                            let width = 0
+                            let i = run.start
+                            while i < run.end {
+                                width = width + run.item.advances[i]
+                                i = i + 1
+                            }
+                            let previous = if lineRuns.length > 0 {
+                                lineRuns[lineRuns.length - 1]
+                            } else {
+                                null
+                            }
+                            if previous != null and previous.item == run.item and
+                                previous.end == run.start {
+                                previous.end = run.end
+                                previous.width = previous.width + width
+                            } else {
+                                let placed = {
+                                    kind: :run
+                                    item: run.item
+                                    itemIndex: run.itemIndex
+                                    start: run.start
+                                    end: run.end
+                                    x: penX
+                                    y: baseline - run.item.font.ascender
+                                    lineY: lineY
+                                    lineHeight: line.height
+                                    width: width
+                                }
+                                runs.push(placed)
+                                lineRuns.push(placed)
+                                lineEntries.push(placed)
+                            }
+                            let next = itemOffsets[run.itemIndex] + run.end
+                            if next > endOffset { endOffset = next }
+                            penX = penX + width
+                        })
+                    }
+                })
+                if line.width > contentW { contentW = line.width }
+                lines.push({
+                    y: lineY
+                    width: line.width
+                    height: line.height
+                    ascent: extra + line.ascent
+                    textHeight: line.textHeight
+                    runs: lineRuns
+                    embeds: lineEmbeds
+                    entries: lineEntries
+                    endOffset: endOffset
+                })
+                lineY = lineY + line.height
+                line = null
+            }
+        }
+
+        flow.forEach(|a| {
+            if a.newline == 1 {
+                ensureLine()
+                finishLine()
+            } else {
+                let current = ensureLine()
+                if current.width > 0 and a.width > 0 and
+                    current.width + a.width > maxWidth and a.breakBefore == 1 {
+                    finishLine()
+                }
+                let target = ensureLine()
+                target.atoms.push(a)
+                target.width = target.width + a.width
+                if a.height > target.height { target.height = a.height }
+                if a.ascent > target.ascent { target.ascent = a.ascent }
+                if a.textHeight > target.textHeight { target.textHeight = a.textHeight }
+            }
+        })
+        finishLine()
+        {
+            lines: lines
+            runs: runs
+            embeds: embeds
+            width: contentW
+            height: lineY
+            ascent: if lines.length > 0 { lines[0].ascent } else { 0 }
+            lineCount: lines.length
+            itemOffsets: itemOffsets
+            length: length
+        }
+    }
+
+    measure: |n, wSpec, hSpec| {
+        let pad = n.constraints.padding
+        let maxWidth = if n.data.wrap == 0 or wSpec.mode == :unbounded {
+            MAX_SIZE
+        } else {
+            Math.max(1, wSpec.size - pad.width)
+        }
+        let layout = if n.data.layout != null and n.data.layoutWidth == maxWidth {
+            n.data.layout
+        } else {
+            let next = self.build(n, maxWidth)
+            n.data.layout = next
+            n.data.layoutWidth = maxWidth
+            next
+        }
+        n.data.itemOffsets = layout.itemOffsets
+        n.data.length = layout.length
+        let m = Measure.new()
+        m.w = self.limitW(n, self.resolve(layout.width + pad.width, wSpec), wSpec)
+        m.h = self.limitH(n, self.resolve(layout.height + pad.height, hSpec), hSpec)
+        m.minW = self.limitW(n, pad.width + 1, wSpec)
+        m.maxW = layout.width + pad.width
+        m.minH = self.limitH(n, 0, hSpec)
+        m.maxH = layout.height + pad.height
+        m.baseline = (if layout.height > 0 { layout.ascent } else { 0 }) + pad.t
+        n.measured = m
+        m
+    }
+
+    arrange: |n, x, y, w, h| {
+        n.x = x
+        n.y = y
+        n.w = w
+        n.h = h
+        let pad = n.constraints.padding
+        let innerW = if n.data.wrap == 0 {
+            MAX_SIZE
+        } else {
+            Math.max(1, w - pad.width)
+        }
+        let layout = if n.data.layout != null and n.data.layoutWidth == innerW {
+            n.data.layout
+        } else {
+            let next = self.build(n, innerW)
+            n.data.layout = next
+            n.data.layoutWidth = innerW
+            next
+        }
+        n.data.itemOffsets = layout.itemOffsets
+        n.data.length = layout.length
+        layout.embeds.forEach(|embed| {
+            embed.node.arrange(pad.l + embed.x, pad.t + embed.y, embed.w, embed.h)
+        })
+        n
+    }
+
+    indexAt: |t, x, y| {
+        let layout = t.layout
+        if layout == null or layout.lines.length == 0 {
+            return 0
+        }
+        let lines = layout.lines
+        if y < lines[0].y {
+            return 0
+        }
+        let line = lines[lines.length - 1]
+        let i = 0
+        while i < lines.length {
+            if y < lines[i].y + lines[i].height {
+                line = lines[i]
+                break
+            }
+            i = i + 1
+        }
+        let result = if line.endOffset != null { line.endOffset } else { 0 }
+        let found = 0
+        line.entries.forEach(|entry| {
+            if found == 0 {
+                let itemOffset = t.itemOffsets[entry.itemIndex]
+                if x < entry.x {
+                    result = itemOffset + (if entry.kind == :run { entry.start } else { 0 })
+                    found = 1
+                } else if entry.kind == :embed {
+                    if x < entry.x + entry.w {
+                        result = itemOffset
+                        found = 1
+                    }
+                } else if x <= entry.x + entry.width {
+                    let pen = entry.x
+                    let index = entry.start
+                    while index < entry.end {
+                        if x < pen + entry.item.advances[index] * 0.5 {
+                            break
+                        }
+                        pen = pen + entry.item.advances[index]
+                        index = index + 1
+                    }
+                    result = itemOffset + index
+                    found = 1
+                }
+            }
+        })
+        result
+    }
+
+    itemRect: |t, item| {
+        let layout = t.layout
+        let x0 = MAX_SIZE
+        let y0 = MAX_SIZE
+        let x1 = -MAX_SIZE
+        let y1 = -MAX_SIZE
+        if layout != null {
+            layout.runs.forEach(|run| {
+                if run.item == item {
+                    if run.x < x0 { x0 = run.x }
+                    if run.lineY < y0 { y0 = run.lineY }
+                    if run.x + run.width > x1 { x1 = run.x + run.width }
+                    if run.lineY + run.lineHeight > y1 { y1 = run.lineY + run.lineHeight }
+                }
+            })
+            if item.embed != null {
+                layout.embeds.forEach(|embed| {
+                    if embed.node == item.embed {
+                        if embed.x < x0 { x0 = embed.x }
+                        if embed.y < y0 { y0 = embed.y }
+                        if embed.x + embed.w > x1 { x1 = embed.x + embed.w }
+                        if embed.y + embed.h > y1 { y1 = embed.y + embed.h }
+                    }
+                })
+            }
+        }
+        if x1 < x0 {
+            return { x: 0, y: 0, w: 0, h: 0 }
+        }
+        {
+            x: x0
+            y: y0
+            w: x1 - x0
+            h: y1 - y0
+        }
+    }
+
+    nearItem: |t, item, x, y, slop| {
+        let layout = t.layout
+        if layout == null {
+            return 0
+        }
+        let found = 0
+        layout.runs.forEach(|run| {
+            if found == 0 and run.item == item and
+                x >= run.x - slop and x <= run.x + run.width + slop and
+                y >= run.lineY - slop and y <= run.lineY + run.lineHeight + slop {
+                found = 1
+            }
+        })
+        if found == 0 and item.embed != null {
+            layout.embeds.forEach(|embed| {
+                if found == 0 and embed.node == item.embed and
+                    x >= embed.x - slop and x <= embed.x + embed.w + slop and
+                    y >= embed.y - slop and y <= embed.y + embed.h + slop {
+                    found = 1
+                }
+            })
+        }
+        found
+    }
+}
+
+let FlowLayout = {
+    traits*: FlowLayoutTraits
 }
 
 let Widgets = {
@@ -709,7 +1380,9 @@ let Widgets = {
                 flagData: null
                 glyphs: null
                 glyphData: null
+                glyphCapacity: 0
                 glyphCount: 0
+                flagCapacity: 0
                 lineData: null
                 lineCapacity: 0
                 layoutMetrics: null
@@ -1253,7 +1926,45 @@ let Paint = {
     textRun: |list, item, dx, dy| {
         let run = item.run
         let font = run.font
-        if font == null or run.lines == null {
+        if font == null {
+            return
+        }
+        if item.start != null {
+            let penX = item.x + dx
+            let baseline = item.y + dy + font.ascender
+            let i = item.start
+            while i < item.end {
+                let glyph = run.glyphs[i]
+                if glyph != null {
+                    let w = glyph.planeR - glyph.planeL
+                    let h = glyph.planeB - glyph.planeT
+                    if w > 0 and h > 0 and glyph.atlasR > glyph.atlasL {
+                        let atlasWidth = font.atlasWidthOf(glyph.atlasPage)
+                        let atlasHeight = font.atlasHeightOf(glyph.atlasPage)
+                        self.glyph(
+                            list,
+                            penX + glyph.planeL,
+                            baseline + glyph.planeT,
+                            w,
+                            h,
+                            glyph.atlasL / atlasWidth,
+                            glyph.atlasT / atlasHeight,
+                            glyph.atlasR / atlasWidth,
+                            glyph.atlasB / atlasHeight,
+                            item.color,
+                            font.pxRange,
+                            font.atlasHandleOf(glyph.atlasPage)
+                        )
+                    }
+                    penX = penX + glyph.advance
+                } else {
+                    penX = penX + font.fallbackAdvance
+                }
+                i = i + 1
+            }
+            return
+        }
+        if run.lines == null {
             return
         }
         let lineIndex = 0
@@ -1311,6 +2022,476 @@ let Paint = {
     }
 }
 
+let RichTextVisual = {
+    traits*: VisualTraits
+    paint: |node, list, x, y| {
+        let layout = node.data.layout
+        if layout != null {
+            let pad = node.constraints.padding
+            let viewTop = node.data.viewportY0
+            let viewBottom = node.data.viewportY1
+            let start = Math.min(node.data.selectionStart, node.data.selectionEnd)
+            let end = Math.max(node.data.selectionStart, node.data.selectionEnd)
+            if start < end {
+                layout.lines.forEach(|line| {
+                    if viewTop == null or (line.y + line.height >= viewTop and line.y <= viewBottom) {
+                    line.entries.forEach(|entry| {
+                        let itemOffset = node.data.itemOffsets[entry.itemIndex]
+                        if entry.kind == :embed {
+                            if itemOffset >= start and itemOffset < end {
+                                Paint.rect(
+                                    list,
+                                    x + pad.l + entry.x,
+                                    y + pad.t + entry.y,
+                                    entry.w,
+                                    entry.h,
+                                    node.data.selectionColor
+                                )
+                            }
+                        } else {
+                            let from = Math.max(entry.start, start - itemOffset)
+                            let to = Math.min(entry.end, end - itemOffset)
+                            if from < to {
+                                let first = 0
+                                let i = entry.start
+                                while i < from {
+                                    first = first + entry.item.advances[i]
+                                    i = i + 1
+                                }
+                                let width = 0
+                                i = from
+                                while i < to {
+                                    width = width + entry.item.advances[i]
+                                    i = i + 1
+                                }
+                                Paint.rect(
+                                    list,
+                                    x + pad.l + entry.x + first,
+                                    y + pad.t + entry.lineY,
+                                    width,
+                                    entry.item.font.lineHeight,
+                                    node.data.selectionColor
+                                )
+                            }
+                        }
+                    })
+                    }
+                })
+            }
+            layout.runs.forEach(|run| {
+                if (viewTop == null or (run.lineY + run.lineHeight >= viewTop and run.lineY <= viewBottom)) and
+                    run.item.font != null {
+                    list.push({
+                        run: run.item
+                        start: run.start
+                        end: run.end
+                        color: if run.item.hover == 1 and run.item.hoverColor != 0 {
+                            run.item.hoverColor
+                        } else {
+                            run.item.color
+                        }
+                        wobble: run.item.wobble
+                        x: x + pad.l + run.x
+                        y: y + pad.t + run.y
+                    })
+                }
+            })
+        }
+        node
+    }
+}
+
+let RichText = {
+    new: |items, wrap| {
+        let wrapping = if wrap == null { 1 } else { wrap }
+        let n = Node.create({
+            name: "richtext"
+            layout: FlowLayout
+            visuals: RichTextVisual
+        })
+        n.constraints.width = Resizer.fitLimited(MAX_SIZE)
+        n.constraints.height = Resizer.fit
+        n.data = {
+            items: items
+            wrap: wrapping
+            atoms: null
+            layout: null
+            layoutWidth: 0
+            itemOffsets: []
+            length: 0
+            selectionStart: 0
+            selectionEnd: 0
+            selecting: 0
+            selectionColor: rgb(190, 210, 240)
+            hoverItem: null
+            hoverSlop: 6
+            viewportY0: null
+            viewportY1: null
+            updateViewport: null
+        }
+        n.data.updateViewport = |scrollY, viewportH| {
+            let current = n.data.layout
+            if current != null and current.lines.length < 200 {
+                if n.data.viewportY0 != null {
+                    n.data.viewportY0 = null
+                    n.data.viewportY1 = null
+                    current.embeds.forEach(|embed| {
+                        embed.node.visible = 1
+                    })
+                    n.markPaint()
+                }
+                return n
+            }
+            let lineHeight = if n.data.layout != null and n.data.layout.lines.length > 0 {
+                n.data.layout.lines[0].height
+            } else {
+                32
+            }
+            let chunk = Math.max(1, lineHeight * 4)
+            let anchor = Math.floor(scrollY / chunk) * chunk
+            let y0 = Math.max(0, anchor - chunk)
+            let y1 = anchor + viewportH + chunk
+            let changed = n.data.viewportY0 != y0 or n.data.viewportY1 != y1
+            if changed {
+                n.data.viewportY0 = y0
+                n.data.viewportY1 = y1
+            }
+            let embedsChanged = 0
+            let layout = n.data.layout
+            if layout != null {
+                layout.embeds.forEach(|embed| {
+                    let visible = embed.y + embed.h >= y0 and embed.y <= y1
+                    if (embed.node.visible == 1) != visible {
+                        embed.node.visible = if visible { 1 } else { 0 }
+                        embedsChanged = 1
+                    }
+                })
+            }
+            if changed or embedsChanged == 1 {
+                n.ensureSpatial()
+                n.markPaint()
+            }
+            n
+        }
+        n.cursor = "text"
+        let selectionIndex = |e| {
+            let p = e.localPosition()
+            let pad = n.constraints.padding
+            FlowLayout.indexAt(n.data, p.x - pad.l, p.y - pad.t)
+        }
+        let clearHover = |e| {
+            let old = n.data.hoverItem
+            if old != null {
+                old.hover = 0
+                if old.onLeave != null {
+                    old.onLeave(old, e)
+                }
+                n.data.hoverItem = null
+                n.markPaint()
+            }
+        }
+        n.on(MouseMoveEvent, |e| {
+            let index = selectionIndex(e)
+            let items = n.data.items
+            let item = null
+            let i = 0
+            while i < items.length {
+                let itemStart = n.data.itemOffsets[i]
+                let itemEnd = itemStart + (if items[i].kind == :text { items[i].text.length } else { 1 })
+                if (index >= itemStart and index < itemEnd) or
+                    (i == items.length - 1 and index == itemEnd) {
+                    item = items[i]
+                    break
+                }
+                i = i + 1
+            }
+            if (item == null or (item != n.data.hoverItem and item.hoverColor == 0 and item.onEnter == null)) and
+                n.data.hoverItem != null and n.data.hoverSlop > 0 {
+                let p = e.localPosition()
+                let pad = n.constraints.padding
+                if FlowLayout.nearItem(
+                    n.data,
+                    n.data.hoverItem,
+                    p.x - pad.l,
+                    p.y - pad.t,
+                    n.data.hoverSlop
+                ) {
+                    item = n.data.hoverItem
+                }
+            }
+            let old = n.data.hoverItem
+            if item != old {
+                if old != null {
+                    old.hover = 0
+                    if old.onLeave != null {
+                        old.onLeave(old, e)
+                    }
+                }
+                n.data.hoverItem = null
+                if item != null and (item.hoverColor != 0 or item.onEnter != null) {
+                    item.hover = 1
+                    n.data.hoverItem = item
+                    if item.onEnter != null {
+                        item.onEnter(item, e)
+                    }
+                }
+                n.markPaint()
+            }
+        })
+        n.on(MouseLeaveEvent, |e| {
+            clearHover(e)
+        })
+        n.on(MouseDownEvent, |e| {
+            if n.space != null {
+                n.space.keyboard.focus(n)
+            }
+            let index = selectionIndex(e)
+            n.data.selectionStart = index
+            n.data.selectionEnd = index
+            n.data.selecting = 1
+            n.markPaint()
+            e.consume()
+        })
+        n.on(DragStartEvent, |e| {
+            n.data.selecting = 1
+            e.consume()
+        })
+        n.on(DragEvent, |e| {
+            if n.data.selecting == 1 {
+                n.data.selectionEnd = selectionIndex(e)
+                n.markPaint()
+                e.consume()
+            }
+        })
+        n.on(DragEndEvent, |e| {
+            n.data.selecting = 0
+            e.consume()
+        })
+        n.on(KeyDownEvent, |e| {
+            let command = (e.modifiers &&& 8) != 0 or (e.modifiers &&& 2) != 0
+            if command and e.key == 67 {
+                let start = Math.min(n.data.selectionStart, n.data.selectionEnd)
+                let end = Math.max(n.data.selectionStart, n.data.selectionEnd)
+                if start < end and std.sys != null and std.sys.copyText != null {
+                    std.sys.copyText(Flow.selectedText(n.data, start, end))
+                }
+                e.consume()
+            } else if command and e.key == 65 {
+                n.data.selectionStart = 0
+                n.data.selectionEnd = n.data.length
+                n.markPaint()
+                e.consume()
+            } else if e.key == :escape {
+                n.data.selectionStart = 0
+                n.data.selectionEnd = 0
+                n.markPaint()
+                e.consume()
+            }
+        })
+        items.forEach(|item| {
+            if item.kind == :embed and item.embed != null {
+                n.addChild(item.embed)
+            }
+        })
+        n
+    }
+
+    dispose: |node| {
+        node.dispose()
+    }
+}
+
+let ScrollLayoutTraits = {
+    parent*: LayoutTraits
+
+    measure: |n, wSpec, hSpec| {
+        let pad = n.constraints.padding
+        let availableW = if wSpec.mode == :unbounded {
+            MAX_SIZE
+        } else {
+            Math.max(1, wSpec.size - pad.width)
+        }
+        let contentSpec = if n.data.content.constraints.width.kind == :exact {
+            Spec.exact(n.data.content.constraints.width.value)
+        } else if n.data.horizontal == 1 {
+            Spec.unbounded(0)
+        } else {
+            Spec.atMost(availableW)
+        }
+        let contentHSpec = if n.data.content.constraints.height.kind == :exact {
+            Spec.exact(n.data.content.constraints.height.value)
+        } else {
+            Spec.unbounded(0)
+        }
+        let cm = n.data.content.measure(contentSpec, contentHSpec)
+        let viewportW = if wSpec.mode == :unbounded { cm.w } else { availableW }
+        let viewportH = if hSpec.mode == :unbounded {
+            cm.h
+        } else {
+            Math.max(1, hSpec.size - pad.height)
+        }
+        n.data.contentW = cm.w
+        n.data.contentH = cm.h
+        n.data.viewportW = viewportW
+        n.data.viewportH = viewportH
+        let m = Measure.new()
+        m.w = self.limitW(n, self.resolve(viewportW + pad.width, wSpec), wSpec)
+        m.h = self.limitH(n, self.resolve(viewportH + pad.height, hSpec), hSpec)
+        m.minW = self.limitW(n, pad.width + 1, wSpec)
+        m.maxW = cm.w + pad.width
+        m.minH = self.limitH(n, pad.height + 1, hSpec)
+        m.maxH = cm.h + pad.height
+        n.measured = m
+        m
+    }
+
+    arrange: |n, x, y, w, h| {
+        n.x = x
+        n.y = y
+        n.w = w
+        n.h = h
+        let pad = n.constraints.padding
+        let viewportW = Math.max(1, w - pad.width)
+        let viewportH = Math.max(1, h - pad.height)
+        let contentW = if n.data.horizontal == 1 {
+            Math.max(n.data.contentW, viewportW)
+        } else {
+            viewportW
+        }
+        let contentH = Math.max(n.data.contentH, viewportH)
+        n.data.contentW = contentW
+        n.data.contentH = contentH
+        n.data.viewportW = viewportW
+        n.data.viewportH = viewportH
+        let maxX = Math.max(0, contentW - viewportW)
+        let maxY = Math.max(0, contentH - viewportH)
+        if n.data.scrollX > maxX { n.data.scrollX = maxX }
+        if n.data.scrollY > maxY { n.data.scrollY = maxY }
+        n.data.content.arrange(
+            pad.l - n.data.scrollX,
+            pad.t - n.data.scrollY,
+            contentW,
+            contentH
+        )
+        if n.data.content.data != null and n.data.content.data.updateViewport != null {
+            n.data.content.data.updateViewport(n.data.scrollY, viewportH)
+        }
+        n
+    }
+}
+
+let ScrollLayout = {
+    traits*: ScrollLayoutTraits
+}
+
+let ScrollVisual = {
+    traits*: VisualTraits
+    paint: |node, list, x, y| {
+        let data = node.data
+        let pad = node.constraints.padding
+        let width = node.w - pad.width
+        let height = node.h - pad.height
+        let track = rgb(40, 42, 48)
+        let thumb = rgb(120, 124, 136)
+        let bar = 8
+        if data.contentH > data.viewportH {
+            let maxScroll = data.contentH - data.viewportH
+            let thumbHeight = Math.max(24, Math.floor(data.viewportH * data.viewportH / data.contentH))
+            let travel = data.viewportH - thumbHeight
+            let offset = if maxScroll > 0 {
+                Math.floor(data.scrollY * travel / maxScroll)
+            } else {
+                0
+            }
+            let bx = x + pad.l + width - bar
+            Paint.rect(list, bx, y + pad.t, bar, data.viewportH, track)
+            Paint.rect(list, bx + 2, y + pad.t + offset, bar - 4, thumbHeight, thumb)
+        }
+        if data.contentW > data.viewportW {
+            let maxScroll = data.contentW - data.viewportW
+            let thumbWidth = Math.max(24, Math.floor(data.viewportW * data.viewportW / data.contentW))
+            let travel = data.viewportW - thumbWidth
+            let offset = if maxScroll > 0 {
+                Math.floor(data.scrollX * travel / maxScroll)
+            } else {
+                0
+            }
+            let by = y + pad.t + height - bar
+            Paint.rect(list, x + pad.l, by, data.viewportW, bar, track)
+            Paint.rect(list, x + pad.l + offset, by + 2, thumbWidth, bar - 4, thumb)
+        }
+        node
+    }
+}
+
+let scrollNode = |view, dx, dy| {
+    let data = view.data
+    let maxX = Math.max(0, data.contentW - data.viewportW)
+    let maxY = Math.max(0, data.contentH - data.viewportH)
+    let nextX = Math.min(maxX, Math.max(0, data.scrollX + dx))
+    let nextY = Math.min(maxY, Math.max(0, data.scrollY + dy))
+    if nextX != data.scrollX or nextY != data.scrollY {
+        data.scrollX = nextX
+        data.scrollY = nextY
+        let pad = view.constraints.padding
+        let content = data.content
+        content.x = pad.l - nextX
+        content.y = pad.t - nextY
+        content.invalidateSpatial()
+        if content.data != null and content.data.updateViewport != null {
+            content.data.updateViewport(nextY, data.viewportH)
+        }
+        content.requestPaint()
+        view.markPaint()
+        if view.space != null {
+            view.space.requestPulse()
+        }
+    }
+    view
+}
+
+let Scroll = {
+    new: |content, horizontal| {
+        let n = Node.create({
+            name: "scroll"
+            layout: ScrollLayout
+            visuals: ScrollVisual
+        })
+        n.clip = 1
+        n.paintBoundary = 1
+        n.boundary = 1
+        n.constraints.width = Resizer.matchParent
+        n.constraints.height = Resizer.matchParent
+        content.boundary = 1
+        content.paintBoundary = 1
+        n.data = {
+            content: content
+            scrollX: 0
+            scrollY: 0
+            contentW: 0
+            contentH: 0
+            viewportW: 0
+            viewportH: 0
+            horizontal: if horizontal == null { 0 } else { horizontal }
+            wheelStep: 48
+        }
+        n.addChild(content)
+        n.on(ScrollEvent, |e| {
+            scrollNode(n, -e.deltaX * n.data.wheelStep, -e.deltaY * n.data.wheelStep)
+            e.consume()
+        })
+        n
+    }
+
+    scrollBy: |view, dx, dy| {
+        scrollNode(view, dx, dy)
+    }
+
+    scrollTo: |view, x, y| {
+        scrollNode(view, x - view.data.scrollX, y - view.data.scrollY)
+    }
+}
+
 let Windows = {
     raise: |world, win| {
         if world.children.length > 0 and world.children[world.children.length - 1] == win {
@@ -1347,6 +2528,14 @@ let Windows = {
     TextVisual,
     NodeTraits,
     Node,
+    FlowItem,
+    Flow,
+    FlowLayout,
+    RichTextVisual,
+    RichText,
+    ScrollLayout,
+    ScrollVisual,
+    Scroll,
     Widgets,
     Splitter,
     Paint,

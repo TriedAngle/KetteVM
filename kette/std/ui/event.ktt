@@ -170,6 +170,7 @@ let MouseEnterEvent = EventType.new("mouse_enter", MouseEvent, MouseEventValue)
 let MouseLeaveEvent = EventType.new("mouse_leave", MouseEvent, MouseEventValue)
 let ClickEvent = EventType.new("click", MouseEvent, MouseEventValue)
 let DoubleClickEvent = EventType.new("double_click", MouseEvent, MouseEventValue)
+let ScrollEvent = EventType.new("scroll", MouseEvent, MouseEventValue)
 let DragEvent = EventType.new("drag", MouseEvent, DragEventValue)
 let DragStartEvent = EventType.new("drag_start", MouseEvent, DragEventValue)
 let DragEndEvent = EventType.new("drag_end", MouseEvent, DragEventValue)
@@ -303,6 +304,7 @@ let EventDispatch = {
     MouseLeaveEvent,
     ClickEvent,
     DoubleClickEvent,
+    ScrollEvent,
     DragEvent,
     DragStartEvent,
     DragEndEvent,

@@ -399,6 +399,7 @@ let raw = {
     atlas_generation: lib.fn("tgpu_atlas_generation", [Ptr, u32], u32),
     atlas_data: lib.fn("tgpu_atlas_data", [Ptr, u32], Ptr),
     text_instances: lib.fn("tgpu_text_instances", [Ptr, Ptr, u32, Ptr, u32, Ptr, u32, f32, f32, f32, f32, f32, u32, u32, u32, f32, f32, f32, f32, Ptr, u32, u32], u32),
+    text_segment_instances: lib.fn("tgpu_text_segment_instances", [Ptr, Ptr, u32, u32, Ptr, u32, f32, f32, f32, f32, u32, u32, u32, f32, f32, f32, f32, Ptr, u32, u32], u32),
     text_layout: lib.fn("tgpu_text_layout", [Ptr, Ptr, u32, f32, Ptr, u32, Ptr], u32),
     command_buffer_destroy: lib.fn("tgpu_command_buffer_destroy", [Ptr], void),
     last_error: lib.fn("tgpu_last_error", [Ptr, u64], i32),
@@ -1508,47 +1509,53 @@ let NativeFont = {
         if cached != null {
             cached
         } else {
-            let glyph = AtlasGlyph.new()
-            with(ffi.cstring(ch), |value| {
-                ensureStatus(
-                    raw.atlas_glyph(self.atlas, self.handle, value, self.size, self.pxRange, glyph),
-                    "tgpu_atlas_glyph"
-                )
-            })
-            let page = glyph.page
-            let result = {
-                advance: glyph.advance
-                planeL: glyph.plane_left
-                planeT: glyph.plane_top
-                planeR: glyph.plane_right
-                planeB: glyph.plane_bottom
-                atlasL: glyph.x
-                atlasT: glyph.y
-                atlasR: glyph.x + glyph.width
-                atlasB: glyph.y + glyph.height
-                atlasPage: page
+            let result = null
+            try {
+                let glyph = AtlasGlyph.new()
+                with(ffi.cstring(ch), |value| {
+                    ensureStatus(
+                        raw.atlas_glyph(self.atlas, self.handle, value, self.size, self.pxRange, glyph),
+                        "tgpu_atlas_glyph"
+                    )
+                })
+                let page = glyph.page
+                result = {
+                    advance: glyph.advance
+                    planeL: glyph.plane_left
+                    planeT: glyph.plane_top
+                    planeR: glyph.plane_right
+                    planeB: glyph.plane_bottom
+                    atlasL: glyph.x
+                    atlasT: glyph.y
+                    atlasR: glyph.x + glyph.width
+                    atlasB: glyph.y + glyph.height
+                    atlasPage: page
+                }
+                let pageWidth = raw.atlas_width(self.atlas, page)
+                let pageHeight = raw.atlas_height(self.atlas, page)
+                if page < self.pageWidths.length {
+                    self.pageWidths[page] = pageWidth
+                    self.pageHeights[page] = pageHeight
+                } else {
+                    self.pageWidths.push(pageWidth)
+                    self.pageHeights.push(pageHeight)
+                }
+                self.atlasWidth = raw.atlas_width(self.atlas, 0)
+                self.atlasHeight = raw.atlas_height(self.atlas, 0)
+                self.atlasPageCount = raw.atlas_page_count(self.atlas)
+                self.generation = raw.atlas_generation(self.atlas, page)
+                self.version = self.version + 1
+            } catch (error) {
+                result = false
             }
-            let pageWidth = raw.atlas_width(self.atlas, page)
-            let pageHeight = raw.atlas_height(self.atlas, page)
-            if page < self.pageWidths.length {
-                self.pageWidths[page] = pageWidth
-                self.pageHeights[page] = pageHeight
-            } else {
-                self.pageWidths.push(pageWidth)
-                self.pageHeights.push(pageHeight)
-            }
-            self.atlasWidth = raw.atlas_width(self.atlas, 0)
-            self.atlasHeight = raw.atlas_height(self.atlas, 0)
-            self.atlasPageCount = raw.atlas_page_count(self.atlas)
-            self.generation = raw.atlas_generation(self.atlas, page)
-            self.version = self.version + 1
             self.chars.set(ch, result)
             result
         }
     }
 
     glyphForChar: |ch| {
-        self.ensureGlyph(ch)
+        let glyph = self.ensureGlyph(ch)
+        if glyph == false { null } else { glyph }
     }
 
     atlasHandleOf: |page| {
@@ -1662,6 +1669,33 @@ let textInstances = |font, glyphs, glyphCount, lines, lineCount, originX, origin
     )
 }
 
+// Expands a range of a laid-out text run into UI instances.
+let textSegmentInstances = |font, glyphs, start, end, originX, originY, color, wobble, group,
+     clipX0, clipY0, clipX1, clipY1, out, outStart, capacity| {
+    raw.text_segment_instances(
+        font.atlas,
+        glyphs.cast(ffi.f32),
+        start,
+        end,
+        font.handleData.cast(ffi.u32),
+        font.handleCount,
+        originX,
+        originY,
+        font.ascender,
+        font.pxRange,
+        color,
+        wobble,
+        group,
+        clipX0,
+        clipY0,
+        clipX1,
+        clipY1,
+        out.cast(ffi.f32),
+        outStart,
+        capacity
+    )
+}
+
 {
     INVALID_HANDLE,
     loadSpirv,
@@ -1720,6 +1754,7 @@ let textInstances = |font, glyphs, glyphCount, lines, lineCount, originX, origin
     PushConstants,
     NativeFont,
     textInstances,
+    textSegmentInstances,
     FontMetrics,
     GlyphMetrics,
     AtlasGlyph,

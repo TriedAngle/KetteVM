@@ -1,0 +1,13 @@
+// Run: cargo +nightly run --release -p vm --features fast -- kette/tools/environment/run.ktt
+KetteTools.evalFile("kette/std/startup.ktt")
+
+globalThis.app = {}
+std.packages.addRoot(app, "kette/examples/ui", "app")
+std.packages.ensure("app")
+
+globalThis.tool = {}
+std.packages.addRoot(tool, "kette/tools", "tool")
+std.packages.ensure("tool.environment")
+
+app.scene = tool.environment
+app.ui_app.run({})

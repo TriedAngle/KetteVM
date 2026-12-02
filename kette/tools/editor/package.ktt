@@ -1,0 +1,6 @@
+{
+    requires: ["std", "std.ui"]
+    units: [
+        { file: "editor.ktt", into: "tool.editor" },
+    ]
+}

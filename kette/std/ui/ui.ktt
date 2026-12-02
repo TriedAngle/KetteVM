@@ -5,7 +5,7 @@ let IllegalStateError = std.error.IllegalStateError
 let { Condition, Mutex, ... } = std.sync
 let Thread = std.threads.Thread
 let { Resizer, Spec, ... } = std.ui
-let { ClickEvent, DoubleClickEvent, DragEndEvent, DragEvent, DragEventValue, DragStartEvent, Event, EventDispatch, EventTargetTraits, EventTraits, EventType, EventTypeTraits, KeyDownEvent, KeyEvent, KeyEventValue, KeyUpEvent, MouseDownEvent, MouseEnterEvent, MouseEvent, MouseEventValue, MouseLeaveEvent, MouseMoveEvent, MouseUpEvent, SpaceEvent, SpaceEventValue, SpaceRefreshEvent, SpaceResizeEvent, TextInputEvent, UIEventValue, defineFields, ... } = std.ui
+let { ClickEvent, DoubleClickEvent, DragEndEvent, DragEvent, DragEventValue, DragStartEvent, Event, EventDispatch, EventTargetTraits, EventTraits, EventType, EventTypeTraits, KeyDownEvent, KeyEvent, KeyEventValue, KeyUpEvent, MouseDownEvent, MouseEnterEvent, MouseEvent, MouseEventValue, MouseLeaveEvent, MouseMoveEvent, MouseUpEvent, ScrollEvent, SpaceEvent, SpaceEventValue, SpaceRefreshEvent, SpaceResizeEvent, TextInputEvent, UIEventValue, defineFields, ... } = std.ui
 let { Node, NodeTraits, OP_ARITY, OP_CLIP, OP_CLIP_POP, OP_GLYPH, OP_RECT, OP_ROUND_RECT, OP_ROUND_TOP, OP_SHADOW, Paint, RectVisual, Splitter, VisualTraits, Widgets, Windows, rgb, ... } = std.ui
 
 let DAMAGE_LIMIT = 64
@@ -46,7 +46,7 @@ let MouseProcessorTraits = {
     }
 
     handle: |event| {
-        if event.type.isA(MouseEvent) {
+        if event.type == MouseMoveEvent {
             event.deltaX = event.x - self.lastMouseX
             event.deltaY = event.y - self.lastMouseY
             self.lastMouseX = event.x
@@ -58,6 +58,8 @@ let MouseProcessorTraits = {
             self.up(event)
         } else if event.type == MouseMoveEvent {
             self.move(event)
+        } else if event.type == ScrollEvent {
+            self.wheel(event)
         }
         event
     }
@@ -134,6 +136,40 @@ let MouseProcessorTraits = {
         }
         self.enterLeave(event, target)
         target.dispatchEvent(event)
+    }
+
+    wheel: |event| {
+        let target = self.space.pick(event.x, event.y)
+        if target == null {
+            target = self.space.root
+        }
+        self.fillTarget(event, target)
+        target.dispatchEvent(event)
+    }
+
+    leave: {
+        let i = 0
+        while i < self.lastEnteredTargets.length {
+            let target = self.lastEnteredTargets[i]
+            let event = MouseLeaveEvent.create({
+                x: self.lastMouseX
+                y: self.lastMouseY
+                screenX: self.lastMouseX
+                screenY: self.lastMouseY
+                button: 0
+                modifiers: 0
+            })
+            event.canBePropagated = false
+            self.fillTarget(event, target)
+            target.dispatchEvent(event)
+            i = i + 1
+        }
+        self.lastEnteredTargets = []
+        if self.space.cursor != "arrow" {
+            self.space.cursor = "arrow"
+            self.space.requestPulse()
+        }
+        self
     }
 
     up: |event| {
@@ -350,11 +386,14 @@ let SpaceTraits = {
         s.waker = null
         s.root.pGroup = 0
         s.root.spatialValid = 0
+        s.nextGroupId = 1
         s.groupChanges = []
         s.dirtyGroups = []
         s.boundaries = []
         s.plan = []
         s.planVersion = 0
+        s.planCheck = 0
+        s.planForce = 0
         s.consumedPlanVersion = 0
         s.segmentChanges = []
         s.segmentDirty = []
@@ -581,6 +620,12 @@ let SpaceTraits = {
         self.root.hitTest(x, y)
     }
 
+    pointerLeave: {
+        self.mouse.leave()
+        self.requestPulse()
+        self
+    }
+
     runLayout: {
         let* runRoots = |roots, i| {
             if i < roots.length {
@@ -627,7 +672,8 @@ let SpaceTraits = {
     }
 
     registerGroup: |node| {
-        node.pGroup = self.boundaries.length + 1
+        node.pGroup = self.nextGroupId
+        self.nextGroupId = self.nextGroupId + 1
         self.boundaries.push(node)
         self.groups[node.pGroup] = {
             id: node.pGroup
@@ -640,6 +686,32 @@ let SpaceTraits = {
             version: 0
         }
         self.queueGroup(node)
+        self
+    }
+
+    unregisterBoundary: |node| {
+        if node.pGroup > 0 {
+            self.groups[node.pGroup] = null
+            node.pGroup = -1
+        }
+        node.pSegments = []
+        node.groupQueued = 0
+        node.segmentQueued = 0
+        let index = self.boundaries.indexOf(node)
+        if index >= 0 {
+            let i = index
+            while i < self.boundaries.length - 1 {
+                self.boundaries[i] = self.boundaries[i + 1]
+                i = i + 1
+            }
+            self.boundaries.length = self.boundaries.length - 1
+        }
+        node.children.forEach(|child| {
+            self.unregisterBoundary(child)
+        })
+        self.planCheck = 1
+        self.planForce = 1
+        self.renderVersion = self.renderVersion + 1
         self
     }
 
@@ -710,74 +782,152 @@ let SpaceTraits = {
         changes
     }
 
-    // Build the plan only when the root paint list structure changes.
-    buildPlan: {
-        let ops = self.list
-        self.plan.forEach(|seg| {
-            if seg.node != null {
-                seg.node.pSegment = null
-            }
-        })
+    // Rebuild the plan by splitting each boundary layer into its direct paint
+    // runs around nested boundaries, preserving depth-first paint order.
+    rebuildPlan: |force| {
+        let old = self.plan
         let plan = []
-        let i = 0
-        let runStart = 0
-        while i < ops.length {
-            let item = ops[i]
-            if item.ops != null {
-                if i > runStart {
-                    plan.push({
-                        kind: 0
-                        node: null
-                        from: runStart
-                        to: i
+        let* emit = |owner, ops, from, to, out| {
+            if ops == null {
+                return out
+            }
+            if owner != null {
+                let hasBoundary = 0
+                let scan = from
+                while scan < to {
+                    let item = ops[scan]
+                    if item.ops != null {
+                        hasBoundary = 1
+                        break
+                    }
+                    let arity = OP_ARITY[item]
+                    if arity == null or arity <= 0 {
+                        arity = 1
+                    }
+                    scan = scan + arity
+                }
+                if hasBoundary == 0 {
+                    out.push({
+                        kind: 1
+                        node: owner
+                        from: 0
+                        to: -1
                         start: 0
                         count: 0
                         capacity: 0
-                        revision: 0
+                        revision: owner.pInstanceRevision
                     })
+                    return out
                 }
-                item.node.pSegment = {
-                    kind: 1
-                    node: item.node
-                    from: 0
-                    to: 0
+            }
+            let runStart = from
+            let i = from
+            while i < to {
+                let item = ops[i]
+                if item.ops != null {
+                    if i > runStart {
+                        out.push({
+                            kind: if owner == null { 0 } else { 1 }
+                            node: owner
+                            from: runStart
+                            to: i
+                            start: 0
+                            count: 0
+                            capacity: 0
+                            revision: if owner == null { 0 } else { owner.pInstanceRevision }
+                        })
+                    }
+                    let child = item.node
+                    let childOps = child.pList
+                    emit(
+                        child,
+                        childOps,
+                        0,
+                        if childOps == null { 0 } else { childOps.length },
+                        out
+                    )
+                    i = i + 1
+                    runStart = i
+                } else {
+                    let arity = OP_ARITY[item]
+                    if arity == null or arity <= 0 {
+                        arity = 1
+                    }
+                    i = i + arity
+                }
+            }
+            if to > runStart {
+                out.push({
+                    kind: if owner == null { 0 } else { 1 }
+                    node: owner
+                    from: runStart
+                    to: to
                     start: 0
                     count: 0
                     capacity: 0
-                    revision: item.node.pInstanceRevision
-                }
-                plan.push(item.node.pSegment)
-                i = i + 1
-                runStart = i
-            } else {
-                let arity = OP_ARITY[item]
-                if arity == null or arity <= 0 {
-                    arity = 1
-                }
-                i = i + arity
+                    revision: if owner == null { 0 } else { owner.pInstanceRevision }
+                })
             }
+            out
         }
-        if ops.length > runStart {
-            plan.push({
-                kind: 0
-                node: null
-                from: runStart
-                to: ops.length
-                start: 0
-                count: 0
-                capacity: 0
-                revision: 0
-            })
+        let list = self.list
+        emit(null, list, 0, if list == null { 0 } else { list.length }, plan)
+
+        old.forEach(|seg| {
+            if seg.node != null {
+                seg.node.pSegments = []
+            }
+        })
+        plan.forEach(|seg| {
+            if seg.node != null {
+                seg.node.pSegments = []
+            }
+        })
+
+        let same = if old.length != plan.length {
+            0
+        } else {
+            let index = 0
+            let equal = 1
+            while index < plan.length {
+                let a = old[index]
+                let b = plan[index]
+                if a.kind != b.kind or a.node != b.node or a.from != b.from or a.to != b.to {
+                    equal = 0
+                    break
+                }
+                index = index + 1
+            }
+            equal
+        }
+        let full = if force == 1 or same == 0 { 1 } else { 0 }
+        let index = 0
+        while index < plan.length {
+            let seg = plan[index]
+            if full == 0 {
+                let prev = old[index]
+                seg.start = prev.start
+                seg.count = prev.count
+                seg.capacity = prev.capacity
+                seg.revision = prev.revision
+            }
+            if seg.node != null {
+                seg.node.pSegments.push(seg)
+            }
+            index = index + 1
         }
         self.plan = plan
-        self.planVersion = self.planVersion + 1
-        self.renderVersion = self.renderVersion + 1
+        if full == 1 {
+            self.planVersion = self.planVersion + 1
+            self.segmentChanges = []
+            self.renderVersion = self.renderVersion + 1
+        }
         self
     }
 
     // Track boundary content revisions without scanning the whole plan.
     queueSegment: |node| {
-        if node.pSegment != null and node.segmentQueued == 0 {
+        if node.pSegments != null and node.pSegments.length > 0 and node.segmentQueued == 0 {
             node.segmentQueued = 1
             self.segmentDirty.push(node)
         }
@@ -785,15 +935,24 @@ let SpaceTraits = {
     }
 
     syncPlan: {
+        if self.planCheck == 1 {
+            let force = self.planForce
+            self.planCheck = 0
+            self.planForce = 0
+            self.rebuildPlan(force)
+        }
         let i = 0
         while i < self.segmentDirty.length {
             let node = self.segmentDirty[i]
             node.segmentQueued = 0
-            let seg = node.pSegment
-            if seg != null and seg.revision != node.pInstanceRevision {
-                seg.revision = node.pInstanceRevision
-                self.segmentChanges.push(seg)
-                self.renderVersion = self.renderVersion + 1
+            if node.pSegments != null {
+                node.pSegments.forEach(|seg| {
+                    if seg.revision != node.pInstanceRevision {
+                        seg.revision = node.pInstanceRevision
+                        self.segmentChanges.push(seg)
+                        self.renderVersion = self.renderVersion + 1
+                    }
+                })
             }
             i = i + 1
         }
@@ -917,7 +1076,8 @@ let SpaceTraits = {
             self.list = []
             self.root.paint(0, 0, self.list)
             self.root.dirtyPaint = 0
-            self.buildPlan()
+            self.planCheck = 1
+            self.planForce = 1
         }
         self.syncGroups()
         self.syncPlan()
@@ -1000,10 +1160,13 @@ let Space = {
     groupChanges: null
     plan: null
     planVersion: 0
+    planCheck: 0
+    planForce: 0
     consumedPlanVersion: 0
     segmentChanges: null
     segmentDirty: null
     renderVersion: 1
+    nextGroupId: 1
     waker: null
 }
 

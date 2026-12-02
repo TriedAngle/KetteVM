@@ -823,14 +823,25 @@ let TextLayoutTraits = {
         flags.length = count
         let glyphs = []
         glyphs.length = count
-        if t.glyphData != null {
-            t.glyphData.free()
+        let glyphSlots = count * 10
+        let glyphData = t.glyphData
+        if glyphData == null or t.glyphCapacity < glyphSlots {
+            if glyphData != null {
+                glyphData.free()
+            }
+            glyphData = ffi.array(ffi.f32, glyphSlots).new()
+            t.glyphData = glyphData
+            t.glyphCapacity = glyphSlots
         }
-        let glyphData = ffi.array(ffi.f32, count * 10).new()
-        if t.flagData != null {
-            t.flagData.free()
+        let flagData = t.flagData
+        if flagData == null or t.flagCapacity < count {
+            if flagData != null {
+                flagData.free()
+            }
+            flagData = ffi.array(ffi.u8, count).new()
+            t.flagData = flagData
+            t.flagCapacity = count
         }
-        let flagData = ffi.array(ffi.u8, count).new()
         let fallback = if t.font.fallbackAdvance != null { t.font.fallbackAdvance } else { 0 }
         let i = 0
         while i < count {
@@ -878,12 +889,33 @@ let TextLayoutTraits = {
         }
         t.advances = advances
         t.flags = flags
-        t.flagData = flagData
         t.glyphs = glyphs
-        t.glyphData = glyphData
         t.glyphCount = count
         t.metricsText = t.text
         t.metricsFont = t.font
+        t
+    }
+
+    release: |t| {
+        if t.glyphData != null {
+            t.glyphData.free()
+            t.glyphData = null
+            t.glyphCapacity = 0
+        }
+        if t.flagData != null {
+            t.flagData.free()
+            t.flagData = null
+            t.flagCapacity = 0
+        }
+        if t.lineData != null {
+            t.lineData.free()
+            t.lineData = null
+            t.lineCapacity = 0
+        }
+        if t.layoutMetrics != null {
+            t.layoutMetrics.free()
+            t.layoutMetrics = null
+        }
         t
     }
 

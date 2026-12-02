@@ -136,22 +136,32 @@ let fillOps = |list, from, to, instances, startX, startY, startW, startH, startG
         while i < to {
             let item = list[i]
             if item.ops != null {
-                let groupId = item.node.pGroup
-                if groupId < 0 or groupId >= GROUP_CAPACITY {
-                    groupId = 0
-                }
-                visit(
-                    item.ops, 0, item.ops.length,
-                    -1000000000, -1000000000, 2000000000, 2000000000,
-                    groupId
-                )
-                group = g
                 i = i + 1
             } else if item.run != null {
                 let run = item.run
                 let font = run.font
-                if font != null and run.lines != null {
-                    if run.glyphData != null and run.lineData != null and font.atlas != null {
+                if font != null and (run.lines != null or item.start != null) {
+                    if item.start != null and run.glyphData != null and font.atlas != null {
+                        let n = tgpu.textSegmentInstances(
+                            font,
+                            run.glyphData,
+                            item.start,
+                            item.end,
+                            item.x,
+                            item.y,
+                            item.color,
+                            run.wobble,
+                            group,
+                            clipX,
+                            clipY,
+                            clipX + clipW,
+                            clipY + clipH,
+                            instances,
+                            count,
+                            CAPACITY - count
+                        )
+                        count = count + n
+                    } else if run.glyphData != null and run.lineData != null and font.atlas != null {
                         let n = tgpu.textInstances(
                             font,
                             run.glyphData,
@@ -172,6 +182,32 @@ let fillOps = |list, from, to, instances, startX, startY, startW, startH, startG
                             CAPACITY - count
                         )
                         count = count + n
+                    } else if item.start != null {
+                        let penX = item.x
+                        let baseline = item.y + font.ascender
+                        let k = item.start
+                        while k < item.end {
+                            let glyph = run.glyphs[k]
+                            if glyph != null {
+                                let gw = glyph.planeR - glyph.planeL
+                                let gh = glyph.planeB - glyph.planeT
+                                if gw > 0 and gh > 0 and glyph.atlasR > glyph.atlasL {
+                                    let aw = font.atlasWidthOf(glyph.atlasPage)
+                                    let ah = font.atlasHeightOf(glyph.atlasPage)
+                                    write(
+                                        penX + glyph.planeL, baseline + glyph.planeT, gw, gh,
+                                        glyph.atlasL / aw, glyph.atlasT / ah,
+                                        glyph.atlasR / aw, glyph.atlasB / ah,
+                                        item.color, 1.0, font.pxRange,
+                                        font.atlasHandleOf(glyph.atlasPage), item.wobble, 255
+                                    )
+                                }
+                                penX = penX + glyph.advance
+                            } else {
+                                penX = penX + font.fallbackAdvance
+                            }
+                            k = k + 1
+                        }
                     } else {
                         let lineIndex = 0
                         run.lines.forEach(|line| {
@@ -317,20 +353,19 @@ let fillOps = |list, from, to, instances, startX, startY, startW, startH, startG
 }
 
 let segmentInstances = |seg, space, segmentData, sceneW, sceneH, baseCount| {
-    let local = seg.kind == 1
-    let ops = if local { seg.node.pList } else { space.list }
-    let from = if local { 0 } else { seg.from }
-    let to = if local { seg.node.pList.length } else { seg.to }
+    let local = seg.node != null
+    let owner = seg.node
+    let ops = if local { owner.pList } else { space.list }
     fillOps(
         ops,
-        from,
-        to,
+        seg.from,
+        if seg.to < 0 { ops.length } else { seg.to },
         segmentData,
         if local { -1000000000 } else { 0 },
         if local { -1000000000 } else { 0 },
         if local { 2000000000 } else { sceneW },
         if local { 2000000000 } else { sceneH },
-        if local { seg.node.pGroup } else { 0 },
+        if local { owner.pGroup } else { 0 },
         baseCount
     )
 }
@@ -813,6 +848,25 @@ let run = |options| {
         }))
     })
 
+    window.onCursorEnter(|entered| {
+        if entered == 0 {
+            space.pointerLeave()
+        }
+    })
+
+    window.onScroll(|deltaX, deltaY| {
+        space.enqueueEvent(ui.ScrollEvent.create({
+            x: pointer.x
+            y: pointer.y
+            screenX: pointer.screenX
+            screenY: pointer.screenY
+            button: 0
+            modifiers: 0
+            deltaX: deltaX
+            deltaY: deltaY
+        }))
+    })
+
     window.onMouseButton(|button, action, mods| {
         let type = if action == :press { ui.MouseDownEvent } else { ui.MouseUpEvent }
         space.enqueueEvent(type.create({
@@ -828,6 +882,14 @@ let run = |options| {
     window.onRefresh(|| {
         exposed = 1
         space.enqueueEvent(ui.SpaceRefreshEvent.create({}))
+    })
+
+    window.onSize(|w, h| {
+        let size = window.framebufferSize()
+        space.enqueueEvent(ui.SpaceResizeEvent.create({
+            width: size.width
+            height: size.height
+        }))
     })
 
     let segment_data = ffi.array(ffi.f32, CAPACITY * FLOATS).new()
