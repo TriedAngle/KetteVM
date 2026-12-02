@@ -143,6 +143,8 @@ loop_call_table!(
     CreateRestParameter => handler::match_op_create_rest_parameter,
     Construct => op_construct,
     CreateEmptyObjectLiteral => handler::match_op_create_empty_object_literal,
+    CreateObjectLiteral => handler::match_op_create_object_literal,
+    FinalizeObjectLiteral => handler::match_op_finalize_object_literal,
     CreateBlockContext => handler::match_op_create_block_context,
     LoadHole => handler::match_op_load_hole,
     LoadNewTarget => handler::match_op_load_new_target,

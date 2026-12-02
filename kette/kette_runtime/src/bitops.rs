@@ -1,6 +1,6 @@
 use vm_core::{
-    Args, BitArray, BitArrayInit, CallInfo, DenseString, FixedByteArray, Float, Handle, HostCtx,
-    Smi, Tagged, Value, VmError, bit_program, raise,
+    Args, BitArray, BitArrayInit, CallInfo, FixedByteArray, Float, Handle, HostCtx, Smi, Tagged,
+    Utf8String, Value, VmError, bit_program, raise,
 };
 
 /// A bit source for construction: a `BitArray` or raw byte storage.
@@ -694,7 +694,7 @@ pub fn to_string<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagge
             text.push_str(&tail.to_string());
         }
         text.push_str(">>");
-        let string = DenseString::from_utf8(heap, &scope, &text);
+        let string = Utf8String::from_str(heap, &scope, &text);
         string.as_tagged(heap).erase()
     })
 }

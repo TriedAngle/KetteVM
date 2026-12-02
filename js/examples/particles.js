@@ -2,16 +2,20 @@
 // Run: cargo run -- js/examples/particles.js
 
 KetteTools.evalFile("kette/std/startup.ktt");
-globalThis.std.packages.ensure("std.sys");
-globalThis.std.packages.ensure("std.random");
-globalThis.std.packages.ensure("vendor.glfw");
-globalThis.std.packages.ensure("vendor.tgpu");
 
-const tgpu = globalThis.vendor.tgpu;
-const glfw = globalThis.vendor.glfw;
-const sys = globalThis.std.sys;
-const ffi = globalThis.std.ffi;
-const random = globalThis.std.random;
+// Kette and JS have separate globals. Cross-runtime access is explicit.
+const kette = globalThis.ketteGlobal;
+
+kette.std.packages.ensure("std.sys");
+kette.std.packages.ensure("std.random");
+kette.std.packages.ensure("vendor.glfw");
+kette.std.packages.ensure("vendor.tgpu");
+
+const tgpu = kette.vendor.tgpu;
+const glfw = kette.vendor.glfw;
+const sys = kette.std.sys;
+const ffi = kette.std.ffi;
+const random = kette.std.random;
 
 const PARTICLE_COUNT = 10000;
 const FLOATS_PER_PARTICLE = 8;

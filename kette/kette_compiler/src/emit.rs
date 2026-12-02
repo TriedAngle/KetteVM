@@ -1007,7 +1007,9 @@ impl<'a> FunctionGen<'a> {
             }
             SyntaxKind::String => {
                 let bytes = decode_string(token.text());
-                let index = self.b.constant(Constant::String(bytes.into_boxed_slice()));
+                let index = self
+                    .b
+                    .constant(Constant::Utf8String(bytes.into_boxed_slice()));
                 self.b.load_constant(index);
                 Ok(())
             }

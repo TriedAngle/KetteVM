@@ -89,6 +89,7 @@ fn multi_parent_name_load_returns_the_parent() {
             Some(home.erase()),
             name,
             false,
+            None,
         );
 
         let heap = thread.heap();
@@ -130,6 +131,7 @@ fn multi_parent_cached_miss_invalidates_when_parent_gains_property() {
             Some(home.erase()),
             y,
             true,
+            None,
         );
         {
             let heap = thread.heap();
@@ -190,6 +192,7 @@ fn multi_parent_ic_invalidates_on_parent_shape_change() {
             Some(home.erase()),
             x,
             false,
+            None,
         );
         {
             let heap = thread.heap();
@@ -239,6 +242,7 @@ fn multi_parent_ic_invalidates_on_parent_shape_change() {
             Some(home.erase()),
             x,
             false,
+            None,
         );
         let heap = thread.heap();
         let hit = InlineCache::try_load(

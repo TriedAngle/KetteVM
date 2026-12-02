@@ -2,8 +2,8 @@
 //! runtime.
 
 use crate::{
-    EdgeVisitable, Handle, HandleSlice, Heap, Object, Result, SetupError, Tagged, ThreadState, VM,
-    Value,
+    EdgeVisitable, Handle, HandleSlice, Heap, Object, Realm, Result, SetupError, Tagged,
+    ThreadState, VM, Value,
 };
 use core::any::Any;
 
@@ -48,14 +48,29 @@ pub trait Runtime: EdgeVisitable + Default + Send + Sync + Any + 'static {
     const ID: RuntimeId;
 
     fn setup(vm: &mut VM, state: &mut Self) -> Result<(), SetupError>;
+
+    /// Per-language realm roots, when this runtime has its own realm.
+    fn realm(&self) -> Option<&Realm> {
+        None
+    }
 }
+
+/// Number of runtime slots. Runtime ids are dense indices into this table;
+/// a runtime that is not installed leaves its slot empty.
+pub const RUNTIME_SLOTS: usize = 8;
 
 pub trait ErasedRuntimeState: EdgeVisitable + Send + Sync {
     fn as_any(&self) -> &dyn Any;
+    fn realm(&self) -> Option<&Realm>;
 }
 
-impl<T: EdgeVisitable + Any + Send + Sync> ErasedRuntimeState for T {
+impl<T: Runtime> ErasedRuntimeState for T {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    #[inline(always)]
+    fn realm(&self) -> Option<&Realm> {
+        Runtime::realm(self)
     }
 }

@@ -7,9 +7,10 @@ use handler_derive::handler_tail_call as handler;
 use vm_core::{
     AccessorInfo, AccessorPair, Args, CallInfo, Compare, ContextInit, ContextObject, Convert,
     DenseString, Errors, FixedArray, Handle, HandleScope, Heap, Hint, HostCtx, Key, LanguageMode,
-    Object, PartialDescriptor, PropertyDescriptor, Prototype, Range, SetApplied, SlotName, Smi,
-    StoreSemantics, StringRef, Tagged, ThreadState, VM, Value, VmError, extend_lifetime,
-    global_lexical_get, global_lexical_set, ic::InlineCache, ic::StoreHit, ic::StoreOutcomeKind,
+    Object, PartialDescriptor, PropertyDescriptor, Prototype, Range, Realm, SetApplied, SlotName,
+    Smi, StoreSemantics, StringRef, Tagged, ThreadState, VM, Value, VmError, extend_lifetime,
+    global_lexical_get, global_lexical_get_in, global_lexical_set, global_lexical_set_in,
+    ic::InlineCache, ic::StoreHit, ic::StoreOutcomeKind,
     lookup::Hit, lookup::Lookup, proxy::Proxy, raise, raise_runtime, rt_try,
 };
 
@@ -768,6 +769,7 @@ fn load_keyed_body<'a>(
     heap: &'a mut Heap,
     state: &'a ThreadState,
     roots: RootsArg<'_>,
+    realm: Option<&'a Realm>,
     scope: &HandleScope<'_>,
     base: usize,
     fb: usize,
@@ -795,12 +797,23 @@ fn load_keyed_body<'a>(
                 InlineCache::update_load_element(heap, scope, feedback, fb, Some(recv), i);
             }
             let name = scope.handle(key.as_tagged(heap).erase().as_name());
+            if realm.is_some()
+                && let Some(s) = StringRef::from_receiver(heap, recv.as_tagged(heap))
+                && let Some(bytes) = s.utf8_bytes(heap)
+                && i < bytes.len()
+            {
+                return Smi::new(bytes[i] as i64).into_tagged();
+            }
             if let Some(unit) = StringRef::index_element(heap, scope, recv, name) {
                 return scope.handle(unit).as_tagged(heap).erase();
             }
         }
         if fallback {
-            let hit = Lookup::new(heap, scope, recv, key, false).next(heap, scope);
+            let hit = match realm {
+                Some(realm) => Lookup::new_in_realm(heap, scope, recv, key, false, realm)
+                    .next(heap, scope),
+                None => Lookup::new(heap, scope, recv, key, false).next(heap, scope),
+            };
             if matches!(hit, Hit::Miss) {
                 if recv
                     .as_tagged(heap)
@@ -815,7 +828,9 @@ fn load_keyed_body<'a>(
                     .index_get
                     .get_handle(heap, scope)
                     .erase();
-                let method = match Object::get_property(vm, heap, state, recv, recv, name, false) {
+                let method = match Object::get_property_in_realm(
+                    vm, heap, state, realm, recv, recv, name, false,
+                ) {
                     Ok(v) => scope.handle(v),
                     Err(e) => return raise_runtime(heap, e),
                 };
@@ -842,7 +857,7 @@ fn load_keyed_body<'a>(
         let out = if or_hole {
             Object::get_property_or_hole(vm, heap, state, recv, recv, key)
         } else {
-            Object::get_property(vm, heap, state, recv, recv, key, false)
+            Object::get_property_in_realm(vm, heap, state, realm, recv, recv, key, false)
         };
         let out = match out {
             Ok(v) => scope.handle(v),
@@ -882,6 +897,7 @@ pub fn slow_keyed_load(frame: Frame) {
     let fb = frame.unsigned::<1>();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
+    let realm = frame.ctx().realm();
     let v = state.handle_scope(|scope| {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let raw_key = scope.handle(frame.acc());
@@ -899,6 +915,7 @@ pub fn slow_keyed_load(frame: Frame) {
             heap,
             state,
             roots,
+            realm,
             &scope,
             base,
             fb,
@@ -964,6 +981,7 @@ pub fn slow_indexed_load(frame: Frame) {
     let fb = frame.unsigned::<1>();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
+    let realm = frame.ctx().realm();
     let v = state.handle_scope(|scope| {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let raw_key = scope.handle(frame.acc());
@@ -992,6 +1010,7 @@ pub fn slow_indexed_load(frame: Frame) {
             heap,
             state,
             roots,
+            realm,
             &scope,
             base,
             fb,
@@ -1013,6 +1032,7 @@ pub fn slow_keyed_load_reg(frame: Frame) {
     let fb = frame.unsigned::<2>();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
+    let realm = frame.ctx().realm();
     let v = state.handle_scope(|scope| {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let raw_key = scope.handle(frame.regs().get(frame.signed::<1>(), frame.ctx().heap()));
@@ -1042,6 +1062,7 @@ pub fn slow_keyed_load_reg(frame: Frame) {
             heap,
             state,
             roots,
+            realm,
             &scope,
             base,
             fb,
@@ -1063,6 +1084,7 @@ pub fn slow_keyed_load_imm(frame: Frame) {
     let fb = frame.unsigned::<2>();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
+    let realm = frame.ctx().realm();
     let v = state.handle_scope(|scope| {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let heap = frame.ctx().heap_mut();
@@ -1073,6 +1095,7 @@ pub fn slow_keyed_load_imm(frame: Frame) {
             heap,
             state,
             roots,
+            realm,
             &scope,
             base,
             fb,
@@ -1132,7 +1155,6 @@ pub fn slow_named_native_getter(frame: Frame) {
     frame.set_acc(v);
     reenter!(pc)
 }
-
 #[handler(LoadGlobal)]
 #[cold]
 pub fn slow_global_getter(frame: Frame) {
@@ -1159,6 +1181,7 @@ macro_rules! named_load_slow {
             let fb_slot = frame.unsigned::<2>();
             let vm = frame.ctx().vm();
             let state = frame.ctx().state();
+            let realm = frame.ctx().realm();
             let v = state.handle_scope(|scope| -> Acc {
                 let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
                 let heap = frame.ctx().heap_mut();
@@ -1168,7 +1191,29 @@ macro_rules! named_load_slow {
                         .callable(heap, base)
                         .constant_slot_name(heap, name_idx),
                 );
-                let out = Object::get_property(vm, heap, state, recv, recv, name.erase(), false);
+                let out = match realm {
+                    Some(realm) => {
+                        let holder = match recv
+                            .as_tagged(heap)
+                            .primitive_kind(heap)
+                            .and_then(|kind| realm.primitive_prototype(heap, kind))
+                        {
+                            Some(proto) => scope.handle(proto),
+                            None => recv,
+                        };
+                        Object::get_property_in_realm(
+                            vm,
+                            heap,
+                            state,
+                            Some(realm),
+                            holder,
+                            recv,
+                            name.erase(),
+                            false,
+                        )
+                    }
+                    None => Object::get_property(vm, heap, state, recv, recv, name.erase(), false),
+                };
                 let out = match out {
                     Ok(v) => scope.handle(v),
                     Err(e) => return Acc::set(raise_runtime(heap, e)),
@@ -1185,6 +1230,7 @@ macro_rules! named_load_slow {
                     Some(scope.handle(recv.as_tagged(heap))),
                     scope.handle(name.as_tagged(heap).erase().as_name()),
                     true,
+                    realm,
                 );
                 Acc::set(out.as_tagged(heap).erase())
             });
@@ -1202,13 +1248,16 @@ pub fn global_load_body<'a>(
     heap: &'a mut Heap,
     state: &'a ThreadState,
     roots: RootsArg<'_>,
+    realm: Option<&'a Realm>,
     base: usize,
     name_idx: usize,
     fb_slot: usize,
     throws: bool,
 ) -> Tagged<'a, Value> {
     state.handle_scope(|scope| {
-        let global = roots.global_object.get(heap);
+        let global = realm
+            .map(|realm| realm.global_object.get(heap))
+            .unwrap_or_else(|| roots.global_object.get(heap));
         let name = scope.handle(
             state
                 .stack()
@@ -1221,7 +1270,8 @@ pub fn global_load_body<'a>(
         let global_handle = scope.handle(global);
         let global_value = scope.handle(global_handle.as_tagged(heap).erase());
         let name_value = name.as_tagged(heap).erase();
-        let lexical = match global_lexical_get(heap, name_value) {
+        let realm_table = realm.map(|realm| realm.script_context_table.get(heap));
+        let lexical = match global_lexical_get_in(realm_table, heap, name_value) {
             Ok(Some((value, binding))) => Some((scope.handle(value), binding)),
             Ok(None) => None,
             Err(err) => raise!(vm, heap, state, err),
@@ -1262,6 +1312,7 @@ pub fn global_load_body<'a>(
                 Some(global_handle.erase()),
                 scope.handle(name.as_tagged(heap).erase().as_name()),
                 false,
+                None,
             );
         }
         out.as_tagged(heap).erase()
@@ -1277,11 +1328,13 @@ pub fn slow_global_load(frame: Frame) {
     let fb_slot = frame.unsigned::<1>();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
+    let realm = frame.ctx().realm();
     let val = global_load_body(
         vm,
         frame.ctx().heap_mut(),
         state,
         roots,
+        realm,
         base,
         name_idx,
         fb_slot,
@@ -1300,11 +1353,13 @@ pub fn slow_global_load_no_throw(frame: Frame) {
     let fb_slot = frame.unsigned::<1>();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
+    let realm = frame.ctx().realm();
     let val = global_load_body(
         vm,
         frame.ctx().heap_mut(),
         state,
         roots,
+        realm,
         base,
         name_idx,
         fb_slot,
@@ -1922,6 +1977,7 @@ pub fn slow_store_global(frame: Frame) {
     let fb_slot = frame.unsigned::<1>();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
+    let realm = frame.ctx().realm();
     let val = state.handle_scope(|scope| {
         let value = scope.handle(frame.acc());
         let heap = frame.ctx().heap_mut();
@@ -1934,9 +1990,13 @@ pub fn slow_store_global(frame: Frame) {
                 .erase()
                 .as_name(),
         );
-        let global = roots.global_object.get_handle(heap, &scope).erase();
+        let global = realm
+            .map(|realm| realm.global_object.get_handle(heap, &scope))
+            .unwrap_or_else(|| roots.global_object.get_handle(heap, &scope))
+            .erase();
         let name_value = name.as_tagged(heap).erase();
-        match global_lexical_set(heap, name_value, value.as_tagged(heap)) {
+        let realm_table = realm.map(|realm| realm.script_context_table.get(heap));
+        match global_lexical_set_in(realm_table, heap, name_value, value.as_tagged(heap)) {
             Ok(Some(binding)) => {
                 InlineCache::update_global_lexical(
                     heap,

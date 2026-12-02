@@ -1,5 +1,5 @@
 use vm_core::{
-    Args, CallInfo, DenseString, HostCtx, Range, RangeInit, Smi, Tagged, Value, VmError, raise,
+    Args, CallInfo, HostCtx, Range, RangeInit, Smi, Tagged, Utf8String, Value, VmError, raise,
 };
 
 fn boolean<'a>(heap: &'a vm_core::Heap, value: bool) -> Tagged<'a, Value> {
@@ -180,7 +180,7 @@ pub fn to_string<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagge
         let range = range.as_ref();
         let separator = if range.inclusive() { "..=" } else { ".." };
         let text = format!("{}{}{}", range.start(), separator, range.end());
-        let text = DenseString::from_utf8(heap, &scope, &text);
+        let text = Utf8String::from_str(heap, &scope, &text);
         text.as_tagged(heap).erase()
     })
 }

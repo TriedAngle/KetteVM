@@ -5,7 +5,9 @@ use vm_core::{
     WrapperKind, extend_lifetime, raise, rt_try,
 };
 
-crate::register_natives! {
+use crate::register_natives;
+
+register_natives! {
     number -> number_constructor,
     number_is_finite,
     number_is_integer,

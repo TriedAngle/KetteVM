@@ -176,8 +176,10 @@ pub struct GlobalDeclarations {
 /// merges distinct values (`0.0` / `-0.0`); NaN re-dedups with itself.
 #[derive(Debug, Clone)]
 pub enum Constant {
-    /// Interned string (property names, string literals)
+    /// Interned string used as a property name.
     String(Box<[u8]>),
+    /// Kette text value; materialized as an immutable UTF-8 string.
+    Utf8String(Box<[u8]>),
     /// Raw bytes (Kette bit-string programs); materialized as a byte array.
     Bytes(Box<[u8]>),
     /// Interned symbolic name (Kette atom)
@@ -227,6 +229,7 @@ impl Constant {
     fn key(&self) -> ConstantKey<'_> {
         match self {
             Self::String(bytes) => ConstantKey::String(bytes),
+            Self::Utf8String(bytes) => ConstantKey::Utf8String(bytes),
             Self::Bytes(bytes) => ConstantKey::Bytes(bytes),
             Self::Atom(bytes) => ConstantKey::Atom(bytes),
             Self::Float(f) => ConstantKey::Float(f.to_bits()),
@@ -261,6 +264,7 @@ impl core::hash::Hash for Constant {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ConstantKey<'a> {
     String(&'a [u8]),
+    Utf8String(&'a [u8]),
     Bytes(&'a [u8]),
     Atom(&'a [u8]),
     Float(u64),
@@ -359,7 +363,7 @@ pub struct SourceEntry {
 }
 
 /// A finished, frozen function: emitted code plus its pools and frame
-/// metadata. Produced by [`FnBuilder::finish`](crate::FnBuilder::finish).
+/// metadata. Produced by `FnBuilder::finish`.
 #[derive(Debug, Clone, Default)]
 pub struct Function {
     pub code: Vec<u8>,

@@ -14,6 +14,9 @@ pub struct JsKnown {
     pub strings: JsStrings,
     /// The intrinsic `eval` function, recognized by direct-eval calls.
     pub eval_function: GcSlot<vm_core::Object>,
+    /// The intrinsic `Array` constructor (its `.prototype` is non-writable,
+    /// so identity proves the instance map's prototype).
+    pub array_constructor: GcSlot<Object>,
     /// `%Object.prototype.toString%`, kept even if the property is replaced.
     pub object_to_string: GcSlot<vm_core::Object>,
     /// `%Array.prototype.values%`, the arguments object's `@@iterator`.
@@ -95,6 +98,7 @@ impl Default for JsKnown {
         Self {
             strings: JsStrings::default(),
             eval_function: smi_slot(),
+            array_constructor: smi_slot(),
             object_to_string: smi_slot(),
             array_values: smi_slot(),
             iterator_symbol: smi_slot(),
@@ -113,6 +117,7 @@ impl EdgeVisitable for JsKnown {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
         self.strings.visit_edges(visitor);
         visitor.visit(self.eval_function.as_raw());
+        visitor.visit(self.array_constructor.as_raw());
         visitor.visit(self.object_to_string.as_raw());
         visitor.visit(self.array_values.as_raw());
         visitor.visit(self.iterator_symbol.as_raw());

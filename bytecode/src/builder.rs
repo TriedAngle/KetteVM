@@ -286,7 +286,7 @@ fn fused_compare_kind(op: Opcode, jump_if_falsy: bool) -> u32 {
 }
 
 /// Write one operand's narrow/wide stream bytes (the shared encoding of
-/// [`crate::emit`], for jump patching in `layout`).
+/// [`emit`], for jump patching in `layout`).
 fn push_operand_bytes(out: &mut Vec<u8>, kind: Operand, v: u32, wide: bool) {
     let size = kind.size_in_stream(if wide { Scale::Byte2 } else { Scale::Byte1 });
     if kind.is_signed() {
@@ -932,6 +932,14 @@ impl FnBuilder {
 
     acc_void!(create_empty_object_literal, CreateEmptyObjectLiteral);
     acc_void!(create_empty_array_literal, CreateEmptyArrayLiteral);
+
+    pub fn create_object_literal(&mut self, fb: Feedback) {
+        self.emit_tracked(Opcode::CreateObjectLiteral, &[fb.0]);
+    }
+
+    pub fn finalize_object_literal(&mut self, obj: Reg, fb: Feedback) {
+        self.emit_tracked(Opcode::FinalizeObjectLiteral, &[obj.operand(), fb.0]);
+    }
 
     pub fn create_sized_array_literal(&mut self, capacity: u32) {
         self.emit_tracked(Opcode::CreateSizedArrayLiteral, &[capacity]);

@@ -1,8 +1,9 @@
 use crate::{
     AccessorInfo, AccessorPair, AllocToken, Compare, DETAILS_ACCESSOR, DETAILS_CONFIGURABLE,
     DETAILS_ENUMERABLE, DETAILS_WRITABLE, ElementsKind, FixedArray, Handle, HandleScope, Heap, Key,
-    Map, MapInit, MapKind, MaybeWeak, NameDictionary, NameDictionaryInit, Object, Prototype,
-    Result, ShapeChange, SlotFlags, SlotName, Smi, Symbol, Tagged, ThreadState, VM, Value, VmError,
+    Map, MapInit, MapKind, MaybeWeak, NameDictionary, NameDictionaryInit, Object, ObjectKind,
+    Prototype, Result, ShapeChange, SlotFlags, SlotName, Smi, Symbol, Tagged, ThreadState, VM, Value,
+    VmError,
     WeakFixedArray, WeakFixedArrayInit, bail,
 };
 use core::alloc::Layout;
@@ -27,7 +28,7 @@ fn slow_details(flags: SlotFlags) -> i64 {
 }
 
 fn supports_slow_properties(kind: MapKind) -> bool {
-    kind.kind() == crate::ObjectKind::Object
+    kind.kind() == ObjectKind::Object
         && !kind.contains(MapKind::CALLABLE)
         && !kind.contains(MapKind::CLASS_CONSTRUCTOR)
         && !kind.contains(MapKind::BOUND)

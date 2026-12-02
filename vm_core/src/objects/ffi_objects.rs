@@ -417,11 +417,11 @@ impl TypeInfo {
         self.result.get(heap)
     }
 
-    pub fn value_map<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, crate::Map>> {
+    pub fn value_map<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, Map>> {
         self.value_map.get(heap)
     }
 
-    pub fn set_value_map(&self, heap: &Heap, map: Tagged<'_, crate::Map>) {
+    pub fn set_value_map(&self, heap: &Heap, map: Tagged<'_, Map>) {
         self.value_map.set(heap, self.tagged(heap), map);
     }
 

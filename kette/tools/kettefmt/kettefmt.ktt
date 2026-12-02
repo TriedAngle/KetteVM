@@ -18,6 +18,7 @@
 // lines are normalized; lines are never joined or reflowed.
 
 let syntax = vendor.kette.syntax
+let Map = std.collections.map.Map
 let sys = std.sys
 let { AtomicI64, ... } = std.atomic
 let { File, ... } = std.sys.file
@@ -32,12 +33,12 @@ let indent = |depth| {
 let newlineCount = |text| {
     let count = 0
     let* visit = |i| {
-        if i < text.length {
-            if text[i] == "\n" {
+        if i < text.size {
+            if text[i] == 10 {
                 count = count + 1
             }
             visit(i + 1)
-        } else if count == 0 and text.length > 0 {
+        } else if count == 0 and text.size > 0 {
             1
         } else {
             count
@@ -314,8 +315,8 @@ let usage = {
 }
 
 let isKtt = |name| {
-    let n = name.length
-    n > 4 and name[n - 4] == "." and name[n - 3] == "k" and name[n - 2] == "t" and name[n - 1] == "t"
+    let n = name.size
+    n > 4 and name[n - 4] == 46 and name[n - 3] == 107 and name[n - 2] == 116 and name[n - 1] == 116
 }
 
 let skip = match |name| {
@@ -397,7 +398,7 @@ if !(threads >= 1) {
 }
 
 let files = []
-let seen = Object.create(null)
+let seen = Map.new()
 let scan = 0
 while scan < pending.length {
     let path = pending[scan]
@@ -411,8 +412,8 @@ while scan < pending.length {
     }
 
     if entries == null {
-        if isKtt(path) and seen[path] != true {
-            seen[path] = true
+        if isKtt(path) and !seen.has(path) {
+            seen.set(path, true)
             files.push(path)
         }
     } else {

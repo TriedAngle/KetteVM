@@ -13,7 +13,7 @@ use vm_core::{
 mod for_in;
 mod iterators;
 
-crate::register_natives! {
+register_natives! {
     NativeIds;
     has_property,
     copy_data_properties,

@@ -21,9 +21,9 @@ let parseIpv4 = |host| {
     let value = 0
     let digits = 0
     let index = 0
-    while index < host.length {
+    while index < host.size {
         match host[index] {
-            "." => {
+            46 => {
                 if digits == 0 or part >= 3 {
                     throw "invalid IPv4 address: " + host
                 }
@@ -32,8 +32,8 @@ let parseIpv4 = |host| {
                 value = 0
                 digits = 0
             }
-            "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
-                value = value * 10 + host[index] * 1
+            48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 => {
+                value = value * 10 + (host[index] - 48)
                 digits = digits + 1
                 if value > 255 {
                     throw "invalid IPv4 address: " + host

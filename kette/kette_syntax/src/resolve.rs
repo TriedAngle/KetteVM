@@ -3,11 +3,11 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
 use crate::ast::{
-    AstNode, Expr, ForExpr, IfExpr, Object, ObjectEntry, ParamList, Pattern, PatternValue, Script,
-    SlotEntry, Stmt, TryExpr, WhileExpr,
+    AstNode, Atom, Expr, ForExpr, IfExpr, Object, ObjectEntry, ParamList, Pattern, PatternValue,
+    Script, SlotEntry, Stmt, TryExpr, WhileExpr,
 };
 use crate::name::{NameId, NameTable, SELF_NAME};
-use crate::{AstChildren, NodeId, SyntaxToken, TextRange, TokenId, Tree};
+use crate::{AstChildren, NodeId, SyntaxKind, SyntaxToken, TextRange, TokenId, Tree};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ScopeId(pub u32);
@@ -1166,14 +1166,14 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    fn resolve_atom(&mut self, atom: crate::ast::Atom<'a>, scope: ScopeId) {
+    fn resolve_atom(&mut self, atom: Atom<'a>, scope: ScopeId) {
         let Some(token) = atom.token() else {
             return;
         };
         let node = atom.syntax().id();
         match token.kind() {
-            crate::SyntaxKind::SelfKw => self.resolve_self(node, scope),
-            crate::SyntaxKind::Ident => {
+            SyntaxKind::SelfKw => self.resolve_self(node, scope),
+            SyntaxKind::Ident => {
                 let Some(name) = self.token_name(token) else {
                     self.resolutions[node.0 as usize] = Some(Resolution::Global);
                     return;
@@ -1194,7 +1194,7 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    fn resolve_name_token(&mut self, token: crate::SyntaxToken<'a>, scope: ScopeId) {
+    fn resolve_name_token(&mut self, token: SyntaxToken<'a>, scope: ScopeId) {
         let Some(name) = self.token_name(token) else {
             return;
         };

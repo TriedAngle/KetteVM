@@ -14,8 +14,8 @@ use crate::{
     Atom, CallableInfoInit, CallableInfoObject, Code, CodeInit, ContextObject, DenseString,
     FeedbackVector, FeedbackVectorInit, FixedArray, FixedByteArray, FunctionKind, Handle,
     HandleScope, HandleSlice, HandlerEntryInit, HandlerTable, HandlerTableInit, Heap, Object,
-    RuntimeId, ScopeInfo, ScopeInfoInit, Smi, StringData, Thread, ThreadState, VM, Value,
-    decode_wtf8, mode_from_strict,
+    RuntimeId, ScopeInfo, ScopeInfoInit, Smi, StringData, Thread, ThreadState, Utf8String, VM,
+    Value, decode_wtf8, mode_from_strict,
 };
 use bytecode::{AtomSwitchTable, CallableKind, Constant, FunctionId, Program};
 
@@ -125,6 +125,10 @@ fn materialize_function<'s>(
     for constant in constants {
         let value = match constant {
             Constant::String(bytes) => intern(heap, state, scope, vm, bytes).erase(),
+            Constant::Utf8String(bytes) => match Utf8String::from_bytes(heap, scope, bytes) {
+                Some(text) => scope.handle(text.as_tagged(heap).erase()),
+                None => intern(heap, state, scope, vm, bytes).erase(),
+            },
             Constant::Bytes(bytes) => heap
                 .allocate_handle::<FixedByteArray>(bytes.as_ref(), scope)
                 .erase(),

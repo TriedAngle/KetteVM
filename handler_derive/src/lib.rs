@@ -690,7 +690,7 @@ impl MatchRewriter {
                         return {
                             let __pc = ip as usize - ctx.code_ptr() as usize;
                             ctx.set_throw_pc(__pc);
-                            crate::loop_match::throw_ptr()
+                            loop_match::throw_ptr()
                         };
                     ));
                 }
@@ -703,7 +703,7 @@ impl MatchRewriter {
                 if self.prefixed {
                     let target = format_ident!("match_{}", path);
                     Ok(quote!(
-                        return crate::slow::#target::<STRIDE>(ip, regs, acc, ctx, roots, float);
+                        return slow::#target::<STRIDE>(ip, regs, acc, ctx, roots, float);
                     ))
                 } else {
                     Ok(quote!(
@@ -723,9 +723,9 @@ impl MatchRewriter {
                         ctx.reload_code();
                         if __threw {
                             ctx.set_throw_pc(#pc);
-                            crate::loop_match::throw_ptr()
+                            loop_match::throw_ptr()
                         } else {
-                            crate::loop_match::reenter_offset(ctx, regs, __next_pc)
+                            loop_match::reenter_offset(ctx, regs, __next_pc)
                         }
                     };
                 ))
@@ -782,9 +782,11 @@ fn expand_match(op: &Ident, func: &syn::ItemFn, prefixed: bool) -> syn::Result<T
             regs: vm_core::Regs,
             acc: &mut vm_core::Acc,
             ctx: &mut vm_core::Ctx<'h>,
-            roots: crate::RootsArg<'h>,
+            roots: RootsArg<'h>,
             #float_param
         ) -> *const u8 {
+            #[allow(unused_imports)]
+            use crate::{RootsArg, loop_match, slow};
             #float_local
             #body
         }

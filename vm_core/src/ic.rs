@@ -1,8 +1,9 @@
 use crate::{
     AccessorPair, CallTarget, CallableInfoObject, Cell, ContextObject, DataHandler,
     DataHandlerInit, DenseString, FeedbackVector, FixedArray, FunctionKind, Handle, HandleScope,
-    Heap, LanguageMode, Map, MaybeWeak, NativeIndex, Object, ObjectKind, Prototype, ShapeChange,
-    SiteRead, SlotName, Smi, Tagged, Value, WeakFixedArray, WeakFixedArrayInit, info_is_immutable,
+    Heap, LanguageMode, Map, MaybeWeak, NativeIndex, Object, ObjectKind, Prototype, Realm,
+    ShapeChange, SiteRead, SlotName, Smi, Tagged, Value, WeakFixedArray, WeakFixedArrayInit,
+    info_is_immutable,
 };
 
 /// Beyond this many live (map, handler) pairs a site goes megamorphic.
@@ -293,7 +294,15 @@ fn ic_receiver<'a>(receiver: Tagged<'a, Value>, heap: &'a Heap) -> Option<Tagged
 fn ic_origin<'a>(
     heap: &'a Heap,
     receiver: Tagged<'a, Value>,
+    realm: Option<&'a Realm>,
 ) -> Option<(Tagged<'a, Map>, Tagged<'a, Object>)> {
+    if let Some(realm) = realm
+        && let Some(kind) = receiver.primitive_kind(heap)
+    {
+        let identity = realm.primitive_identity_map(heap, kind);
+        let origin = realm.primitive_prototype(heap, kind)?.as_heap_object()?;
+        return Some((identity, origin));
+    }
     if let Some(obj) = receiver.as_heap_object() {
         let kind = obj.map(heap).kind();
         if kind.is_proxy() {
@@ -1144,17 +1153,35 @@ impl InlineCache {
         vector: Option<Tagged<'a, FeedbackVector>>,
         slot: usize,
         receiver: Tagged<'a, Value>,
+        realm: Option<&'a Realm>,
     ) -> MonoProbe<'a> {
         let Some(vector) = vector else {
             return MonoProbe::NotReceiver;
         };
-        let Some(origin) = receiver
-            .primitive_prototype(heap)
-            .and_then(|proto| proto.as_heap_object())
-        else {
-            return MonoProbe::NotReceiver;
+        let (map, origin) = match realm.and_then(|realm| {
+            receiver
+                .primitive_kind(heap)
+                .and_then(|kind| realm.primitive_prototype(heap, kind))
+                .map(|proto| (realm, proto))
+        }) {
+            Some((realm, proto)) => {
+                let kind = receiver.primitive_kind(heap).expect("primitive kind");
+                let Some(origin) = proto.as_heap_object() else {
+                    return MonoProbe::NotReceiver;
+                };
+                (realm.primitive_identity_map(heap, kind), origin)
+            }
+            None => {
+                let Some(origin) = receiver
+                    .primitive_prototype(heap)
+                    .and_then(|proto| proto.as_heap_object())
+                else {
+                    return MonoProbe::NotReceiver;
+                };
+                (heap.known().smi_map.get(heap), origin)
+            }
         };
-        probe_map(heap, vector, slot, heap.known().smi_map.get(heap), origin)
+        probe_map(heap, vector, slot, map, origin)
     }
 
     #[inline(never)]
@@ -1265,12 +1292,13 @@ impl InlineCache {
         receiver: Option<Handle<'_, Value>>,
         name: Handle<'_, SlotName>,
         cache_non_existent: bool,
+        realm: Option<&Realm>,
     ) {
         let Some(vector) = vector else { return };
         let Some(receiver) = receiver else { return };
         debug_assert!(slot + 1 < vector.as_tagged(heap).len());
         let receiver = scope.handle(receiver.as_tagged(heap));
-        let Some((identity, start)) = ic_origin(heap, receiver.as_tagged(heap)) else {
+        let Some((identity, start)) = ic_origin(heap, receiver.as_tagged(heap), realm) else {
             return;
         };
         let identity = scope.handle(identity);

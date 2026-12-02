@@ -3,10 +3,10 @@ let sys = std.sys
 /// Returns the first index of `needle` at or after `from`, or -1.
 let findSubstring = |text, needle, from| {
     let i = from
-    while i + needle.length <= text.length {
+    while i + needle.size <= text.size {
         let j = 0
         let matched = true
-        while j < needle.length {
+        while j < needle.size {
             if text[i + j] != needle[j] {
                 matched = false
                 break
@@ -132,25 +132,19 @@ let rangeOf = |map, start, end| {
 }
 /// Returns the text between two UTF-16 code-unit offsets.
 let sliceText = |text, start, end| {
-    let result = ""
-    let index = start
-    while index < end {
-        result = result + text[index]
-        index = index + 1
-    }
-    result
+    text.unitSlice(start, end)
 }
 /// Trims spaces, tabs, and carriage returns.
 let trimText = |text| {
     let start = 0
-    let end = text.length
-    while start < end and (text[start] == " " or text[start] == "\t" or text[start] == "\r") {
+    let end = text.unitSize
+    while start < end and (text.unitAt(start) == " " or text.unitAt(start) == "\t" or text.unitAt(start) == "\r") {
         start = start + 1
     }
-    while end > start and (text[end - 1] == " " or text[end - 1] == "\t" or text[end - 1] == "\r") {
+    while end > start and (text.unitAt(end - 1) == " " or text.unitAt(end - 1) == "\t" or text.unitAt(end - 1) == "\r") {
         end = end - 1
     }
-    if start == 0 and end == text.length {
+    if start == 0 and end == text.unitSize {
         text
     } else {
         sliceText(text, start, end)

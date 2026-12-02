@@ -8,7 +8,9 @@ use vm_core::{
     bail, extend_lifetime, materialize::Materialize, raise, raise_runtime, rt_try,
 };
 
-crate::register_natives! {
+use crate::register_natives;
+
+register_natives! {
     function_to_string,
     function_bind,
     function_call,

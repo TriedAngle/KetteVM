@@ -6,7 +6,9 @@ use vm_core::{
     VmError, proxy::Proxy, raise, rt_try,
 };
 
-crate::register_natives! {
+use crate::register_natives;
+
+register_natives! {
     proxy -> proxy_constructor,
     proxy_revocable,
     proxy_revoke,

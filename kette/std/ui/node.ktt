@@ -801,13 +801,7 @@ let Flow = {
     }
 
     slice: |text, start, end| {
-        let out = ""
-        let i = start
-        while i < end {
-            out = out + text[i]
-            i = i + 1
-        }
-        out
+        text.byteSlice(start, end)
     }
 
     selectedText: |data, start, end| {
@@ -816,7 +810,7 @@ let Flow = {
         while i < data.items.length {
             let item = data.items[i]
             let itemStart = data.itemOffsets[i]
-            let itemEnd = itemStart + (if item.kind == :text { item.text.length } else { 1 })
+            let itemEnd = itemStart + (if item.kind == :text { item.text.size } else { 1 })
             if item.kind == :embed {
                 if itemStart >= start and itemStart < end {
                     out = out + " "
@@ -824,10 +818,8 @@ let Flow = {
             } else {
                 let from = Math.max(start, itemStart)
                 let to = Math.min(end, itemEnd)
-                let k = from
-                while k < to {
-                    out = out + item.text[k - itemStart]
-                    k = k + 1
+                if from < to {
+                    out = out + item.text.byteSlice(from - itemStart, to - itemStart)
                 }
             }
             i = i + 1
@@ -852,7 +844,7 @@ let FlowLayoutTraits = {
         let length = 0
         items.forEach(|item| {
             itemOffsets.push(length)
-            length = length + (if item.kind == :text { item.text.length } else { 1 })
+            length = length + (if item.kind == :text { item.text.size } else { 1 })
         })
         let itemIndex = 0
         let cached = n.data.atoms
@@ -927,7 +919,7 @@ let FlowLayoutTraits = {
             } else {
                 TextLayout.ensureMetrics(item)
                 let i = 0
-                while i < item.text.length {
+                while i < item.text.size {
                     let flag = item.flags[i]
                     let advance = item.advances[i]
                     if flag == 2 {
@@ -1437,18 +1429,12 @@ let Widgets = {
                     n.data.selectionStart
                 }
                 if start < end and std.sys != null and std.sys.copyText != null {
-                    let out = ""
-                    let i = start
-                    while i < end {
-                        out = out + n.data.text[i]
-                        i = i + 1
-                    }
-                    std.sys.copyText(out)
+                    std.sys.copyText(n.data.text.byteSlice(start, end))
                 }
                 e.consume()
             } else if command and e.key == 65 {
                 n.data.selectionStart = 0
-                n.data.selectionEnd = n.data.text.length
+                n.data.selectionEnd = n.data.text.size
                 n.markPaint()
                 e.consume()
             } else if e.key == :escape {
@@ -1543,14 +1529,12 @@ let Widgets = {
                 setValue(value + e.text)
                 e.consume()
             } else if e.key == :backspace {
-                if value.length > 0 {
-                    let out = ""
-                    let i = 0
-                    while i < value.length - 1 {
-                        out = out + value[i]
-                        i = i + 1
+                if value.size > 0 {
+                    let i = value.size - 1
+                    while i > 0 and (value[i] &&& 192) == 128 {
+                        i = i - 1
                     }
-                    setValue(out)
+                    setValue(value.byteSlice(0, i))
                 }
                 e.consume()
             } else if e.key == :enter {
@@ -2197,7 +2181,7 @@ let RichText = {
             let i = 0
             while i < items.length {
                 let itemStart = n.data.itemOffsets[i]
-                let itemEnd = itemStart + (if items[i].kind == :text { items[i].text.length } else { 1 })
+                let itemEnd = itemStart + (if items[i].kind == :text { items[i].text.size } else { 1 })
                 if (index >= itemStart and index < itemEnd) or
                     (i == items.length - 1 and index == itemEnd) {
                     item = items[i]

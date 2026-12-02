@@ -760,8 +760,9 @@ let TextLayoutTraits = {
         let lines = 1
         let lastSpace = -1
         let i = 0
-        while i < text.length {
-            let ch = text[i]
+        let scalars = text.scalarCount
+        while i < scalars {
+            let ch = text.scalarAt(i)
             if ch == "\n" {
                 if lineChars > maxLineChars { maxLineChars = lineChars }
                 if wordChars > minWordChars { minWordChars = wordChars }
@@ -816,7 +817,7 @@ let TextLayoutTraits = {
         if t.advances != null and t.metricsText == t.text and t.metricsFont == t.font {
             return t
         }
-        let count = t.text.length
+        let count = t.text.size
         let advances = []
         advances.length = count
         let flags = []
@@ -843,14 +844,26 @@ let TextLayoutTraits = {
             t.flagCapacity = count
         }
         let fallback = if t.font.fallbackAdvance != null { t.font.fallbackAdvance } else { 0 }
-        let i = 0
-        while i < count {
-            let ch = t.text[i]
+        let byteIndex = 0
+        let byteCount = t.text.size
+        while byteIndex < byteCount {
+            let byte = t.text.byteAt(byteIndex)
+            let extra = if byte < 128 {
+                0
+            } else if byte < 224 {
+                1
+            } else if byte < 240 {
+                2
+            } else {
+                3
+            }
+            let end = byteIndex + extra + 1
+            let ch = t.text.byteSlice(byteIndex, end)
             let advance = t.font.advanceChar(ch)
             let glyph = t.font.glyphForChar(ch)
-            let base = i * 10
-            advances[i] = advance
-            glyphs[i] = glyph
+            let base = byteIndex * 10
+            advances[byteIndex] = advance
+            glyphs[byteIndex] = glyph
             let flag = if ch == "\n" {
                 2
             } else if ch == " " {
@@ -860,8 +873,8 @@ let TextLayoutTraits = {
             } else {
                 0
             }
-            flags[i] = flag
-            flagData[i] = flag
+            flags[byteIndex] = flag
+            flagData[byteIndex] = flag
             if glyph == null {
                 glyphData[base + 0] = 0
                 glyphData[base + 1] = 0
@@ -885,7 +898,26 @@ let TextLayoutTraits = {
                 glyphData[base + 8] = glyph.advance
                 glyphData[base + 9] = glyph.atlasPage
             }
-            i = i + 1
+            let extraByte = 1
+            while extraByte <= extra {
+                let extraBase = (byteIndex + extraByte) * 10
+                advances[byteIndex + extraByte] = 0
+                glyphs[byteIndex + extraByte] = null
+                flags[byteIndex + extraByte] = 4
+                flagData[byteIndex + extraByte] = 4
+                glyphData[extraBase + 0] = 0
+                glyphData[extraBase + 1] = 0
+                glyphData[extraBase + 2] = 0
+                glyphData[extraBase + 3] = 0
+                glyphData[extraBase + 4] = 0
+                glyphData[extraBase + 5] = 0
+                glyphData[extraBase + 6] = 0
+                glyphData[extraBase + 7] = 0
+                glyphData[extraBase + 8] = 0
+                glyphData[extraBase + 9] = 0
+                extraByte = extraByte + 1
+            }
+            byteIndex = end
         }
         t.advances = advances
         t.flags = flags
@@ -1079,7 +1111,7 @@ let TextLayoutTraits = {
             let layout = if nativeLayout {
                 self.layoutNative(t, maxWidth)
             } else {
-                self.layoutFont(t.text.length, t.advances, t.flags, maxWidth)
+                self.layoutFont(t.text.size, t.advances, t.flags, maxWidth)
             }
             let contentW = layout.maxLineWidth + padW
             let contentH = layout.lines.length * t.font.lineHeight + padH

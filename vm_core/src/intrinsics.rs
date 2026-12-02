@@ -84,7 +84,7 @@ pub fn array_length_set<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) ->
 /// Available regardless of which languages a VM hosts; added with
 /// `vm.add::<VmCore>()` before the front end's runtime.
 /// The VM core runtime: intrinsic natives only; core infrastructure such as
-/// the FFI state lives on [`crate::SharedVM`].
+/// the FFI state lives on `SharedVM`.
 #[derive(Default)]
 pub struct VmCore;
 
@@ -310,6 +310,15 @@ pub fn global_property_flags(
     name: Handle<'_, Value>,
 ) -> Option<SlotFlags> {
     let global = heap.known().global_object.get_handle(heap, scope).erase();
+    global_property_flags_in(heap, scope, global, name)
+}
+
+pub fn global_property_flags_in(
+    heap: &Heap,
+    scope: &HandleScope<'_>,
+    global: Handle<'_, Value>,
+    name: Handle<'_, Value>,
+) -> Option<SlotFlags> {
     let mut lookup = Lookup::new(heap, scope, global, name, true);
     match lookup.next(heap, scope) {
         Hit::Data { flags, .. }
@@ -324,14 +333,23 @@ pub fn can_declare_global_var(
     scope: &HandleScope<'_>,
     name: Handle<'_, Value>,
 ) -> bool {
-    if global_property_flags(heap, scope, name).is_some() {
+    let global = heap.known().global_object.get_handle(heap, scope).erase();
+    can_declare_global_var_in(heap, scope, global, name)
+}
+
+pub fn can_declare_global_var_in(
+    heap: &Heap,
+    scope: &HandleScope<'_>,
+    global: Handle<'_, Value>,
+    name: Handle<'_, Value>,
+) -> bool {
+    if global_property_flags_in(heap, scope, global, name).is_some() {
         return true;
     }
-    heap.known()
-        .global_object
-        .get(heap)
-        .as_ref()
-        .is_extendable(heap)
+    global
+        .as_tagged(heap)
+        .as_heap_object()
+        .is_some_and(|object| object.is_extendable(heap))
 }
 
 pub fn can_declare_global_function(
@@ -339,13 +357,21 @@ pub fn can_declare_global_function(
     scope: &HandleScope<'_>,
     name: Handle<'_, Value>,
 ) -> bool {
-    let Some(flags) = global_property_flags(heap, scope, name) else {
-        return heap
-            .known()
-            .global_object
-            .get(heap)
-            .as_ref()
-            .is_extendable(heap);
+    let global = heap.known().global_object.get_handle(heap, scope).erase();
+    can_declare_global_function_in(heap, scope, global, name)
+}
+
+pub fn can_declare_global_function_in(
+    heap: &Heap,
+    scope: &HandleScope<'_>,
+    global: Handle<'_, Value>,
+    name: Handle<'_, Value>,
+) -> bool {
+    let Some(flags) = global_property_flags_in(heap, scope, global, name) else {
+        return global
+            .as_tagged(heap)
+            .as_heap_object()
+            .is_some_and(|object| object.is_extendable(heap));
     };
     flags.is_configurable()
         || (!flags.is_accessor() && flags.is_writable() && flags.is_enumerable())
@@ -357,11 +383,21 @@ pub fn create_global_var_binding(
     name: Handle<'_, Value>,
     deletable: bool,
 ) -> bool {
-    if global_property_flags(heap, scope, name).is_some() {
+    let global = heap.known().global_object.get_handle(heap, scope).erase();
+    create_global_var_binding_in(heap, scope, global, name, deletable)
+}
+
+pub fn create_global_var_binding_in(
+    heap: &mut Heap,
+    scope: &HandleScope<'_>,
+    global: Handle<'_, Value>,
+    name: Handle<'_, Value>,
+    deletable: bool,
+) -> bool {
+    if global_property_flags_in(heap, scope, global, name).is_some() {
         return true;
     }
-    let Some(global) = scope.cast::<Object>(heap, heap.known().global_object.get(heap).erase())
-    else {
+    let Some(global) = scope.cast::<Object>(heap, global.as_tagged(heap)) else {
         return false;
     };
     if !global.as_tagged(heap).is_extendable(heap) {
@@ -391,11 +427,23 @@ pub fn create_global_function_binding(
     value: Handle<'_, Value>,
     deletable: bool,
 ) -> bool {
-    let Some(global) = scope.cast::<Object>(heap, heap.known().global_object.get(heap).erase())
-    else {
+    let global = heap.known().global_object.get_handle(heap, scope).erase();
+    create_global_function_binding_in(heap, scope, global, name, value, deletable)
+}
+
+pub fn create_global_function_binding_in(
+    heap: &mut Heap,
+    scope: &HandleScope<'_>,
+    global: Handle<'_, Value>,
+    name: Handle<'_, Value>,
+    value: Handle<'_, Value>,
+    deletable: bool,
+) -> bool {
+    let Some(global) = scope.cast::<Object>(heap, global.as_tagged(heap)) else {
         return false;
     };
-    let flags = global_property_flags(heap, scope, name);
+    let global_value = scope.handle(global.as_tagged(heap).erase());
+    let flags = global_property_flags_in(heap, scope, global_value, name);
     let desc = match flags {
         Some(flags) if !flags.is_configurable() => PropertyDescriptor::Data {
             value,
@@ -416,6 +464,7 @@ pub fn create_global_function_binding(
 }
 
 pub fn declare_globals<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+    let realm = ctx.realm();
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -451,7 +500,15 @@ pub fn declare_globals<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) ->
                 })
                 .collect()
         };
-        let table = heap.known().script_context_table.get_handle(heap, &scope);
+        let global = match realm {
+            Some(realm) => realm.global_object.get_handle(heap, &scope),
+            None => heap.known().global_object.get_handle(heap, &scope),
+        };
+        let global_value = global.erase();
+        let table = match realm {
+            Some(realm) => realm.script_context_table.get_handle(heap, &scope),
+            None => heap.known().script_context_table.get_handle(heap, &scope),
+        };
         let repl_entry = context
             .as_tagged(heap)
             .scope_info
@@ -476,7 +533,7 @@ pub fn declare_globals<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) ->
                     raise!(vm, heap, state, VmError::InvalidDeclaration);
                 }
             }
-            if global_property_flags(heap, &scope, *name)
+            if global_property_flags_in(heap, &scope, global_value, *name)
                 .is_some_and(|flags| !flags.is_configurable())
             {
                 raise!(vm, heap, state, VmError::InvalidDeclaration);
@@ -492,30 +549,33 @@ pub fn declare_globals<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) ->
             }
         }
         for name in &func_names {
-            if !can_declare_global_function(heap, &scope, *name) {
+            if !can_declare_global_function_in(heap, &scope, global_value, *name) {
                 raise!(vm, heap, state, VmError::InvalidOperandType);
             }
         }
         for name in &vars {
-            if !can_declare_global_var(heap, &scope, *name) {
+            if !can_declare_global_var_in(heap, &scope, global_value, *name) {
                 raise!(vm, heap, state, VmError::InvalidOperandType);
             }
         }
 
         if !lexical.is_empty() {
             let table = ScriptContextTable::add(heap, &scope, table, context);
-            vm.known().script_context_table.init(table.as_tagged(heap));
+            match realm {
+                Some(realm) => realm.script_context_table.init(table.as_tagged(heap)),
+                None => vm.known().script_context_table.init(table.as_tagged(heap)),
+            }
         }
 
         for (name, info) in func_names.iter().zip(func_infos.iter()) {
             let value = Object::create_closure(heap, &scope, *info, context);
             let value = scope.handle(value.erase());
-            if !create_global_function_binding(heap, &scope, *name, value, false) {
+            if !create_global_function_binding_in(heap, &scope, global_value, *name, value, false) {
                 raise!(vm, heap, state, VmError::InvalidGlobalDeclaration);
             }
         }
         for name in &vars {
-            if !create_global_var_binding(heap, &scope, *name, false) {
+            if !create_global_var_binding_in(heap, &scope, global_value, *name, false) {
                 raise!(vm, heap, state, VmError::InvalidGlobalDeclaration);
             }
         }

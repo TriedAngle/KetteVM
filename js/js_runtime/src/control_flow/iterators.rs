@@ -6,7 +6,7 @@ use vm_core::{
     Args, CallInfo, Convert, HostCtx, Object, Tagged, Value, VmError, raise, raise_runtime, rt_try,
 };
 
-crate::register_natives! {
+register_natives! {
     NativeIds;
     get_iterator,
     iterator_next,

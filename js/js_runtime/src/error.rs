@@ -3,7 +3,9 @@ use vm_core::{
     Tagged, ThreadState, VM, Value, VmError, raise, rt_try,
 };
 
-crate::register_natives! {
+use crate::register_natives;
+
+register_natives! {
     reference_error -> reference_error_constructor,
     range_error -> range_error_constructor,
     syntax_error -> syntax_error_constructor,

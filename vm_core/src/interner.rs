@@ -1,5 +1,5 @@
 use crate::{
-    DenseString, EdgeVisitable, Handle, HandleScope, Heap, StringData, Visitor,
+    DenseString, EdgeVisitable, Handle, HandleScope, Heap, StringData, Visitor, decode_wtf8,
     heap::MaybeWeakGcSlot, string_content_hash,
 };
 use std::{collections::HashMap, sync::Mutex};
@@ -32,12 +32,15 @@ type InternTable = HashMap<i64, Vec<(InternKey, MaybeWeakGcSlot<DenseString>)>>;
 
 pub struct StringInterner {
     table: Mutex<InternTable>,
+    /// UTF-8 spellings of interned names, mapping to the canonical dense name.
+    utf8_names: Mutex<HashMap<i64, Vec<(Box<[u8]>, MaybeWeakGcSlot<DenseString>)>>>,
 }
 
 impl StringInterner {
     pub fn new() -> Self {
         Self {
             table: Mutex::new(HashMap::new()),
+            utf8_names: Mutex::new(HashMap::new()),
         }
     }
 
@@ -96,6 +99,52 @@ impl StringInterner {
         }
     }
 
+    /// Intern a UTF-8 property name and return the canonical dense name.
+    ///
+    /// The first lookup converts to UTF-16
+    /// later lookups hit the cached mapping without allocating.
+    pub fn intern_name_utf8<'s>(
+        &self,
+        heap: &mut Heap,
+        scope: &'s HandleScope<'_>,
+        bytes: &[u8],
+    ) -> Handle<'s, DenseString> {
+        let hash = utf8_name_hash(bytes);
+        {
+            let mut table = self.utf8_names.lock().unwrap();
+            if let Some(bucket) = table.get_mut(&hash) {
+                let mut i = 0;
+                while i < bucket.len() {
+                    if bucket[i].0.as_ref() == bytes {
+                        if let Some(found) = bucket[i].1.get_strong(heap) {
+                            return found.as_handle(scope);
+                        }
+                        bucket.swap_remove(i);
+                        continue;
+                    }
+                    i += 1;
+                }
+            }
+        }
+        let units: Vec<u16> = decode_wtf8(bytes)
+            .unwrap_or_else(|| String::from_utf8_lossy(bytes).encode_utf16().collect());
+        let handle = self.intern(heap, scope, StringData::Utf16(&units));
+        let mut table = self.utf8_names.lock().unwrap();
+        let bucket = table.entry(hash).or_default();
+        for entry in bucket.iter() {
+            if entry.0.as_ref() == bytes {
+                if let Some(found) = entry.1.get_strong(heap) {
+                    return found.as_handle(scope);
+                }
+            }
+        }
+        bucket.push((
+            bytes.into(),
+            MaybeWeakGcSlot::new_strong(handle.as_tagged(heap)),
+        ));
+        handle
+    }
+
     fn insert_new<'s>(
         &self,
         heap: &mut Heap,
@@ -149,7 +198,22 @@ impl EdgeVisitable for StringInterner {
                 visitor.visit(cell.as_raw());
             }
         }
+        for bucket in self.utf8_names.lock().unwrap().values() {
+            for (_, cell) in bucket {
+                visitor.visit(cell.as_raw());
+            }
+        }
     }
+}
+
+fn utf8_name_hash(bytes: &[u8]) -> i64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &byte in bytes {
+        h ^= byte as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let masked = (h & ((1 << 62) - 1)) as i64;
+    if masked == 0 { 1 } else { masked }
 }
 
 impl Default for StringInterner {

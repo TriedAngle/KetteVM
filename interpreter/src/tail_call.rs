@@ -344,6 +344,8 @@ tail_call_table!(
     CreateRestParameter => handler::op_create_rest_parameter,
     Construct => op_construct,
     CreateEmptyObjectLiteral => handler::op_create_empty_object_literal,
+    CreateObjectLiteral => handler::op_create_object_literal,
+    FinalizeObjectLiteral => handler::op_finalize_object_literal,
     CreateBlockContext => handler::op_create_block_context,
     LoadHole => handler::op_load_hole,
     LoadNewTarget => handler::op_load_new_target,

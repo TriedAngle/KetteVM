@@ -1,10 +1,10 @@
 use crate::{
-    AccessorInfo, Args, CallInfo, Change, DETAILS_ACCESSOR, DETAILS_CONFIGURABLE,
+    AccessorInfo, AccessorPair, Args, CallInfo, Change, DETAILS_ACCESSOR, DETAILS_CONFIGURABLE,
     DETAILS_ENUMERABLE, DETAILS_WRITABLE, DenseString, FixedArray, Handle, HandleScope, Heap,
     HostCtx, Key, LanguageMode, NativeIndex, Object, PartialDescriptor, PropertyDescriptor,
-    Prototype, Result, SetApplied, SlotFlags, SlotName, Smi, StringOwn, StringRef, Symbol, Tagged,
-    ThreadState, Thrown, VM, Value, VmError, bail, lookup::Hit, lookup::Lookup, proxy::Proxy,
-    transition::Transition,
+    Prototype, Realm, Result, SetApplied, ShapeChange, SlotFlags, SlotName, Smi, StringOwn,
+    StringRef, Symbol, Tagged, ThreadState, Thrown, VM, Value, VmError, bail, lookup::Hit,
+    lookup::Lookup, proxy::Proxy, transition::Transition,
 };
 
 /// Store semantics:
@@ -99,12 +99,39 @@ impl Object {
         name: Handle<'_, Value>,
         throws_on_miss: bool,
     ) -> Result<Tagged<'h, Value>> {
+        Self::get_property_in_realm(
+            vm,
+            heap,
+            state,
+            None,
+            holder,
+            receiver,
+            name,
+            throws_on_miss,
+        )
+    }
+
+    /// [`Object::get_property`] with primitive prototype lookup resolved in
+    /// `realm` instead of the default (JavaScript) realm.
+    pub fn get_property_in_realm<'h>(
+        vm: &'h VM,
+        heap: &'h mut Heap,
+        state: &'h ThreadState,
+        realm: Option<&'h Realm>,
+        holder: Handle<'_, Value>,
+        receiver: Handle<'_, Value>,
+        name: Handle<'_, Value>,
+        throws_on_miss: bool,
+    ) -> Result<Tagged<'h, Value>> {
         state.handle_scope(|scope| {
             if holder.as_tagged(heap).is_nullish(heap) {
                 bail!(vm, heap, state, VmError::CannotReadPropertyOfNullish);
             }
             let start = scope.handle(holder.as_tagged(heap).erase());
-            let mut it = Lookup::new(heap, &scope, start, name, false);
+            let mut it = match realm {
+                Some(realm) => Lookup::new_in_realm(heap, &scope, start, name, false, realm),
+                None => Lookup::new(heap, &scope, start, name, false),
+            };
             let hit = it.next(heap, &scope);
             match hit {
                 Hit::Miss => {
@@ -1041,7 +1068,7 @@ impl Object {
                         }
                         PropertyDescriptor::Accessor { get, set, .. } => {
                             let pair =
-                                heap.allocate_handle::<crate::AccessorPair>((*get, *set), scope);
+                                heap.allocate_handle::<AccessorPair>((*get, *set), scope);
                             (
                                 pair.as_tagged(heap).erase(),
                                 details_from_flags(full.flags()),
@@ -1052,7 +1079,7 @@ impl Object {
                     Prototype::shape_changed(
                         heap,
                         receiver.as_tagged(heap).map(heap),
-                        crate::ShapeChange::INVALIDATE_ONLY,
+                        ShapeChange::INVALIDATE_ONLY,
                     );
                 }
                 Ok(true)
@@ -1287,7 +1314,7 @@ impl Object {
             Prototype::shape_changed(
                 heap,
                 receiver.as_tagged(heap).map(heap),
-                crate::ShapeChange::INVALIDATE_ONLY,
+                ShapeChange::INVALIDATE_ONLY,
             );
             return true;
         }

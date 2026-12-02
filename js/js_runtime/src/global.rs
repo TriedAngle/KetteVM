@@ -6,7 +6,9 @@ use vm_core::{
     eval_global_context, materialize::Materialize, raise, raise_runtime, rt_try,
 };
 
-crate::register_natives! {
+use crate::register_natives;
+
+register_natives! {
     eval -> eval_runtime,
     is_nan,
     is_finite,

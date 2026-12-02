@@ -484,6 +484,8 @@ fn step<'h, const STRIDE: usize>(
         CreateSizedArrayLiteral => handler::match_op_create_sized_array_literal::<STRIDE>,
         CreateRestParameter => handler::match_op_create_rest_parameter::<STRIDE>,
         CreateEmptyObjectLiteral => handler::match_op_create_empty_object_literal::<STRIDE>,
+        CreateObjectLiteral => handler::match_op_create_object_literal::<STRIDE>,
+        FinalizeObjectLiteral => handler::match_op_finalize_object_literal::<STRIDE>,
         CreateBlockContext => handler::match_op_create_block_context::<STRIDE>,
         LoadHole => handler::match_op_load_hole::<STRIDE>,
         LoadNewTarget => handler::match_op_load_new_target::<STRIDE>,

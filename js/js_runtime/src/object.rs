@@ -6,7 +6,9 @@ use vm_core::{
     ThreadState, VM, Value, VmError, extend_lifetime, proxy::Proxy, raise, raise_runtime, rt_try,
 };
 
-crate::register_natives! {
+use crate::register_natives;
+
+register_natives! {
     object_to_string,
     object -> object_constructor,
     object_create,

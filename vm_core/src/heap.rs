@@ -1,6 +1,7 @@
 use crate::{
-    AllocError, FixedArray, Float, GcHost, Handle, HandleScope, HandleSlice, HeapBackend,
-    HeapObject, HeapStats, LocalHeap, Map, MaybeWeak, MaybeWeakStore, Object, ObjectInit,
+    AllocError, FeedbackVector, FixedArray, Float, GcHost, Handle, HandleScope, HandleSlice,
+    HeapBackend, HeapObject, HeapObjectRaw, HeapStats, HoleArrayInit, LocalHeap, Map, MaybeWeak,
+    MaybeWeakStore, Object, ObjectInit, ObjectRawInit, Realm, ThreadState,
     ObjectSlotsInit, PrototypeRegistry, RawCell, STRONG_PTR, SharedHeap, Smi, Tagged, Tlab,
     TlabKind, Value, Visitor, WEAK_PTR, WeakFixedArray, Word, bootstrap::WellKnown,
 };
@@ -39,6 +40,7 @@ impl<'heap> AllocToken<'heap> {
 
     /// Total layout for parts carved in order; matches the 16-byte minimum
     /// alignment of [`AllocToken::allocate`].
+    #[inline(always)]
     pub fn total_for(parts: &[Layout]) -> Layout {
         let mut end = 0usize;
         for part in parts {
@@ -48,14 +50,9 @@ impl<'heap> AllocToken<'heap> {
     }
 
     pub fn allocate<T: HeapObject>(&self, config: T::Init<'_>) -> Tagged<'heap, T> {
-        let mut ptr = self.bump(T::layout_for(&config)).cast::<T>();
-        // the token's reservation already proves no GC can happen here
-        unsafe { ptr.as_mut() }.init(self.heap(), &config);
-        // Safety: fresh strong pointer; the token's heap borrow is the
-        // anchor and no GC can run while it is outstanding.
-        let object = unsafe { Tagged::from_raw_ptr(ptr) };
-        self.heap.init_object_metadata(object, self.kind);
-        object
+        self.allocate_typed(T::layout_for(&config), |object: &mut T, heap: &Heap| {
+            object.init(heap, &config)
+        })
     }
 
     /// [`AllocToken::allocate`] with the value rooted in `scope`.
@@ -68,8 +65,33 @@ impl<'heap> AllocToken<'heap> {
         self.allocate::<T>(config).as_handle(handles)
     }
 
+    #[inline(always)]
     pub fn remaining(&self) -> usize {
         self.end as usize - self.next.get() as usize
+    }
+
+    /// [`AllocToken::allocate`] for a config whose slots are already
+    /// anchored `Tagged` words; no handle scope is involved.
+    #[inline(always)]
+    pub fn allocate_raw<T: HeapObjectRaw>(&self, config: T::RawInit<'_>) -> Tagged<'heap, T> {
+        self.allocate_typed(T::layout_for_raw(&config), |object: &mut T, heap: &Heap| {
+            object.init_raw_fields(heap, &config)
+        })
+    }
+
+    #[inline(always)]
+    fn allocate_typed<T: HeapObject>(
+        &self,
+        layout: Layout,
+        init: impl FnOnce(&mut T, &Heap),
+    ) -> Tagged<'heap, T> {
+        let mut ptr = self.bump(layout).cast::<T>();
+        // Safety: the token's reservation proves no GC can run here.
+        init(unsafe { ptr.as_mut() }, self.heap());
+        // Safety: fresh strong pointer, anchored at this borrow.
+        let object = unsafe { Tagged::from_raw_ptr(ptr) };
+        self.heap.init_object_metadata(object, self.kind);
+        object
     }
 
     /// Abandon the rest of the reservation: the drop check then sees zero
@@ -83,6 +105,7 @@ impl<'heap> AllocToken<'heap> {
         self.heap
     }
 
+    #[inline(always)]
     fn bump(&self, layout: Layout) -> NonNull<u8> {
         let aligned = (self.next.get() as usize).next_multiple_of(layout.align().max(16));
         let end = aligned + layout.size();
@@ -92,6 +115,7 @@ impl<'heap> AllocToken<'heap> {
     }
 }
 
+#[cfg(debug_assertions)]
 impl Drop for AllocToken<'_> {
     fn drop(&mut self) {
         if !std::thread::panicking() {
@@ -864,6 +888,21 @@ pub struct Heap {
 unsafe impl Send for Heap {}
 
 impl Heap {
+    /// Whether a bump allocation of an array with `capacity` elements plus
+    /// its object header fits in the current young window. A `true` makes
+    /// the matching `try_new_array_*` call infallible.
+    pub fn can_bump_array(&self, capacity: usize) -> bool {
+        #[cfg(feature = "stress-minor-gc")]
+        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let elements = FixedArray::<Value>::layout_for(capacity)
+            .size()
+            .next_multiple_of(Tlab::ALIGN);
+        let object = Object::layout_for().size().next_multiple_of(Tlab::ALIGN);
+        self.tlab.kind() == TlabKind::Young && self.tlab.remaining() >= elements + object
+    }
+
     #[inline(always)]
     fn local(&self) -> &dyn LocalHeap {
         self.local.as_deref().expect("heap used while detached")
@@ -1005,6 +1044,12 @@ impl Heap {
     /// Allocate a fresh `T`. The returned `Tagged` is anchored at this
     /// borrow: any further allocation (or anything else requiring
     /// `&mut Heap`) requires rooting it first.
+    /// Whether the current allocation window is young space.
+    #[inline(always)]
+    pub fn allocation_is_young(&self) -> bool {
+        self.tlab.kind() == TlabKind::Young
+    }
+
     #[inline]
     pub fn allocate<'a, T: HeapObject>(&'a mut self, config: T::Init<'_>) -> Tagged<'a, T> {
         #[cfg(feature = "stress-minor-gc")]
@@ -1169,6 +1214,68 @@ impl Heap {
         })
     }
 
+    /// Bump-only construct receiver: reserves the slot store and object,
+    /// then attaches the cached initial map. A cache miss wastes the
+    /// reservation; it never parks or collects.
+    #[inline(always)]
+    pub fn try_new_construct_receiver<'a>(
+        &'a mut self,
+        state: &ThreadState,
+        callee: Handle<'_, Value>,
+    ) -> Option<Tagged<'a, Object>> {
+        if self.tlab.kind() != TlabKind::Young {
+            return None;
+        }
+        #[cfg(feature = "stress-minor-gc")]
+        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let expected = {
+            let word = callee.as_tagged(self);
+            let callee = word.get_as::<Object>(self)?;
+            callee
+                .callable_info(self)
+                .map_or(0, |info| info.expected_slots())
+        };
+        let capacity = expected;
+        let total = if capacity == 0 {
+            AllocToken::total_for(&[Object::layout_for()])
+        } else {
+            AllocToken::total_for(&[
+                FixedArray::<Value>::layout_for(capacity),
+                Object::layout_for(),
+            ])
+        };
+        let token = self.try_allocate_token(total)?;
+        let slots = if capacity == 0 {
+            token.heap().known().empty_fixed_array.get(token.heap())
+        } else {
+            token.allocate_raw::<FixedArray>(HoleArrayInit { len: capacity })
+        };
+        let map = {
+            let word = callee.as_tagged(token.heap());
+            let Some(callee) = word.get_as::<Object>(token.heap()) else {
+                token.discard_remaining();
+                return None;
+            };
+            let Some(map) = state.construct_initial_map(token.heap(), callee) else {
+                token.discard_remaining();
+                return None;
+            };
+            map
+        };
+        if map.value_slot_count() > capacity {
+            token.discard_remaining();
+            return None;
+        }
+        Some(token.allocate_raw::<Object>(ObjectRawInit {
+            map,
+            slots,
+            elements: token.heap().known().empty_fixed_array.get(token.heap()),
+            length: 0,
+        }))
+    }
+
     /// Bump-only float boxing: reserves and initializes a fresh `Float`
     /// from the current TLAB. Never parks, collects or refills — `None`
     /// when the window is exhausted, leaving the caller free to take a
@@ -1177,19 +1284,7 @@ impl Heap {
     /// call stays valid).
     #[inline]
     pub fn try_new_float<'a>(&'a mut self, f: f64) -> Option<Tagged<'a, Value>> {
-        // With GC stress every allocation must collect first: decline the
-        // fast path so the caller falls back to the boxing slow handler.
-        #[cfg(feature = "stress-minor-gc")]
-        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
-        }
-        let size = Float::layout_for(&f).size().next_multiple_of(Tlab::ALIGN);
-        let raw = self.tlab.try_alloc(size)?.as_non_null();
-        let mut ptr = raw.cast::<Float>();
-        // Safety: raw memory just reserved; no GC can run here.
-        unsafe { ptr.as_mut() }.init(self, &f);
-        // Safety: fresh strong pointer, anchored at this borrow.
-        Some(unsafe { Tagged::<Float>::from_raw_ptr(ptr).erase() })
+        self.try_allocate_raw::<Float>(f).map(|value| value.erase())
     }
 
     /// Bump-only `[]` literal: reserves and initializes a fresh array
@@ -1200,8 +1295,9 @@ impl Heap {
     /// (which may collect) after snapshotting its code-relative pc.
     #[inline(always)]
     pub fn try_new_array_literal<'a>(&'a mut self) -> Option<Tagged<'a, Object>> {
-        // With GC stress every allocation must collect first: decline the
-        // fast path so the caller falls back to the general path.
+        if self.tlab.kind() != TlabKind::Young {
+            return None;
+        }
         #[cfg(feature = "stress-minor-gc")]
         if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
             return None;
@@ -1211,9 +1307,57 @@ impl Heap {
         let map = self.known().js_array_map.get(self);
         let empty = self.known().empty_fixed_array.get(self);
         let mut ptr = raw.cast::<Object>();
+        unsafe { ptr.as_mut() }.init_raw_young( map, empty, empty, 0);
+        Some(unsafe { Tagged::from_raw_ptr(ptr) })
+    }
+
+    /// [`Heap::try_new_array_literal`] with an explicit instance map.
+    #[inline(always)]
+    pub fn try_new_array_literal_with_map<'a>(
+        &'a mut self,
+        map: Tagged<'_, Map>,
+    ) -> Option<Tagged<'a, Object>> {
+        if self.tlab.kind() != TlabKind::Young {
+            return None;
+        }
+        // With GC stress every allocation must collect first: decline the
+        // fast path so the caller falls back to the general path.
+        #[cfg(feature = "stress-minor-gc")]
+        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let size = Object::layout_for().size().next_multiple_of(Tlab::ALIGN);
+        let raw = self.tlab.try_alloc(size)?.as_non_null();
+        let empty = self.known().empty_fixed_array.get(self);
+        let mut ptr = raw.cast::<Object>();
         // Safety: raw memory just reserved; no GC can run here.
-        unsafe { ptr.as_mut() }.init_raw(self, map, empty, empty, 0);
+        unsafe { ptr.as_mut() }.init_raw_young( map, empty, empty, 0);
         // Safety: fresh strong pointer, anchored at this borrow.
+        Some(unsafe { Tagged::from_raw_ptr(ptr) })
+    }
+
+    /// [`Heap::try_new_array_literal`] using the executing realm's array map.
+    #[inline(always)]
+    pub fn try_new_array_literal_with_realm<'a>(
+        &'a mut self,
+        realm: Option<&Realm>,
+    ) -> Option<Tagged<'a, Object>> {
+        if self.tlab.kind() != TlabKind::Young {
+            return None;
+        }
+        #[cfg(feature = "stress-minor-gc")]
+        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let size = Object::layout_for().size().next_multiple_of(Tlab::ALIGN);
+        let raw = self.tlab.try_alloc(size)?.as_non_null();
+        let map = match realm {
+            Some(realm) => realm.array_map.get(self),
+            None => self.known().js_array_map.get(self),
+        };
+        let empty = self.known().empty_fixed_array.get(self);
+        let mut ptr = raw.cast::<Object>();
+        unsafe { ptr.as_mut() }.init_raw_young( map, empty, empty, 0);
         Some(unsafe { Tagged::from_raw_ptr(ptr) })
     }
 
@@ -1223,6 +1367,9 @@ impl Heap {
     /// general allocation path after snapshotting its pc.
     #[inline(always)]
     pub fn try_new_empty_object<'a>(&'a mut self) -> Option<Tagged<'a, Object>> {
+        if self.tlab.kind() != TlabKind::Young {
+            return None;
+        }
         #[cfg(feature = "stress-minor-gc")]
         if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
             return None;
@@ -1232,9 +1379,101 @@ impl Heap {
         let map = self.known().object_initial_map.get(self);
         let empty = self.known().empty_fixed_array.get(self);
         let mut ptr = raw.cast::<Object>();
+        unsafe { ptr.as_mut() }.init_raw_young( map, empty, empty, 0);
+        Some(unsafe { Tagged::from_raw_ptr(ptr) })
+    }
+
+    /// [`Heap::try_new_empty_object`] with an explicit instance map.
+    #[inline(always)]
+    pub fn try_new_empty_object_with_map<'a>(
+        &'a mut self,
+        map: Tagged<'_, Map>,
+    ) -> Option<Tagged<'a, Object>> {
+        if self.tlab.kind() != TlabKind::Young {
+            return None;
+        }
+        #[cfg(feature = "stress-minor-gc")]
+        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let size = Object::layout_for().size().next_multiple_of(Tlab::ALIGN);
+        let raw = self.tlab.try_alloc(size)?.as_non_null();
+        let empty = self.known().empty_fixed_array.get(self);
+        let mut ptr = raw.cast::<Object>();
         // Safety: raw memory just reserved; no GC can run here.
-        unsafe { ptr.as_mut() }.init_raw(self, map, empty, empty, 0);
+        unsafe { ptr.as_mut() }.init_raw_young( map, empty, empty, 0);
         // Safety: fresh strong pointer, anchored at this borrow.
+        Some(unsafe { Tagged::from_raw_ptr(ptr) })
+    }
+
+    /// Bump-only object-literal clone: uses the shape cached in `vector`'s
+    /// literal site and reserves the final slot store. `None` until the
+    /// site has run once.
+    #[inline(always)]
+    pub fn try_new_object_from_literal<'a>(
+        &'a mut self,
+        vector: Handle<'_, FeedbackVector>,
+        slot: usize,
+    ) -> Option<Tagged<'a, Object>> {
+        if self.tlab.kind() != TlabKind::Young {
+            return None;
+        }
+        #[cfg(feature = "stress-minor-gc")]
+        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let capacity = {
+            let map = vector.as_tagged(self).read_map(self, slot)?;
+            map.value_slot_count()
+        };
+        let total = if capacity == 0 {
+            AllocToken::total_for(&[Object::layout_for()])
+        } else {
+            AllocToken::total_for(&[
+                FixedArray::<Value>::layout_for(capacity),
+                Object::layout_for(),
+            ])
+        };
+        let token = self.try_allocate_token(total)?;
+        let slots = if capacity == 0 {
+            token.heap().known().empty_fixed_array.get(token.heap())
+        } else {
+            token.allocate_raw::<FixedArray>(HoleArrayInit { len: capacity })
+        };
+        let Some(map) = vector.as_tagged(token.heap()).read_map(token.heap(), slot) else {
+            token.discard_remaining();
+            return None;
+        };
+        Some(token.allocate_raw::<Object>(ObjectRawInit {
+            map,
+            slots,
+            elements: token.heap().known().empty_fixed_array.get(token.heap()),
+            length: 0,
+        }))
+    }
+
+    /// [`Heap::try_new_empty_object`] using the executing realm's map.
+    #[inline(always)]
+    pub fn try_new_empty_object_with_realm<'a>(
+        &'a mut self,
+        realm: Option<&Realm>,
+    ) -> Option<Tagged<'a, Object>> {
+        if self.tlab.kind() != TlabKind::Young {
+            return None;
+        }
+        #[cfg(feature = "stress-minor-gc")]
+        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let size = Object::layout_for().size().next_multiple_of(Tlab::ALIGN);
+        let raw = self.tlab.try_alloc(size)?.as_non_null();
+        let map = match realm {
+            Some(realm) => realm.object_initial_map.get(self),
+            None => self.known().object_initial_map.get(self),
+        };
+        let empty = self.known().empty_fixed_array.get(self);
+        let mut ptr = raw.cast::<Object>();
+        unsafe { ptr.as_mut() }.init_raw_young( map, empty, empty, 0);
         Some(unsafe { Tagged::from_raw_ptr(ptr) })
     }
 
@@ -1246,6 +1485,42 @@ impl Heap {
         &'a mut self,
         capacity: usize,
     ) -> Option<Tagged<'a, Object>> {
+        if self.tlab.kind() != TlabKind::Young {
+            return None;
+        }
+        #[cfg(feature = "stress-minor-gc")]
+        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let elems_size = FixedArray::<Value>::layout_for(capacity)
+            .size()
+            .next_multiple_of(Tlab::ALIGN);
+        let obj_size = Object::layout_for().size().next_multiple_of(Tlab::ALIGN);
+        let elems_raw = self.tlab.try_alloc(elems_size)?.as_non_null();
+        let Some(obj_raw) = self.tlab.try_alloc(obj_size).map(|p| p.as_non_null()) else {
+            return None;
+        };
+        let elements = self.init_hole_array_raw(elems_raw, capacity);
+        let mut ptr = obj_raw.cast::<Object>();
+        unsafe { ptr.as_mut() }.init_raw_young(
+            self.known().js_array_map.get(self),
+            self.known().empty_fixed_array.get(self),
+            elements,
+            0,
+        );
+        Some(unsafe { Tagged::from_raw_ptr(ptr) })
+    }
+
+    /// [`Heap::try_new_array_with_capacity`] with an explicit instance map.
+    #[inline(always)]
+    pub fn try_new_array_with_capacity_and_map<'a>(
+        &'a mut self,
+        capacity: usize,
+        map: Tagged<'_, Map>,
+    ) -> Option<Tagged<'a, Object>> {
+        if self.tlab.kind() != TlabKind::Young {
+            return None;
+        }
         #[cfg(feature = "stress-minor-gc")]
         if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
             return None;
@@ -1263,9 +1538,8 @@ impl Heap {
         let elements = self.init_hole_array_raw(elems_raw, capacity);
         let mut ptr = obj_raw.cast::<Object>();
         // Safety: raw memory just reserved; no GC can run here.
-        unsafe { ptr.as_mut() }.init_raw(
-            self,
-            self.known().js_array_map.get(self),
+        unsafe { ptr.as_mut() }.init_raw_young(
+            map,
             self.known().empty_fixed_array.get(self),
             elements,
             0,
@@ -1292,8 +1566,22 @@ impl Heap {
         scope: &HandleScope<'_>,
         values: HandleSlice<'_>,
     ) -> Tagged<'_, Object> {
-        let elements = self.allocate_handle::<FixedArray>(values, scope);
         let map = scope.handle(self.known().js_array_map.get(self));
+        self.new_array_with_map(scope, values, map)
+    }
+
+    /// [`Heap::new_array`] with an explicit instance map.
+    pub fn new_array_with_map(
+        &mut self,
+        scope: &HandleScope<'_>,
+        values: HandleSlice<'_>,
+        map: Handle<'_, Map>,
+    ) -> Tagged<'_, Object> {
+        let elements = if values.is_empty() {
+            self.known().empty_fixed_array.get_handle(self, scope)
+        } else {
+            self.allocate_handle::<FixedArray>(values, scope)
+        };
         self.allocate_object(
             scope,
             ObjectSlotsInit {
@@ -1313,8 +1601,18 @@ impl Heap {
         scope: &HandleScope<'_>,
         capacity: usize,
     ) -> Tagged<'_, Object> {
-        let elements = self.allocate_hole_array(capacity).as_handle(scope);
         let map = scope.handle(self.known().js_array_map.get(self));
+        self.new_array_with_capacity_and_map(scope, capacity, map)
+    }
+
+    /// [`Heap::new_array_with_capacity`] with an explicit instance map.
+    pub fn new_array_with_capacity_and_map(
+        &mut self,
+        scope: &HandleScope<'_>,
+        capacity: usize,
+        map: Handle<'_, Map>,
+    ) -> Tagged<'_, Object> {
+        let elements = self.allocate_hole_array(capacity).as_handle(scope);
         self.allocate_object(
             scope,
             ObjectSlotsInit {
@@ -1324,6 +1622,158 @@ impl Heap {
                 length: 0,
             },
         )
+    }
+
+    /// [`Heap::try_new_array_with_capacity`] using the executing realm's map.
+    #[inline(always)]
+    pub fn try_new_array_with_capacity_with_realm<'a>(
+        &'a mut self,
+        capacity: usize,
+        realm: Option<&Realm>,
+    ) -> Option<Tagged<'a, Object>> {
+        self.try_new_array_with_capacity_and_length_with_realm(capacity, 0, realm)
+    }
+
+    /// [`Heap::try_new_array_with_capacity_with_realm`] with an explicit
+    /// initial `length`: `new Array(n)` fills `capacity` holes but exposes
+    /// `length` elements, so the map no longer promises packed storage.
+    #[inline(always)]
+    pub fn try_new_array_with_capacity_and_length_with_realm<'a>(
+        &'a mut self,
+        capacity: usize,
+        length: usize,
+        realm: Option<&Realm>,
+    ) -> Option<Tagged<'a, Object>> {
+        if self.tlab.kind() != TlabKind::Young {
+            return None;
+        }
+        #[cfg(feature = "stress-minor-gc")]
+        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let total = if capacity == 0 {
+            AllocToken::total_for(&[Object::layout_for()])
+        } else {
+            AllocToken::total_for(&[
+                FixedArray::<Value>::layout_for(capacity),
+                Object::layout_for(),
+            ])
+        };
+        let token = self.try_allocate_token(total)?;
+        let elements = if capacity == 0 {
+            token.heap().known().empty_fixed_array.get(token.heap())
+        } else {
+            token.allocate_raw::<FixedArray>(HoleArrayInit { len: capacity })
+        };
+        let (packed_map, holey_map) = match realm {
+            Some(realm) => (
+                realm.array_map.get(token.heap()),
+                realm.holey_array_map.get(token.heap()),
+            ),
+            None => (
+                token.heap().known().js_array_map.get(token.heap()),
+                token.heap().known().holey_array_map.get(token.heap()),
+            ),
+        };
+        let map = if length == 0 { packed_map } else { holey_map };
+        Some(token.allocate_raw::<Object>(ObjectRawInit {
+            map,
+            slots: token.heap().known().empty_fixed_array.get(token.heap()),
+            elements,
+            length,
+        }))
+    }
+
+    /// [`Heap::new_array`] using the executing realm's array map.
+    pub fn new_array_with_realm(
+        &mut self,
+        scope: &HandleScope<'_>,
+        values: HandleSlice<'_>,
+        realm: Option<&Realm>,
+    ) -> Tagged<'_, Object> {
+        let elements = if values.is_empty() {
+            self.known().empty_fixed_array.get_handle(self, scope)
+        } else {
+            self.allocate_handle::<FixedArray>(values, scope)
+        };
+        let map = match realm {
+            Some(realm) => realm.array_map.get_handle(self, scope),
+            None => self.known().js_array_map.get_handle(self, scope),
+        };
+        self.allocate_object(
+            scope,
+            ObjectSlotsInit {
+                map,
+                values: HandleSlice::EMPTY,
+                elements,
+                length: values.len(),
+            },
+        )
+    }
+
+    /// [`Heap::new_array_with_capacity`] using the executing realm's map.
+    pub fn new_array_with_capacity_with_realm(
+        &mut self,
+        scope: &HandleScope<'_>,
+        capacity: usize,
+        realm: Option<&Realm>,
+    ) -> Tagged<'_, Object> {
+        let elements = self.allocate_hole_array(capacity).as_handle(scope);
+        let map = match realm {
+            Some(realm) => realm.array_map.get_handle(self, scope),
+            None => self.known().js_array_map.get_handle(self, scope),
+        };
+        self.allocate_object(
+            scope,
+            ObjectSlotsInit {
+                map,
+                values: HandleSlice::EMPTY,
+                elements,
+                length: 0,
+            },
+        )
+    }
+
+    /// Young-window reservation for several objects; `None` when the
+    /// window is not young, GC stress is armed, or the bytes do not fit.
+    #[inline(always)]
+    pub fn try_allocate_token(&mut self, total: Layout) -> Option<AllocToken<'_>> {
+        if self.tlab.kind() != TlabKind::Young {
+            return None;
+        }
+        #[cfg(feature = "stress-minor-gc")]
+        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let size = total.size().next_multiple_of(Tlab::ALIGN);
+        let raw = self.tlab.try_alloc(size)?.as_non_null();
+        // Safety: `raw` is the freshly reserved region of exactly `size`.
+        Some(unsafe { AllocToken::new(self, raw, total, TlabKind::Young) })
+    }
+
+    /// Single-object young bump with a raw config; no GC and no handles.
+    pub fn try_allocate_raw<'a, T: HeapObjectRaw>(
+        &'a mut self,
+        config: T::RawInit<'_>,
+    ) -> Option<Tagged<'a, T>> {
+        if self.tlab.kind() != TlabKind::Young {
+            return None;
+        }
+        #[cfg(feature = "stress-minor-gc")]
+        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let size = T::layout_for_raw(&config)
+            .size()
+            .next_multiple_of(Tlab::ALIGN);
+        let raw = self.tlab.try_alloc(size)?.as_non_null();
+        let mut ptr = raw.cast::<T>();
+        // Safety: raw memory just reserved; no GC can run here.
+        unsafe { ptr.as_mut() }.init_raw_fields(self, &config);
+        // Safety: fresh strong pointer, anchored at this borrow.
+        let object = unsafe { Tagged::from_raw_ptr(ptr) };
+        self.init_object_metadata(object, self.tlab.kind());
+        Some(object)
     }
 
     pub fn allocate_token(&mut self, total: Layout) -> AllocToken<'_> {

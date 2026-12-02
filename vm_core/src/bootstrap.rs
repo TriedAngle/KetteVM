@@ -4,8 +4,8 @@ use crate::{
     EdgeVisitable, ElementsKind, FixedArray, GcSlot, Handle, HandleData, HandleScope, HandleSlice,
     Heap, Map, MapInit, MapKind, NameToIndexHashTable, NameToIndexHashTableInit, Object,
     ObjectInit, PropertyDescriptor, ScopeInfo, ScopeInfoInit, ScriptContextTable,
-    ScriptContextTableInit, SlotFlags, SlotName, Smi, StringInterner, Symbol, Tagged, Value,
-    Visitor,
+    ScriptContextTableInit, SiblingChange, SlotFlags, SlotName, Smi, StringInterner, Symbol,
+    Tagged, Transition, Value, Visitor,
 };
 use core::ptr::NonNull;
 
@@ -82,6 +82,8 @@ pub struct WellKnown {
     /// Base map for ECMAScript array objects (elements + length, prototype
     /// %Array.prototype%).
     pub js_array_map: GcSlot<Map>,
+    /// Sibling of `js_array_map` with `ElementsKind::Holey`.
+    pub holey_array_map: GcSlot<Map>,
     /// Base map for ECMAScript error objects
     pub error_map: GcSlot<Map>,
     /// Per-class error maps (prototype chain carries `.constructor`);
@@ -330,6 +332,7 @@ impl WellKnown {
             true_object: smi_slot::<Object>(),
             boolean_map: smi_slot::<Map>(),
             js_array_map: smi_slot::<Map>(),
+            holey_array_map: smi_slot::<Map>(),
             error_map: smi_slot::<Map>(),
             type_error_map: smi_slot::<Map>(),
             reference_error_map: smi_slot::<Map>(),
@@ -431,6 +434,7 @@ impl EdgeVisitable for WellKnown {
         visitor.visit(self.true_object.as_raw());
         visitor.visit(self.boolean_map.as_raw());
         visitor.visit(self.js_array_map.as_raw());
+        visitor.visit(self.holey_array_map.as_raw());
         visitor.visit(self.error_map.as_raw());
         visitor.visit(self.type_error_map.as_raw());
         visitor.visit(self.reference_error_map.as_raw());
@@ -1020,7 +1024,16 @@ pub fn bootstrap_well_known(heap: &mut Heap) {
         .symbol_prototype
         .init(object_prototype.as_tagged(heap));
     known.exception_map.init(exception_map.as_tagged(heap));
+    let holey_array_map = Transition::sibling_target(
+        heap,
+        &scope,
+        |h| js_array_map.as_tagged(h),
+        SiblingChange::Holey,
+    );
     known.js_array_map.init(js_array_map.as_tagged(heap));
+    known
+        .holey_array_map
+        .init(holey_array_map.as_tagged(heap));
 
     let proxy_map = alloc_map(heap, &scope, MapKind::PROXY);
     let proxy_callable_map = alloc_map(heap, &scope, MapKind::PROXY.union(MapKind::CALLABLE));

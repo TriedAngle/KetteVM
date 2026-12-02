@@ -5,9 +5,9 @@ use bytecode::{FunctionId, SourceMode, disassemble, disassemble_function};
 use crate::materialize::Materialize;
 use crate::{
     Args, CallInfo, CallableInfoObject, Errors, FixedArray, Handle, HandleScope, HandleSlice, Heap,
-    HostCtx, Map, MapInit, MapKind, NativeIndex, Object, PropertyDescriptor, Smi, SourceFunction,
-    SourceUnit, StringInterner, StringRef, Tagged, ThreadState, VM, Value, VmError, WeakFixedArray,
-    WellKnown, eval_global_context, ic::handler_kind_name, raise_runtime,
+    HostCtx, Map, MapInit, MapKind, NativeIndex, Object, PropertyDescriptor, RawCell, Smi,
+    SourceFunction, SourceUnit, StringInterner, StringRef, Tagged, ThreadState, VM, Value, VmError,
+    WeakFixedArray, WellKnown, eval_global_context, ic, ic::handler_kind_name, raise_runtime,
 };
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -806,7 +806,7 @@ fn query_send(
     }
     if result.targets.is_empty()
         && let Some(load) = load
-        && let Some(value) = crate::ic::load_site_value(heap, vector, load as usize)
+        && let Some(value) = ic::load_site_value(heap, vector, load as usize)
         && let Some(target) = query_target(units, heap, value)
     {
         result.state = "load";
@@ -913,7 +913,7 @@ fn eval_source<'a>(
         );
         if let Some(callables) = callables {
             unit.callables = Some(Box::new(unsafe {
-                crate::RawCell::from_word(callables.raw().to_bits())
+                RawCell::from_word(callables.raw().to_bits())
             }));
         }
         match result {

@@ -8,13 +8,21 @@ let defineFields = |base, fields| {
 }
 
 let setFields = |target, fields| {
-    if fields != null and fields != null {
-        let names = Object.getOwnPropertyNames(target)
-        Object.getOwnPropertyNames(fields).forEach(|name| {
-            if names.includes(name) and fields[name] != null {
-                target[name] = fields[name]
-            }
-        })
+    if fields != null {
+        if target.type != null and target.type.fieldNames != null {
+            target.type.fieldNames.forEach(|name| {
+                if fields[name] != null {
+                    target[name] = fields[name]
+                }
+            })
+        } else {
+            let names = Object.getOwnPropertyNames(target)
+            Object.getOwnPropertyNames(fields).forEach(|name| {
+                if names.includes(name) and fields[name] != null {
+                    target[name] = fields[name]
+                }
+            })
+        }
     }
     target
 }
@@ -34,6 +42,7 @@ let EventTypeTraits = {
         if parent != null {
             type.ancestors.push(parent)
         }
+        type.fieldNames = Object.getOwnPropertyNames(type.prototype)
         type
     }
 
@@ -52,6 +61,7 @@ let EventType = {
     parent: null
     prototype: null
     ancestors: []
+    fieldNames: []
 }
 
 let EventTargetTraits = {

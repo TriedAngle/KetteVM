@@ -226,7 +226,13 @@ let MapTraits = {
         self
     }
     `[]`: |key| {
-        self.get(key)
+        self.get?(key)
+    }
+
+    keys: {
+        let out = []
+        self.forEachWithKey(|value, key| { out.push(key) })
+        out
     }
     `[]=`: |key, value| {
         self.set(key, value)

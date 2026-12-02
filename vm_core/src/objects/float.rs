@@ -1,4 +1,4 @@
-use crate::{EdgeVisitable, Header, Heap, HeapObject, ObjectKind, Visitor};
+use crate::{EdgeVisitable, Header, Heap, HeapObject, HeapObjectRaw, ObjectKind, Visitor};
 use core::{alloc::Layout, cell::Cell};
 
 #[repr(C)]
@@ -27,6 +27,19 @@ impl HeapObject for Float {
 
     fn layout(&self) -> Layout {
         Layout::new::<Self>()
+    }
+}
+
+impl HeapObjectRaw for Float {
+    type RawInit<'a> = f64;
+
+    fn layout_for_raw(_config: &Self::RawInit<'_>) -> Layout {
+        Layout::new::<Self>()
+    }
+
+    fn init_raw_fields(&mut self, heap: &Heap, value: &Self::RawInit<'_>) {
+        self.header.map.init(heap.known().float_map.get(heap));
+        self.value.set(*value);
     }
 }
 

@@ -5,7 +5,9 @@ use vm_core::{
     ThreadState, VM, Value, VmError, extend_lifetime, raise, raise_runtime, rt_try,
 };
 
-crate::register_natives! {
+use crate::register_natives;
+
+register_natives! {
     array -> array_constructor,
     array_values,
     array_push,
@@ -30,6 +32,12 @@ crate::register_natives! {
     array_unshift,
     array_of,
 }
+
+/// Element slots reserved by `new Array()`.
+const ARRAY_PREALLOCATE: usize = 4;
+
+/// Largest `new Array(n)` length whose hole store we preallocate.
+const ARRAY_MAX_PREALLOCATE: usize = 32 * 1024;
 
 const ARRAY_ITERATOR_KIND_KEY: i64 = 0;
 const ARRAY_ITERATOR_KIND_VALUE: i64 = 1;
@@ -69,67 +77,72 @@ fn get_indexed_value<'s>(
     Ok(IndexedValue::Present(scope.handle(value)))
 }
 
-/// `Array ( ...values )`
-/// [ES 23.1.1.1](https://tc39.es/ecma262/#sec-array-constructor-array)
-/// Creates an array from `values`; the prototype comes from `new.target`.
-fn array_constructor<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+/// The intrinsic's instance map already carries `%Array.prototype%`, so
+/// a reserved young bump needs no prototype lookup or write.
+fn new_array_direct<'a>(heap: &'a mut Heap, capacity: usize, length: usize) -> Tagged<'a, Object> {
+    heap.try_new_array_with_capacity_and_length_with_realm(capacity, length, None)
+        .expect("young array reservation")
+}
+
+/// The general `Array` path: resolves a subclass prototype and may collect,
+/// so it roots everything in a handle scope.
+fn array_constructor_slow<'a>(
+    vm: &VM,
+    heap: &'a mut Heap,
+    state: &ThreadState,
+    call: CallInfo<'_>,
+    args: Args,
+    single_len: Option<usize>,
+    plain: bool,
+) -> Tagged<'a, Value> {
     state.handle_scope(|scope| {
         let proto = match call.new_target {
-            Some(nt) => {
+            Some(nt) if !plain => {
                 let name = vm
                     .known()
                     .strings
                     .prototype
                     .get_handle(heap, &scope)
                     .erase();
-                match Object::get_property(vm, heap, state, nt, nt, name, false) {
-                    Ok(v) => scope.handle(v),
-                    Err(err) => return raise_runtime(heap, err),
-                }
-            }
-            None => heap
-                .known()
-                .array_prototype
-                .get_handle(heap, &scope)
-                .erase(),
-        };
-        let proto = scope.cast::<Object>(heap, proto.as_tagged(heap));
-
-        let argv: Vec<Tagged<'_, Value>> = args.iter(heap).collect();
-        let single_len = match argv.as_slice() {
-            [v] => {
-                let number = if let Some(smi) = Smi::decode(v.raw()) {
-                    Some(smi.value() as f64)
-                } else {
-                    v.get_as::<Float>(heap).map(|f| f.value.get())
-                };
-                match number {
-                    Some(n) => {
-                        let len = Convert::number_to_uint32(n);
-                        if len as f64 != n {
-                            raise!(vm, heap, state, VmError::IndexOutOfBounds);
-                        }
-                        Some(len as usize)
-                    }
-                    None => None,
-                }
+                Some(
+                    match Object::get_property(vm, heap, state, nt, nt, name, false) {
+                        Ok(v) => scope.handle(v),
+                        Err(err) => return raise_runtime(heap, err),
+                    },
+                )
             }
             _ => None,
         };
+        let proto = proto.and_then(|proto| scope.cast::<Object>(heap, proto.as_tagged(heap)));
 
         let array = match single_len {
             Some(n) => {
-                let array = heap.new_array(&scope, HandleSlice::EMPTY).as_handle(&scope);
+                let array = if n <= ARRAY_MAX_PREALLOCATE {
+                    heap.new_array_with_capacity_with_realm(&scope, n, None)
+                        .as_handle(&scope)
+                } else {
+                    heap.new_array_with_realm(&scope, HandleSlice::EMPTY, None)
+                        .as_handle(&scope)
+                };
                 Object::set_array_length(heap, &scope, &array, n);
                 array
             }
-            None => {
-                let staged = scope.stage(&argv);
-                heap.new_array(&scope, staged).as_handle(&scope)
-            }
+            None => match args.len() {
+                0 => heap
+                    .new_array_with_capacity_with_realm(&scope, ARRAY_PREALLOCATE, None)
+                    .as_handle(&scope),
+                1 => {
+                    let one = [args.get(heap, 0)];
+                    let staged = scope.stage(&one);
+                    heap.new_array_with_realm(&scope, staged, None)
+                        .as_handle(&scope)
+                }
+                _ => {
+                    let staged = scope.stage_values(heap, args.len(), |i, h| args.get(h, i));
+                    heap.new_array_with_realm(&scope, staged, None)
+                        .as_handle(&scope)
+                }
+            },
         };
         if let Some(proto) = proto {
             rt_try!(
@@ -139,6 +152,59 @@ fn array_constructor<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Ta
         }
         array.as_tagged(heap).erase()
     })
+}
+
+/// `Array ( ...values )`
+/// [ES 23.1.1.1](https://tc39.es/ecma262/#sec-array-constructor-array)
+/// Creates an array from `values`; the prototype comes from `new.target`.
+fn array_constructor<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+    let js = ctx.runtime::<JSRuntime>();
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
+    // `Array.prototype` is non-writable and non-configurable, so the
+    // intrinsic's identity proves the instance map already carries the
+    // requested prototype: skip both the `prototype` lookup and the
+    // prototype write.
+    let array_function = js.known.array_constructor.get(heap).erase();
+    let plain = match call.new_target {
+        Some(nt) => nt.as_tagged(heap).ptr_eq(array_function),
+        None => true,
+    };
+
+    let single_len = if args.len() == 1 {
+        let value = args.get(heap, 0);
+        let number = if let Some(smi) = Smi::decode(value.raw()) {
+            Some(smi.value() as f64)
+        } else {
+            value.get_as::<Float>(heap).map(|f| f.value.get())
+        };
+        match number {
+            Some(n) => {
+                let len = Convert::number_to_uint32(n);
+                if len as f64 != n {
+                    raise!(vm, heap, state, VmError::IndexOutOfBounds);
+                }
+                Some(len as usize)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let direct = match (args.len(), single_len) {
+        (0, _) => Some((ARRAY_PREALLOCATE, 0)),
+        (1, Some(len)) if len <= ARRAY_MAX_PREALLOCATE => Some((len, len)),
+        _ => None,
+    };
+    if plain
+        && let Some((capacity, length)) = direct
+        && heap.can_bump_array(capacity)
+    {
+        return new_array_direct(heap, capacity, length).erase();
+    }
+    array_constructor_slow(vm, heap, state, call, args, single_len, plain)
 }
 
 /// `Array.prototype.push ( ...items )`

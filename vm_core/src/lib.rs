@@ -11,6 +11,7 @@ pub mod access;
 pub mod api;
 pub mod bit_program;
 pub mod bootstrap;
+pub mod realm;
 pub mod compare;
 pub mod convert;
 pub mod errors;
@@ -38,13 +39,16 @@ pub mod value;
 
 pub use objects::object::SetApplied;
 pub use objects::proxy;
-pub use objects::script_context::{eval_global_context, global_lexical_get, global_lexical_set};
+pub use objects::script_context::{
+    eval_global_context, global_lexical_get, global_lexical_get_in, global_lexical_set,
+    global_lexical_set_in,
+};
 pub use objects::string;
 
 pub use ffi::FfiState;
 
 pub use access::{OwnProperty, OwnPropertyLocation, ShouldThrow, StoreSemantics};
-pub use api::{EntryFn, ErasedRuntimeState, Interpreter, ResumeFn, Runtime, RuntimeId};
+pub use api::{EntryFn, ErasedRuntimeState, Interpreter, ResumeFn, Runtime, RuntimeId, RUNTIME_SLOTS};
 pub use bootstrap::{
     WellKnown, WellKnownStrings, bootstrap_basics, bootstrap_well_known, intern_well_known_strings,
     smi_slot,
@@ -93,10 +97,11 @@ pub use objects::{
     ElementsKind, Encoding, ExternalString, ExternalStringInit, FeedbackVector, FeedbackVectorInit,
     FixedArray, FixedByteArray, Float, ForeignLibrary, ForeignLibraryInit, FunctionKind,
     GlobalLexicalBinding, HandlerEntry, HandlerEntryInit, HandlerTable, HandlerTableInit, Header,
-    HeapObject, INFO_GLOBAL, INFO_MODE_MASK, Key, MODE_CLASS, MODE_CONST, MODE_LET, MODE_VAR, Map,
-    MapInit, MapKind, NameDictionary, NameDictionaryInit, NameToIndexHashTable,
-    NameToIndexHashTableInit, NumberDictionary, NumberDictionaryInit, Object, ObjectInit,
-    ObjectKind, ObjectSlotsInit, PrototypeInfo, ProxyInit, ProxyObject, Range, RangeInit,
+    HeapObject, HeapObjectRaw, HoleArrayInit, INFO_GLOBAL, INFO_MODE_MASK, Key, MODE_CLASS,
+    MODE_CONST, MODE_LET, MODE_VAR, Map, MapInit, MapKind, NameDictionary, NameDictionaryInit,
+    NameToIndexHashTable, NameToIndexHashTableInit, NumberDictionary, NumberDictionaryInit, Object,
+    ObjectInit, ObjectKind, ObjectRawInit, ObjectSlotsInit, PrototypeInfo, ProxyInit, ProxyObject,
+    Range, RangeInit,
     SCOPE_DECLARATION, SCOPE_REPL, SCOPE_SCRIPT, ScopeInfo, ScopeInfoInit, ScriptContextTable,
     ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags, SlotName, StringData, StringOwn,
     StringRef, Symbol, ThreadKind, ThreadObject, ThreadObjectInit, ThreadStatus, TypeInfo,
@@ -105,6 +110,7 @@ pub use objects::{
     string_content_hash, string_content_hash_units, visit_object,
 };
 pub use prototype::{Prototype, PrototypeRegistry, ShapeChange};
+pub use realm::{PrimitiveKind, Realm};
 pub use source::{SourceFunction, SourceUnit, hash_source};
 pub use stack::{Args, Callee, FrameMeta, MAX_STACK_SLOTS, RUST_STACK_BUDGET, Stack};
 pub use tools::{KetteTools, Termination, request_shutdown};
@@ -171,6 +177,22 @@ const _: () = {
     assert!(size_of::<SlotName>() == size_of::<Word>());
 };
 
+struct UninstalledRuntime;
+
+impl EdgeVisitable for UninstalledRuntime {
+    fn visit_edges(&self, _visitor: &mut dyn Visitor) {}
+}
+
+impl ErasedRuntimeState for UninstalledRuntime {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn realm(&self) -> Option<&Realm> {
+        None
+    }
+}
+
 pub struct SharedVM {
     heap: GlobalHeap,
     /// Core C FFI: type table, call plans, callbacks.
@@ -182,7 +204,8 @@ pub struct SharedVM {
     prototype_registry: PrototypeRegistry,
     natives: NativeRegistry,
     /// Installed runtimes in `add` order; a [`RuntimeId`] indexes this.
-    runtimes: Vec<Box<dyn ErasedRuntimeState>>,
+    runtimes: [Box<dyn ErasedRuntimeState>; RUNTIME_SLOTS],
+    installed: [bool; RUNTIME_SLOTS],
     /// Source languages available to `KetteTools.eval`.
     eval_languages: Vec<EvalLanguage>,
     /// Weak slots the GC clears when their targets die; used for tests and
@@ -1189,7 +1212,8 @@ impl VM {
             interner,
             prototype_registry: PrototypeRegistry::new(),
             natives: NativeRegistry::new(),
-            runtimes: Vec::new(),
+            runtimes: std::array::from_fn(|_| Box::new(UninstalledRuntime) as Box<dyn ErasedRuntimeState>),
+            installed: [false; RUNTIME_SLOTS],
             eval_languages: Vec::new(),
             weak_slots: Mutex::new(Vec::new()),
             source_info: AtomicU8::new(bytecode::SourceInfo::Lazy.as_u8()),
@@ -1468,7 +1492,8 @@ impl VM {
         R::setup(self, &mut state)?;
         let shared =
             Arc::get_mut(&mut self.shared).expect("cannot install runtimes on a shared VM");
-        shared.runtimes.push(state);
+        shared.runtimes[R::ID.0 as usize] = state;
+        shared.installed[R::ID.0 as usize] = true;
         Ok(())
     }
 
@@ -1501,7 +1526,7 @@ impl VM {
     /// Whether `R` was installed on this VM.
     #[inline]
     pub fn has_runtime<R: Runtime>(&self) -> bool {
-        self.shared.runtimes.get(R::ID.0 as usize).is_some()
+        self.shared.installed[R::ID.0 as usize]
     }
 
     /// The slot of an installed runtime.
@@ -1515,6 +1540,12 @@ impl VM {
     #[inline]
     pub fn runtime_by_id(&self, id: RuntimeId) -> &dyn ErasedRuntimeState {
         &*self.shared.runtimes[id.0 as usize]
+    }
+
+    /// The realm of `id`, when that runtime owns one.
+    #[inline]
+    pub fn realm_by_id(&self, id: RuntimeId) -> Option<&Realm> {
+        self.runtime_by_id(id).realm()
     }
 
     /// The state a runtime stored during [`VM::add`].

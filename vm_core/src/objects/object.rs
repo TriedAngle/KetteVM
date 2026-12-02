@@ -2,12 +2,14 @@ use crate::{
     AccessorPair, Atom, AtomicGcSlot, CValue, CallableInfoObject, ContextObject, Convert,
     DETAILS_ACCESSOR, DETAILS_CONFIGURABLE, DETAILS_DATA, DETAILS_ENUMERABLE, DETAILS_WRITABLE,
     DenseString, EdgeVisitable, ElementsKind, FixedArray, Float, FunctionKind, GcSlot, Handle,
-    HandleScope, HandleSlice, Header, Heap, HeapObject, Hint, HostCtx, Key, Map, MapInit, MapKind,
-    NameDictionary, NativeIndex, NumberDictionary, NumberDictionaryInit, ObjectKind,
-    PropertyDescriptor, Prototype, Result, ShapeChange, SiblingChange, SlotName, Smi, StringRef,
+    HandleScope, HandleSlice, Header, Heap, HeapObject, HeapObjectRaw, Hint, HostCtx, Key, Map,
+    MapInit, MapKind, NameDictionary, NativeIndex, NumberDictionary, NumberDictionaryInit,
+    ObjectKind, PropertyDescriptor, Prototype, Result, ShapeChange, SiblingChange, SlotName, Smi,
+    StringRef,
     Symbol, Tagged, ThreadState, Transition, VM, Value, Visitor, VmError, WrapperKind, bail,
     errors::Errors, raise_runtime,
 };
+use crate::extend_lifetime;
 use core::alloc::Layout;
 
 /// What a set action did, for callers that only need to update caches.
@@ -1100,6 +1102,36 @@ pub struct ObjectSlotsInit<'m, 'v> {
     pub length: usize,
 }
 
+/// [`HeapObjectRaw`] config for a receiver whose slots are already roots.
+pub struct ObjectRawInit<'a> {
+    pub map: Tagged<'a, Map>,
+    pub slots: Tagged<'a, FixedArray>,
+    pub elements: Tagged<'a, FixedArray>,
+    pub length: usize,
+}
+
+impl HeapObjectRaw for Object {
+    type RawInit<'a> = ObjectRawInit<'a>;
+
+    fn layout_for_raw(_config: &Self::RawInit<'_>) -> Layout {
+        Object::layout_for()
+    }
+
+    fn init_raw_fields(&mut self, heap: &Heap, config: &Self::RawInit<'_>) {
+        if heap.allocation_is_young() {
+            self.init_raw_young(config.map, config.slots, config.elements, config.length);
+        } else {
+            self.init_raw(
+                heap,
+                config.map,
+                config.slots,
+                config.elements,
+                config.length,
+            );
+        }
+    }
+}
+
 impl Object {
     /// Initialize fresh storage directly from anchored words, without
     /// `Handle`s. The bump-allocation fast paths call this after reading
@@ -1117,6 +1149,28 @@ impl Object {
         self.header.map.set(heap, host, map);
         self.slots.set(heap, host, slots);
         self.elements.set(heap, host, elements.erase());
+        self.length
+            .init_tagged(Tagged::<Smi>::from(Smi::new(length as i64)));
+        self.identity_hash.store_word(0);
+    }
+
+    /// Initialize a fresh object known to live in young space: the host is
+    /// young, so no old-to-young edge can exist and the write barriers are
+    /// unnecessary.
+    ///
+    /// # Safety
+    /// The caller must have just allocated this object from a `TlabKind::Young`
+    /// window.
+    pub fn init_raw_young(
+        &mut self,
+        map: Tagged<'_, Map>,
+        slots: Tagged<'_, FixedArray>,
+        elements: Tagged<'_, FixedArray>,
+        length: usize,
+    ) {
+        self.header.map.init_tagged(map);
+        self.slots.init_tagged(slots);
+        self.elements.init(elements.erase());
         self.length
             .init_tagged(Tagged::<Smi>::from(Smi::new(length as i64)));
         self.identity_hash.store_word(0);
@@ -1145,13 +1199,14 @@ impl HeapObject for Object {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.init_raw(
-            heap,
-            config.map.as_tagged(heap),
-            config.slots.as_tagged(heap),
-            config.elements.as_tagged(heap),
-            config.length,
-        );
+        let map = config.map.as_tagged(heap);
+        let slots = config.slots.as_tagged(heap);
+        let elements = config.elements.as_tagged(heap);
+        if heap.allocation_is_young() {
+            self.init_raw_young(map, slots, elements, config.length);
+        } else {
+            self.init_raw(heap, map, slots, elements, config.length);
+        }
     }
 
     fn header(&self) -> &Header {
@@ -1596,6 +1651,17 @@ impl Object {
             if v.as_tagged(heap).get_as::<Symbol>(heap).is_some() {
                 return Ok(v.as_tagged(heap).as_name());
             }
+            // UTF-8 text keys canonicalize through the UTF-8 name map instead
+            // of flattening to a fresh dense string on every access.
+            if let Some(StringRef::Utf8(text)) = StringRef::try_from(heap, v.as_tagged(heap)) {
+                let bytes = text.as_ref().bytes(heap).to_vec();
+                let interned = vm.interner().intern_name_utf8(heap, &scope, &bytes);
+                let word = interned.as_tagged(heap);
+                if let Some(Key::Element(i)) = word.erase().classify_key(heap) {
+                    return Ok(Tagged::from(Smi::new(i as i64)));
+                }
+                return Ok(word.into());
+            }
             let primitive = if v.as_tagged(heap).get_as::<DenseString>(heap).is_some() {
                 v
             } else {
@@ -1775,7 +1841,7 @@ impl Object {
                 args,
                 Some(new_target),
             ) {
-                Ok(value) => crate::extend_lifetime!(heap, value),
+                Ok(value) => extend_lifetime!(heap, value),
                 Err(err) => raise_runtime(heap, err),
             };
             return Ok(value);

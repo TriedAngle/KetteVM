@@ -2,7 +2,7 @@ use crate::{Ctx, Regs, RootsArg};
 use bytecode::Opcode;
 use vm_core::{
     Acc, Args, CallInfo, CallTarget, Callee, ErasedRuntimeState, Errors, FeedbackVector,
-    FunctionKind, Handle, HandleScope, HandleSlice, Heap, HostCtx, Map, NativeIndex, Object,
+    FunctionKind, Handle, HandleScope, HandleSlice, Heap, HostCtx, NativeIndex, Object,
     Tagged, ThreadState, Thrown, VM, Value, VmError, WellKnown, ic::CallHit, ic::CallProbe,
     ic::CallRecord, ic::InlineCache, ic::LoadHit, ic::MonoProbe, proxy::Proxy, raise,
     raise_runtime,
@@ -310,9 +310,11 @@ pub fn load_operator(
     callee_reg: i32,
 ) -> Result<(), CallFault> {
     let heap = ctx.heap();
+    let realm = ctx.realm();
     let recv = regs.get(recv_reg, heap);
-    let probe = if recv.is_smi() {
-        InlineCache::probe_smi(heap, ctx.feedback_ref(heap), load_fb, recv)
+    let primitive = recv.is_smi() || realm.is_some_and(|realm| recv.primitive_kind(heap).is_some());
+    let probe = if primitive {
+        InlineCache::probe_smi(heap, ctx.feedback_ref(heap), load_fb, recv, realm)
     } else {
         InlineCache::probe_mono(heap, ctx.feedback_ref(heap), load_fb, recv)
     };
@@ -355,6 +357,7 @@ fn resolve_operator(
     let vm = ctx.vm();
     let state = ctx.state();
     let base = ctx.frame_base();
+    let realm = ctx.realm();
     state.handle_scope(|scope| {
         let heap = ctx.heap_mut();
         let recv = scope.handle(regs.get(recv_reg, heap));
@@ -364,22 +367,58 @@ fn resolve_operator(
                 .callable(heap, base)
                 .constant_slot_name(heap, name_idx),
         );
-        // Nullish receivers have no prototype chain of their own; look the
-        // operator up on Object.prototype with the value as `this`.
-        let (holder, receiver) = if recv.as_tagged(heap).is_nullish(heap) {
-            let prototype = scope.handle(heap.known().object_prototype.get(heap).erase());
+        // Primitive operators resolve in the executing realm; nullish
+        // receivers use the realm's object prototype; objects are ordinary.
+        let (holder, receiver) = if let Some(kind) =
+            realm.and_then(|realm| recv.as_tagged(heap).primitive_kind(heap).map(|kind| (realm, kind)))
+        {
+            let (realm, kind) = kind;
+            let prototype = scope.handle(realm.primitive_prototype(heap, kind).expect("primitive traits"));
+            (prototype, recv)
+        } else if recv.as_tagged(heap).is_nullish(heap) {
+            let prototype = scope.handle(
+                realm
+                    .map(|realm| realm.object_prototype.get(heap))
+                    .unwrap_or_else(|| heap.known().object_prototype.get(heap))
+                    .erase(),
+            );
             (prototype, recv)
         } else {
             (recv, recv)
         };
-        let value =
-            match Object::get_property(vm, heap, state, holder, receiver, name.erase(), false) {
+        let mut value =
+            match Object::get_property_in_realm(vm, heap, state, realm, holder, receiver, name.erase(), false) {
                 Ok(value) => scope.handle(value),
                 Err(error) => {
                     let _ = raise_runtime(heap, error);
                     return Err(CallFault::Threw);
                 }
             };
+        // Objects from the shared realm (function objects, wrappers, and
+        // primitive prototypes) do not carry Kette operator methods. Fall
+        // back to the Kette object prototype when the receiver chain misses.
+        if let Some(realm) = realm
+            && !recv.as_tagged(heap).is_nullish(heap)
+            && value.as_tagged(heap) == heap.known().undefined.get(heap).erase()
+        {
+            let prototype = scope.handle(realm.object_prototype.get(heap).erase());
+            value = match Object::get_property_in_realm(
+                vm,
+                heap,
+                state,
+                Some(realm),
+                prototype,
+                receiver,
+                name.erase(),
+                false,
+            ) {
+                Ok(value) => scope.handle(value),
+                Err(error) => {
+                    let _ = raise_runtime(heap, error);
+                    return Err(CallFault::Threw);
+                }
+            };
+        }
         let regs = Regs::on_stack(state.stack(), base);
         regs.set(callee_reg, value.as_tagged(heap));
         InlineCache::update_load(
@@ -393,7 +432,8 @@ fn resolve_operator(
             load_fb,
             Some(recv),
             name,
-            true,
+            realm.is_none(),
+            realm,
         );
         Ok(())
     })
@@ -560,18 +600,36 @@ fn construct_receiver_args(
     args_base: i32,
     count: usize,
     derived: bool,
-    regs: Regs,
     callee_reg: i32,
 ) -> Result<Args, CallFault> {
+    let state = x.state();
+    let base = x.frame_base();
+    if !derived {
+        let top = state.stack().top();
+        let heap = x.heap_mut();
+        let Some(staged) = state.stack().reserve_construct(heap, count) else {
+            return Err(CallFault::Raise(VmError::StackOverflow));
+        };
+        // Read the callee after the reservation: a grow may have moved the
+        // stack, so the caller's `regs` view is no longer valid.
+        let callee = state.stack().reg_handle(base, callee_reg);
+        if let Some(receiver) = heap.try_new_construct_receiver(state, callee) {
+            state
+                .stack()
+                .copy_construct_args(staged, base, args_base, count);
+            staged.set_staged(0, receiver.erase());
+            return Ok(staged);
+        }
+        state.stack().set_top(top);
+    }
     let vm = x.vm();
     let roots = vm.known();
-    let state = x.state();
     state.handle_scope(|scope| {
         let heap = x.heap_mut();
         let receiver: Handle<'_, Value> = if derived {
             roots.the_hole.get_handle(heap, &scope).erase()
         } else {
-            let callee_word = regs.get(callee_reg, heap);
+            let callee_word = state.stack().reg(heap, base, callee_reg);
             let Some(callee) = scope.cast::<Object>(heap, callee_word) else {
                 return Err(CallFault::Raise(VmError::NotCallable));
             };
@@ -584,11 +642,7 @@ fn construct_receiver_args(
                     .as_ref()
                     .callable_info(heap)
                     .map_or(0, |info| info.as_ref().expected_slots());
-                let capacity = if expected == 0 {
-                    0
-                } else {
-                    expected.max(2) + Map::SLACK_MARGIN
-                };
+                let capacity = expected;
                 scope.handle(heap.new_object_prealloc(&scope, map, capacity).erase())
             } else {
                 let obj = match Object::create_construct_receiver_value(
@@ -652,7 +706,7 @@ pub fn construct_start(
         return Ok(ConstructStart::Slow);
     }
     let base = x.frame_base();
-    let staged = construct_receiver_args(x, base, args_base, count, derived, regs, callee_reg)?;
+    let staged = construct_receiver_args(x, base, args_base, count, derived, callee_reg)?;
     // The receiver synthesis may have collected or moved the stack: re-read
     // the callee from the current register window and walk its target again.
     let callee_word = x.stack().reg(x.heap(), base, callee_reg);

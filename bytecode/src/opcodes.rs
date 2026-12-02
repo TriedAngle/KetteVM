@@ -270,6 +270,11 @@ define_opcodes! {
 
     // -- literals and closures --------------------------------------------
     CreateEmptyObjectLiteral { operands: [], acc: writes, indices: [] }, // -> acc (object_initial_map, no slots)
+    /// Clone the shape cached at the literal site once it is warm; cold
+    /// sites allocate an empty object like `CreateEmptyObjectLiteral`.
+    CreateObjectLiteral { operands: [Index], acc: writes, indices: [Feedback] },
+    /// Publish the shape produced by the preceding literal property stores.
+    FinalizeObjectLiteral { operands: [Register, Index], acc: reads, indices: [Unchecked, Feedback] },
     CreateEmptyArrayLiteral { operands: [], acc: writes, indices: [] },  // -> acc (js_array_map, empty elements)
     /// `acc = []` with the elements backing store pre-sized to the
     /// operand capacity (filled with holes, `length` 0): literal element
@@ -392,4 +397,5 @@ define_opcodes! {
     BinaryOp { operands: [Register, Register, Register, Index, Index], acc: writes, indices: [Unchecked, Unchecked, Unchecked, ConstantPool, Feedback] }, // callee, receiver, arg, name, load fb
     /// `receiver[name]()`: the unary form of [`Opcode::BinaryOp`].
     UnaryOp { operands: [Register, Register, Index, Index], acc: writes, indices: [Unchecked, Unchecked, ConstantPool, Feedback] }, // callee, receiver, name, load fb
+
 }

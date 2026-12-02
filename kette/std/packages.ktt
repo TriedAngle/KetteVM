@@ -6,38 +6,33 @@
 
 let splitPath = |name| {
     let parts = []
-    let part = ""
-    let* visit = |i| {
-        if i < name.length {
-            let ch = name[i]
-            if ch == "." {
-                if part == "" {
-                    throw "invalid package path: " + name
-                }
-                parts.push(part)
-                part = ""
-            } else {
-                part = part + ch
+    let start = 0
+    let i = 0
+    while i < name.size {
+        if name[i] == 46 {
+            if i == start {
+                throw "invalid package path: " + name
             }
-            visit(i + 1)
+            parts.push(name.byteSlice(start, i))
+            start = i + 1
         }
+        i = i + 1
     }
-    visit(0)
-    if part == "" {
+    if start == name.size {
         throw "invalid package path: " + name
     }
-    parts.push(part)
+    parts.push(name.byteSlice(start, name.size))
     parts
 }
 
 let endsWith = |text, suffix| {
-    if suffix.length > text.length {
+    if suffix.size > text.size {
         return false
     }
-    let offset = text.length - suffix.length
+    let offset = text.size - suffix.size
     let index = 0
     let matched = true
-    while index < suffix.length {
+    while index < suffix.size {
         if text[offset + index] != suffix[index] {
             matched = false
             break
@@ -62,6 +57,7 @@ let packages = {
     loading: {}
     owners: {}
     unitFiles: {}
+    upgraded: 0
 
     addRoot: |a, b, c| {
         let object = a
@@ -74,16 +70,15 @@ let packages = {
         }
         if name == null {
             name = ""
+            let start = 0
             let index = 0
-            while index < path.length {
-                let ch = path[index]
-                if ch == "/" {
-                    name = ""
-                } else {
-                    name = name + ch
+            while index < path.size {
+                if path[index] == 47 {
+                    start = index + 1
                 }
                 index = index + 1
             }
+            name = path.byteSlice(start, path.size)
         }
         self.roots[name] = {
             object,
@@ -139,7 +134,11 @@ let packages = {
     merge: |targetPath, target, values, file, open| {
         let owner = self.owners[targetPath]
         if owner == null {
-            owner = {}
+            owner = if self.upgraded == 1 {
+                std.collections.map.Map.new()
+            } else {
+                {}
+            }
             self.owners[targetPath] = owner
         }
         let names = Object.getOwnPropertyNames(values)
@@ -172,7 +171,11 @@ let packages = {
                     let name = entry.names[nameIndex]
                     if owner[name] == file {
                         Object.deleteProperty(self.ensureObject(entry.targetPath), name)
-                        Object.deleteProperty(owner, name)
+                        if self.upgraded == 1 {
+                            owner.delete(name)
+                        } else {
+                            Object.deleteProperty(owner, name)
+                        }
                     }
                     nameIndex = nameIndex + 1
                 }
@@ -270,7 +273,11 @@ let packages = {
 
 
     packageForFile: |file| {
-        let names = Object.getOwnPropertyNames(self.packages)
+        let names = if self.packages.keys != null {
+            self.packages.keys()
+        } else {
+            Object.getOwnPropertyNames(self.packages)
+        }
         let index = 0
         while index < names.length {
             let name = names[index]
@@ -312,6 +319,32 @@ let packages = {
         self.loading[name] = null
         self.packages[name] = null
         self.ensure(name)
+    }
+
+    upgrade: {
+        if self.upgraded == 1 {
+            return self
+        }
+        let Map = std.collections.map.Map
+        let toMap = |source| {
+            let map = Map.new()
+            Object.getOwnPropertyNames(source).forEach(|key| {
+                map.set(key, source[key])
+            })
+            map
+        }
+        self.roots = toMap(self.roots)
+        self.packages = toMap(self.packages)
+        self.loaded = toMap(self.loaded)
+        self.loading = toMap(self.loading)
+        self.unitFiles = toMap(self.unitFiles)
+        let owners = Map.new()
+        Object.getOwnPropertyNames(self.owners).forEach(|path| {
+            owners.set(path, toMap(self.owners[path]))
+        })
+        self.owners = owners
+        self.upgraded = 1
+        self
     }
 }
 

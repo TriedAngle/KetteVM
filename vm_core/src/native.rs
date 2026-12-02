@@ -1,5 +1,5 @@
 use crate::{
-    Args, ErasedRuntimeState, Handle, HandleScope, HandleSlice, Heap, Object, Result, Tagged,
+    Args, ErasedRuntimeState, Handle, HandleScope, HandleSlice, Heap, Object, Realm, Result, Tagged,
     ThreadState, Thrown, VM, Value, VmError, api::Runtime,
 };
 
@@ -56,6 +56,12 @@ impl<'a> HostCtx<'a> {
     #[inline(always)]
     pub fn runtime<R: Runtime>(&self) -> &'a R {
         self.vm.runtime::<R>()
+    }
+
+    /// The executing realm, when the current runtime owns one.
+    #[inline(always)]
+    pub fn realm(&self) -> Option<&'a Realm> {
+        self.runtime.realm()
     }
 
     /// Root a handle scope and hand the closure the context parts at their

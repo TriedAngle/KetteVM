@@ -4050,7 +4050,24 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             None
         };
 
-        self.b.create_empty_object_literal();
+        // A fixed-shape literal can reuse its final map on later runs: the
+        // create hook clones the shape and pre-sizes the slot store, and the
+        // property stores become plain field writes instead of transitions.
+        let cacheable = !o.properties.is_empty()
+            && o.properties.iter().all(|p| {
+                let ObjectPropertyKind::ObjectProperty(p) = p else {
+                    return false;
+                };
+                p.kind == PropertyKind::Init
+                    && !p.computed
+                    && !matches!(p.key, PropertyKey::NumericLiteral(_))
+                    && !(!p.shorthand && is_proto_literal_key(&p.key))
+            });
+        let lit_fb = cacheable.then(|| self.b.new_feedback());
+        match lit_fb {
+            Some(fb) => self.b.create_object_literal(fb),
+            None => self.b.create_empty_object_literal(),
+        }
         let obj = self.b.stage_acc(&temps);
         for p in &o.properties {
             let prop_temps = self.b.temp_scope();
@@ -4151,6 +4168,9 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         }
         if let Some(guard) = ctx_guard {
             drop(guard);
+        }
+        if let Some(fb) = lit_fb {
+            self.b.finalize_object_literal(obj, fb);
         }
         self.b.load(obj);
         Ok(())

@@ -27,7 +27,7 @@ pub mod string;
 pub mod symbol;
 pub mod thread;
 
-pub use array::{FixedArray, WeakFixedArray, WeakFixedArrayInit};
+pub use array::{FixedArray, HoleArrayInit, WeakFixedArray, WeakFixedArrayInit};
 pub use atom::Atom;
 pub use atomic::{AtomicI64Object, AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit};
 pub use bit_array::{BitArray, BitArrayInit};
@@ -59,7 +59,7 @@ pub use map::{
     AccessorInfo, AccessorInfoInit, AccessorPair, ElementsKind, Key, Map, MapInit, MapKind,
     SlotDescriptor, SlotFlags, SlotName,
 };
-pub use object::{ArgumentsCreate, CallTarget, Object, ObjectInit, ObjectSlotsInit};
+pub use object::{ArgumentsCreate, CallTarget, Object, ObjectInit, ObjectRawInit, ObjectSlotsInit};
 pub use prototype_info::PrototypeInfo;
 pub use proxy::{ProxyInit, ProxyObject};
 pub use range::{Range, RangeInit};
@@ -80,6 +80,16 @@ use crate::{
 };
 use core::{alloc::Layout, ptr::NonNull};
 use std::sync::atomic::Ordering;
+
+/// A second initialization config whose slots are already anchored as
+/// `Tagged` words, so the young bump paths need no handle scope.
+pub trait HeapObjectRaw: HeapObject {
+    type RawInit<'a>;
+
+    fn layout_for_raw(config: &Self::RawInit<'_>) -> Layout;
+
+    fn init_raw_fields(&mut self, heap: &Heap, config: &Self::RawInit<'_>);
+}
 
 pub trait HeapObject: 'static {
     type Init<'a>;

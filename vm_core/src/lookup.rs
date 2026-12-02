@@ -1,7 +1,7 @@
 use crate::{
     AccessorInfo, AccessorPair, DETAILS_ACCESSOR, DETAILS_CONFIGURABLE, DETAILS_ENUMERABLE,
-    DETAILS_WRITABLE, FixedArray, Handle, HandleScope, Heap, Key, Object, SlotFlags, SlotName,
-    StringOwn, StringRef, Tagged, Value, proxy::Proxy,
+    DETAILS_WRITABLE, FixedArray, Handle, HandleScope, Heap, Key, Object, Realm, SlotFlags,
+    SlotName, StringOwn, StringRef, Tagged, Value, proxy::Proxy,
 };
 
 /// One resolved position of the walk: where the property lives and
@@ -91,6 +91,8 @@ pub struct Lookup<'s> {
     holder: Option<Handle<'s, Value>>,
     /// Descent path through parent lists ([`Link`]).
     chain: Vec<Link<'s>>,
+    /// When present, primitive holders resolve their prototype in this realm.
+    realm: Option<&'s Realm>,
 }
 
 impl<'s> Lookup<'s> {
@@ -115,6 +117,7 @@ impl<'s> Lookup<'s> {
             own_only,
             holder: None,
             chain: Vec::new(),
+            realm: None,
         };
         if let Some(pairs) = start.as_tagged(heap).get_as::<FixedArray>(heap)
             && !own_only
@@ -123,6 +126,21 @@ impl<'s> Lookup<'s> {
         } else {
             it.holder = Some(start);
         }
+        it
+    }
+
+    /// Like [`Lookup::new`], resolving primitive prototypes in `realm`.
+    #[inline(always)]
+    pub fn new_in_realm(
+        heap: &Heap,
+        scope: &'s HandleScope<'_>,
+        start: Handle<'_, Value>,
+        key: Handle<'_, Value>,
+        own_only: bool,
+        realm: &'s Realm,
+    ) -> Self {
+        let mut it = Self::new(heap, scope, start, key, own_only);
+        it.realm = Some(realm);
         it
     }
 
@@ -372,7 +390,14 @@ impl<'s> Lookup<'s> {
 
     #[inline(always)]
     fn advance_from(&mut self, heap: &Heap, scope: &'s HandleScope<'_>, holder: Tagged<'_, Value>) {
-        let next = if let Some(proto) = holder.primitive_prototype(heap) {
+        let primitive = match self.realm {
+            Some(realm) => holder
+                .primitive_kind(heap)
+                .and_then(|kind| realm.primitive_prototype(heap, kind))
+                .or_else(|| holder.primitive_prototype(heap)),
+            None => holder.primitive_prototype(heap),
+        };
+        let next = if let Some(proto) = primitive {
             proto
         } else {
             let Some(o) = holder.as_heap_object() else {

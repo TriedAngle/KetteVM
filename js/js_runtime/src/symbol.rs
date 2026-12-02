@@ -4,7 +4,9 @@ use vm_core::{
     Object, Symbol, Tagged, Value, VmError, raise, rt_try,
 };
 
-crate::register_natives! {
+use crate::register_natives;
+
+register_natives! {
     symbol -> symbol_constructor,
     symbol_description -> symbol_prototype_description,
     symbol_to_string -> symbol_prototype_to_string,

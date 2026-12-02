@@ -1,7 +1,7 @@
 use super::*;
 use crate::slow::*;
 use crate::utils::*;
-use vm_core::{Atom, Float, Handle};
+use vm_core::{Atom, Compare, Float, Handle};
 
 #[cfg(not(feature = "fast"))]
 use handler_derive::handler_loop_match as handler;
@@ -323,7 +323,11 @@ fn global_load_fast<'a>(
 pub fn op_load_global(frame: Frame) {
     let heap = frame.ctx().heap();
     let fb = frame.unsigned::<1>();
-    let global = roots.global_object.get(heap).erase();
+    let global = match frame.ctx().realm() {
+        Some(realm) => realm.global_object.get(heap),
+        None => roots.global_object.get(heap),
+    }
+    .erase();
     match global_load_fast(heap, frame.ctx().feedback_ref(heap), fb, global) {
         GlobalLoadFast::Value(v) => {
             frame.set_acc(v);
@@ -347,7 +351,11 @@ pub fn op_load_global(frame: Frame) {
 pub fn op_load_global_no_throw(frame: Frame) {
     let heap = frame.ctx().heap();
     let fb = frame.unsigned::<1>();
-    let global = roots.global_object.get(heap).erase();
+    let global = match frame.ctx().realm() {
+        Some(realm) => realm.global_object.get(heap),
+        None => roots.global_object.get(heap),
+    }
+    .erase();
     match global_load_fast(heap, frame.ctx().feedback_ref(heap), fb, global) {
         GlobalLoadFast::Value(v) => {
             frame.set_acc(v);
@@ -842,7 +850,11 @@ pub fn op_store_global(frame: Frame) {
         .at(heap, name_idx)
         .erase()
         .as_name();
-    let global = roots.global_object.get(heap).erase();
+    let global = match frame.ctx().realm() {
+        Some(realm) => realm.global_object.get(heap),
+        None => roots.global_object.get(heap),
+    }
+    .erase();
     if InlineCache::try_store_fast(
         heap,
         frame.ctx().feedback_ref(heap),
@@ -1424,8 +1436,17 @@ pub fn op_shift_right_logical_immediate(frame: Frame) {
 pub fn op_equal(frame: Frame) {
     let heap = frame.ctx().heap();
     let other = frame.regs().get(frame.signed::<0>(), heap);
-    if let (Some(a), Some(b)) = (frame.acc().smi_bits(), other.smi_bits()) {
+    let lhs = frame.acc();
+    if let (Some(a), Some(b)) = (lhs.smi_bits(), other.smi_bits()) {
         frame.set_acc(Convert::boolean(heap, a == b));
+        next!()
+    }
+    let null = heap.known().null.get(heap).erase();
+    let undefined = heap.known().undefined.get(heap).erase();
+    let lhs_null = lhs.ptr_eq(null) || lhs.ptr_eq(undefined);
+    let other_null = other.ptr_eq(null) || other.ptr_eq(undefined);
+    if lhs_null || other_null {
+        frame.set_acc(Convert::boolean(heap, lhs_null && other_null));
         next!()
     }
     tail!(slow_equal)
@@ -1684,6 +1705,31 @@ pub fn op_compare_jump(frame: Frame) {
         }
         next!()
     }
+    // `===` is allocation-free for every value kind.
+    if cmp == 1 {
+        let taken = Compare::strict_equal(heap, frame.acc(), other);
+        frame.set_acc(Convert::boolean(heap, taken));
+        if taken != falsy_jump {
+            dispatch!(frame.ip().wrapping_offset(off as isize))
+        }
+        next!()
+    }
+    // `x == null` / `x != null` never coerces the non-nullish side.
+    if cmp == 0 {
+        let lhs = frame.acc();
+        let null = heap.known().null.get(heap).erase();
+        let undefined = heap.known().undefined.get(heap).erase();
+        let lhs_null = lhs.ptr_eq(null) || lhs.ptr_eq(undefined);
+        let other_null = other.ptr_eq(null) || other.ptr_eq(undefined);
+        if lhs_null || other_null {
+            let taken = lhs_null && other_null;
+            frame.set_acc(Convert::boolean(heap, taken));
+            if taken != falsy_jump {
+                dispatch!(frame.ip().wrapping_offset(off as isize))
+            }
+            next!()
+        }
+    }
     tail!(slow_compare_jump)
 }
 
@@ -1852,7 +1898,8 @@ pub fn op_create_closure(frame: Frame) {
 
 #[handler(CreateEmptyArrayLiteral)]
 pub fn op_create_empty_array_literal(frame: Frame) {
-    if let Some(v) = frame.ctx().heap_mut().try_new_array_literal() {
+    let realm = frame.ctx().realm();
+    if let Some(v) = frame.ctx().heap_mut().try_new_array_literal_with_realm(realm) {
         frame.set_acc(v.erase());
         next!()
     }
@@ -1860,8 +1907,8 @@ pub fn op_create_empty_array_literal(frame: Frame) {
     let state = frame.ctx().state();
     let v = state.handle_scope(|scope| {
         let heap = frame.ctx().heap_mut();
-        let map = roots.js_array_map.get_handle(heap, &scope);
-        heap.new_object(&scope, map, HandleSlice::EMPTY).erase()
+        heap.new_array_with_realm(&scope, HandleSlice::EMPTY, realm)
+            .erase()
     });
     frame.set_acc(v);
     reenter!(pc)
@@ -1870,17 +1917,20 @@ pub fn op_create_empty_array_literal(frame: Frame) {
 #[handler(CreateSizedArrayLiteral)]
 pub fn op_create_sized_array_literal(frame: Frame) {
     let capacity = frame.unsigned::<0>();
-    if let Some(v) = frame.ctx().heap_mut().try_new_array_with_capacity(capacity) {
+    let realm = frame.ctx().realm();
+    if let Some(v) = frame
+        .ctx()
+        .heap_mut()
+        .try_new_array_with_capacity_with_realm(capacity, realm)
+    {
         frame.set_acc(v.erase());
         next!()
     }
     let pc = frame.pc();
     let state = frame.ctx().state();
     let val = state.handle_scope(|scope| {
-        frame
-            .ctx()
-            .heap_mut()
-            .new_array_with_capacity(&scope, capacity)
+        let heap = frame.ctx().heap_mut();
+        heap.new_array_with_capacity_with_realm(&scope, capacity, realm)
             .erase()
     });
     frame.set_acc(val);
@@ -1910,7 +1960,8 @@ pub fn op_create_rest_parameter(frame: Frame) {
 
 #[handler(CreateEmptyObjectLiteral)]
 pub fn op_create_empty_object_literal(frame: Frame) {
-    if let Some(v) = frame.ctx().heap_mut().try_new_empty_object() {
+    let realm = frame.ctx().realm();
+    if let Some(v) = frame.ctx().heap_mut().try_new_empty_object_with_realm(realm) {
         frame.set_acc(v.erase());
         next!()
     }
@@ -1918,11 +1969,67 @@ pub fn op_create_empty_object_literal(frame: Frame) {
     let state = frame.ctx().state();
     let val = state.handle_scope(|scope| {
         let heap = frame.ctx().heap_mut();
-        let map = roots.object_initial_map.get_handle(heap, &scope);
+        let map = match realm {
+            Some(realm) => realm.object_initial_map.get_handle(heap, &scope),
+            None => roots.object_initial_map.get_handle(heap, &scope),
+        };
         heap.new_object(&scope, map, HandleSlice::EMPTY).erase()
     });
     frame.set_acc(val);
     reenter!(pc)
+}
+
+#[handler(CreateObjectLiteral)]
+pub fn op_create_object_literal(frame: Frame) {
+    let fb = frame.unsigned::<0>();
+    {
+        let base = frame.ctx().frame_base();
+        let state = frame.ctx().state();
+        let vector = state.stack().feedback_handle(frame.ctx().heap(), base);
+        if let Some(vector) = vector
+            && let Some(v) = frame
+                .ctx()
+                .heap_mut()
+                .try_new_object_from_literal(vector, fb)
+        {
+            frame.set_acc(v.erase());
+            next!()
+        }
+    }
+    // Cold literal site: build the empty object and let the property stores
+    // publish the final shape for the next execution.
+    let pc = frame.pc();
+    let realm = frame.ctx().realm();
+    let state = frame.ctx().state();
+    let val = state.handle_scope(|scope| {
+        let heap = frame.ctx().heap_mut();
+        let map = match realm {
+            Some(realm) => realm.object_initial_map.get_handle(heap, &scope),
+            None => roots.object_initial_map.get_handle(heap, &scope),
+        };
+        heap.new_object(&scope, map, HandleSlice::EMPTY).erase()
+    });
+    frame.set_acc(val);
+    reenter!(pc)
+}
+
+#[handler(FinalizeObjectLiteral)]
+pub fn op_finalize_object_literal(frame: Frame) {
+    let obj_reg = frame.signed::<0>();
+    let fb = frame.unsigned::<1>();
+    let base = frame.ctx().frame_base();
+    let state = frame.ctx().state();
+    let heap = frame.ctx().heap();
+    if let Some(vector) = state.stack().feedback_handle(heap, base)
+        && let Some(obj) = frame.regs().get(obj_reg, heap).as_heap_object()
+    {
+        let vector = vector.as_tagged(heap);
+        let map = obj.map(heap);
+        if !vector.read_map(heap, fb).is_some_and(|cached| cached.ptr_eq(map)) {
+            vector.set_map(heap, fb, map);
+        }
+    }
+    next!()
 }
 
 #[handler(CreateBlockContext)]

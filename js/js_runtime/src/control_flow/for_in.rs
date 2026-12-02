@@ -5,7 +5,7 @@ use vm_core::{
     Smi, StringRef, Symbol, Tagged, ThreadState, VM, Value, VmError, proxy::Proxy, raise, rt_try,
 };
 
-crate::register_natives! {
+register_natives! {
     NativeIds;
     for_in_enumerate,
     for_in_next,

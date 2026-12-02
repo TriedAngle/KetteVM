@@ -19,7 +19,9 @@ use vm_core::{
     Tagged, ThreadState, VM, Value, VmError, bail, raise, raise_runtime, rt_try,
 };
 
-crate::register_natives! {
+use crate::register_natives;
+
+register_natives! {
     date -> date_constructor,
     date_now,
     date_value_of,

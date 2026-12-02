@@ -7,7 +7,7 @@ pub enum LanguageMode {
 }
 
 impl LanguageMode {
-    /// The mode for the id stored on [`crate::CallableInfoObject`].
+    /// The mode for the id stored on `CallableInfoObject`.
     /// Unknown ids are sloppy: only registered modes may differ.
     #[inline(always)]
     pub const fn from_mode(mode: u8) -> LanguageMode {
@@ -33,7 +33,7 @@ impl LanguageMode {
     }
 }
 
-/// Language-mode ids stored in [`crate::CallableInfoObject`].
+/// Language-mode ids stored in `CallableInfoObject`.
 pub const MODE_SLOPPY: u8 = 0;
 pub const MODE_STRICT: u8 = 1;
 

@@ -17,9 +17,12 @@ let Font = {
 
     // JSON codepoints are Unicode scalar values; Kette indexes UTF-16 units.
     charForCode: |code| {
+        let digit = |index| {
+            HEX.byteSlice(index, index + 1)
+        }
         let hex = |n| {
-            "" + HEX[Math.floor(n / 4096) % 16] + HEX[Math.floor(n / 256) % 16] +
-                HEX[Math.floor(n / 16) % 16] + HEX[n % 16]
+            "" + digit(Math.floor(n / 4096) % 16) + digit(Math.floor(n / 256) % 16) +
+                digit(Math.floor(n / 16) % 16) + digit(n % 16)
         }
         if code <= 65535 {
             JSON.parse("\"\\u" + hex(code) + "\"")

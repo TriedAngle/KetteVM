@@ -1,8 +1,8 @@
 use std::fmt::Write;
 
 use crate::{
-    AtomSwitchTable, Constant, Function, FunctionId, Operand, Program, SwitchTable,
-    opcodes::IndexKind, try_decode,
+    AtomSwitchTable, Constant, Function, FunctionId, Opcode, Operand, Operands, Program,
+    SwitchTable, opcodes::IndexKind, try_decode,
 };
 
 /// Render a whole program as human-readable bytecode.
@@ -84,8 +84,8 @@ fn write_function(out: &mut String, program: &Program, id: FunctionId) {
 fn write_operand(
     out: &mut String,
     function: &Function,
-    op: crate::Opcode,
-    operands: &crate::Operands<'_>,
+    op: Opcode,
+    operands: &Operands<'_>,
     index: usize,
 ) {
     match op.operands()[index] {
@@ -121,6 +121,7 @@ fn short_constant(constant: &Constant) -> String {
         Constant::String(bytes) => {
             format!("{:?}", String::from_utf8_lossy(bytes))
         }
+        Constant::Utf8String(bytes) => format!("utf8{:?}", String::from_utf8_lossy(bytes)),
         Constant::Bytes(bytes) => format!("bytes[{}]", bytes.len()),
         Constant::Atom(bytes) => {
             format!(":{}", String::from_utf8_lossy(bytes))
@@ -145,6 +146,7 @@ fn constant_summary(constant: &Constant) -> String {
         Constant::String(bytes) => {
             format!("String({:?})", String::from_utf8_lossy(bytes))
         }
+        Constant::Utf8String(bytes) => format!("Utf8String({:?})", String::from_utf8_lossy(bytes)),
         Constant::Bytes(bytes) => format!("Bytes({} bytes)", bytes.len()),
         Constant::Atom(bytes) => {
             format!("Atom(:{})", String::from_utf8_lossy(bytes))

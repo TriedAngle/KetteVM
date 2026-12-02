@@ -5,7 +5,7 @@
 //! through the scheduler.
 
 use crate::{
-    Args, CallInfo, Errors, HandleSlice, HostCtx, KetteTools, Map, MapInit, MapKind, Object,
+    Args, CallInfo, Errors, HandleSlice, Heap, HostCtx, KetteTools, Map, MapInit, MapKind, Object,
     PropertyDescriptor, SetupError, Smi, Tagged, VM, Value, VmError,
 };
 use std::io;
@@ -104,7 +104,7 @@ fn os_error<'a>(ctx: HostCtx<'a>, error: io::Error) -> Tagged<'a, Value> {
     Errors::raise_with(vm, heap, state, VmError::OsError, &error.to_string())
 }
 
-fn number(heap: &crate::Heap, args: Args, index: usize) -> Option<i64> {
+fn number(heap: &Heap, args: Args, index: usize) -> Option<i64> {
     args.get(heap, index).to_i64()
 }
 

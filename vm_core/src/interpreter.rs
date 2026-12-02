@@ -5,10 +5,12 @@
 
 use crate::{
     Args, CallInfo, Errors, FeedbackVector, FixedArray, Handle, HostCtx, LanguageMode, NativeIndex,
-    RuntimeId, ThreadState, VM, VmError, Word, api::ErasedRuntimeState, heap::Heap, heap::Register,
-    stack::FrameMeta, stack::Stack, value::Tagged, value::Value,
+    Realm, RuntimeId, ThreadState, VM, VmError, Word, api::ErasedRuntimeState, heap::Heap,
+    heap::Register, stack::FrameMeta, stack::Stack, value::Tagged, value::Value,
 };
 use bytecode::Opcode;
+#[cfg(debug_assertions)]
+use crate::stack::StackStamp;
 use core::cell::Cell;
 
 /// Loop back-edge ticks between safepoint polls.
@@ -21,7 +23,7 @@ pub const SAFEPOINT_INTERVAL: u32 = 1 << 12;
 pub struct Regs {
     ptr: *mut Register,
     #[cfg(debug_assertions)]
-    stamp: Option<crate::stack::StackStamp>,
+    stamp: Option<StackStamp>,
 }
 
 impl Regs {
@@ -212,6 +214,15 @@ pub struct Ctx<'s> {
     /// a frame switch only when the runtime changes, so the native path is
     /// one load with no branch.
     runtime: Cell<(RuntimeId, &'s dyn ErasedRuntimeState)>,
+    /// Lazily resolved realm of `runtime`; invalidated on a runtime switch.
+    realm: Cell<RealmCache<'s>>,
+}
+
+#[derive(Clone, Copy)]
+enum RealmCache<'s> {
+    Unknown,
+    None,
+    Some(&'s Realm),
 }
 
 impl<'s> Ctx<'s> {
@@ -230,6 +241,7 @@ impl<'s> Ctx<'s> {
             throw_pc: Cell::new(0),
             reload_pc: Cell::new(usize::MAX),
             runtime: Cell::new((runtime_id, runtime)),
+            realm: Cell::new(RealmCache::Unknown),
         }
     }
 
@@ -237,6 +249,23 @@ impl<'s> Ctx<'s> {
     #[inline(always)]
     pub fn runtime(&self) -> &'s dyn ErasedRuntimeState {
         self.runtime.get().1
+    }
+
+    /// The executing realm, when the current runtime owns one.
+    #[inline(always)]
+    pub fn realm(&self) -> Option<&'s Realm> {
+        match self.realm.get() {
+            RealmCache::Some(realm) => Some(realm),
+            RealmCache::None => None,
+            RealmCache::Unknown => {
+                let realm = self.runtime.get().1.realm();
+                self.realm.set(match realm {
+                    Some(realm) => RealmCache::Some(realm),
+                    None => RealmCache::None,
+                });
+                realm
+            }
+        }
     }
 
     #[inline(always)]
@@ -286,6 +315,7 @@ impl<'s> Ctx<'s> {
     fn set_frame_runtime(&self, id: RuntimeId) {
         if self.runtime.get().0 != id {
             self.runtime.set((id, self.vm.runtime_by_id(id)));
+            self.realm.set(RealmCache::Unknown);
         }
     }
 
@@ -355,6 +385,12 @@ impl<'s> Ctx<'s> {
     #[inline(always)]
     pub fn feedback_ref<'f>(&self, heap: &'f Heap) -> Option<Tagged<'f, FeedbackVector>> {
         self.stack().frame_header(self.frame_base()).feedback(heap)
+    }
+
+    /// Rooted view of the current frame's feedback vector, usable across a
+    /// heap borrow.
+    pub fn feedback_handle(&self, heap: &Heap) -> Option<Handle<'_, FeedbackVector>> {
+        self.stack().feedback_handle(heap, self.frame_base())
     }
 
     /// The current frame's constant pool.

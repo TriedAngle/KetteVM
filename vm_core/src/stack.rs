@@ -46,7 +46,7 @@ pub struct StackStamp {
 #[cfg(debug_assertions)]
 impl StackStamp {
     #[inline(always)]
-    pub(crate) fn check(self) {
+    pub fn check(self) {
         debug_assert_eq!(
             unsafe { &*self.generation }.get(),
             self.value,
@@ -64,7 +64,7 @@ pub struct StackStamp;
 impl StackStamp {
     #[allow(dead_code)]
     #[inline(always)]
-    pub(crate) fn check(self) {}
+    pub fn check(self) {}
 }
 
 /// A missing argument reads as `undefined` (ES clause 18); the actual
@@ -104,7 +104,7 @@ impl Args {
 
     #[cfg(debug_assertions)]
     #[inline(always)]
-    pub(crate) fn check(&self) {
+    pub fn check(&self) {
         if let Some(stamp) = self.stamp {
             stamp.check();
         }
@@ -112,7 +112,7 @@ impl Args {
 
     #[cfg(not(debug_assertions))]
     #[inline(always)]
-    pub(crate) fn check(&self) {}
+    pub fn check(&self) {}
 
     #[inline(always)]
     fn handle_stamp(&self) -> Option<StackStamp> {
@@ -142,7 +142,7 @@ impl Args {
     /// # Safety
     /// `dst` must have room for `len` words and be rooted for the copy.
     #[inline(always)]
-    pub(crate) unsafe fn copy_to(&self, dst: *mut Value) {
+    pub unsafe fn copy_to(&self, dst: *mut Value) {
         if self.count > 0 {
             unsafe { core::ptr::copy_nonoverlapping(self.ptr.as_ptr(), dst, self.count) };
         }
@@ -178,6 +178,17 @@ impl Args {
             let location = core::ptr::NonNull::new_unchecked(self.ptr.as_ptr().add(i));
             Handle::from_location_stamped(location, self.handle_stamp())
         }
+    }
+
+    /// Store a strong value into a staged window slot. Only valid for a
+    /// window reserved above `top` and not yet published as a frame.
+    #[inline]
+    pub fn set_staged(&self, i: usize, value: Tagged<'_, Value>) {
+        self.check();
+        debug_assert!(i < self.count, "staged window slot");
+        // Safety: the destination is a reserved stack slot; writing a strong
+        // word keeps it GC-valid.
+        unsafe { *self.ptr.as_ptr().add(i) = value.raw() };
     }
 
     /// The same window minus its first `n` elements.
@@ -388,7 +399,7 @@ impl Stack {
 
     #[cfg(debug_assertions)]
     #[inline(always)]
-    pub(crate) fn stamp(&self) -> StackStamp {
+    pub fn stamp(&self) -> StackStamp {
         StackStamp {
             generation: &self.generation,
             value: self.generation.get(),
@@ -397,7 +408,7 @@ impl Stack {
 
     #[cfg(not(debug_assertions))]
     #[inline(always)]
-    pub(crate) fn stamp(&self) -> StackStamp {
+    pub fn stamp(&self) -> StackStamp {
         StackStamp
     }
 
@@ -502,6 +513,23 @@ impl Stack {
         // Safety: `base` anchors a live frame, whose header occupies the
         // reserved slots directly below it.
         unsafe { &*self.frame_header_ptr(base) }
+    }
+
+    /// A rooted handle to the frame's feedback vector slot. The slot is
+    /// GC-visited for the frame's lifetime; no handle scope is needed.
+    pub fn feedback_handle<'s>(
+        &'s self,
+        heap: &Heap,
+        base: usize,
+    ) -> Option<Handle<'s, FeedbackVector>> {
+        let header = self.frame_header(base);
+        let word = header.feedback.get(heap);
+        if word.raw() == heap.known().the_hole.raw() {
+            return None;
+        }
+        // Safety: the header slot is a live root while the frame is mounted.
+        let location = core::ptr::NonNull::from(&header.feedback).cast::<Value>();
+        Some(unsafe { Handle::from_location_stamped(location, Some(self.stamp())) })
     }
 
     /// # Safety
@@ -737,18 +765,57 @@ impl Stack {
         base: i32,
         count: usize,
     ) -> Option<Args> {
+        let staged = self.stage_construct_args(heap, caller_base, base, count)?;
+        staged.set_staged(0, receiver);
+        Some(staged)
+    }
+
+    /// Reserve the construct window and copy the arguments, leaving the
+    /// receiver slot for the caller. The window sits above `top`, so the
+    /// caller must fill it and push the frame (or reset `top`) before the
+    /// next collection.
+    #[inline]
+    pub fn stage_construct_args(
+        &self,
+        heap: &Heap,
+        caller_base: usize,
+        base: i32,
+        count: usize,
+    ) -> Option<Args> {
+        let staged = self.reserve_construct(heap, count)?;
+        self.copy_construct_args(staged, caller_base, base, count);
+        Some(staged)
+    }
+
+    /// Reserve `[receiver, window...]` above `top` without reading the
+    /// caller's argument window, so a stack grow cannot invalidate a raw
+    /// register view the caller still holds.
+    #[inline]
+    pub fn reserve_construct(&self, heap: &Heap, count: usize) -> Option<Args> {
         let dst = self.top();
         if dst + 1 + count > self.capacity() && !self.grow(heap, dst + 1 + count) {
             return None;
         }
-        self.slot_unchecked(dst).store(receiver);
+        Some(self.args_at(dst, 1 + count))
+    }
+
+    /// Copy the caller's argument window into the receiver slot's tail.
+    #[inline]
+    pub fn copy_construct_args(&self, staged: Args, caller_base: usize, base: i32, count: usize) {
         if count > 0 {
             let src = Self::slot_of(caller_base, base - count as i32 + 1);
             let args = self.args_at(src, count);
             args.check();
-            self.copy_params(dst + 1, args.ptr, count);
+            // Safety: both windows cover reserved stack slots; the
+            // destination tail has room for `count` words.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    args.ptr.as_ptr(),
+                    staged.ptr.as_ptr().add(1),
+                    count,
+                )
+            };
         }
-        Some(self.args_at(dst, 1 + count))
     }
 
     /// Stage an external slice at the incoming top (execution entry).

@@ -62,3 +62,4 @@ Object.addParent(Array.prototype, "array", {
 
 KetteTools.evalFile("kette/std/packages.ktt")
 std.packages.ensure("std")
+std.packages.upgrade()

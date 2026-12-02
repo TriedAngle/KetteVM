@@ -1,0 +1,119 @@
+// Mutable valid UTF-8 text buffer backed by the guest ByteArray type.
+let StringBufferTraits = {
+    disposable*: Disposable
+
+    new: |capacity| {
+        let cap = if capacity == null { 64 } else { capacity }
+        let buffer = self.clone()
+        buffer.data = ByteArray.new(cap)
+        buffer.length = 0
+        buffer.capacity = cap
+        buffer
+    }
+
+    ensure: |capacity| {
+        if capacity > self.capacity {
+            let next = if self.capacity < 1 { 1 } else { self.capacity }
+            while next < capacity {
+                next = next * 2
+            }
+            let data = ByteArray.new(next)
+            data.copyFrom(0, self.data, 0, self.length)
+            self.data = data
+            self.capacity = next
+        }
+        self
+    }
+
+    size>>: { self.length }
+    byteLength>>: { self.length }
+    byteSize>>: { self.length }
+
+    isBoundary: |offset| {
+        offset == 0 or offset == self.length or (self.data[offset] &&& 192) != 128
+    }
+
+    `[]`: |index| {
+        self.data[index]
+    }
+
+    byteAt: |index| {
+        self.data[index]
+    }
+
+    text: {
+        self.data.text(0, self.length)
+    }
+
+    slice: |start, end| {
+        if !self.isBoundary(start) or !self.isBoundary(end) {
+            throw "string buffer slice is not on a UTF-8 boundary"
+        }
+        self.data.text(start, end)
+    }
+
+    append: |text| {
+        let bytes = text.byteSize
+        self.ensure(self.length + bytes)
+        self.data.writeText(self.length, text)
+        self.length = self.length + bytes
+        self
+    }
+
+    insert: |offset, text| {
+        if offset < 0 or offset > self.length or !self.isBoundary(offset) {
+            throw "string buffer offset out of range"
+        }
+        let bytes = text.byteSize
+        self.ensure(self.length + bytes)
+        if offset < self.length {
+            self.data.copyWithin(offset + bytes, offset, self.length - offset)
+        }
+        self.data.writeText(offset, text)
+        self.length = self.length + bytes
+        self
+    }
+
+    remove: |start, end| {
+        if start < 0 or end < start or end > self.length or
+            !self.isBoundary(start) or !self.isBoundary(end) {
+            throw "string buffer range out of range"
+        }
+        if end < self.length {
+            self.data.copyWithin(start, end, self.length - end)
+        }
+        self.length = self.length - (end - start)
+        self
+    }
+
+    replace: |start, end, text| {
+        self.remove(start, end)
+        self.insert(start, text)
+    }
+
+    clear: {
+        self.length = 0
+        self
+    }
+
+    disposed>>: { self.data == null }
+
+    dispose: {
+        self.data = null
+        self.length = 0
+        self.capacity = 0
+        0
+    }
+}
+
+let StringBuffer = {
+    traits*: StringBufferTraits
+    data: null
+    length: 0
+    capacity: 0
+}
+
+{
+    StringBuffer,
+    StringBufferTraits,
+}

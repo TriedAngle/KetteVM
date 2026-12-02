@@ -1,5 +1,5 @@
 use crate::{
-    AtomicGcSlot, EdgeVisitable, Header, Heap, HeapObject, ObjectKind, Tagged, Value, Visitor,
+    AtomicGcSlot, EdgeVisitable, Header, Heap, HeapObject, ObjectKind, Tagged, Value, Visitor, Word,
 };
 use core::alloc::Layout;
 use core::sync::atomic::{AtomicI64, Ordering};
@@ -82,7 +82,7 @@ impl AtomicRefObject {
         &self,
         heap: &'a Heap,
         host: Tagged<'h, Value>,
-        expected: crate::Word,
+        expected: Word,
         value: Tagged<'_, Value>,
     ) -> Tagged<'a, Value> {
         let old = match self

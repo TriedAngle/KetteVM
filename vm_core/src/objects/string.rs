@@ -414,6 +414,9 @@ impl<'a> StringRef<'a> {
         if name.erase().ptr_eq(heap.known().strings.length.get(heap)) {
             return Some(StringOwn::Length(self.len()));
         }
+        if matches!(self, Self::Utf8(_)) {
+            return None;
+        }
         match name.erase().classify_key(heap) {
             Some(Key::Element(i)) if i < self.len() => Some(StringOwn::Index(i)),
             _ => None,
@@ -473,6 +476,9 @@ impl<'a> StringRef<'a> {
                 return None;
             };
             let s = StringRef::from_receiver(heap, receiver.as_tagged(heap))?;
+            if matches!(s, StringRef::Utf8(_)) {
+                return None;
+            }
             (i < s.len()).then(|| s.code_unit(heap, i))?
         };
         Some(

@@ -37,8 +37,11 @@ let CompositePush = struct({
 
 let HEX = "0123456789abcdef"
 let hex4 = |n| {
-    "" + HEX[Math.floor(n / 4096) % 16] + HEX[Math.floor(n / 256) % 16] +
-        HEX[Math.floor(n / 16) % 16] + HEX[n % 16]
+    let digit = |index| {
+        HEX.byteSlice(index, index + 1)
+    }
+    "" + digit(Math.floor(n / 4096) % 16) + digit(Math.floor(n / 256) % 16) +
+        digit(Math.floor(n / 16) % 16) + digit(n % 16)
 }
 let codepointText = |code| {
     if code < 65536 {

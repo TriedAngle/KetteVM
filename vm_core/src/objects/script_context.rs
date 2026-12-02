@@ -388,7 +388,15 @@ pub fn global_lexical_get<'a>(
     heap: &'a Heap,
     name: Tagged<'_, Value>,
 ) -> Result<Option<(Tagged<'a, Value>, GlobalLexicalBinding<'a>)>, VmError> {
-    let table = heap.known().script_context_table.get(heap);
+    global_lexical_get_in(None, heap, name)
+}
+
+pub fn global_lexical_get_in<'a>(
+    realm_table: Option<Tagged<'_, ScriptContextTable>>,
+    heap: &'a Heap,
+    name: Tagged<'_, Value>,
+) -> Result<Option<(Tagged<'a, Value>, GlobalLexicalBinding<'a>)>, VmError> {
+    let table = realm_table.unwrap_or_else(|| heap.known().script_context_table.get(heap));
     let Some(found) = table.lookup(heap, name) else {
         return Ok(None);
     };
@@ -417,7 +425,16 @@ pub fn global_lexical_set<'a>(
     name: Tagged<'_, Value>,
     value: Tagged<'_, Value>,
 ) -> Result<Option<GlobalLexicalBinding<'a>>, VmError> {
-    let table = heap.known().script_context_table.get(heap);
+    global_lexical_set_in(None, heap, name, value)
+}
+
+pub fn global_lexical_set_in<'a>(
+    realm_table: Option<Tagged<'_, ScriptContextTable>>,
+    heap: &'a Heap,
+    name: Tagged<'_, Value>,
+    value: Tagged<'_, Value>,
+) -> Result<Option<GlobalLexicalBinding<'a>>, VmError> {
+    let table = realm_table.unwrap_or_else(|| heap.known().script_context_table.get(heap));
     let Some(found) = table.lookup(heap, name) else {
         return Ok(None);
     };

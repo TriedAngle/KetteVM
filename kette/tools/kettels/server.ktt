@@ -9,6 +9,7 @@ let { AtomicI64, ... } = std.atomic
 let syntax = vendor.kette.syntax
 let { Thread, interrupt, ... } = std.threads
 let kls = tool.kettels
+let Map = std.collections.map.Map
 let pool = ThreadPool.newInline()
 let inbox = Queue.new()
 let logLock = Mutex.new()
@@ -105,25 +106,25 @@ let readExact = |connection, count| {
     text
 }
 let digit = match |c| {
-    "0" => 0
-    "1" => 1
-    "2" => 2
-    "3" => 3
-    "4" => 4
-    "5" => 5
-    "6" => 6
-    "7" => 7
-    "8" => 8
-    "9" => 9
+    48 => 0
+    49 => 1
+    50 => 2
+    51 => 3
+    52 => 4
+    53 => 5
+    54 => 6
+    55 => 7
+    56 => 8
+    57 => 9
     _ => -1
 }
 let parseNumber = |text, start| {
     let index = start
-    while index < text.length and (text[index] == " " or text[index] == "\t") {
+    while index < text.size and (text[index] == 32 or text[index] == 9) {
         index = index + 1
     }
     let value = 0
-    while index < text.length {
+    while index < text.size {
         let d = digit(text[index])
         if d < 0 {
             break
@@ -170,7 +171,7 @@ let ConnectionTraits = {
         connection.stream = stream
         connection.name = name
         connection.stdio = stdio
-        connection.documents = Object.create(null)
+        connection.documents = Map.new()
         connection.closed = AtomicI64.new(0)
         connection.diagnosticsTask = null
         connection.io = {
@@ -182,17 +183,17 @@ let ConnectionTraits = {
             idlePolls: 0
         }
         connection.index = {
-            sources: Object.create(null)
-            resolutions: Object.create(null)
-            parses: Object.create(null)
-            semantic: Object.create(null)
-            unitMaps: Object.create(null)
-            globals: Object.create(null)
-            slots: Object.create(null)
-            names: Object.create(null)
-            indexSources: Object.create(null)
-            indexedUnits: Object.create(null)
-            indexedDocs: Object.create(null)
+            sources: Map.new()
+            resolutions: Map.new()
+            parses: Map.new()
+            semantic: Map.new()
+            unitMaps: Map.new()
+            globals: Map.new()
+            slots: Map.new()
+            names: Map.new()
+            indexSources: Map.new()
+            indexedUnits: Map.new()
+            indexedDocs: Map.new()
         }
         connection
     }
@@ -929,7 +930,7 @@ let handleRequest = |connection, message| {
                 uptimeMs: Math.floor((Thread.nanoTime() - started) / 1000000)
                 evaluations,
                 epoch: imageEpoch
-                packages: Object.getOwnPropertyNames(std.packages.packages).join(",")
+                packages: std.packages.packages.keys().join(",")
                 files: kls.loadedFiles
             })
         }

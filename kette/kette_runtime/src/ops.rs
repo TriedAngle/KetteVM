@@ -1,7 +1,24 @@
+use crate::bitops;
 use vm_core::{
-    Args, CallInfo, Convert, DenseString, HostCtx, Smi, StringRef, Tagged, Value, VmError, raise,
+    Args, CallInfo, Convert, HostCtx, Smi, StringRef, Tagged, Utf8String, Value, VmError, raise,
     raise_runtime,
 };
+
+fn string_bytes(heap: &vm_core::Heap, value: Tagged<'_, Value>) -> Option<Vec<u8>> {
+    let string = StringRef::try_from(heap, value)?;
+    if let Some(bytes) = string.utf8_bytes(heap) {
+        Some(bytes.to_vec())
+    } else {
+        Some(string.to_rust_string(heap).into_bytes())
+    }
+}
+
+fn strings_equal(heap: &vm_core::Heap, a: StringRef<'_>, b: StringRef<'_>) -> bool {
+    if let (Some(a), Some(b)) = (a.utf8_bytes(heap), b.utf8_bytes(heap)) {
+        return a == b;
+    }
+    a.to_units(heap) == b.to_units(heap)
+}
 
 fn number(value: Tagged<'_, Value>, heap: &vm_core::Heap) -> Option<f64> {
     value.to_number(heap)
@@ -45,7 +62,7 @@ fn equals(heap: &vm_core::Heap, a: Tagged<'_, Value>, b: Tagged<'_, Value>) -> b
         a.get_as::<vm_core::BitArray>(heap),
         b.get_as::<vm_core::BitArray>(heap),
     ) {
-        return crate::bitops::equals(heap, a, b);
+        return bitops::equals(heap, a, b);
     }
     if let (Some(x), Some(y)) = (a.to_i64(), b.to_i64()) {
         return x == y;
@@ -54,7 +71,7 @@ fn equals(heap: &vm_core::Heap, a: Tagged<'_, Value>, b: Tagged<'_, Value>) -> b
         return x == y;
     }
     if let (Some(x), Some(y)) = (StringRef::try_from(heap, a), StringRef::try_from(heap, b)) {
-        return x.to_rust_string(heap) == y.to_rust_string(heap);
+        return strings_equal(heap, x, y);
     }
     a == b
 }
@@ -239,14 +256,35 @@ pub fn string_add<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagge
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
-        let receiver = scope.handle(call.receiver.as_tagged(heap));
-        let other = match Convert::to_string(vm, heap, state, &scope, args.get_handle(heap, 0)) {
-            Ok(value) => scope.handle(value),
-            Err(error) => return raise_runtime(heap, error),
+        let mut bytes = match string_bytes(heap, call.receiver.as_tagged(heap)) {
+            Some(bytes) => bytes,
+            None => {
+                let text = match Convert::to_string(vm, heap, state, &scope, call.receiver.clone())
+                {
+                    Ok(value) => scope.handle(value),
+                    Err(error) => return raise_runtime(heap, error),
+                };
+                string_bytes(heap, text.as_tagged(heap)).unwrap_or_default()
+            }
         };
-        DenseString::concat(heap, &scope, receiver, other)
-            .as_tagged(heap)
-            .erase()
+        let mut right = match string_bytes(heap, args.get(heap, 0)) {
+            Some(bytes) => bytes,
+            None => {
+                let text =
+                    match Convert::to_string(vm, heap, state, &scope, args.get_handle(heap, 0)) {
+                        Ok(value) => scope.handle(value),
+                        Err(error) => return raise_runtime(heap, error),
+                    };
+                string_bytes(heap, text.as_tagged(heap)).unwrap_or_default()
+            }
+        };
+        bytes.append(&mut right);
+        match Utf8String::from_bytes(heap, &scope, &bytes) {
+            Some(text) => text.as_tagged(heap).erase(),
+            None => Utf8String::from_str(heap, &scope, "")
+                .as_tagged(heap)
+                .erase(),
+        }
     })
 }
 
@@ -262,7 +300,14 @@ macro_rules! string_compare {
                 raise!(vm, heap, state, VmError::InvalidOperandType)
             };
             let op: fn(&str, &str) -> bool = $body;
-            boolean(heap, op(&a.to_rust_string(heap), &b.to_rust_string(heap)))
+            let result = match (a.utf8_bytes(heap), b.utf8_bytes(heap)) {
+                (Some(x), Some(y)) => match (core::str::from_utf8(x), core::str::from_utf8(y)) {
+                    (Ok(x), Ok(y)) => op(x, y),
+                    _ => false,
+                },
+                _ => op(&a.to_rust_string(heap), &b.to_rust_string(heap)),
+            };
+            boolean(heap, result)
         }
     };
 }

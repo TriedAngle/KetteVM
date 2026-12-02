@@ -4,7 +4,7 @@ use crate::HeapPtr;
 /// objects without touching the collector.
 ///
 /// The VM owns the window; collectors only hand out fresh ones through
-/// [`LocalHeap::allocate_slow`](crate::LocalHeap::allocate_slow). Every
+/// `LocalHeap::allocate_slow`. Every
 /// window starts [`Tlab::ALIGN`]-aligned and is consumed in multiples of
 /// that alignment, so `try_alloc` never needs to realign the cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +53,12 @@ impl Tlab {
     #[inline(always)]
     pub fn kind(&self) -> TlabKind {
         self.kind
+    }
+
+    /// Bytes left before the next window refill.
+    #[inline(always)]
+    pub fn remaining(&self) -> usize {
+        self.cursor.map_or(0, |cursor| self.end - cursor.addr())
     }
 
     /// Reserve `size` bytes (a multiple of `ALIGN`) from the window, or

@@ -82,6 +82,7 @@ impl Runtime for JSRuntime {
             });
         }
         install_builtins(vm, state);
+        install_primitive_map_prototypes(vm);
         Ok(())
     }
 }
@@ -103,6 +104,49 @@ impl EdgeVisitable for JSRuntime {
 }
 
 /// Register the native functions behind the builtins.
+fn install_primitive_map_prototypes(vm: &mut VM) {
+    let mut thread = vm.attach();
+    thread.handle_scope(|thread, scope| {
+        let (_, heap, _) = thread.split();
+        let number = heap
+            .known()
+            .number_prototype
+            .get_handle(heap, &scope)
+            .as_tagged(heap)
+            .erase();
+        let boolean = heap
+            .known()
+            .boolean_prototype
+            .get_handle(heap, &scope)
+            .as_tagged(heap)
+            .erase();
+        let string = heap
+            .known()
+            .string_prototype
+            .get_handle(heap, &scope)
+            .as_tagged(heap)
+            .erase();
+        for map in [
+            heap.known().smi_map.get(heap),
+            heap.known().float_map.get(heap),
+        ] {
+            map.prototype.set(heap, map.erase(), number);
+        }
+        for map in [
+            heap.known().dense_latin1_string_map.get(heap),
+            heap.known().dense_utf16_string_map.get(heap),
+            heap.known().utf8_string_map.get(heap),
+            heap.known().external_latin1_string_map.get(heap),
+            heap.known().external_utf16_string_map.get(heap),
+            heap.known().external_utf8_string_map.get(heap),
+        ] {
+            map.prototype.set(heap, map.erase(), string);
+        }
+        let map = heap.known().boolean_map.get(heap);
+        map.prototype.set(heap, map.erase(), boolean);
+    });
+}
+
 pub fn register_builtin_natives(vm: &mut VM) -> BuiltinIndices {
     let mut ids = BuiltinIndices::default();
     array::register(vm, &mut ids);
@@ -990,6 +1034,7 @@ pub fn install_builtins(vm: &mut VM, state: &mut JSRuntime) {
         // %Array.prototype% already exists from bootstrap (an array object
         // whose prototype is %Object.prototype%); just link the constructor
         let array_fn = Object::native_constructor(heap, &scope, idx.array, 1);
+        state.known.array_constructor.init(array_fn.as_tagged(heap));
         Object::set_builtin_name(thread_vm, heap, &scope, array_fn, "Array");
         let array_prototype = known.array_prototype.get_handle(heap, &scope);
         Object::define_own_property_ordinary(

@@ -1,6 +1,6 @@
 use crate::{
     DenseString, Float, Handle, HandleScope, Heap, Object, Result, StringData, StringRef, Symbol,
-    Tagged, ThreadState, VM, Value, VmError, WrapperKind, bail, flatten,
+    Tagged, ThreadState, Utf8String, VM, Value, VmError, WrapperKind, bail, flatten,
 };
 
 /// ToPrimitive hint (ES 7.1.1).
@@ -132,7 +132,13 @@ impl<'a> Tagged<'a, Value> {
         Some(match WrapperKind::classify(heap, known, self)? {
             WrapperKind::Number => known.number_prototype.get(heap).erase(),
             WrapperKind::Boolean => known.boolean_prototype.get(heap).erase(),
-            WrapperKind::String => known.string_prototype.get(heap).erase(),
+            WrapperKind::String => {
+                if self.get_as::<Utf8String>(heap).is_some() {
+                    known.utf8_string_map.get(heap).prototype.get(heap)
+                } else {
+                    known.string_prototype.get(heap).erase()
+                }
+            }
         })
     }
 }

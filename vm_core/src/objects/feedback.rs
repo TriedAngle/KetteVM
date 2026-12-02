@@ -140,6 +140,23 @@ impl FeedbackVector {
         let host = self.tagged(heap);
         self.slot(slot).set_release(heap, host, symbol.erase());
     }
+
+    /// A strong map cached for an object-literal site.
+    pub fn read_map<'a>(&self, heap: &'a Heap, slot: usize) -> Option<Tagged<'a, Map>> {
+        let state = self.read_site(heap, slot);
+        state.as_strong()?.get_as::<Map>(heap)
+    }
+
+    /// Publish the final shape of a literal site; the create handler clones
+    /// it on the next execution.
+    pub fn set_map(&self, heap: &Heap, slot: usize, map: Tagged<'_, Map>) {
+        let host = self.tagged(heap);
+        let hole = heap.known().the_hole.get(heap).erase();
+        self.write_site(heap, slot, |heap, state, handler| {
+            state.set_release(heap, host, map.erase());
+            handler.set_release(heap, host, hole);
+        });
+    }
 }
 
 impl HeapObject for FeedbackVector {

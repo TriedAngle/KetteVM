@@ -4,7 +4,7 @@ use crate::ast::{
     AstNode, BinaryExpr, CallExpr, Expr, ForExpr, IfExpr, IndexExpr, LetStmt, Object, ObjectEntry,
     SendExpr, Slot, SlotEntry, SlotKind, Stmt, ThrowExpr, TryExpr, UnaryExpr, WhileExpr,
 };
-use crate::{TextRange, Tree};
+use crate::{AstChildren, TextRange, Tree};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
@@ -46,7 +46,7 @@ impl Validator {
         });
     }
 
-    fn statements<'a>(&mut self, statements: crate::AstChildren<'a, Stmt<'a>>) {
+    fn statements<'a>(&mut self, statements: AstChildren<'a, Stmt<'a>>) {
         for statement in statements {
             self.statement(statement);
         }

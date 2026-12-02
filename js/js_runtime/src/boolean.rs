@@ -3,7 +3,9 @@ use vm_core::{
     raise, rt_try,
 };
 
-crate::register_natives! {
+use crate::register_natives;
+
+register_natives! {
     boolean -> boolean_constructor,
     boolean_value_of,
     boolean_to_string,

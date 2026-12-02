@@ -1,6 +1,6 @@
 use crate::{
-    AtomicMaybeWeakGcSlot, EdgeVisitable, GcSlot, HandleSlice, Header, Heap, HeapObject, MaybeWeak,
-    MaybeWeakStore, ObjectKind, Smi, Tagged, Value, Visitor,
+    AtomicMaybeWeakGcSlot, EdgeVisitable, GcSlot, HandleSlice, Header, Heap, HeapObject,
+    HeapObjectRaw, MaybeWeak, MaybeWeakStore, ObjectKind, Smi, Tagged, Value, Visitor,
 };
 use core::alloc::Layout;
 
@@ -81,6 +81,28 @@ impl<T: 'static> HeapObject for FixedArray<T> {
 
     fn layout(&self) -> Layout {
         Self::layout_for(self.len())
+    }
+}
+
+/// A `FixedArray<Value>` filled with `the_hole`.
+pub struct HoleArrayInit {
+    pub len: usize,
+}
+
+impl HeapObjectRaw for FixedArray<Value> {
+    type RawInit<'a> = HoleArrayInit;
+
+    fn layout_for_raw(config: &Self::RawInit<'_>) -> Layout {
+        FixedArray::<Value>::layout_for(config.len)
+    }
+
+    fn init_raw_fields(&mut self, heap: &Heap, config: &Self::RawInit<'_>) {
+        self.header.map.init(heap.known().array_map.get(heap));
+        self.size.init_tagged(Smi::new(config.len as i64).into());
+        let fill = heap.known().the_hole.get(heap).raw().to_bits();
+        for i in 0..config.len {
+            self.element_slot(i).as_raw().store_raw(fill);
+        }
     }
 }
 

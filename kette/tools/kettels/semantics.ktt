@@ -23,17 +23,17 @@ let NATIVE_DOCS = {
 }
 let bindingIsFunction = |source, map, declaration| {
     let index = kls.unitAt(map, declaration.end)
-    while index < source.length and (source[index] == " " or source[index] == "\t" or source[index] == "\n" or source[index] == "\r") {
+    while index < source.unitSize and (source.unitAt(index) == " " or source.unitAt(index) == "\t" or source.unitAt(index) == "\n" or source.unitAt(index) == "\r") {
         index = index + 1
     }
-    if index >= source.length or source[index] != "=" {
+    if index >= source.unitSize or source.unitAt(index) != "=" {
         return false
     }
     index = index + 1
-    while index < source.length and (source[index] == " " or source[index] == "\t" or source[index] == "\n" or source[index] == "\r") {
+    while index < source.unitSize and (source.unitAt(index) == " " or source.unitAt(index) == "\t" or source.unitAt(index) == "\n" or source.unitAt(index) == "\r") {
         index = index + 1
     }
-    index < source.length and source[index] == "|"
+    index < source.unitSize and source.unitAt(index) == "|"
 }
 let tokenType = |tree, map, resolved, source, bindingKinds, token| {
     let kind = token.kind
@@ -56,7 +56,7 @@ let tokenType = |tree, map, resolved, source, bindingKinds, token| {
         }
         let binding = resolved.bindingAt(token)
         if binding != null {
-            let cached = bindingKinds[binding]
+            let cached = bindingKinds.get?(binding)
             if cached != null {
                 return cached
             }
@@ -68,7 +68,7 @@ let tokenType = |tree, map, resolved, source, bindingKinds, token| {
             } else if bindingIsFunction(source, map, declaration) {
                 result = 4
             }
-            bindingKinds[binding] = result
+            bindingKinds.set(binding, result)
             return result
         }
         let parentId = tree.nodeParent(token.parentId)
@@ -384,7 +384,7 @@ let addIndex = |index, name, unit, start, end| {
     })
 }
 let dropUnit = |index, unit| {
-    Object.getOwnPropertyNames(index).forEach(|name| {
+    index.keys().forEach(|name| {
         let kept = []
         index[name].forEach(|location| {
             if location.unit != unit {
@@ -418,8 +418,8 @@ let indexUnit = |connection, name, source| {
     tree.dispose()
 }
 let ensureIndex = |connection| {
-    let claimed = Object.create(null)
-    Object.getOwnPropertyNames(connection.documents).forEach(|uri| {
+    let claimed = std.collections.map.Map.new()
+    connection.documents.keys().forEach(|uri| {
         let source = connection.documents[uri]
         let name = kls.unitKey(connection, uri)
         claimed[name] = true
@@ -617,7 +617,7 @@ let addSegments = |sink, map, token, kind| {
 }
 let semanticTokens = |tree, map, resolved, source| {
     let sink = TokenSink.new()
-    let bindingKinds = Object.create(null)
+    let bindingKinds = std.collections.map.Map.new()
     tree.tokens.forEach(|token| {
         let tokenKind = token.kind
         if tokenKind == :Whitespace or tokenKind == :Newline or tokenKind == :Eof or tokenKind == :Tombstone {

@@ -1,7 +1,6 @@
-use crate::stack::StackStamp;
 use crate::{
     EdgeVisitable, FIRST_HANDLE_BLOCK_SIZE, GcSlot, HANDLE_BLOCK_SIZE, Heap, HeapObject, Register,
-    Tagged, Value, Visitor, stack::Args,
+    Tagged, Value, Visitor, stack::Args, stack::Stack, stack::StackStamp,
 };
 use core::{cell::Cell, cell::UnsafeCell, marker::PhantomData, ptr::NonNull};
 
@@ -49,7 +48,7 @@ impl<'s, T> Handle<'s, T> {
     /// A handle whose slot lives on `stack`; debug builds reject use after
     /// the stack moved.
     #[inline(always)]
-    pub(crate) unsafe fn from_location_stamped(
+    pub unsafe fn from_location_stamped(
         location: NonNull<Value>,
         stamp: Option<StackStamp>,
     ) -> Self {
@@ -486,7 +485,7 @@ impl<'a> HandleSlice<'a> {
     /// A slice over rooted slots on `stack`; debug builds reject use after
     /// the stack moved.
     #[inline(always)]
-    pub(crate) unsafe fn from_stack(raw: &'a [Value], stack: &crate::stack::Stack) -> Self {
+    pub unsafe fn from_stack(raw: &'a [Value], stack: &Stack) -> Self {
         let _ = stack;
         Self {
             raw,

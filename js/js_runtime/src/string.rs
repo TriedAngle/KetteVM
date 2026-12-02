@@ -4,7 +4,9 @@ use vm_core::{
     raise, rt_try,
 };
 
-crate::register_natives! {
+use crate::register_natives;
+
+register_natives! {
     string -> string_constructor,
     string_value_of,
     string_to_string,

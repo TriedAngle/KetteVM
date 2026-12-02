@@ -5,7 +5,9 @@ use vm_core::{
     Args, CallInfo, Heap, HostCtx, Object, Result, Tagged, ThreadState, VM, Value, rt_try,
 };
 
-crate::register_natives! {
+use crate::register_natives;
+
+register_natives! {
     math_log,
     math_pow,
     math_sqrt,
