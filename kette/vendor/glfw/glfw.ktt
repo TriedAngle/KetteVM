@@ -205,7 +205,7 @@ let key_text = |key, mods| {
         }
         return DIGITS[key - 48]
     }
-    if key == 32 {
+    if key == ' ' {
         return " "
     }
     if shift {

@@ -520,7 +520,7 @@ let NodeTraits = {
     }
 
     removeChild: |child| {
-        let index = self.children.indexOf(child)
+        let index = self.children.indexOfOrElse(child, { -1 })
         if index < 0 {
             return self
         }
@@ -810,7 +810,7 @@ let Flow = {
         while i < data.items.length {
             let item = data.items[i]
             let itemStart = data.itemOffsets[i]
-            let itemEnd = itemStart + (if item.kind == :text { item.text.size } else { 1 })
+            let itemEnd = itemStart + (if item.kind == :text { item.text.size() } else { 1 })
             if item.kind == :embed {
                 if itemStart >= start and itemStart < end {
                     out = out + " "
@@ -844,7 +844,7 @@ let FlowLayoutTraits = {
         let length = 0
         items.forEach(|item| {
             itemOffsets.push(length)
-            length = length + (if item.kind == :text { item.text.size } else { 1 })
+            length = length + (if item.kind == :text { item.text.size() } else { 1 })
         })
         let itemIndex = 0
         let cached = n.data.atoms
@@ -919,7 +919,7 @@ let FlowLayoutTraits = {
             } else {
                 TextLayout.ensureMetrics(item)
                 let i = 0
-                while i < item.text.size {
+                while i < item.text.size() {
                     let flag = item.flags[i]
                     let advance = item.advances[i]
                     if flag == 2 {
@@ -1417,7 +1417,7 @@ let Widgets = {
         })
         n.on(KeyDownEvent, |e| {
             let command = (e.modifiers &&& 8) != 0 or (e.modifiers &&& 2) != 0
-            if command and e.key == 67 {
+            if command and e.key == 'C' {
                 let start = if n.data.selectionStart < n.data.selectionEnd {
                     n.data.selectionStart
                 } else {
@@ -1432,9 +1432,9 @@ let Widgets = {
                     std.sys.copyText(n.data.text.byteSlice(start, end))
                 }
                 e.consume()
-            } else if command and e.key == 65 {
+            } else if command and e.key == 'A' {
                 n.data.selectionStart = 0
-                n.data.selectionEnd = n.data.text.size
+                n.data.selectionEnd = n.data.text.size()
                 n.markPaint()
                 e.consume()
             } else if e.key == :escape {
@@ -1529,8 +1529,8 @@ let Widgets = {
                 setValue(value + e.text)
                 e.consume()
             } else if e.key == :backspace {
-                if value.size > 0 {
-                    let i = value.size - 1
+                if value.size() > 0 {
+                    let i = value.size() - 1
                     while i > 0 and (value[i] &&& 192) == 128 {
                         i = i - 1
                     }
@@ -2181,7 +2181,7 @@ let RichText = {
             let i = 0
             while i < items.length {
                 let itemStart = n.data.itemOffsets[i]
-                let itemEnd = itemStart + (if items[i].kind == :text { items[i].text.size } else { 1 })
+                let itemEnd = itemStart + (if items[i].kind == :text { items[i].text.size() } else { 1 })
                 if (index >= itemStart and index < itemEnd) or
                     (i == items.length - 1 and index == itemEnd) {
                     item = items[i]
@@ -2253,14 +2253,14 @@ let RichText = {
         })
         n.on(KeyDownEvent, |e| {
             let command = (e.modifiers &&& 8) != 0 or (e.modifiers &&& 2) != 0
-            if command and e.key == 67 {
+            if command and e.key == 'C' {
                 let start = Math.min(n.data.selectionStart, n.data.selectionEnd)
                 let end = Math.max(n.data.selectionStart, n.data.selectionEnd)
                 if start < end and std.sys != null and std.sys.copyText != null {
                     std.sys.copyText(Flow.selectedText(n.data, start, end))
                 }
                 e.consume()
-            } else if command and e.key == 65 {
+            } else if command and e.key == 'A' {
                 n.data.selectionStart = 0
                 n.data.selectionEnd = n.data.length
                 n.markPaint()

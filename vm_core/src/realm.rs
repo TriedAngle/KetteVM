@@ -10,7 +10,11 @@ pub struct Realm {
     pub global_object: GcSlot<Object>,
     pub object_prototype: GcSlot<Object>,
     pub array_prototype: GcSlot<Object>,
-    pub function_prototype: GcSlot<Object>,
+    /// Traits object every callable object points to.
+    pub callable_traits: GcSlot<Object>,
+    /// Map that creates callable objects whose prototype is
+    /// [`Self::callable_traits`].
+    pub callable_map: GcSlot<Map>,
     pub object_initial_map: GcSlot<Map>,
     pub array_map: GcSlot<Map>,
     pub holey_array_map: GcSlot<Map>,
@@ -35,7 +39,8 @@ impl Realm {
             global_object: smi_slot(),
             object_prototype: smi_slot(),
             array_prototype: smi_slot(),
-            function_prototype: smi_slot(),
+            callable_traits: smi_slot(),
+            callable_map: smi_slot(),
             object_initial_map: smi_slot(),
             array_map: smi_slot(),
             holey_array_map: smi_slot(),
@@ -68,7 +73,11 @@ impl Realm {
     }
 
     #[inline(always)]
-    pub fn primitive_identity_map<'a>(&self, heap: &'a Heap, kind: PrimitiveKind) -> Tagged<'a, Map> {
+    pub fn primitive_identity_map<'a>(
+        &self,
+        heap: &'a Heap,
+        kind: PrimitiveKind,
+    ) -> Tagged<'a, Map> {
         match kind {
             PrimitiveKind::Smi => self.smi_identity_map.get(heap),
             PrimitiveKind::Float => self.float_identity_map.get(heap),
@@ -94,7 +103,8 @@ impl EdgeVisitable for Realm {
         visitor.visit(self.global_object.as_raw());
         visitor.visit(self.object_prototype.as_raw());
         visitor.visit(self.array_prototype.as_raw());
-        visitor.visit(self.function_prototype.as_raw());
+        visitor.visit(self.callable_traits.as_raw());
+        visitor.visit(self.callable_map.as_raw());
         visitor.visit(self.object_initial_map.as_raw());
         visitor.visit(self.array_map.as_raw());
         visitor.visit(self.holey_array_map.as_raw());

@@ -27,7 +27,6 @@ let StringBufferTraits = {
 
     size>>: { self.length }
     byteLength>>: { self.length }
-    byteSize>>: { self.length }
 
     isBoundary: |offset| {
         offset == 0 or offset == self.length or (self.data[offset] &&& 192) != 128
@@ -53,7 +52,7 @@ let StringBufferTraits = {
     }
 
     append: |text| {
-        let bytes = text.byteSize
+        let bytes = text.size()
         self.ensure(self.length + bytes)
         self.data.writeText(self.length, text)
         self.length = self.length + bytes
@@ -64,7 +63,7 @@ let StringBufferTraits = {
         if offset < 0 or offset > self.length or !self.isBoundary(offset) {
             throw "string buffer offset out of range"
         }
-        let bytes = text.byteSize
+        let bytes = text.size()
         self.ensure(self.length + bytes)
         if offset < self.length {
             self.data.copyWithin(offset + bytes, offset, self.length - offset)

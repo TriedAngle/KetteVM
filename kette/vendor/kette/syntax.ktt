@@ -9,7 +9,7 @@ let NO_NODE = 4294967295
 // One atom per SyntaxKind, in declaration order.
 let KINDS = [
     :Tombstone, :Error, :Missing, :Eof, :Whitespace, :Newline, :LineComment,
-    :BlockComment, :Ident, :Number, :String, :QuotedName, :LParen, :RParen,
+    :BlockComment, :Ident, :Number, :String, :Character, :QuotedName, :LParen, :RParen,
     :LBrace, :RBrace, :LBracket, :RBracket, :Comma, :Period, :DotDot, :DotDotEq, :Colon,
     :Semicolon, :Star, :Assign, :Pipe, :And, :Or, :EqEq, :NotEq, :Lt, :Gt,
     :LtEq, :GtEq, :Plus, :Minus, :Slash, :Percent, :Bang, :LtLt, :GtGt,

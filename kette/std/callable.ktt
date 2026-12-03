@@ -1,8 +1,36 @@
-let Functional = {
+let Callable = globalThis.Callable
+
+let Methods = {
+    compose: |g| {
+        |x| { self(g(x)) }
+    }
+    pipe: |g| {
+        |x| { g(self(x)) }
+    }
+    flip: {
+        { |a, b| self(b, a) }
+    }
+    curry: |a| {
+        if a == null {
+            |x| { |y| { self(x, y) } }
+        } else {
+            |y| { self(a, y) }
+        }
+    }
+    curry3: {
+        { |a| { |b| { |c| self(a, b, c) } } }
+    }
+    uncurry: {
+        { |a, b| self(a)(b) }
+    }
+    partial: |a| {
+        |b| { self(a, b) }
+    }
+    partial3: |a, b| {
+        |c| { self(a, b, c) }
+    }
     identity: |x| { x }
     constant: |x| { |y| { x } }
-    compose: |f, g| { |x| { f(g(x)) } }
-    pipe: |f, g| { |x| { g(f(x)) } }
     composeAll: |functions| {
         |x| {
             let count = functions.length
@@ -35,22 +63,12 @@ let Functional = {
             visit(0, x)
         }
     }
-    flip: |f| { |a, b| { f(b, a) } }
-    curry: |f, a| {
-        if a == null {
-            |x| { |y| { f(x, y) } }
-        } else {
-            |y| { f(a, y) }
-        }
-    }
-    curry2: |f| { |a| { |b| { |c| { f(a, b, c) } } } }
-    uncurry: |f| { |a, b| { f(a)(b) } }
-    partial2: |f, a| { |b| { f(a, b) } }
-    partial3: |f, a| { |b, c| { f(a, b, c) } }
+    is: |value| { Object.isCallable(value) }
 }
 
-
+Object.addParent(Callable, "methods", Methods)
+Callable.parent = Callable
 
 {
-    Functional,
+    Callable,
 }

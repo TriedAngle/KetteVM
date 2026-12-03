@@ -45,7 +45,7 @@ impl Object {
         index: NativeIndex,
         length: u32,
     ) -> Handle<'s, Object> {
-        Self::make_native_object(heap, scope, index, true, length)
+        Self::make_native_object(heap, scope, index, true, length, None)
     }
 
     /// Callable only: `new f()` throws TypeError ([[Call]] without [[Construct]]).
@@ -55,7 +55,18 @@ impl Object {
         index: NativeIndex,
         length: u32,
     ) -> Handle<'s, Object> {
-        Self::make_native_object(heap, scope, index, false, length)
+        Self::make_native_object(heap, scope, index, false, length, None)
+    }
+
+    /// [`Object::native_function`] with an explicit map.
+    pub fn native_function_with_map<'s>(
+        heap: &mut Heap,
+        scope: &'s HandleScope<'_>,
+        index: NativeIndex,
+        length: u32,
+        map: Handle<'_, Map>,
+    ) -> Handle<'s, Object> {
+        Self::make_native_object(heap, scope, index, false, length, Some(map))
     }
 
     /// Drop `EXTENDABLE` without touching any descriptor. Used for
@@ -109,6 +120,7 @@ impl Object {
         index: NativeIndex,
         constructor: bool,
         length: u32,
+        map: Option<Handle<'_, Map>>,
     ) -> Handle<'s, Object> {
         let info = heap.allocate_handle::<CallableInfoObject>(
             CallableInfoInit::Native {
@@ -124,13 +136,15 @@ impl Object {
             length as usize,
             FunctionKind::Normal,
         );
-        let map = if constructor {
-            heap.known().function_map.get_handle(heap, scope)
-        } else {
-            heap.known()
-                .non_constructor_function_map
-                .get_handle(heap, scope)
-        };
+        let map = map.unwrap_or_else(|| {
+            if constructor {
+                heap.known().function_map.get_handle(heap, scope)
+            } else {
+                heap.known()
+                    .non_constructor_function_map
+                    .get_handle(heap, scope)
+            }
+        });
         let empty_context = heap.known().empty_context.get_handle(heap, scope);
         let obj = heap.new_object(
             scope,
@@ -205,7 +219,7 @@ impl Object {
         length: u32,
     ) -> (Handle<'s, Object>, Handle<'s, Object>) {
         let name_str = vm.interner().intern_str(heap, scope, name);
-        let fn_obj = Self::make_native_object(heap, scope, index, true, length);
+        let fn_obj = Self::make_native_object(heap, scope, index, true, length, None);
         Self::set_builtin_name(vm, heap, scope, fn_obj, name);
 
         // prototype object: fresh extendable object chained to proto_parent
@@ -306,7 +320,21 @@ impl Object {
         index: NativeIndex,
         length: u32,
     ) {
-        let method = Self::make_native_object(heap, scope, index, false, length);
+        Self::add_method_with_map(vm, heap, scope, receiver, name, index, length, None);
+    }
+
+    /// [`Object::add_method`] with an explicit map for the method object.
+    pub fn add_method_with_map(
+        vm: &VM,
+        heap: &mut Heap,
+        scope: &HandleScope<'_>,
+        receiver: Handle<'_, Object>,
+        name: &str,
+        index: NativeIndex,
+        length: u32,
+        map: Option<Handle<'_, Map>>,
+    ) {
+        let method = Self::make_native_object(heap, scope, index, false, length, map);
         let name_str = vm.interner().intern_str(heap, scope, name);
         let method_name = scope.handle(name_str.as_tagged(heap));
         Self::set_builtin_name(vm, heap, scope, method, name);

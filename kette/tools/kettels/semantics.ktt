@@ -77,7 +77,7 @@ let tokenType = |tree, map, resolved, source, bindingKinds, token| {
         }
         return 1
     }
-    if kind == :String or kind == :QuotedName {
+    if kind == :String or kind == :QuotedName or kind == :Character {
         if syntax.isAtomParent(token.parent) {
             return 7
         }
@@ -166,7 +166,7 @@ let unitMatchesFile = |unit, file| {
     if file == null {
         return false
     }
-    let offset = unit.length - file.length
+    let offset = unit.size() - file.size()
     offset >= 0 and kls.findSubstring(unit, file, offset) == offset
 }
 let packageUnits = |connection, path| {
@@ -262,7 +262,7 @@ let suffixAfterDot = |text| {
     if dot < 0 {
         ""
     } else {
-        kls.sliceText(text, dot, text.length)
+        kls.sliceText(text, dot, text.size())
     }
 }
 let bindingValueNode = |tree, declaration| {
@@ -418,7 +418,7 @@ let indexUnit = |connection, name, source| {
     tree.dispose()
 }
 let ensureIndex = |connection| {
-    let claimed = std.collections.map.Map.new()
+    let claimed = std.collections.hash_map.HashMap.new()
     connection.documents.keys().forEach(|uri| {
         let source = connection.documents[uri]
         let name = kls.unitKey(connection, uri)
@@ -617,7 +617,7 @@ let addSegments = |sink, map, token, kind| {
 }
 let semanticTokens = |tree, map, resolved, source| {
     let sink = TokenSink.new()
-    let bindingKinds = std.collections.map.Map.new()
+    let bindingKinds = std.collections.hash_map.HashMap.new()
     tree.tokens.forEach(|token| {
         let tokenKind = token.kind
         if tokenKind == :Whitespace or tokenKind == :Newline or tokenKind == :Eof or tokenKind == :Tombstone {

@@ -1031,9 +1031,7 @@ pub fn bootstrap_well_known(heap: &mut Heap) {
         SiblingChange::Holey,
     );
     known.js_array_map.init(js_array_map.as_tagged(heap));
-    known
-        .holey_array_map
-        .init(holey_array_map.as_tagged(heap));
+    known.holey_array_map.init(holey_array_map.as_tagged(heap));
 
     let proxy_map = alloc_map(heap, &scope, MapKind::PROXY);
     let proxy_callable_map = alloc_map(heap, &scope, MapKind::PROXY.union(MapKind::CALLABLE));

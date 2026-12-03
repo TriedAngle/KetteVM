@@ -1,5 +1,7 @@
 let { MutableCollection, MutableIndexable, ... } = std.collections.traits
-let { ElementDoesNotExist, IndexOutOfBounds, ... } = std.error
+let {
+    ElementDoesNotExist, IndexOutOfBounds, ConcurrentModificationError, ...
+} = std.error
 
 let range = |from, to| {
     Range.exclusive(from, to)
@@ -41,26 +43,29 @@ let SequenceTraits = {
     }
     emptyCopy: { Sequence.new() }
     asSequence: { self }
-    intoArray: {
-        let result = []
-        if self.count > 0 {
-            result[self.count - 1] = null
-        }
-        let* copy = |i| {
-            if i < self.count {
-                result[i] = self.items[self.start + i]
-                copy(i + 1)
-            }
-        }
-        copy(0)
-        result
-    }
     size: { self.count }
     get: |index| {
         if index < 0 or index >= self.count {
             throw IndexOutOfBounds("index out of range", index, self.size())
         }
         self.items[self.start + index]
+    }
+    drive: |sink| {
+        let items = self.items
+        let start = self.start
+        let count = self.count
+        let expected = self.version
+        let* visit = |index| {
+            if index < count {
+                if sink(items[start + index], index) {
+                    if self.version != expected {
+                        throw ConcurrentModificationError("sequence modified during iteration")
+                    }
+                    visit(index + 1)
+                }
+            }
+        }
+        visit(0)
     }
     setAt: |index, value| {
         if index < 0 or index >= self.count {
@@ -314,8 +319,6 @@ let Sequence = {
     // Own slot: parent writes mutate the holder.
     version: 0
 }
-
-
 
 {
     range,

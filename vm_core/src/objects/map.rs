@@ -67,23 +67,45 @@ impl Map {
         MapKind::new(self.flags.load_smi_acquire().value() as u64).is_prototype()
     }
 
-    pub fn mark_prototype(&self, _heap: &Heap) {
-        let mut flags = self.flags.load_smi_relaxed();
+    pub fn mark_prototype(&self, heap: &Heap) {
+        self.mark_flags(MapKind::PROTOTYPE, heap);
+    }
+
+    /// Monotonic union of `flags` into this map.
+    pub fn mark_flags(&self, flags: MapKind, _heap: &Heap) {
+        if flags == MapKind::NONE {
+            return;
+        }
+        let mut current = self.flags.load_smi_relaxed();
         loop {
-            let kind = MapKind::new(flags.value() as u64);
-            if kind.contains(MapKind::PROTOTYPE) {
+            let kind = MapKind::new(current.value() as u64);
+            let new_kind = kind.union(flags);
+            if new_kind == kind {
                 return;
             }
-            let new = Smi::new(kind.union(MapKind::PROTOTYPE).bits() as i64);
-            match self.flags.compare_exchange_smi(flags, new) {
+            match self
+                .flags
+                .compare_exchange_smi(current, Smi::new(new_kind.bits() as i64))
+            {
                 Ok(_) => return,
-                Err(observed) => flags = observed,
+                Err(observed) => current = observed,
             }
         }
     }
 
+    #[inline(always)]
     pub fn is_multi_parent(&self) -> bool {
         self.kind().contains(MapKind::MULTI_PARENT)
+    }
+
+    #[inline(always)]
+    pub fn is_indexable(&self) -> bool {
+        self.kind().contains(MapKind::INDEXABLE)
+    }
+
+    /// Mark this map as using `[]`/`[]=` for indexed access.
+    pub fn mark_indexable(&self, heap: &Heap) {
+        self.mark_flags(MapKind::INDEXABLE, heap);
     }
 
     pub fn has_callable_parent(&self) -> bool {
@@ -92,32 +114,19 @@ impl Map {
     }
 
     /// Mark this map as having a callable ancestor. Monotonic: never cleared.
-    pub fn mark_callable_parent(&self, _heap: &Heap) {
-        let mut flags = self.flags.load_smi_relaxed();
-        loop {
-            let kind = MapKind::new(flags.value() as u64);
-            if kind.contains(MapKind::CALLABLE_PARENT) {
-                return;
-            }
-            let new = Smi::new(kind.union(MapKind::CALLABLE_PARENT).bits() as i64);
-            match self.flags.compare_exchange_smi(flags, new) {
-                Ok(_) => return,
-                Err(observed) => flags = observed,
-            }
-        }
+    pub fn mark_callable_parent(&self, heap: &Heap) {
+        self.mark_flags(MapKind::CALLABLE_PARENT, heap);
     }
 
-    /// Set the callable-parent bit from the parent-pair list.
-    pub fn sync_callable_parent(&self, heap: &Heap) {
+    /// Set inherited flags from the parent-pair list.
+    pub fn sync_parent_flags(&self, heap: &Heap) {
         if !self.is_multi_parent() {
             return;
         }
         let Some(pairs) = self.prototype.get(heap).get_as::<FixedArray>(heap) else {
             return;
         };
-        if list_has_callable_parent(heap, pairs) {
-            self.mark_callable_parent(heap);
-        }
+        self.mark_flags(list_parent_flags(heap, pairs), heap);
     }
 
     pub fn try_get_prototype_info<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, PrototypeInfo>> {
@@ -304,27 +313,28 @@ impl Map {
         self.find_special_transition(heap, sentinel, |_| true)
     }
 }
-/// Whether any object in a parent-pair list is callable, directly or through
-/// its own parent chain.
-fn list_has_callable_parent(heap: &Heap, pairs: Tagged<'_, FixedArray>) -> bool {
+/// Inherited map flags from a parent-pair list.
+fn list_parent_flags(heap: &Heap, pairs: Tagged<'_, FixedArray>) -> MapKind {
+    let mut flags = MapKind::NONE;
     let mut i = 1;
     while i < pairs.len() {
         let value = pairs.at(heap, i);
         if value.is_strong_ptr() {
             if let Some(nested) = value.get_as::<FixedArray>(heap) {
-                if list_has_callable_parent(heap, nested) {
-                    return true;
-                }
+                flags = flags.union(list_parent_flags(heap, nested));
             } else if let Some(parent) = value.as_heap_object() {
                 let map = parent.map(heap);
                 if map.kind().is_callable() || map.has_callable_parent() {
-                    return true;
+                    flags = flags.union(MapKind::CALLABLE_PARENT);
+                }
+                if map.kind().is_indexable() {
+                    flags = flags.union(MapKind::INDEXABLE);
                 }
             }
         }
         i += 2;
     }
-    false
+    flags
 }
 
 pub struct MapInit<'a> {
@@ -467,6 +477,7 @@ pub struct MapKind(u64);
 
 impl MapKind {
     pub const KIND_MASK: u64 = 0xff;
+    pub const NONE: MapKind = MapKind(0);
 
     pub const EXTENDABLE: MapKind = MapKind(1 << 8);
     pub const CALLABLE: MapKind = MapKind(1 << 9);
@@ -493,6 +504,8 @@ impl MapKind {
     pub const MULTI_PARENT: MapKind = MapKind(1 << 30);
     /// Some parent in the list is callable (monotonic).
     pub const CALLABLE_PARENT: MapKind = MapKind(1 << 31);
+    /// normal keyed access [] is overriden
+    pub const INDEXABLE: MapKind = MapKind(1 << 32);
 
     pub const MAP: MapKind = MapKind(ObjectKind::Map as u64);
     pub const FIXED_ARRAY: MapKind = MapKind(ObjectKind::FixedArray as u64);
@@ -683,6 +696,11 @@ impl MapKind {
     #[inline(always)]
     pub const fn is_constructor(self) -> bool {
         self.0 & Self::CONSTRUCTOR.0 != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_indexable(self) -> bool {
+        self.0 & Self::INDEXABLE.0 != 0
     }
 
     #[inline(always)]

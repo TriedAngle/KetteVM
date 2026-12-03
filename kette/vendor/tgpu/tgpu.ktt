@@ -1,5 +1,5 @@
 let { ffi, sys, ... } = std
-let Map = std.collections.map.Map
+let HashMap = std.collections.hash_map.HashMap
 let { Ptr, struct, void, bool, i32, u32, f32, u8, u64, CString, ... } = ffi
 
 let tgpu_path = match sys.name {
@@ -1480,8 +1480,8 @@ let NativeFont = {
         font.atlasHeight = raw.atlas_height(font.atlas, 0)
         font.atlasPageCount = raw.atlas_page_count(font.atlas)
         font.generation = raw.atlas_generation(font.atlas, 0)
-        font.chars = Map.new()
-        font.advances = Map.new()
+        font.chars = HashMap.new()
+        font.advances = HashMap.new()
         font.pageWidths = [font.atlasWidth]
         font.pageHeights = [font.atlasHeight]
         font.atlasHandles = []

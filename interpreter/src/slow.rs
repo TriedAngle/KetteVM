@@ -10,8 +10,8 @@ use vm_core::{
     Object, PartialDescriptor, PropertyDescriptor, Prototype, Range, Realm, SetApplied, SlotName,
     Smi, StoreSemantics, StringRef, Tagged, ThreadState, VM, Value, VmError, extend_lifetime,
     global_lexical_get, global_lexical_get_in, global_lexical_set, global_lexical_set_in,
-    ic::InlineCache, ic::StoreHit, ic::StoreOutcomeKind,
-    lookup::Hit, lookup::Lookup, proxy::Proxy, raise, raise_runtime, rt_try,
+    ic::InlineCache, ic::StoreHit, ic::StoreOutcomeKind, lookup::Hit, lookup::Lookup, proxy::Proxy,
+    raise, raise_runtime, rt_try,
 };
 
 #[cfg(not(feature = "fast"))]
@@ -809,9 +809,39 @@ fn load_keyed_body<'a>(
             }
         }
         if fallback {
+            if recv
+                .as_tagged(heap)
+                .as_heap_object()
+                .is_some_and(|object| object.map(heap).is_indexable())
+            {
+                let name = heap
+                    .known()
+                    .strings
+                    .index_get
+                    .get_handle(heap, scope)
+                    .erase();
+                let method = match Object::get_property_in_realm(
+                    vm, heap, state, realm, recv, recv, name, false,
+                ) {
+                    Ok(value) => scope.handle(value),
+                    Err(error) => return raise_runtime(heap, error),
+                };
+                let undefined = heap.known().undefined.get_handle(heap, scope).erase();
+                if method.as_tagged(heap) == undefined.as_tagged(heap) {
+                    return Errors::raise_with(
+                        vm,
+                        heap,
+                        state,
+                        VmError::InvalidOperandType,
+                        "indexable object has no [] method",
+                    );
+                }
+                return call_index_get(vm, heap, state, scope, recv, key, method);
+            }
             let hit = match realm {
-                Some(realm) => Lookup::new_in_realm(heap, scope, recv, key, false, realm)
-                    .next(heap, scope),
+                Some(realm) => {
+                    Lookup::new_in_realm(heap, scope, recv, key, false, realm).next(heap, scope)
+                }
                 None => Lookup::new(heap, scope, recv, key, false).next(heap, scope),
             };
             if matches!(hit, Hit::Miss) {
@@ -1401,6 +1431,34 @@ pub fn keyed_store_body<'a>(
                 .as_heap_object()
                 .is_some_and(|obj| obj.is_array_exotic(heap))
         {
+            if recv
+                .as_tagged(heap)
+                .as_heap_object()
+                .is_some_and(|object| object.map(heap).is_indexable())
+            {
+                let name = heap
+                    .known()
+                    .strings
+                    .index_set
+                    .get_handle(heap, &scope)
+                    .erase();
+                let method = match Object::get_property(vm, heap, state, recv, recv, name, false) {
+                    Ok(value) => scope.handle(value),
+                    Err(error) => return raise_runtime(heap, error),
+                };
+                let undefined = heap.known().undefined.get_handle(heap, &scope).erase();
+                if method.as_tagged(heap) == undefined.as_tagged(heap) {
+                    return Errors::raise_with(
+                        vm,
+                        heap,
+                        state,
+                        VmError::InvalidOperandType,
+                        "indexable object has no []= method",
+                    );
+                }
+                let key = scope.handle(key.as_tagged(heap).erase());
+                return call_index_set(vm, heap, state, &scope, recv, key, value, method);
+            }
             let hit = Lookup::new(heap, &scope, recv, key.erase(), false).next(heap, &scope);
             if matches!(hit, Hit::Miss) {
                 let name = heap

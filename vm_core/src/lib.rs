@@ -11,7 +11,6 @@ pub mod access;
 pub mod api;
 pub mod bit_program;
 pub mod bootstrap;
-pub mod realm;
 pub mod compare;
 pub mod convert;
 pub mod errors;
@@ -30,6 +29,7 @@ pub mod native;
 pub mod objects;
 pub mod poller;
 pub mod prototype;
+pub mod realm;
 pub mod source;
 pub mod stack;
 pub mod threading;
@@ -48,7 +48,9 @@ pub use objects::string;
 pub use ffi::FfiState;
 
 pub use access::{OwnProperty, OwnPropertyLocation, ShouldThrow, StoreSemantics};
-pub use api::{EntryFn, ErasedRuntimeState, Interpreter, ResumeFn, Runtime, RuntimeId, RUNTIME_SLOTS};
+pub use api::{
+    EntryFn, ErasedRuntimeState, Interpreter, RUNTIME_SLOTS, ResumeFn, Runtime, RuntimeId,
+};
 pub use bootstrap::{
     WellKnown, WellKnownStrings, bootstrap_basics, bootstrap_well_known, intern_well_known_strings,
     smi_slot,
@@ -101,13 +103,12 @@ pub use objects::{
     MODE_CONST, MODE_LET, MODE_VAR, Map, MapInit, MapKind, NameDictionary, NameDictionaryInit,
     NameToIndexHashTable, NameToIndexHashTableInit, NumberDictionary, NumberDictionaryInit, Object,
     ObjectInit, ObjectKind, ObjectRawInit, ObjectSlotsInit, PrototypeInfo, ProxyInit, ProxyObject,
-    Range, RangeInit,
-    SCOPE_DECLARATION, SCOPE_REPL, SCOPE_SCRIPT, ScopeInfo, ScopeInfoInit, ScriptContextTable,
-    ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags, SlotName, StringData, StringOwn,
-    StringRef, Symbol, ThreadKind, ThreadObject, ThreadObjectInit, ThreadStatus, TypeInfo,
-    TypeInfoInit, Utf8String, WeakFixedArray, WeakFixedArrayInit, WrapperKind, decode_wtf8,
-    flatten, info_is_immutable, info_is_lexical, info_mode, key_hash, object_kind, object_layout,
-    string_content_hash, string_content_hash_units, visit_object,
+    Range, RangeInit, SCOPE_DECLARATION, SCOPE_REPL, SCOPE_SCRIPT, ScopeInfo, ScopeInfoInit,
+    ScriptContextTable, ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags, SlotName,
+    StringData, StringOwn, StringRef, Symbol, ThreadKind, ThreadObject, ThreadObjectInit,
+    ThreadStatus, TypeInfo, TypeInfoInit, Utf8String, WeakFixedArray, WeakFixedArrayInit,
+    WrapperKind, decode_wtf8, flatten, info_is_immutable, info_is_lexical, info_mode, key_hash,
+    object_kind, object_layout, string_content_hash, string_content_hash_units, visit_object,
 };
 pub use prototype::{Prototype, PrototypeRegistry, ShapeChange};
 pub use realm::{PrimitiveKind, Realm};
@@ -1212,7 +1213,9 @@ impl VM {
             interner,
             prototype_registry: PrototypeRegistry::new(),
             natives: NativeRegistry::new(),
-            runtimes: std::array::from_fn(|_| Box::new(UninstalledRuntime) as Box<dyn ErasedRuntimeState>),
+            runtimes: std::array::from_fn(|_| {
+                Box::new(UninstalledRuntime) as Box<dyn ErasedRuntimeState>
+            }),
             installed: [false; RUNTIME_SLOTS],
             eval_languages: Vec::new(),
             weak_slots: Mutex::new(Vec::new()),

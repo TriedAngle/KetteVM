@@ -1,5 +1,6 @@
 {
     units: [
+        { file: "callable.ktt", into: "std.callable" },
         { file: "atomic.ktt", into: "std.atomic" },
         { file: "error.ktt", into: "std.error" },
         { file: "threads.ktt", into: "std.threads" },
@@ -7,15 +8,15 @@
         { file: "poller.ktt", into: "std.poller" },
         { file: "ffi.ktt", into: "std.ffi" },
         { file: "collections/collections.ktt", into: "std.collections.traits" },
-        { file: "collections/map.ktt", into: "std.collections.map" },
+        { file: "collections/hash_map.ktt", into: "std.collections.hash_map" },
         { file: "collections/native.ktt", into: "std.collections" },
         { file: "collections/sequence.ktt", into: "std.collections.sequence" },
+        { file: "collections/lazy.ktt", into: "std.collections.lazy" },
         { file: "collections/channel.ktt", into: "std.collections.channel" },
         { file: "collections/queue.ktt", into: "std.collections.queue" },
         { file: "collections/delay_scheduler.ktt", into: "std.collections.delay_scheduler" },
         { file: "collections/pool.ktt", into: "std.collections.pool" },
         { file: "main_thread.ktt", into: "std.main_thread" },
         { file: "text/text.ktt", into: "std.text" },
-        { file: "functional.ktt", into: "std.functional" },
     ]
 }

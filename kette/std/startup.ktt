@@ -32,7 +32,7 @@ globalThis.with = |resource, block| {
     result
 }
 
-Object.addParent(Array.prototype, "array", {
+Object.addParent(Array.parent, "array", {
     size: { self.length }
     iterator: {
         let array = self

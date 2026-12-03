@@ -762,8 +762,8 @@ let TextLayoutTraits = {
         let i = 0
         let scalars = text.scalarCount
         while i < scalars {
-            let ch = text.scalarAt(i)
-            if ch == "\n" {
+            let ch = text.scalarCodeAt(i)
+            if ch == '\n' {
                 if lineChars > maxLineChars { maxLineChars = lineChars }
                 if wordChars > minWordChars { minWordChars = wordChars }
                 wordChars = 0
@@ -771,7 +771,7 @@ let TextLayoutTraits = {
                 lastSpace = -1
                 lines = lines + 1
                 i = i + 1
-            } else if ch == " " {
+            } else if ch == ' ' {
                 if wordChars > minWordChars { minWordChars = wordChars }
                 wordChars = 0
                 lastSpace = lineChars
@@ -817,7 +817,7 @@ let TextLayoutTraits = {
         if t.advances != null and t.metricsText == t.text and t.metricsFont == t.font {
             return t
         }
-        let count = t.text.size
+        let count = t.text.size()
         let advances = []
         advances.length = count
         let flags = []
@@ -845,7 +845,7 @@ let TextLayoutTraits = {
         }
         let fallback = if t.font.fallbackAdvance != null { t.font.fallbackAdvance } else { 0 }
         let byteIndex = 0
-        let byteCount = t.text.size
+        let byteCount = t.text.size()
         while byteIndex < byteCount {
             let byte = t.text.byteAt(byteIndex)
             let extra = if byte < 128 {
@@ -1111,7 +1111,7 @@ let TextLayoutTraits = {
             let layout = if nativeLayout {
                 self.layoutNative(t, maxWidth)
             } else {
-                self.layoutFont(t.text.size, t.advances, t.flags, maxWidth)
+                self.layoutFont(t.text.size(), t.advances, t.flags, maxWidth)
             }
             let contentW = layout.maxLineWidth + padW
             let contentH = layout.lines.length * t.font.lineHeight + padH

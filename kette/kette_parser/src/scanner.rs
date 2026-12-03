@@ -55,7 +55,8 @@ impl Scanner<'_> {
 
     fn scan_token(&mut self, c: char, start: usize) -> SyntaxKind {
         match c {
-            '"' | '\'' => self.scan_string(c),
+            '"' => self.scan_string('"', String, "string"),
+            '\'' => self.scan_string('\'', Character, "character"),
             '`' => self.scan_quoted_name(),
             '0'..='9' => {
                 self.scan_number();
@@ -149,22 +150,22 @@ impl Scanner<'_> {
         }
     }
 
-    fn scan_string(&mut self, quote: char) -> SyntaxKind {
+    fn scan_string(&mut self, quote: char, kind: SyntaxKind, what: &str) -> SyntaxKind {
         let start = self.pos;
         self.bump();
         loop {
             match self.peek() {
                 None => {
-                    self.error(self.range(start), "unterminated string literal");
+                    self.error(self.range(start), format!("unterminated {what} literal"));
                     return Error;
                 }
                 Some(c) if is_newline(c) => {
-                    self.error(self.range(start), "unterminated string literal");
+                    self.error(self.range(start), format!("unterminated {what} literal"));
                     return Error;
                 }
                 Some(c) if c == quote => {
                     self.bump();
-                    return String;
+                    return kind;
                 }
                 Some('\\') => {
                     self.bump();

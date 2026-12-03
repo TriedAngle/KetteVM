@@ -2,14 +2,42 @@ use crate::{
     AccessorInfo, AccessorPair, AllocToken, Compare, DETAILS_ACCESSOR, DETAILS_CONFIGURABLE,
     DETAILS_ENUMERABLE, DETAILS_WRITABLE, ElementsKind, FixedArray, Handle, HandleScope, Heap, Key,
     Map, MapInit, MapKind, MaybeWeak, NameDictionary, NameDictionaryInit, Object, ObjectKind,
-    Prototype, Result, ShapeChange, SlotFlags, SlotName, Smi, Symbol, Tagged, ThreadState, VM, Value,
-    VmError,
-    WeakFixedArray, WeakFixedArrayInit, bail,
+    Prototype, Result, ShapeChange, SlotFlags, SlotName, Smi, Symbol, Tagged, ThreadState, VM,
+    Value, VmError, WeakFixedArray, WeakFixedArrayInit, bail,
 };
 use core::alloc::Layout;
 
 /// Above this many named descriptors, ordinary objects use a name dictionary.
 const MAX_FAST_PROPERTIES: usize = 1024;
+
+fn is_index_name(heap: &Heap, name: Handle<'_, SlotName>) -> bool {
+    let name = name.as_tagged(heap).erase();
+    name.ptr_eq(heap.known().strings.index_get.get(heap).erase())
+        || name.ptr_eq(heap.known().strings.index_set.get(heap).erase())
+}
+
+fn maybe_mark_indexable(
+    heap: &mut Heap,
+    scope: &HandleScope<'_>,
+    receiver: Handle<Object>,
+    name: Handle<SlotName>,
+) {
+    if !is_index_name(heap, name) {
+        return;
+    }
+    let old_map = scope.handle(receiver.as_tagged(heap).map(heap));
+    receiver
+        .as_tagged(heap)
+        .map(heap)
+        .mark_flags(MapKind::INDEXABLE, heap);
+    Prototype::shape_changed(
+        heap,
+        old_map.as_tagged(heap),
+        ShapeChange {
+            propagate: MapKind::INDEXABLE,
+        },
+    );
+}
 
 fn slow_details(flags: SlotFlags) -> i64 {
     let mut details = 0;
@@ -1020,6 +1048,7 @@ impl Object {
             if !receiver.as_tagged(heap).is_extendable(heap) {
                 return false;
             }
+            maybe_mark_indexable(heap, scope, receiver, name);
             Self::slow_add(heap, scope, receiver, name, desc);
             return true;
         }
@@ -1039,10 +1068,12 @@ impl Object {
         if receiver_ref.map(heap).descriptor_count() >= MAX_FAST_PROPERTIES
             && Self::can_migrate_to_slow(heap, receiver_ref)
         {
+            maybe_mark_indexable(heap, scope, receiver, name);
             Self::migrate_to_slow(heap, scope, receiver);
             Self::slow_add(heap, scope, receiver, name, desc);
             return true;
         }
+        maybe_mark_indexable(heap, scope, receiver, name);
         Transition::define(heap, scope, receiver, name, desc, Change::Append);
         true
     }
@@ -1058,7 +1089,19 @@ impl Object {
         name: Handle<SlotName>,
         value: Handle<'_, Value>,
     ) -> Result<()> {
-        Self::add_parent_inner(vm, heap, state, scope, receiver, name, value, false, true)
+        // Callables keep their implicit traits prototype as a fallback.
+        let preserve_existing = receiver.as_tagged(heap).map(heap).kind().is_callable();
+        Self::add_parent_inner(
+            vm,
+            heap,
+            state,
+            scope,
+            receiver,
+            name,
+            value,
+            preserve_existing,
+            true,
+        )
     }
 
     /// Like [`Object::add_parent`], but keeps the existing single prototype.
@@ -1133,14 +1176,22 @@ impl Object {
             }
         } else if preserve_existing && base.as_tagged(heap).as_heap_object().is_some() {
             // Converting a single-prototype object to multi-parent:
-            // keep the existing prototype as the first parent.
+            // keep the existing prototype as the last parent.
             let label = vm.interner().intern_str(heap, scope, "[[Prototype]]");
             pairs.push(label.erase());
             pairs.push(base);
         }
         if !replaced {
-            pairs.push(name.erase());
-            pairs.push(value);
+            if preserve_existing {
+                let mut prefixed = Vec::with_capacity(pairs.len() + 2);
+                prefixed.push(name.erase());
+                prefixed.push(value);
+                prefixed.extend(pairs);
+                pairs = prefixed;
+            } else {
+                pairs.push(name.erase());
+                pairs.push(value);
+            }
         }
         let pairs = heap.allocate_handle::<FixedArray>(scope.stage_handles(&pairs), scope);
         if cache_transition {
@@ -1290,20 +1341,21 @@ impl Object {
                 SiblingChange::Prototype(proto),
             )
         };
-        target.as_tagged(heap).sync_callable_parent(heap);
+        target.as_tagged(heap).sync_parent_flags(heap);
         if target.as_tagged(heap).is_multi_parent() {
             Prototype::register_multi_parent_closure(heap, scope, target);
         }
-        let propagate_callable_parent = target.as_tagged(heap).kind().is_callable()
-            || target.as_tagged(heap).has_callable_parent();
+        let mut propagate = MapKind::NONE;
+        if target.as_tagged(heap).kind().is_callable()
+            || target.as_tagged(heap).has_callable_parent()
+        {
+            propagate = propagate.union(MapKind::CALLABLE_PARENT);
+        }
+        if target.as_tagged(heap).is_indexable() {
+            propagate = propagate.union(MapKind::INDEXABLE);
+        }
         let old_map = receiver.as_tagged(heap).map(heap);
-        Prototype::shape_changed(
-            heap,
-            old_map,
-            ShapeChange {
-                propagate_callable_parent,
-            },
-        );
+        Prototype::shape_changed(heap, old_map, ShapeChange { propagate });
         let host = receiver.as_tagged(heap).erase();
         receiver
             .as_tagged(heap)

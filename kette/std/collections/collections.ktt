@@ -1,11 +1,19 @@
-let { 
-    ElementDoesNotExist, IndexOutOfBounds, UnimplementedError, 
-    ConcurrentModificationError, NoSuchElementError, IllegalStateError, ... 
+let {
+    ElementDoesNotExist, IndexOutOfBounds, UnimplementedError,
+    ConcurrentModificationError, NoSuchElementError, IllegalStateError, ...
 } = std.error
 
 let Collection = {
     size: { throw UnimplementedError("size") }
     iterator: { Iter.newWithSource(self) }
+    asLazy: { std.collections.lazy.Lazy.from(self) }
+    // Push driver used by lazy terminals. Collections with early exit
+    // override this; the fallback is correct but scans everything.
+    drive: |sink| {
+        self.forEachWithKey(|value, key| {
+            sink(value, key)
+        })
+    }
     forEach: |block| { throw UnimplementedError("forEach") }
     forEachWithKey: |block| {
         self.forEach(|value| { block(value, value) })
@@ -13,19 +21,11 @@ let Collection = {
     isEmpty: { self.size() == 0 }
     nonEmpty: { self.size() > 0 }
     emptyCopy: { throw UnimplementedError("emptyCopy") }
-    intoArray: {
-        let result = []
-        self.forEach(|value| { result.push(value) })
-        result
-    }
+    collector: { self.emptyCopy() }
+    collect: { self.asLazy().collect() }
+    collectInto: |target| { self.asLazy().collectInto(target) }
     contains: |value| {
-        let found = false
-        self.forEach(|item| {
-            if item == value {
-                found = true
-            }
-        })
-        found
+        self.asLazy().anySatisfy(|item| { item == value })
     }
     includesAll: |collection| {
         let all = true
@@ -45,56 +45,13 @@ let Collection = {
         })
         count
     }
-    findFirst: |predicate| {
-        let found = false
-        let result = 0
-        self.forEach(|item| {
-            if !found and predicate(item) {
-                found = true
-                result = item
-            }
-        })
-        if !found {
-            throw ElementDoesNotExist("element not found")
-        }
-        result
-    }
+    findFirst: |predicate| { self.asLazy().findFirst(predicate) }
     findFirstOrElse: |predicate, block| {
-        let found = false
-        let result = 0
-        self.forEach(|item| {
-            if !found and predicate(item) {
-                found = true
-                result = item
-            }
-        })
-        if found {
-            result
-        } else {
-            block()
-        }
+        self.asLazy().findFirstOrElse(predicate, block)
     }
-    findFirst?: |predicate| {
-        self.findFirstOrElse(predicate, { None })
-    }
-    allSatisfy: |predicate| {
-        let all = true
-        self.forEach(|item| {
-            if !predicate(item) {
-                all = false
-            }
-        })
-        all
-    }
-    anySatisfy: |predicate| {
-        let any = false
-        self.forEach(|item| {
-            if predicate(item) {
-                any = true
-            }
-        })
-        any
-    }
+    findFirst?: |predicate| { self.asLazy().findFirst?(predicate) }
+    allSatisfy: |predicate| { self.asLazy().allSatisfy(predicate) }
+    anySatisfy: |predicate| { self.asLazy().anySatisfy(predicate) }
     noneSatisfy: |predicate| {
         !self.anySatisfy(predicate)
     }
@@ -164,14 +121,12 @@ let Collection = {
         collection.forEach(|item| { result.add(item) })
         result
     }
+    // Fused map/filter + collectInto; no intermediate view.
     mapInto: |into, block| {
         self.forEachWithKey(|value, key| {
             into.addWithKey(block(value, key), key)
         })
         into
-    }
-    map: |block| {
-        self.mapInto(self.emptyCopy(), block)
     }
     filterInto: |into, predicate| {
         self.forEachWithKey(|value, key| {
@@ -181,74 +136,16 @@ let Collection = {
         })
         into
     }
-    filter: |predicate| {
-        self.filterInto(self.emptyCopy(), predicate)
-    }
-    fold: |initial, block| {
-        let result = initial
-        self.forEach(|value| {
-            result = block(result, value)
-        })
-        result
-    }
-    take: |count| {
-        let result = self.emptyCopy()
-        let index = 0
-        self.forEach(|value| {
-            if index < count {
-                result.addWithKey(value, index)
-                index = index + 1
-            }
-        })
-        result
-    }
-    sortBy: |key| {
-        let values = self.intoArray()
-        let index = 1
-        while index < values.length {
-            let value = values[index]
-            let position = index
-            while position > 0 and key(values[position - 1]) > key(value) {
-                values[position] = values[position - 1]
-                position = position - 1
-            }
-            values[position] = value
-            index = index + 1
-        }
-        let result = self.emptyCopy()
-        values.forEach(|value| {
-            result.addWithKey(value, result.size())
-        })
-        result
-    }
-    countBy: |key| {
-        let positions = std.collections.map.Map.new()
-        let keys = []
-        let counts = []
-        self.forEach(|value| {
-            let item = key(value)
-            let found = positions.getOrElse(item, { -1 })
-            if found < 0 {
-                positions.set(item, keys.length)
-                keys.push(item)
-                counts.push(1)
-            } else {
-                counts[found] = counts[found] + 1
-            }
-        })
-        let result = self.emptyCopy()
-        let index = 0
-        while index < keys.length {
-            result.addWithKey({ key: keys[index], count: counts[index] }, result.size())
-            index = index + 1
-        }
-        result
-    }
-    copyMappedBy: |block| {
-        self.map(block)
-    }
+    map: |block| { self.asLazy().map(block) }
+    filter: |predicate| { self.asLazy().filter(predicate) }
+    fold: |initial, block| { self.asLazy().fold(initial, block) }
+    take: |count| { self.asLazy().take(count) }
+    drop: |count| { self.asLazy().drop(count) }
+    sortBy: |key| { self.asLazy().sortBy(key) }
+    countBy: |key| { self.asLazy().countBy(key) }
+    copyMappedBy: |block| { self.mapInto(self.emptyCopy(), block) }
     copyFilteredBy: |predicate| {
-        self.filter(predicate)
+        self.filterInto(self.emptyCopy(), predicate)
     }
     asSequence: { std.collections.sequence.Sequence.from(self) }
 }
@@ -350,9 +247,7 @@ let Indexable = {
             self.size() - 1
         }
     }
-    keys: {
-        self.map(|value, key| { key })
-    }
+    keys: { self.mapInto(self.emptyCopy(), |value, key| { key }) }
     indexOf: |value| {
         let iterator = self.iterator()
         let* visit = {
@@ -649,8 +544,6 @@ let Iter = {
         it
     }
 }
-
-
 
 {
     Collection,

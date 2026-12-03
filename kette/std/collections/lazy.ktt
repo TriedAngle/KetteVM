@@ -1,0 +1,313 @@
+let { Indexable, ... } = std.collections.traits
+let { HashMap, ... } = std.collections.hash_map
+let { ElementDoesNotExist, ... } = std.error
+
+let Lazy = {
+    parent*: Indexable
+    isLazy: true
+    source: null
+    steps: null
+    stopped: false
+    snapshot: null
+
+    from: |source| {
+        if source.isLazy == true {
+            source
+        } else {
+            let lazy = self.clone()
+            lazy.source = source
+            lazy.steps = []
+            lazy.stopped = false
+            lazy.snapshot = null
+            lazy
+        }
+    }
+
+    asLazy: { self }
+
+    append: |step| {
+        let next = self.clone()
+        let steps = self.steps.clone()
+        steps.push(step)
+        next.steps = steps
+        next.snapshot = null
+        next
+    }
+
+    map: |block| {
+        self.append(|downstream| {
+            |value, key| { downstream(block(value, key), key) }
+        })
+    }
+
+    filter: |predicate| {
+        self.append(|downstream| {
+            |value, key| {
+                if predicate(value, key) {
+                    downstream(value, key)
+                } else {
+                    true
+                }
+            }
+        })
+    }
+
+    take: |count| {
+        if count <= 0 {
+            let stopped = self.clone()
+            stopped.stopped = true
+            stopped.snapshot = null
+            stopped
+        } else {
+            self.append(|downstream| {
+                let remaining = count
+                |value, key| {
+                    if remaining <= 0 {
+                        false
+                    } else {
+                        let more = downstream(value, key)
+                        remaining = remaining - 1
+                        more and remaining > 0
+                    }
+                }
+            })
+        }
+    }
+
+    drop: |count| {
+        self.append(|downstream| {
+            let remaining = count
+            |value, key| {
+                if remaining > 0 {
+                    remaining = remaining - 1
+                    true
+                } else {
+                    downstream(value, key)
+                }
+            }
+        })
+    }
+
+    drive: |sink| { self.run(sink) }
+
+    run: |sink| {
+        if self.snapshot != null {
+            let pairs = self.snapshot
+            let* visit = |index| {
+                if index < pairs.length {
+                    if sink(pairs[index][1], pairs[index][0]) {
+                        visit(index + 1)
+                    }
+                }
+            }
+            visit(0)
+        } else if !self.stopped {
+            let* wrap = |index, downstream| {
+                if index < 0 {
+                    downstream
+                } else {
+                    wrap(index - 1, self.steps[index](downstream))
+                }
+            }
+            let composed = wrap(self.steps.length - 1, sink)
+            self.source.drive(composed)
+        }
+    }
+
+    materialize: {
+        if self.snapshot == null {
+            let pairs = []
+            self.run(|value, key| {
+                pairs.push([key, value])
+                true
+            })
+            self.snapshot = pairs
+        }
+        self.snapshot
+    }
+
+    size: { self.materialize().length }
+    get: |index| {
+        let pairs = self.materialize()
+        if index < 0 or index >= pairs.length {
+            return None
+        }
+        pairs[index][1]
+    }
+    `[]`: |index| { self.get(index) }
+    first: {
+        if self.size() == 0 {
+            throw ElementDoesNotExist("first of empty collection")
+        }
+        self.get(0)
+    }
+    last: {
+        if self.size() == 0 {
+            throw ElementDoesNotExist("last of empty collection")
+        }
+        self.get(self.size() - 1)
+    }
+    emptyCopy: { self.source.emptyCopy() }
+    iterator: { self.collectInto([]).iterator() }
+
+    forEach: |block| {
+        self.run(|value, key| {
+            block(value, key)
+            true
+        })
+        self
+    }
+
+    forEachWithKey: |block| {
+        self.run(|value, key| {
+            block(value, key)
+            true
+        })
+        self
+    }
+
+    fold: |initial, block| {
+        let result = initial
+        self.run(|value, key| {
+            result = block(result, value, key)
+            true
+        })
+        result
+    }
+
+    collect: {
+        let target = self.source.collector()
+        self.collectInto(target)
+        if target.finish != null {
+            target.finish()
+        } else {
+            target
+        }
+    }
+
+    collectInto: |target| {
+        self.run(|value, key| {
+            target.addWithKey(value, key)
+            true
+        })
+        target
+    }
+
+    // countBy and sortBy need every element before they can emit a result.
+    countBy: |key| {
+        let positions = HashMap.new()
+        let keys = []
+        let counts = []
+        self.forEach(|value| {
+            let item = key(value)
+            let found = positions.lookup(item)
+            if found == null {
+                positions.set(item, keys.length)
+                keys.push(item)
+                counts.push(1)
+            } else {
+                counts[found] = counts[found] + 1
+            }
+        })
+        let result = self.source.emptyCopy()
+        let index = 0
+        while index < keys.length {
+            result.addWithKey({ key: keys[index], count: counts[index] }, result.size())
+            index = index + 1
+        }
+        result
+    }
+
+    sortBy: |key| {
+        let values = self.collectInto([])
+        values.sort(|a, b| {
+            let left = key(a)
+            let right = key(b)
+            if left < right {
+                -1
+            } else if left > right {
+                1
+            } else {
+                0
+            }
+        })
+        let result = self.source.emptyCopy()
+        let index = 0
+        while index < values.length {
+            result.addWithKey(values[index], result.size())
+            index = index + 1
+        }
+        result
+    }
+
+    findFirst: |predicate| {
+        let found = false
+        let result = 0
+        self.run(|value, key| {
+            if !found and predicate(value, key) {
+                found = true
+                result = value
+                false
+            } else {
+                true
+            }
+        })
+        if !found {
+            throw ElementDoesNotExist("element not found")
+        }
+        result
+    }
+
+    findFirstOrElse: |predicate, block| {
+        let found = false
+        let result = 0
+        self.run(|value, key| {
+            if !found and predicate(value, key) {
+                found = true
+                result = value
+                false
+            } else {
+                true
+            }
+        })
+        if found {
+            result
+        } else {
+            block()
+        }
+    }
+
+    findFirst?: |predicate| {
+        self.findFirstOrElse(predicate, { None })
+    }
+
+    anySatisfy: |predicate| {
+        let found = false
+        self.run(|value, key| {
+            if predicate(value, key) {
+                found = true
+                false
+            } else {
+                true
+            }
+        })
+        found
+    }
+
+    allSatisfy: |predicate| {
+        let failed = false
+        self.run(|value, key| {
+            if predicate(value, key) {
+                true
+            } else {
+                failed = true
+                false
+            }
+        })
+        !failed
+    }
+}
+
+{
+    Lazy,
+}

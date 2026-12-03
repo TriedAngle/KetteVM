@@ -1,7 +1,7 @@
 let { Collection, ... } = std.collections.traits
 let { NoSuchElementError, ... } = std.error
 
-let MapTraits = {
+let HashMapTraits = {
     parent*: Collection
 
     new: {
@@ -25,8 +25,25 @@ let MapTraits = {
     size: {
         self.count
     }
+    drive: |sink| {
+        let slots = self.slots
+        let mask = self.capacity - 1
+        let* visit = |index| {
+            if index <= mask {
+                let base = index * 3
+                if slots[base] == 1 {
+                    if sink(slots[base + 2], slots[base + 1]) {
+                        visit(index + 1)
+                    }
+                } else {
+                    visit(index + 1)
+                }
+            }
+        }
+        visit(0)
+    }
     emptyCopy: {
-        Map.new()
+        HashMap.new()
     }
     iterator: {
         let entries = []
@@ -240,8 +257,8 @@ let MapTraits = {
     }
 }
 
-let Map = {
-    traits*: MapTraits
+let HashMap = {
+    traits*: HashMapTraits
     slots: null,
     capacity: null,
     count: null,
@@ -250,6 +267,6 @@ let Map = {
 }
 
 {
-    Map,
-    MapTraits,
+    HashMap,
+    HashMapTraits,
 }

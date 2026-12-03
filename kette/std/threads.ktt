@@ -40,8 +40,8 @@ let interrupt = |thread| {
 
 // Suspend through the owning scheduler so a waiting virtual thread frees its
 // carrier. Platform threads and unscheduled threads keep the native path.
-Thread.prototype.sleep = sleep
-Thread.prototype.parkNanos = parkNanos
+Thread.parent.sleep = sleep
+Thread.parent.parkNanos = parkNanos
 
 let waker = Thread.newPlatform("kette-waker", {
     while true {

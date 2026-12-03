@@ -408,7 +408,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Ok(self.finish())
             }
-            Number | String | True | False | Null => {
+            Number | String | Character | True | False | Null => {
                 self.start(PatternLiteral);
                 self.bump();
                 Ok(self.finish())
@@ -589,7 +589,7 @@ impl<'a> Parser<'a> {
     fn parse_primary(&mut self) -> Result<NodeId, ()> {
         let token = self.peek();
         match token.kind {
-            Number | String | Ident | True | False | Null | SelfKw | SelfContext => {
+            Number | String | Character | Ident | True | False | Null | SelfKw | SelfContext => {
                 self.start(Atom);
                 self.bump();
                 Ok(self.finish())
@@ -752,7 +752,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 self.finish()
             }
-            Number | String | True | False | Null => {
+            Number | String | Character | True | False | Null => {
                 self.start(PatternLiteral);
                 self.bump();
                 self.finish()

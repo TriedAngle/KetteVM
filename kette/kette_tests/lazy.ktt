@@ -1,0 +1,187 @@
+// Lazy collection views are the default collection pipeline.
+let xs = [1, 2, 3, 4, 5, 6]
+
+Test.assert(inspect(xs.map(|x| { x * 2 }).collect(), 4), "[2, 4, 6, 8, 10, 12]")
+Test.assert(inspect(xs.mapInto([], |x| { x * 2 }), 4), "[2, 4, 6, 8, 10, 12]")
+Test.assert(inspect(xs.filterInto([], |x| { x % 2 == 0 }), 4), "[2, 4, 6]")
+Test.assert(inspect(xs.map(|x| { x * 2 }).mapInto([], |x| { x + 1 }), 4), "[3, 5, 7, 9, 11, 13]")
+Test.assert(inspect(xs.map(|x| { x * 2 }).filter(|x| { x % 3 == 0 }).collect(), 4), "[6, 12]")
+Test.assert(xs.map(|x| { x * 2 }).filter(|x| { x % 3 == 0 }).fold(0, |a, b| { a + b }), 18)
+Test.assert(inspect(xs.drop(2).collect(), 4), "[3, 4, 5, 6]")
+Test.assert(inspect(xs.take(3).map(|x| { x * 10 }).collect(), 4), "[10, 20, 30]")
+
+// take(0) must not pull or transform.
+let pulled = []
+Test.assert(xs.map(|x| { pulled.push(x); x }).take(0).collect().length, 0)
+Test.assert(pulled.length, 0)
+
+// Terminals short-circuit.
+let seen = []
+Test.assert(xs.map(|x| { seen.push(x); x }).findFirst?(|x| { x == 2 }), 2)
+Test.assert(inspect(seen, 4), "[1, 2]")
+Test.assert(xs.anySatisfy(|x| { x == 4 }), true)
+Test.assert(xs.allSatisfy(|x| { x < 4 }), false)
+
+// Views expose collection accessors.
+let view = xs.map(|x| { x * 2 })
+Test.assert(view.size(), 6)
+Test.assert(view[2], 6)
+Test.assert(view.get(3), 8)
+Test.assert(view.first(), 2)
+Test.assert(view.last(), 12)
+Test.assert(view.isEmpty(), false)
+Test.assert(view.get?(2), 6)
+Test.assert(view[99] == None, true)
+Test.assert(view.getOrElse(99, { -1 }), -1)
+Test.assert(view.indexOf(6), 2)
+Test.assert(inspect(view.keys().collect(), 4), "[0, 1, 2, 3, 4, 5]")
+
+// The pull iterator remains available for external iteration.
+let iterator = view.iterator()
+Test.assert(iterator.hasNext(), true)
+Test.assert(iterator.next(), 2)
+Test.assert(iterator.next(), 4)
+let sum = 0
+for value in view {
+    sum = sum + value
+}
+Test.assert(sum, 42)
+
+// Copies are not aliases of the view snapshot.
+let array = view.collect()
+array.push(99)
+Test.assert(view.size(), 6)
+
+// Once an accessor materializes the view, later terminals reuse the snapshot.
+let runs = 0
+let cached = xs.map(|x| {
+    runs = runs + 1
+    x
+})
+Test.assert(cached.size(), 6)
+Test.assert(runs, 6)
+Test.assert(cached.fold(0, |a, b| { a + b }), 21)
+Test.assert(runs, 6)
+
+// countBy and sortBy materialize into the source collection kind.
+let counts = ["a", "b", "a", "c", "a"].countBy(|x| { x })
+Test.assert(counts.length, 3)
+Test.assert(counts[0].key, "a")
+Test.assert(counts[0].count, 3)
+let sorted = counts.sortBy(|pair| { -pair.count })
+Test.assert(sorted[0].key, "a")
+Test.assert(sorted[0].count, 3)
+
+// Equal keys keep the original order.
+let tied = [{ key: "a", count: 1 }, { key: "b", count: 1 }, { key: "c", count: 1 }]
+let tiedSorted = tied.sortBy(|pair| { pair.count })
+Test.assert(tiedSorted[0].key, "a")
+Test.assert(tiedSorted[1].key, "b")
+Test.assert(tiedSorted[2].key, "c")
+
+// Sequence remains a Sequence.
+let sequence = std.collections.sequence.Sequence.new()
+sequence.add(3)
+sequence.add(1)
+sequence.add(2)
+Test.assert(inspect(sequence.map(|x| { x + 1 }).collectInto([]), 4), "[4, 2, 3]")
+let sequenceCopy = sequence.map(|x| { x + 1 }).collect()
+Test.assert(sequenceCopy.size(), 3)
+Test.assert(sequenceCopy.get(0), 4)
+Test.assert(sequence.sortBy(|x| { x }).size(), 3)
+Test.assert(sequence.sortBy(|x| { x }).get(0), 1)
+let sequencePulled = []
+sequence.map(|x| { sequencePulled.push(x); x }).take(1).collect()
+Test.assert(sequencePulled.length, 1)
+let sequenceModified = false
+try {
+    sequence.map(|x| {
+        sequence.add(9)
+        x
+    }).collect()
+} catch (e) {
+    sequenceModified = true
+}
+Test.assert(sequenceModified, true)
+
+// Keyed collections keep keys through map/filter/collect.
+let indexable = std.collections.hash_map.HashMap.new()
+indexable.set("iterator", 1)
+indexable.set("slots", 2)
+indexable.set("size", 3)
+Test.assert(Object.isIndexable(indexable), true)
+Test.assert(indexable["iterator"], 1)
+Test.assert(indexable["slots"], 2)
+Test.assert(indexable["size"], 3)
+Test.assert(indexable["missing"] == null, true)
+indexable["iterator"] = 4
+Test.assert(indexable.get("iterator"), 4)
+Test.assert(Object.getProperty(indexable, "iterator") == 4, false)
+Test.assert(Object.getProperty(indexable, "slots") != null, true)
+Object.setProperty(indexable, "extra", 9)
+Test.assert(Object.getProperty(indexable, "extra"), 9)
+
+// Indexability propagates through parents, including late definitions.
+let indexBase = {}
+let indexChild = { parent*: indexBase }
+let indexGrandchild = { parent*: indexChild }
+Test.assert(Object.isIndexable(indexChild), false)
+Object.setProperty(indexBase, "[]", |key| { key * 2 })
+Test.assert(Object.isIndexable(indexBase), true)
+Test.assert(Object.isIndexable(indexChild), true)
+Test.assert(Object.isIndexable(indexGrandchild), true)
+Test.assert(indexChild[21], 42)
+Test.assert(indexGrandchild[21], 42)
+let lateIndexChild = { parent*: indexBase }
+Test.assert(Object.isIndexable(lateIndexChild), true)
+Test.assert(lateIndexChild[4], 8)
+
+let storeBase = {
+    `[]=`: |key, value| { self.stored = value }
+}
+let storeChild = { parent*: storeBase }
+Test.assert(Object.isIndexable(storeChild), true)
+storeChild[0] = 9
+Test.assert(storeChild.stored, 9)
+
+let hashMap = std.collections.hash_map.HashMap.new()
+hashMap.set("a", 1)
+hashMap.set("b", 2)
+let mapped = hashMap.map(|value, key| { value * 10 }).collectInto(std.collections.hash_map.HashMap.new())
+Test.assert(mapped.size(), 2)
+Test.assert(mapped.get("a"), 10)
+Test.assert(mapped.get("b"), 20)
+let collectedMap = hashMap.map(|value, key| { value * 10 }).collect()
+Test.assert(collectedMap.size(), 2)
+Test.assert(collectedMap.get("a"), 10)
+Test.assert(collectedMap.get("b"), 20)
+let hashMapPulled = 0
+hashMap.map(|value| {
+    hashMapPulled = hashMapPulled + 1
+    value
+}).take(1).collect()
+Test.assert(hashMapPulled, 1)
+
+// Strings expose their byte sequence, like their collection view.
+Test.assert("abc".collect(), "abc")
+Test.assert("abc".map(|byte| { byte }).collect(), "abc")
+Test.assert("abc".filter(|byte| { byte != 'b' }).collect(), "ac")
+Test.assert(inspect("abc".map(|byte| { byte }).collectInto([]), 4), "[97, 98, 99]")
+Test.assert("abc".fold(0, |count, byte| { count + 1 }), 3)
+
+// Custom collections get the generic push-driver fallback.
+let { Collection, ... } = std.collections.traits
+let Custom = {
+    parent*: Collection
+    size: { 3 }
+    forEach: |block| {
+        block(1)
+        block(2)
+        block(3)
+    }
+    emptyCopy: { [] }
+}
+let custom = Custom.clone()
+Test.assert(inspect(custom.map(|x| { x * 2 }).collect(), 4), "[2, 4, 6]")
+Test.assert(inspect(custom.take(2).collect(), 4), "[1, 2]")
+Test.assert(custom.findFirst(|x| { x == 2 }), 2)

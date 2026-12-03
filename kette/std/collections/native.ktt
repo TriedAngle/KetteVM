@@ -1,10 +1,20 @@
 let { Indexable, ... } = std.collections.traits
-let { Map, ... } = std.collections.map
+let { HashMap, ... } = std.collections.hash_map
 
 let arrayCollection = {
     parent*: Indexable
     size: { self.length }
     get: |index| { self[index] }
+    drive: |sink| {
+        let* visit = |index| {
+            if index < self.length {
+                if sink(self[index], index) {
+                    visit(index + 1)
+                }
+            }
+        }
+        visit(0)
+    }
     emptyCopy: { [] }
     add: |value| {
         self.push(value)
@@ -50,16 +60,38 @@ let arrayCollection = {
 
 let stringCollection = {
     parent*: Indexable
-    size: { self.length }
+    size: { self.size() }
     get: |index| { self[index] }
+    drive: |sink| {
+        let count = self.size()
+        let* visit = |index| {
+            if index < count {
+                if sink(self[index], index) {
+                    visit(index + 1)
+                }
+            }
+        }
+        visit(0)
+    }
     emptyCopy: { [] }
+    collector: {
+        let buffer = std.text.StringBuffer.new()
+        {
+            addWithKey: |value, key| {
+                buffer.ensure(buffer.length + 1)
+                buffer.data[buffer.length] = value
+                buffer.length = buffer.length + 1
+            }
+            finish: { buffer.text() }
+        }
+    }
     copy: { self }
 }
 
-Object.addParent(Array.prototype, "collection", arrayCollection)
-Object.addParent(String.prototype, "collection", stringCollection)
+Object.addParent(Array.parent, "collection", arrayCollection)
+Object.addParent(String.parent, "collection", stringCollection)
 
-Object.addParent(String.prototype, "text", {
+Object.addParent(String.parent, "text", {
     toInt: {
         let value = Number.fromString(self)
         if value == null {
@@ -72,19 +104,26 @@ Object.addParent(String.prototype, "text", {
         let text = "" + self
         let result = []
         let current = ""
+        let start = 0
         let index = 0
-        while index < text.length {
-            let ch = text[index]
-            if ch == "\r" {
-            } else if ch == "\n" {
-                result.push(current)
-                current = ""
-            } else {
-                current = current + ch
+        while index < text.size() {
+            let byte = text[index]
+            if byte == '\r' or byte == '\n' {
+                if start < index {
+                    current = current + text.byteSlice(start, index)
+                }
+                if byte == '\n' {
+                    result.push(current)
+                    current = ""
+                }
+                start = index + 1
             }
             index = index + 1
         }
-        if current.length > 0 {
+        if start < text.size() {
+            current = current + text.byteSlice(start, text.size())
+        }
+        if current.size() > 0 {
             result.push(current)
         }
         result
@@ -98,17 +137,17 @@ let* inspect = |value, depth| {
         if depth <= 0 {
             "[...]"
         } else {
-            let parts = value.map(|item| { inspect(item, depth - 1) })
+            let parts = value.map(|item| { inspect(item, depth - 1) }).collect()
             "[" + parts.join(", ") + "]"
         }
-    } else if Object.getPrototypeOf(value) == Object.prototype {
+    } else if Object.isPlain(value) {
         if depth <= 0 {
             "{...}"
         } else {
             let names = Object.getOwnPropertyNames(value)
             let parts = names.map(|name| {
                 name + ": " + inspect(value[name], depth - 1)
-            })
+            }).collect()
             "{" + parts.join(", ") + "}"
         }
     } else {
@@ -122,5 +161,5 @@ globalThis.print = |value| {
     nativePrint(inspect(value, 4))
 }
 
-let exports = { Map: Map, }
+let exports = { HashMap: HashMap, }
 exports

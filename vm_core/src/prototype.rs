@@ -31,16 +31,16 @@ impl Default for PrototypeRegistry {
 pub struct Prototype;
 
 /// Registry work requested by a shape change.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct ShapeChange {
-    /// Also propagate the callable-parent hint to dependent parent-list maps.
-    pub propagate_callable_parent: bool,
+    /// Map flags to propagate to dependent parent-list maps.
+    pub propagate: MapKind,
 }
 
 impl ShapeChange {
     /// Invalidate cached handlers only.
     pub const INVALIDATE_ONLY: Self = Self {
-        propagate_callable_parent: false,
+        propagate: MapKind::NONE,
     };
 }
 
@@ -199,8 +199,8 @@ impl Prototype {
             return;
         }
         invalidate_prototype_chains(heap, old_map);
-        if change.propagate_callable_parent {
-            propagate_callable_parent(heap, old_map);
+        if change.propagate != MapKind::NONE {
+            propagate_flags(heap, old_map, change.propagate);
         }
     }
 
@@ -552,12 +552,12 @@ fn invalidate_prototype_chains(heap: &Heap, map: Tagged<'_, Map>) {
     });
 }
 
-/// Mark dependent parent-list maps after an ancestor becomes callable.
-fn propagate_callable_parent(heap: &Heap, map: Tagged<'_, Map>) {
+/// Mark dependent parent-list maps after an ancestor gains `flags`.
+fn propagate_flags(heap: &Heap, map: Tagged<'_, Map>, flags: MapKind) {
     let mut path = Vec::new();
     walk_dependent_maps(heap, map, &mut path, &mut |user_map, multi_parent| {
         if multi_parent {
-            user_map.mark_callable_parent(heap);
+            user_map.mark_flags(flags, heap);
         }
     });
 }

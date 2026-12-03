@@ -4,7 +4,7 @@
 
 use bytecode::{SourceInfo, SourceMode, disassemble_function};
 use mark_sweep::{MarkSweep, MarkSweepConfig};
-use vm::{Compiler, DefaultInterpreter, JSRuntime, JavascriptCompiler, VmCore, VM};
+use vm::{Compiler, DefaultInterpreter, JSRuntime, JavascriptCompiler, VM, VmCore};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

@@ -1067,8 +1067,7 @@ impl Object {
                             (value.as_tagged(heap), details_from_flags(full.flags()))
                         }
                         PropertyDescriptor::Accessor { get, set, .. } => {
-                            let pair =
-                                heap.allocate_handle::<AccessorPair>((*get, *set), scope);
+                            let pair = heap.allocate_handle::<AccessorPair>((*get, *set), scope);
                             (
                                 pair.as_tagged(heap).erase(),
                                 details_from_flags(full.flags()),

@@ -1,3 +1,4 @@
+use crate::extend_lifetime;
 use crate::{
     AccessorPair, Atom, AtomicGcSlot, CValue, CallableInfoObject, ContextObject, Convert,
     DETAILS_ACCESSOR, DETAILS_CONFIGURABLE, DETAILS_DATA, DETAILS_ENUMERABLE, DETAILS_WRITABLE,
@@ -5,12 +6,121 @@ use crate::{
     HandleScope, HandleSlice, Header, Heap, HeapObject, HeapObjectRaw, Hint, HostCtx, Key, Map,
     MapInit, MapKind, NameDictionary, NativeIndex, NumberDictionary, NumberDictionaryInit,
     ObjectKind, PropertyDescriptor, Prototype, Result, ShapeChange, SiblingChange, SlotName, Smi,
-    StringRef,
-    Symbol, Tagged, ThreadState, Transition, VM, Value, Visitor, VmError, WrapperKind, bail,
-    errors::Errors, raise_runtime,
+    StringRef, Symbol, Tagged, ThreadState, Transition, VM, Value, Visitor, VmError, WrapperKind,
+    bail, errors::Errors, raise_runtime,
 };
-use crate::extend_lifetime;
 use core::alloc::Layout;
+
+macro_rules! build_closure {
+    ($heap:expr, $scope:expr, $info:expr, $context:expr, $map:expr) => {{
+        let heap = $heap;
+        let scope = $scope;
+        let info = $info;
+        let context = $context;
+        let map = $map;
+
+        let info_ref = info.as_tagged(heap);
+        let kind = info_ref.function_kind();
+        let formal_length = info_ref.formal_length();
+        let function_name = match info_ref.name(heap) {
+            Some(name) => scope.handle(name),
+            None => heap.known().strings.empty.get_handle(heap, scope).erase(),
+        };
+        // class constructors carry a third hidden slot: the instance-field
+        // array ([key0, init0, ...]); undefined until SetClassFields
+        let args = if kind.is_class_constructor() {
+            scope.stage(&[
+                info.as_tagged(heap).erase(),
+                context.as_tagged(heap).erase(),
+                heap.known().undefined.get(heap).erase(),
+            ])
+        } else {
+            scope.stage(&[
+                info.as_tagged(heap).erase(),
+                context.as_tagged(heap).erase(),
+            ])
+        };
+        let function = heap.new_object(scope, map, args).as_handle(scope);
+
+        let length_key = heap.known().strings.length.get_handle(heap, scope);
+        let name_key = heap.known().strings.name.get_handle(heap, scope);
+        assert!(
+            Object::define_own_property_ordinary(
+                heap,
+                scope,
+                function,
+                length_key,
+                PropertyDescriptor::Data {
+                    value: scope.handle(Smi::new(formal_length as i64)),
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            )
+            .expect("fresh closure length define"),
+            "fresh closure accepts length"
+        );
+        assert!(
+            Object::define_own_property_ordinary(
+                heap,
+                scope,
+                function,
+                name_key,
+                PropertyDescriptor::Data {
+                    value: function_name.erase(),
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            )
+            .expect("fresh closure name define"),
+            "fresh closure accepts name"
+        );
+
+        if kind.needs_prototype() {
+            let proto_map = heap.known().object_initial_map.get_handle(heap, scope);
+            let proto = heap
+                .new_object(scope, proto_map, HandleSlice::EMPTY)
+                .as_handle(scope);
+            let constructor = heap.known().strings.constructor.get_handle(heap, scope);
+            let prototype = heap.known().strings.prototype.get_handle(heap, scope);
+            assert!(
+                Object::define_own_property_ordinary(
+                    heap,
+                    scope,
+                    proto,
+                    constructor,
+                    PropertyDescriptor::Data {
+                        value: function.erase(),
+                        writable: true,
+                        enumerable: false,
+                        configurable: true,
+                    },
+                )
+                .expect("fresh prototype constructor define"),
+                "fresh prototype accepts constructor"
+            );
+            assert!(
+                Object::define_own_property_ordinary(
+                    heap,
+                    scope,
+                    function,
+                    prototype,
+                    PropertyDescriptor::Data {
+                        value: proto.erase(),
+                        writable: true,
+                        enumerable: false,
+                        configurable: false,
+                    },
+                )
+                .expect("fresh closure prototype define"),
+                "fresh closure accepts prototype"
+            );
+        }
+
+        function.as_tagged(heap)
+    }};
+}
 
 /// What a set action did, for callers that only need to update caches.
 pub enum SetApplied {
@@ -1286,6 +1396,7 @@ impl Object {
         Some(clone)
     }
 
+    #[inline(always)]
     pub fn create_closure<'a>(
         heap: &'a mut Heap,
         scope: &HandleScope<'_>,
@@ -1294,11 +1405,6 @@ impl Object {
     ) -> Tagged<'a, Object> {
         let info_ref = info.as_tagged(heap);
         let kind = info_ref.function_kind();
-        let formal_length = info_ref.formal_length();
-        let function_name = match info_ref.name(heap) {
-            Some(name) => scope.handle(name),
-            None => heap.known().strings.empty.get_handle(heap, scope).erase(),
-        };
         let map = scope.handle(if kind.is_class_constructor() {
             heap.known().class_constructor_map.get(heap)
         } else if kind.is_constructible() {
@@ -1306,99 +1412,19 @@ impl Object {
         } else {
             heap.known().non_constructor_function_map.get(heap)
         });
-        // class constructors carry a third hidden slot: the instance-field
-        // array ([key0, init0, ...]); undefined until SetClassFields
-        let args = if kind.is_class_constructor() {
-            scope.stage(&[
-                info.as_tagged(heap).erase(),
-                context.as_tagged(heap).erase(),
-                heap.known().undefined.get(heap).erase(),
-            ])
-        } else {
-            scope.stage(&[
-                info.as_tagged(heap).erase(),
-                context.as_tagged(heap).erase(),
-            ])
-        };
-        let function = heap.new_object(scope, map, args).as_handle(scope);
+        build_closure!(heap, scope, info, context, map)
+    }
 
-        let length_key = heap.known().strings.length.get_handle(heap, scope);
-        let name_key = heap.known().strings.name.get_handle(heap, scope);
-        assert!(
-            Object::define_own_property_ordinary(
-                heap,
-                scope,
-                function,
-                length_key,
-                PropertyDescriptor::Data {
-                    value: scope.handle(Smi::new(formal_length as i64)),
-                    writable: false,
-                    enumerable: false,
-                    configurable: true,
-                },
-            )
-            .expect("fresh closure length define"),
-            "fresh closure accepts length"
-        );
-        assert!(
-            Object::define_own_property_ordinary(
-                heap,
-                scope,
-                function,
-                name_key,
-                PropertyDescriptor::Data {
-                    value: function_name.erase(),
-                    writable: false,
-                    enumerable: false,
-                    configurable: true,
-                },
-            )
-            .expect("fresh closure name define"),
-            "fresh closure accepts name"
-        );
-
-        if kind.needs_prototype() {
-            let proto_map = heap.known().object_initial_map.get_handle(heap, scope);
-            let proto = heap
-                .new_object(scope, proto_map, HandleSlice::EMPTY)
-                .as_handle(scope);
-            let constructor = heap.known().strings.constructor.get_handle(heap, scope);
-            let prototype = heap.known().strings.prototype.get_handle(heap, scope);
-            assert!(
-                Object::define_own_property_ordinary(
-                    heap,
-                    scope,
-                    proto,
-                    constructor,
-                    PropertyDescriptor::Data {
-                        value: function.erase(),
-                        writable: true,
-                        enumerable: false,
-                        configurable: true,
-                    },
-                )
-                .expect("fresh prototype constructor define"),
-                "fresh prototype accepts constructor"
-            );
-            assert!(
-                Object::define_own_property_ordinary(
-                    heap,
-                    scope,
-                    function,
-                    prototype,
-                    PropertyDescriptor::Data {
-                        value: proto.erase(),
-                        writable: true,
-                        enumerable: false,
-                        configurable: false,
-                    },
-                )
-                .expect("fresh closure prototype define"),
-                "fresh closure accepts prototype"
-            );
-        }
-
-        function.as_tagged(heap)
+    /// [`Object::create_closure`] with an explicit function map.
+    #[inline(always)]
+    pub fn create_closure_with_map<'a>(
+        heap: &'a mut Heap,
+        scope: &HandleScope<'_>,
+        info: Handle<'_, CallableInfoObject>,
+        context: Handle<'_, ContextObject>,
+        map: Handle<'_, Map>,
+    ) -> Tagged<'a, Object> {
+        build_closure!(heap, scope, info, context, map)
     }
 
     /// `CreateUnmappedArgumentsObject ( argList )`

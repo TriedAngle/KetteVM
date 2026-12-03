@@ -13,7 +13,7 @@ let DAMAGE_FULL_RATIO = 0.6
 
 // Remove the first matching value in place, preserving order.
 let removeValue = |list, value| {
-    let index = list.indexOf(value)
+    let index = list.indexOfOrElse(value, { -1 })
     if index < 0 {
         return list
     }
@@ -697,7 +697,7 @@ let SpaceTraits = {
         node.pSegments = []
         node.groupQueued = 0
         node.segmentQueued = 0
-        let index = self.boundaries.indexOf(node)
+        let index = self.boundaries.indexOfOrElse(node, { -1 })
         if index >= 0 {
             let i = index
             while i < self.boundaries.length - 1 {

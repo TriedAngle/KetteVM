@@ -1,9 +1,9 @@
 use crate::{
     AllocError, FeedbackVector, FixedArray, Float, GcHost, Handle, HandleScope, HandleSlice,
     HeapBackend, HeapObject, HeapObjectRaw, HeapStats, HoleArrayInit, LocalHeap, Map, MaybeWeak,
-    MaybeWeakStore, Object, ObjectInit, ObjectRawInit, Realm, ThreadState,
-    ObjectSlotsInit, PrototypeRegistry, RawCell, STRONG_PTR, SharedHeap, Smi, Tagged, Tlab,
-    TlabKind, Value, Visitor, WEAK_PTR, WeakFixedArray, Word, bootstrap::WellKnown,
+    MaybeWeakStore, Object, ObjectInit, ObjectRawInit, ObjectSlotsInit, PrototypeRegistry, RawCell,
+    Realm, STRONG_PTR, SharedHeap, Smi, Tagged, ThreadState, Tlab, TlabKind, Value, Visitor,
+    WEAK_PTR, WeakFixedArray, Word, bootstrap::WellKnown,
 };
 use core::{
     alloc::Layout, cell::Cell, marker::PhantomData, ops::FnOnce, ptr::NonNull,
@@ -1307,7 +1307,7 @@ impl Heap {
         let map = self.known().js_array_map.get(self);
         let empty = self.known().empty_fixed_array.get(self);
         let mut ptr = raw.cast::<Object>();
-        unsafe { ptr.as_mut() }.init_raw_young( map, empty, empty, 0);
+        unsafe { ptr.as_mut() }.init_raw_young(map, empty, empty, 0);
         Some(unsafe { Tagged::from_raw_ptr(ptr) })
     }
 
@@ -1331,7 +1331,7 @@ impl Heap {
         let empty = self.known().empty_fixed_array.get(self);
         let mut ptr = raw.cast::<Object>();
         // Safety: raw memory just reserved; no GC can run here.
-        unsafe { ptr.as_mut() }.init_raw_young( map, empty, empty, 0);
+        unsafe { ptr.as_mut() }.init_raw_young(map, empty, empty, 0);
         // Safety: fresh strong pointer, anchored at this borrow.
         Some(unsafe { Tagged::from_raw_ptr(ptr) })
     }
@@ -1357,7 +1357,7 @@ impl Heap {
         };
         let empty = self.known().empty_fixed_array.get(self);
         let mut ptr = raw.cast::<Object>();
-        unsafe { ptr.as_mut() }.init_raw_young( map, empty, empty, 0);
+        unsafe { ptr.as_mut() }.init_raw_young(map, empty, empty, 0);
         Some(unsafe { Tagged::from_raw_ptr(ptr) })
     }
 
@@ -1379,7 +1379,7 @@ impl Heap {
         let map = self.known().object_initial_map.get(self);
         let empty = self.known().empty_fixed_array.get(self);
         let mut ptr = raw.cast::<Object>();
-        unsafe { ptr.as_mut() }.init_raw_young( map, empty, empty, 0);
+        unsafe { ptr.as_mut() }.init_raw_young(map, empty, empty, 0);
         Some(unsafe { Tagged::from_raw_ptr(ptr) })
     }
 
@@ -1401,7 +1401,7 @@ impl Heap {
         let empty = self.known().empty_fixed_array.get(self);
         let mut ptr = raw.cast::<Object>();
         // Safety: raw memory just reserved; no GC can run here.
-        unsafe { ptr.as_mut() }.init_raw_young( map, empty, empty, 0);
+        unsafe { ptr.as_mut() }.init_raw_young(map, empty, empty, 0);
         // Safety: fresh strong pointer, anchored at this borrow.
         Some(unsafe { Tagged::from_raw_ptr(ptr) })
     }
@@ -1473,7 +1473,7 @@ impl Heap {
         };
         let empty = self.known().empty_fixed_array.get(self);
         let mut ptr = raw.cast::<Object>();
-        unsafe { ptr.as_mut() }.init_raw_young( map, empty, empty, 0);
+        unsafe { ptr.as_mut() }.init_raw_young(map, empty, empty, 0);
         Some(unsafe { Tagged::from_raw_ptr(ptr) })
     }
 

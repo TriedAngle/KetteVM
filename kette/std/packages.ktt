@@ -8,8 +8,8 @@ let splitPath = |name| {
     let parts = []
     let start = 0
     let i = 0
-    while i < name.size {
-        if name[i] == 46 {
+    while i < name.size() {
+        if name[i] == '.' {
             if i == start {
                 throw "invalid package path: " + name
             }
@@ -18,21 +18,21 @@ let splitPath = |name| {
         }
         i = i + 1
     }
-    if start == name.size {
+    if start == name.size() {
         throw "invalid package path: " + name
     }
-    parts.push(name.byteSlice(start, name.size))
+    parts.push(name.byteSlice(start, name.size()))
     parts
 }
 
 let endsWith = |text, suffix| {
-    if suffix.size > text.size {
+    if suffix.size() > text.size() {
         return false
     }
-    let offset = text.size - suffix.size
+    let offset = text.size() - suffix.size()
     let index = 0
     let matched = true
-    while index < suffix.size {
+    while index < suffix.size() {
         if text[offset + index] != suffix[index] {
             matched = false
             break
@@ -63,7 +63,7 @@ let packages = {
         let object = a
         let path = b
         let name = c
-        if Object.getPrototypeOf(a) != Object.prototype {
+        if !Object.isPlain(a) {
             name = a
             object = b
             path = c
@@ -72,13 +72,13 @@ let packages = {
             name = ""
             let start = 0
             let index = 0
-            while index < path.size {
-                if path[index] == 47 {
+            while index < path.size() {
+                if path[index] == '/' {
                     start = index + 1
                 }
                 index = index + 1
             }
-            name = path.byteSlice(start, path.size)
+            name = path.byteSlice(start, path.size())
         }
         self.roots[name] = {
             object,
@@ -114,7 +114,7 @@ let packages = {
     }
 
     validate: |name, manifest| {
-        if manifest == null or Object.getPrototypeOf(manifest) != Object.prototype {
+        if manifest == null or !Object.isPlain(manifest) {
             throw "package " + name + " must return a manifest object"
         }
         let allowed = ["requires", "units", "init", "target", "open"]
@@ -135,7 +135,7 @@ let packages = {
         let owner = self.owners[targetPath]
         if owner == null {
             owner = if self.upgraded == 1 {
-                std.collections.map.Map.new()
+                std.collections.hash_map.HashMap.new()
             } else {
                 {}
             }
@@ -271,7 +271,6 @@ let packages = {
         self.ensure(name)
     }
 
-
     packageForFile: |file| {
         let names = if self.packages.keys != null {
             self.packages.keys()
@@ -325,9 +324,9 @@ let packages = {
         if self.upgraded == 1 {
             return self
         }
-        let Map = std.collections.map.Map
+        let HashMap = std.collections.hash_map.HashMap
         let toMap = |source| {
-            let map = Map.new()
+            let map = HashMap.new()
             Object.getOwnPropertyNames(source).forEach(|key| {
                 map.set(key, source[key])
             })
@@ -338,7 +337,7 @@ let packages = {
         self.loaded = toMap(self.loaded)
         self.loading = toMap(self.loading)
         self.unitFiles = toMap(self.unitFiles)
-        let owners = Map.new()
+        let owners = HashMap.new()
         Object.getOwnPropertyNames(self.owners).forEach(|path| {
             owners.set(path, toMap(self.owners[path]))
         })

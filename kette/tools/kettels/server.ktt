@@ -9,7 +9,7 @@ let { AtomicI64, ... } = std.atomic
 let syntax = vendor.kette.syntax
 let { Thread, interrupt, ... } = std.threads
 let kls = tool.kettels
-let Map = std.collections.map.Map
+let HashMap = std.collections.hash_map.HashMap
 let pool = ThreadPool.newInline()
 let inbox = Queue.new()
 let logLock = Mutex.new()
@@ -120,11 +120,11 @@ let digit = match |c| {
 }
 let parseNumber = |text, start| {
     let index = start
-    while index < text.size and (text[index] == 32 or text[index] == 9) {
+    while index < text.size() and (text[index] == ' ' or text[index] == '\t') {
         index = index + 1
     }
     let value = 0
-    while index < text.size {
+    while index < text.size() {
         let d = digit(text[index])
         if d < 0 {
             break
@@ -152,7 +152,7 @@ let readMessage = |connection| {
             byte => byte
         }
         header = header + byte
-        if header.length >= 4 and header[header.length - 4] == "\r" and header[header.length - 3] == "\n" and header[header.length - 2] == "\r" and header[header.length - 1] == "\n" {
+        if header.size() >= 4 and header[header.size() - 4] == '\r' and header[header.size() - 3] == '\n' and header[header.size() - 2] == '\r' and header[header.size() - 1] == '\n' {
             break
         }
     }
@@ -171,7 +171,7 @@ let ConnectionTraits = {
         connection.stream = stream
         connection.name = name
         connection.stdio = stdio
-        connection.documents = Map.new()
+        connection.documents = HashMap.new()
         connection.closed = AtomicI64.new(0)
         connection.diagnosticsTask = null
         connection.io = {
@@ -183,17 +183,17 @@ let ConnectionTraits = {
             idlePolls: 0
         }
         connection.index = {
-            sources: Map.new()
-            resolutions: Map.new()
-            parses: Map.new()
-            semantic: Map.new()
-            unitMaps: Map.new()
-            globals: Map.new()
-            slots: Map.new()
-            names: Map.new()
-            indexSources: Map.new()
-            indexedUnits: Map.new()
-            indexedDocs: Map.new()
+            sources: HashMap.new()
+            resolutions: HashMap.new()
+            parses: HashMap.new()
+            semantic: HashMap.new()
+            unitMaps: HashMap.new()
+            globals: HashMap.new()
+            slots: HashMap.new()
+            names: HashMap.new()
+            indexSources: HashMap.new()
+            indexedUnits: HashMap.new()
+            indexedDocs: HashMap.new()
         }
         connection
     }

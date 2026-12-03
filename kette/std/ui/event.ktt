@@ -27,22 +27,22 @@ let setFields = |target, fields| {
     target
 }
 
-// Event types are prototype objects; each group has its own event shape.
+// Event types are base objects; each group has its own event shape.
 let EventTypeTraits = {
-    new: |name, parent, prototype| {
+    new: |name, parent, base| {
         let type = self.clone()
         type.name = name
         type.parent = parent
-        type.prototype = if prototype == null or prototype == null {
-            if parent != null { parent.prototype } else { null }
+        type.base = if base == null or base == null {
+            if parent != null { parent.base } else { null }
         } else {
-            prototype
+            base
         }
         type.ancestors = if parent == null { [] } else { parent.ancestors.clone() }
         if parent != null {
             type.ancestors.push(parent)
         }
-        type.fieldNames = Object.getOwnPropertyNames(type.prototype)
+        type.fieldNames = Object.getOwnPropertyNames(type.base)
         type
     }
 
@@ -59,7 +59,7 @@ let EventType = {
     traits*: EventTypeTraits
     name: "event"
     parent: null
-    prototype: null
+    base: null
     ancestors: []
     fieldNames: []
 }
@@ -84,7 +84,7 @@ let EventTargetTraits = {
 
 let EventTraits = {
     new: |type, fields| {
-        let event = type.prototype.clone()
+        let event = type.base.clone()
         event.type = type
         setFields(event, fields)
         event
@@ -170,7 +170,7 @@ let SpaceEventValue = defineFields(Event, {
     height: 0
 })
 
-EventType.prototype = Event
+EventType.base = Event
 
 let MouseEvent = EventType.new("mouse", EventType, MouseEventValue)
 let MouseDownEvent = EventType.new("mouse_down", MouseEvent, MouseEventValue)

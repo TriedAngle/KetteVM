@@ -3,14 +3,14 @@
 //! keep inlining into interpreter crates across the crate boundary;
 //! raise paths stay cold and out of line.
 
+#[cfg(debug_assertions)]
+use crate::stack::StackStamp;
 use crate::{
     Args, CallInfo, Errors, FeedbackVector, FixedArray, Handle, HostCtx, LanguageMode, NativeIndex,
     Realm, RuntimeId, ThreadState, VM, VmError, Word, api::ErasedRuntimeState, heap::Heap,
     heap::Register, stack::FrameMeta, stack::Stack, value::Tagged, value::Value,
 };
 use bytecode::Opcode;
-#[cfg(debug_assertions)]
-use crate::stack::StackStamp;
 use core::cell::Cell;
 
 /// Loop back-edge ticks between safepoint polls.

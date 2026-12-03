@@ -1013,6 +1013,16 @@ impl<'a> FunctionGen<'a> {
                 self.b.load_constant(index);
                 Ok(())
             }
+            SyntaxKind::Character => {
+                let Some(value) = decode_char(token.text()) else {
+                    return self.err_node(
+                        atom.syntax().id(),
+                        "character literal must contain exactly one Unicode scalar",
+                    );
+                };
+                self.b.load_smi(value as i32);
+                Ok(())
+            }
             _ => self.err_node(atom.syntax().id(), "unsupported literal"),
         }
     }
@@ -2755,6 +2765,15 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
                     .constant(Constant::String(text.into_boxed_slice()));
                 Ok(MatchLiteral::String(index))
             }
+            SyntaxKind::Character => {
+                let Some(value) = decode_char(token.text()) else {
+                    return self.function.err_node(
+                        literal.syntax().id(),
+                        "character literal must contain exactly one Unicode scalar",
+                    );
+                };
+                Ok(MatchLiteral::Smi(value as i64))
+            }
             SyntaxKind::True => Ok(MatchLiteral::True),
             SyntaxKind::False => Ok(MatchLiteral::False),
             SyntaxKind::Null => Ok(MatchLiteral::Null),
@@ -3428,15 +3447,29 @@ fn decode_string(text: &str) -> Vec<u8> {
             }
             b'u' => {
                 index += 1;
-                if index + 4 <= body.len()
+                if index < body.len() && body[index] == b'{' {
+                    index += 1;
+                    let start = index;
+                    while index < body.len() && body[index] != b'}' {
+                        index += 1;
+                    }
+                    if index < body.len()
+                        && let Ok(hex) = std::str::from_utf8(&body[start..index])
+                        && let Ok(value) = u32::from_str_radix(hex, 16)
+                        && let Some(ch) = char::from_u32(value)
+                    {
+                        let mut buffer = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+                    }
+                } else if index + 4 <= body.len()
                     && let Ok(hex) = std::str::from_utf8(&body[index..index + 4])
                     && let Ok(value) = u32::from_str_radix(hex, 16)
                     && let Some(ch) = char::from_u32(value)
                 {
                     let mut buffer = [0u8; 4];
                     out.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+                    index += 3;
                 }
-                index += 3;
             }
             b'\n' | b'\r' => {}
             other => out.push(other),
@@ -3444,6 +3477,17 @@ fn decode_string(text: &str) -> Vec<u8> {
         index += 1;
     }
     out
+}
+
+fn decode_char(text: &str) -> Option<u32> {
+    let bytes = decode_string(text);
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let mut chars = text.chars();
+    let value = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    Some(value as u32)
 }
 
 fn encode_utf_string(bytes: &[u8], kind: u8, little: bool) -> Option<Vec<u8>> {

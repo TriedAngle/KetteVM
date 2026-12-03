@@ -568,7 +568,13 @@ pub fn declare_globals<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) ->
         }
 
         for (name, info) in func_names.iter().zip(func_infos.iter()) {
-            let value = Object::create_closure(heap, &scope, *info, context);
+            let value = match realm {
+                Some(realm) => {
+                    let map = realm.callable_map.get_handle(heap, &scope);
+                    Object::create_closure_with_map(heap, &scope, *info, context, map)
+                }
+                None => Object::create_closure(heap, &scope, *info, context),
+            };
             let value = scope.handle(value.erase());
             if !create_global_function_binding_in(heap, &scope, global_value, *name, value, false) {
                 raise!(vm, heap, state, VmError::InvalidGlobalDeclaration);

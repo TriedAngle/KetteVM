@@ -1872,6 +1872,7 @@ pub fn op_create_closure(frame: Frame) {
     let info_idx = frame.unsigned::<0>();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
+    let realm = frame.ctx().realm();
     let v = state.handle_scope(|scope| -> Acc {
         let heap = frame.ctx().heap_mut();
         let Some(info) = scope.cast::<CallableInfoObject>(
@@ -1890,7 +1891,14 @@ pub fn op_create_closure(frame: Frame) {
                 state.stack().frame_header(base).context_slot().get(heap),
             )
             .expect("frame context slot holds a ContextObject");
-        Acc::set(Object::create_closure(heap, &scope, info, context).erase())
+        let closure = match realm {
+            Some(realm) => {
+                let map = realm.callable_map.get_handle(heap, &scope);
+                Object::create_closure_with_map(heap, &scope, info, context, map)
+            }
+            None => Object::create_closure(heap, &scope, info, context),
+        };
+        Acc::set(closure.erase())
     });
     frame.set_acc(v.get(frame.ctx().heap()));
     reenter!(pc)
@@ -1899,7 +1907,11 @@ pub fn op_create_closure(frame: Frame) {
 #[handler(CreateEmptyArrayLiteral)]
 pub fn op_create_empty_array_literal(frame: Frame) {
     let realm = frame.ctx().realm();
-    if let Some(v) = frame.ctx().heap_mut().try_new_array_literal_with_realm(realm) {
+    if let Some(v) = frame
+        .ctx()
+        .heap_mut()
+        .try_new_array_literal_with_realm(realm)
+    {
         frame.set_acc(v.erase());
         next!()
     }
@@ -1961,7 +1973,11 @@ pub fn op_create_rest_parameter(frame: Frame) {
 #[handler(CreateEmptyObjectLiteral)]
 pub fn op_create_empty_object_literal(frame: Frame) {
     let realm = frame.ctx().realm();
-    if let Some(v) = frame.ctx().heap_mut().try_new_empty_object_with_realm(realm) {
+    if let Some(v) = frame
+        .ctx()
+        .heap_mut()
+        .try_new_empty_object_with_realm(realm)
+    {
         frame.set_acc(v.erase());
         next!()
     }
@@ -2025,7 +2041,10 @@ pub fn op_finalize_object_literal(frame: Frame) {
     {
         let vector = vector.as_tagged(heap);
         let map = obj.map(heap);
-        if !vector.read_map(heap, fb).is_some_and(|cached| cached.ptr_eq(map)) {
+        if !vector
+            .read_map(heap, fb)
+            .is_some_and(|cached| cached.ptr_eq(map))
+        {
             vector.set_map(heap, fb, map);
         }
     }

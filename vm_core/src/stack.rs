@@ -809,11 +809,7 @@ impl Stack {
             // Safety: both windows cover reserved stack slots; the
             // destination tail has room for `count` words.
             unsafe {
-                core::ptr::copy_nonoverlapping(
-                    args.ptr.as_ptr(),
-                    staged.ptr.as_ptr().add(1),
-                    count,
-                )
+                core::ptr::copy_nonoverlapping(args.ptr.as_ptr(), staged.ptr.as_ptr().add(1), count)
             };
         }
     }

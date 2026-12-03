@@ -1,0 +1,52 @@
+// roygbvroygbvroygbvroygbvroygbvroygbvroygbvroygbv
+// r o y g b v
+let colors = "roygbv"
+
+let part1 = |input| {
+    input.lines().first().fold({pos: 0, total: 0}, |state, c| {
+        let next = colors.indexOf(c)
+        let step = next - state.pos
+        if step <= 0 {
+            step += 6
+        }
+        state.total += step
+        state.pos = next
+        state
+    })
+    .total
+}
+
+let part2 = |input| {
+    let program = input.lines().first()
+
+    let remaining = program.fold([0, 0, 0, 0, 0, 0], |remaining, c| {
+        let index = colors.indexOf(c)
+        remaining[index] = remaining[index] + 1
+        remaining
+    })
+
+    let offsets = [0, 1, 2, 3, 4, 5]
+
+    program.fold({ remaining, pos: 0, total: 0 }, |state, c| {
+        let offset = offsets.findFirst(|offset| {
+            state.remaining[(state.pos - offset + 6) % 6] > 0
+        })
+
+        let chosen = (state.pos - offset + 6) % 6
+        state.remaining[chosen] = state.remaining[chosen] - 1
+        state.total = state.total + (6 - offset)
+        state.pos = chosen
+        state
+    })
+    .total
+}
+
+let sample1 = 16
+let sample2 = 32
+
+{
+    part1,
+    part2,
+    sample1,
+    sample2,
+}

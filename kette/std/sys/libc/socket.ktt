@@ -21,7 +21,7 @@ let parseIpv4 = |host| {
     let value = 0
     let digits = 0
     let index = 0
-    while index < host.size {
+    while index < host.size() {
         match host[index] {
             46 => {
                 if digits == 0 or part >= 3 {

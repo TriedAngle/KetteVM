@@ -1,6 +1,6 @@
 use crate::{
-    Args, ErasedRuntimeState, Handle, HandleScope, HandleSlice, Heap, Object, Realm, Result, Tagged,
-    ThreadState, Thrown, VM, Value, VmError, api::Runtime,
+    Args, ErasedRuntimeState, Handle, HandleScope, HandleSlice, Heap, Object, Realm, Result,
+    Tagged, ThreadState, Thrown, VM, Value, VmError, api::Runtime,
 };
 
 /// Return `Err(Thrown)` after materializing `err`.

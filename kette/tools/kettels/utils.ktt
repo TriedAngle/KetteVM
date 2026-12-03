@@ -3,10 +3,10 @@ let sys = std.sys
 /// Returns the first index of `needle` at or after `from`, or -1.
 let findSubstring = |text, needle, from| {
     let i = from
-    while i + needle.size <= text.size {
+    while i + needle.size() <= text.size() {
         let j = 0
         let matched = true
-        while j < needle.size {
+        while j < needle.size() {
             if text[i + j] != needle[j] {
                 matched = false
                 break
@@ -41,7 +41,7 @@ let buildMap = |source| {
         } else {
             4
         }
-        if first == 10 {
+        if first == '\n' {
             lineStarts.push(byte + 1)
             lineUnits.push(unit + 1)
         }
@@ -158,8 +158,8 @@ let lineText = |source, map, line| {
 }
 let stripStar = |text| {
     let line = trimText(text)
-    if line.length > 0 and line[0] == "*" {
-        trimText(sliceText(line, 1, line.length))
+    if line.size() > 0 and line[0] == '*' {
+        trimText(sliceText(line, 1, line.size()))
     } else {
         line
     }
@@ -189,17 +189,17 @@ let docAt = |source, map, offset| {
         return ""
     }
     let head = trimText(lineText(source, map, first))
-    if head.length >= 2 and findSubstring(head, "*/", 0) == head.length - 2 {
+    if head.size() >= 2 and findSubstring(head, "*/", 0) == head.size() - 2 {
         let block = []
         let scan = first
         while scan >= 0 {
             let current = trimText(lineText(source, map, scan))
-            if scan == first and current.length >= 2 {
-                current = trimText(sliceText(current, 0, current.length - 2))
+            if scan == first and current.size() >= 2 {
+                current = trimText(sliceText(current, 0, current.size() - 2))
             }
             let open = findSubstring(current, "/*", 0)
             if open >= 0 {
-                block.push(stripStar(sliceText(current, open + 2, current.length)))
+                block.push(stripStar(sliceText(current, open + 2, current.size())))
                 break
             }
             block.push(stripStar(current))
@@ -214,7 +214,7 @@ let docAt = |source, map, offset| {
         if findSubstring(current, "//", 0) != 0 {
             break
         }
-        lines.push(trimText(sliceText(current, 2, current.length)))
+        lines.push(trimText(sliceText(current, 2, current.size())))
         scan = scan - 1
     }
     reverseJoin(lines)
@@ -233,7 +233,7 @@ let pathOf = |uri| {
     if findSubstring(uri, "file://", 0) == 0 {
         let path = ""
         let index = 7
-        while index < uri.length {
+        while index < uri.size() {
             path = path + uri[index]
             index = index + 1
         }
@@ -245,9 +245,9 @@ let pathOf = |uri| {
 let uriFor = |name| {
     if findSubstring(name, "file://", 0) == 0 {
         name
-    } else if name[0] == "/" {
+    } else if name[0] == '/' {
         "file://" + name
-    } else if name.length >= 3 and name[1] == ":" and (name[2] == "/" or name[2] == "\\") {
+    } else if name.size() >= 3 and name[1] == ':' and (name[2] == '/' or name[2] == '\\') {
         "file:///" + name
     } else {
         name
@@ -327,7 +327,7 @@ let sendAt = |tree, map, position| {
     }
 }
 let applyChanges = |connection, uri, changes| {
-    let source = connection.documents[uri]
+    let source = connection.documents.get?(uri)
     if source == null {
         return source
     }
@@ -342,7 +342,7 @@ let applyChanges = |connection, uri, changes| {
             let endByte = byteAt(map, change.range.end)
             let startUnit = unitAt(map, startByte)
             let endUnit = unitAt(map, endByte)
-            source = sliceText(source, 0, startUnit) + change.text + sliceText(source, endUnit, source.length)
+            source = sliceText(source, 0, startUnit) + change.text + sliceText(source, endUnit, source.size())
         }
         index = index + 1
     }

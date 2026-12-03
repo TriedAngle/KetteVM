@@ -2,10 +2,9 @@ use crate::{Ctx, Regs, RootsArg};
 use bytecode::Opcode;
 use vm_core::{
     Acc, Args, CallInfo, CallTarget, Callee, ErasedRuntimeState, Errors, FeedbackVector,
-    FunctionKind, Handle, HandleScope, HandleSlice, Heap, HostCtx, NativeIndex, Object,
-    Tagged, ThreadState, Thrown, VM, Value, VmError, WellKnown, ic::CallHit, ic::CallProbe,
-    ic::CallRecord, ic::InlineCache, ic::LoadHit, ic::MonoProbe, proxy::Proxy, raise,
-    raise_runtime,
+    FunctionKind, Handle, HandleScope, HandleSlice, Heap, HostCtx, NativeIndex, Object, Tagged,
+    ThreadState, Thrown, VM, Value, VmError, WellKnown, ic::CallHit, ic::CallProbe, ic::CallRecord,
+    ic::InlineCache, ic::LoadHit, ic::MonoProbe, proxy::Proxy, raise, raise_runtime,
 };
 
 /// Invoke a native function object from `execute`: `args` is the call
@@ -369,11 +368,17 @@ fn resolve_operator(
         );
         // Primitive operators resolve in the executing realm; nullish
         // receivers use the realm's object prototype; objects are ordinary.
-        let (holder, receiver) = if let Some(kind) =
-            realm.and_then(|realm| recv.as_tagged(heap).primitive_kind(heap).map(|kind| (realm, kind)))
-        {
+        let (holder, receiver) = if let Some(kind) = realm.and_then(|realm| {
+            recv.as_tagged(heap)
+                .primitive_kind(heap)
+                .map(|kind| (realm, kind))
+        }) {
             let (realm, kind) = kind;
-            let prototype = scope.handle(realm.primitive_prototype(heap, kind).expect("primitive traits"));
+            let prototype = scope.handle(
+                realm
+                    .primitive_prototype(heap, kind)
+                    .expect("primitive traits"),
+            );
             (prototype, recv)
         } else if recv.as_tagged(heap).is_nullish(heap) {
             let prototype = scope.handle(
@@ -386,14 +391,22 @@ fn resolve_operator(
         } else {
             (recv, recv)
         };
-        let mut value =
-            match Object::get_property_in_realm(vm, heap, state, realm, holder, receiver, name.erase(), false) {
-                Ok(value) => scope.handle(value),
-                Err(error) => {
-                    let _ = raise_runtime(heap, error);
-                    return Err(CallFault::Threw);
-                }
-            };
+        let mut value = match Object::get_property_in_realm(
+            vm,
+            heap,
+            state,
+            realm,
+            holder,
+            receiver,
+            name.erase(),
+            false,
+        ) {
+            Ok(value) => scope.handle(value),
+            Err(error) => {
+                let _ = raise_runtime(heap, error);
+                return Err(CallFault::Threw);
+            }
+        };
         // Objects from the shared realm (function objects, wrappers, and
         // primitive prototypes) do not carry Kette operator methods. Fall
         // back to the Kette object prototype when the receiver chain misses.

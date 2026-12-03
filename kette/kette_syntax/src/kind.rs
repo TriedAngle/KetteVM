@@ -13,6 +13,7 @@ pub enum SyntaxKind {
     Ident,
     Number,
     String,
+    Character,
     QuotedName,
 
     LParen,
@@ -153,6 +154,7 @@ impl SyntaxKind {
         Self::Ident,
         Self::Number,
         Self::String,
+        Self::Character,
         Self::QuotedName,
         Self::LParen,
         Self::RParen,
@@ -289,6 +291,7 @@ impl SyntaxKind {
             Self::Ident => "Ident",
             Self::Number => "Number",
             Self::String => "String",
+            Self::Character => "Character",
             Self::QuotedName => "QuotedName",
             Self::LParen => "LParen",
             Self::RParen => "RParen",

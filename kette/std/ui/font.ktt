@@ -1,5 +1,5 @@
 // Font metrics and MSDF atlas lookup.
-let Map = std.collections.map.Map
+let HashMap = std.collections.hash_map.HashMap
 let HEX = "0123456789abcdef"
 
 let Font = {
@@ -47,7 +47,7 @@ let Font = {
         f.distanceRange = json.atlas.distanceRange
         f.pxRange = json.atlas.distanceRange * size / json.atlas.size
         f.fallbackAdvance = size * 0.5
-        f.chars = Map.new()
+        f.chars = HashMap.new()
         json.glyphs.forEach(|g| {
             if g.unicode != null {
                 let glyph = {

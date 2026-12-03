@@ -422,6 +422,16 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             PropertyDescriptor::data(thread_prototype.erase()),
         )
         .expect("install Thread.prototype");
+        let parent_name = thread_vm.interner().intern_str(heap, &scope, "parent");
+        let parent_name = scope.handle(parent_name.as_tagged(heap));
+        Object::define_own_property_ordinary(
+            heap,
+            &scope,
+            main_object,
+            parent_name,
+            PropertyDescriptor::data(thread_prototype.erase()),
+        )
+        .expect("install Thread.parent");
         let main = main.as_tagged(heap);
         state.set_thread_object(main);
         let atomic_i64 = make_prototype(heap);

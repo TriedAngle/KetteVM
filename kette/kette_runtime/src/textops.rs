@@ -26,16 +26,6 @@ pub fn size<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a,
     Smi::new(bytes.len() as i64).into_tagged()
 }
 
-pub fn byte_size<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
-    let Some(bytes) = value_bytes(heap, call.receiver.as_tagged(heap)) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
-    };
-    Smi::new(bytes.len() as i64).into_tagged()
-}
-
 pub fn unit_size<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
     let HostCtx {
         vm, heap, state, ..
@@ -185,6 +175,49 @@ pub fn byte_slice<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagge
             "byte slice is not on a UTF-8 boundary",
         ),
     })
+}
+
+pub fn char_from_scalar<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> Tagged<'a, Value> {
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
+    let Some(value) = call.receiver.as_tagged(heap).to_i64() else {
+        raise!(vm, heap, state, VmError::InvalidOperandType)
+    };
+    let Ok(value) = u32::try_from(value) else {
+        raise!(vm, heap, state, VmError::InvalidOperandType)
+    };
+    let Some(ch) = char::from_u32(value) else {
+        raise!(vm, heap, state, VmError::InvalidOperandType)
+    };
+    let mut buffer = [0u8; 4];
+    let text = ch.encode_utf8(&mut buffer);
+    state.handle_scope(|scope| {
+        Utf8String::from_str(heap, &scope, text)
+            .as_tagged(heap)
+            .erase()
+    })
+}
+
+pub fn scalar_code_at<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
+    let Some(bytes) = value_bytes(heap, call.receiver.as_tagged(heap)) else {
+        raise!(vm, heap, state, VmError::InvalidOperandType)
+    };
+    let Some(index) = index_arg(heap, args, 0) else {
+        raise!(vm, heap, state, VmError::InvalidOperandType)
+    };
+    let text = core::str::from_utf8(&bytes).expect("text bytes are valid UTF-8");
+    let Some((_, ch)) = text.char_indices().nth(index) else {
+        raise!(vm, heap, state, VmError::InvalidOperandType)
+    };
+    Smi::new(ch as i64).into_tagged()
 }
 
 pub fn scalar_at<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
