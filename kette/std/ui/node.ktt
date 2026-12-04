@@ -2,7 +2,7 @@
 let IllegalStateError = std.error.IllegalStateError
 let Thread = std.threads.Thread
 let { Constraints, FrameLayout, Insets, LayoutTraits, LeafLayout, LinearLayout, MAX_SIZE, Measure, Resizer, Spec, TextLayout, ... } = std.ui
-let { ClickEvent, DragEndEvent, DragEvent, DragStartEvent, EventDispatch, EventTargetTraits, KeyDownEvent, MouseDownEvent, MouseEnterEvent, MouseLeaveEvent, MouseMoveEvent, ScrollEvent, TextInputEvent, setFields, ... } = std.ui
+let { ClickEvent, DoubleClickEvent, DragEndEvent, DragEvent, DragStartEvent, EventDispatch, EventTargetTraits, KeyDownEvent, MouseDownEvent, MouseEnterEvent, MouseLeaveEvent, MouseMoveEvent, ScrollEvent, TextInputEvent, setFields, ... } = std.ui
 
 let OP_RECT = 1
 let OP_CLIP = 2
@@ -11,11 +11,12 @@ let OP_SHADOW = 4
 let OP_GLYPH = 5
 let OP_ROUND_RECT = 6
 let OP_ROUND_TOP = 7
+let OP_BACKDROP = 8
 
 // Paint op metadata: arity and the indices of x/y payloads.
-let OP_ARITY = [0, 6, 5, 1, 12, 12, 7, 7]
-let OP_X = [0, 1, 1, 0, 1, 1, 1, 1]
-let OP_Y = [0, 2, 2, 0, 2, 2, 2, 2]
+let OP_ARITY = [0, 6, 5, 1, 12, 12, 7, 7, 9]
+let OP_X = [0, 1, 1, 0, 1, 1, 1, 1, 1]
+let OP_Y = [0, 2, 2, 0, 2, 2, 2, 2, 2]
 
 let rgb = |r, g, b| { r * 65536 + g * 256 + b }
 
@@ -107,6 +108,130 @@ let TextVisual = {
         }
         node
     }
+}
+
+let EffectsTraits = {
+    insets: |node| {
+        let l = 0
+        let t = 0
+        let r = 0
+        let b = 0
+        if self.shadow != null {
+            let shadow = self.shadow.insets(node)
+            if shadow.l > l { l = shadow.l }
+            if shadow.t > t { t = shadow.t }
+            if shadow.r > r { r = shadow.r }
+            if shadow.b > b { b = shadow.b }
+        }
+        if self.blur != null {
+            let blur = self.blur.insets(node)
+            if blur.l > l { l = blur.l }
+            if blur.t > t { t = blur.t }
+            if blur.r > r { r = blur.r }
+            if blur.b > b { b = blur.b }
+        }
+        { l, t, r, b }
+    }
+}
+
+let Effects = {
+    traits*: EffectsTraits
+    shadow: null
+    backdrop: null
+    blur: null
+}
+
+let ShadowTraits = {
+    new: |color, blur, offsetY| {
+        let shadow = self.clone()
+        shadow.color = color
+        shadow.blur = if blur == null { 20 } else { blur }
+        shadow.offsetY = if offsetY == null { 8 } else { offsetY }
+        shadow
+    }
+
+    insets: |node| {
+        let ambient = 6
+        let key = (self.blur * 1.5 + self.spread).ceil()
+        {
+            l: ((key - self.offsetX).max(0)).max(ambient)
+            t: ((key - self.offsetY).max(0)).max(ambient - 2)
+            r: ((key + self.offsetX).max(0)).max(ambient)
+            b: ((key + self.offsetY).max(0)).max(ambient + 2)
+        }
+    }
+
+    paintBelow: |node, list, x, y| {
+        Paint.shadow(
+            list, x, y, node.w, node.h,
+            self.radius,
+            4, self.spread, 0.25,
+            self.color,
+            0, 2
+        )
+        Paint.shadow(
+            list, x, y, node.w, node.h,
+            self.radius,
+            self.blur, self.spread, 0.12,
+            self.color,
+            self.offsetX, self.offsetY
+        )
+    }
+}
+
+let Shadow = {
+    traits*: ShadowTraits
+    color: 0
+    radius: 8
+    blur: 20
+    spread: 0
+    offsetX: 0
+    offsetY: 8
+}
+
+let GlassTraits = {
+    new: |tint, tintAlpha, blur| {
+        let glass = self.clone()
+        glass.tint = tint
+        glass.tintAlpha = if tintAlpha == null { 0.18 } else { tintAlpha }
+        glass.blur = if blur == null { 20 } else { blur }
+        glass
+    }
+
+    paintBackdrop: |node, list, x, y| {
+        Paint.glass(
+            list, x, y, node.w, node.h,
+            node.radius,
+            self.tint,
+            self.tintAlpha,
+            self.blur
+        )
+    }
+}
+
+let Glass = {
+    traits*: GlassTraits
+    tint: 0
+    tintAlpha: 0.18
+    blur: 20
+}
+
+let BlurTraits = {
+    new: |radius| {
+        let blur = self.clone()
+        blur.radius = if radius == null { 16 } else { radius }
+        blur
+    }
+
+    insets: |node| {
+        let margin = (self.radius * 1.5).ceil()
+        { l: margin, t: margin, r: margin, b: margin }
+    }
+}
+
+let Blur = {
+    traits*: BlurTraits
+    radius: 16
 }
 
 let SplitterVisual = {
@@ -241,17 +366,97 @@ let NodeTraits = {
         self
     }
 
+    ensureEffects: {
+        if self.effects == null {
+            self.effects = Effects.clone()
+        }
+        self.effects
+    }
+
+    effectsChanged: {
+        self.invalidValid = 0
+        let n = self.owner
+        while n != null {
+            n.invalidValid = 0
+            n = n.owner
+        }
+        self.markPaint()
+        self
+    }
+
+    setShadow: |shadow| {
+        self.ensureEffects()
+        self.effects.shadow = shadow
+        self.effectsChanged()
+    }
+
+    clearShadow: {
+        if self.effects != null and self.effects.shadow != null {
+            self.effects.shadow = null
+            self.effectsChanged()
+        }
+        self
+    }
+
+    setBackdrop: |backdrop| {
+        self.ensureEffects()
+        self.effects.backdrop = backdrop
+        self.effectsChanged()
+    }
+
+    clearBackdrop: {
+        if self.effects != null and self.effects.backdrop != null {
+            self.effects.backdrop = null
+            self.effectsChanged()
+        }
+        self
+    }
+
+    setBlur: |blur| {
+        self.ensureEffects()
+        self.effects.blur = blur
+        self.paintBoundary = 1
+        self.effectsChanged()
+    }
+
+    clearBlur: {
+        if self.effects != null and self.effects.blur != null {
+            self.effects.blur = null
+            self.effectsChanged()
+        }
+        self
+    }
+
+    ensureEffectInsets: {
+        let l = 0
+        let t = 0
+        let r = 0
+        let b = 0
+        if self.effects != null {
+            let insets = self.effects.insets(self)
+            l = insets.l
+            t = insets.t
+            r = insets.r
+            b = insets.b
+        }
+        self.effectL = l
+        self.effectT = t
+        self.effectR = r
+        self.effectB = b
+        self
+    }
+
     // Invalidation bounds in local coordinates. Children only contribute when
     // they are not clipped by this node.
     ensureInvalidLocal: {
         if self.invalidValid == 1 {
             return self
         }
-        let extent = self.shadowExtent
-        let x0 = -extent
-        let y0 = -extent
-        let x1 = self.w + extent
-        let y1 = self.h + extent
+        self.ensureEffectInsets()
+        let x0 = -self.effectL
+        let y0 = -self.effectT
+        let x1 = self.w + self.effectR
+        let y1 = self.h + self.effectB
         if self.clip == 0 {
             self.children.forEach(|child| {
                 child.ensureInvalidLocal()
@@ -286,11 +491,11 @@ let NodeTraits = {
 
     rememberBounds: {
         self.ensureSpatial()
-        let extent = self.shadowExtent
-        self.lastX = self.worldX - extent
-        self.lastY = self.worldY - extent
-        self.lastW = self.w + extent * 2
-        self.lastH = self.h + extent * 2
+        self.ensureEffectInsets()
+        self.lastX = self.worldX - self.effectL
+        self.lastY = self.worldY - self.effectT
+        self.lastW = self.w + self.effectL + self.effectR
+        self.lastH = self.h + self.effectT + self.effectB
         self.lastValid = 1
         self
     }
@@ -487,21 +692,13 @@ let NodeTraits = {
     }
 
     paintBody: |x, y, list| {
-        if self.shadow == 1 {
-            Paint.shadow(
-                list, x, y, self.w, self.h,
-                self.shadowRadius,
-                4, 0, 0.25,
-                self.shadowColor,
-                0, 2
-            )
-            Paint.shadow(
-                list, x, y, self.w, self.h,
-                self.shadowRadius,
-                self.shadowBlur, 0, 0.12,
-                self.shadowColor,
-                0, self.shadowOffset
-            )
+        if self.effects != null {
+            if self.effects.shadow != null {
+                self.effects.shadow.paintBelow(self, list, x, y)
+            }
+            if self.effects.backdrop != null {
+                self.effects.backdrop.paintBackdrop(self, list, x, y)
+            }
         }
         self.visuals.paint(self, list, x, y)
         if self.clip == 1 {
@@ -717,12 +914,7 @@ let Node = {
     roundTop: 0
     borderColor: 0
     borderWidth: 0
-    shadow: 0
-    shadowColor: 0
-    shadowRadius: 8
-    shadowBlur: 20
-    shadowOffset: 8
-    shadowExtent: 0
+    effects: null
     color: 0
     dirtyLayout: 1
     dirtyPaint: 1
@@ -746,6 +938,10 @@ let Node = {
     clipX1: 1000000000
     clipY1: 1000000000
     spatialValid: 0
+    effectL: 0
+    effectT: 0
+    effectR: 0
+    effectB: 0
     invalidX0: 0
     invalidY0: 0
     invalidX1: 0
@@ -1563,19 +1759,14 @@ let Widgets = {
             name: title
             layout: FrameLayout
             color: rgb(245, 245, 245)
-            radius: 0
-            shadowRadius: 8
+            radius: 10
             borderColor: 0
             borderWidth: 0
-            shadow: 1
-            shadowColor: rgb(0, 0, 0)
-            shadowBlur: 20
-            shadowOffset: 8
-            shadowExtent: 30
             clip: 1
             boundary: 1
             paintBoundary: 1
         })
+        n.setShadow(Shadow.new(rgb(0, 0, 0), 20, 8))
         n.constraints.width = Resizer.exact(w)
         n.constraints.height = Resizer.exact(h)
         n.constraints.position = { x, y }
@@ -1584,9 +1775,11 @@ let Widgets = {
         n.w = w
         n.h = h
 
-        let bar = self.Box(w, 24, rgb(62, 92, 140))
+        let barHeight = 24
+        let bar = self.Box(w, barHeight, rgb(62, 92, 140))
         bar.name = "titlebar"
-        bar.roundTop = 0
+        bar.layout = FrameLayout
+        bar.roundTop = n.radius
         bar.cursor = null
         bar.constraints.width = Resizer.matchParent
         let move = { active: 0, dx: 0, dy: 0 }
@@ -1638,6 +1831,103 @@ let Widgets = {
         body.addChild(content)
         n.addChild(body)
 
+        let control = Node.create({
+            name: "window-control"
+            layout: FrameLayout
+            color: 0
+        })
+        control.constraints.width = Resizer.exact(30)
+        control.constraints.height = Resizer.exact(24)
+        control.constraints.frame.h = :end
+        control.constraints.frame.v = :start
+        control.constraints.margin.r = 2
+        control.cursor = "hand"
+        let minimizeMark = self.Box(9, 2, rgb(236, 238, 244))
+        minimizeMark.name = "minimize-mark"
+        minimizeMark.constraints.width = Resizer.exact(9)
+        minimizeMark.constraints.height = Resizer.exact(2)
+        minimizeMark.constraints.frame.h = :center
+        minimizeMark.constraints.frame.v = :center
+        minimizeMark.mouseEnabled = 0
+        let restoreMark = self.Box(7, 7, rgb(236, 238, 244))
+        restoreMark.name = "restore-mark"
+        restoreMark.constraints.width = Resizer.exact(7)
+        restoreMark.constraints.height = Resizer.exact(7)
+        restoreMark.constraints.frame.h = :center
+        restoreMark.constraints.frame.v = :center
+        restoreMark.mouseEnabled = 0
+        restoreMark.visible = 0
+        control.addChild(minimizeMark)
+        control.addChild(restoreMark)
+
+        let chrome = {
+            minimized: 0
+            restoreH: h
+            bar: bar
+            body: body
+            content: content
+            minimize: null
+            restore: null
+            toggleMinimize: null
+        }
+        n.data = chrome
+        let minimize = || {
+            if chrome.minimized == 1 {
+                return n
+            }
+            chrome.minimized = 1
+            chrome.restoreH = n.h
+            body.removeChild(content)
+            n.constraints.height = Resizer.exact(barHeight)
+            n.h = barHeight
+            minimizeMark.setVisible(0)
+            restoreMark.setVisible(1)
+            n.markLayout()
+            n
+        }
+        let restore = || {
+            if chrome.minimized == 0 {
+                return n
+            }
+            chrome.minimized = 0
+            content.constraints.width = Resizer.matchParent
+            content.constraints.height = Resizer.fit
+            content.constraints.linear.weight = 1
+            body.addChild(content)
+            n.constraints.height = Resizer.exact(chrome.restoreH)
+            n.h = chrome.restoreH
+            minimizeMark.setVisible(1)
+            restoreMark.setVisible(0)
+            n.markLayout()
+            n
+        }
+        let toggleMinimize = || {
+            if chrome.minimized == 1 { restore() } else { minimize() }
+        }
+        chrome.minimize = minimize
+        chrome.restore = restore
+        chrome.toggleMinimize = toggleMinimize
+
+        control.on(MouseEnterEvent, |e| {
+            control.color = rgb(82, 116, 168)
+            control.markPaint()
+        })
+        control.on(MouseLeaveEvent, |e| {
+            control.color = 0
+            control.markPaint()
+        })
+        control.on(ClickEvent, |e| {
+            e.consume()
+            toggleMinimize()
+        })
+        control.on(DoubleClickEvent, |e| {
+            e.consume()
+        })
+        bar.on(DoubleClickEvent, |e| {
+            e.consume()
+            toggleMinimize()
+        })
+
         let resize = {
             active: 0
             left: 0
@@ -1680,17 +1970,19 @@ let Widgets = {
                     e.consume()
                     let dx = e.x - resize.startX
                     let dy = e.y - resize.startY
+                    let lockedH = if chrome.minimized == 1 { 1 } else { 0 }
+                    let minH = if lockedH == 1 { barHeight } else { resize.minH }
                     let ww = resize.startW
                     let hh = resize.startH
                     let xx = resize.winX
                     let yy = resize.winY
                     if resize.right == 1 { ww = resize.startW + dx }
-                    if resize.bottom == 1 { hh = resize.startH + dy }
+                    if resize.bottom == 1 and lockedH == 0 { hh = resize.startH + dy }
                     if resize.left == 1 {
                         ww = resize.startW - dx
                         xx = resize.winX + dx
                     }
-                    if resize.top == 1 {
+                    if resize.top == 1 and lockedH == 0 {
                         hh = resize.startH - dy
                         yy = resize.winY + dy
                     }
@@ -1700,11 +1992,11 @@ let Widgets = {
                         }
                         ww = resize.minW
                     }
-                    if hh < resize.minH {
+                    if hh < minH {
                         if resize.top == 1 {
-                            yy = resize.winY + resize.startH - resize.minH
+                            yy = resize.winY + resize.startH - minH
                         }
-                        hh = resize.minH
+                        hh = minH
                     }
                     n.constraints.width = Resizer.exact(ww)
                     n.constraints.height = Resizer.exact(hh)
@@ -1714,7 +2006,7 @@ let Widgets = {
                     n.y = yy
                     n.w = ww
                     n.h = hh
-                    if content.data != null and content.data.onResize != null {
+                    if lockedH == 0 and content.data != null and content.data.onResize != null {
                         content.data.onResize(ww, hh)
                     }
                     n.markLayout()
@@ -1736,6 +2028,7 @@ let Widgets = {
         addHandle("tr", "nesw", :end, :start, 22, 22)
         addHandle("bl", "nesw", :start, :end, 22, 22)
         addHandle("br", "nwse", :end, :end, 22, 22)
+        n.addChild(control)
         n
     }
 }
@@ -1882,6 +2175,19 @@ let Paint = {
         list[i + 9] = color
         list[i + 10] = offsetX
         list[i + 11] = offsetY
+    }
+
+    glass: |list, x, y, w, h, radius, tint, tintAlpha, blur| {
+        let i = list.length
+        list[i] = OP_BACKDROP
+        list[i + 1] = x
+        list[i + 2] = y
+        list[i + 3] = w
+        list[i + 4] = h
+        list[i + 5] = radius
+        list[i + 6] = tint
+        list[i + 7] = tintAlpha
+        list[i + 8] = blur
     }
 
     roundRect: |list, x, y, w, h, radius, color| {
@@ -2549,10 +2855,15 @@ let Windows = {
     OP_GLYPH,
     OP_ROUND_RECT,
     OP_ROUND_TOP,
+    OP_BACKDROP,
     OP_ARITY,
     OP_X,
     OP_Y,
     rgb,
+    Effects,
+    Shadow,
+    Glass,
+    Blur,
     VisualTraits,
     RectVisual,
     SplitterVisual,

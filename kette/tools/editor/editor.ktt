@@ -48,11 +48,7 @@ let build = |font| {
             popup.color = ui.rgb(250, 250, 250)
             popup.radius = 8
             popup.clip = 1
-            popup.shadow = 1
-            popup.shadowColor = ui.rgb(0, 0, 0)
-            popup.shadowBlur = 12
-            popup.shadowOffset = 4
-            popup.shadowExtent = 18
+            popup.setShadow(ui.Shadow.new(ui.rgb(0, 0, 0), 12, 4))
             popup.constraints.width = ui.Resizer.exact(300)
             popup.constraints.height = ui.Resizer.exact(96)
             popup.visible = 0

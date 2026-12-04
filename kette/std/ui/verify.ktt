@@ -1,4 +1,4 @@
-let { OP_CLIP, OP_CLIP_POP, OP_GLYPH, OP_RECT, OP_ROUND_RECT, OP_ROUND_TOP, OP_SHADOW, ... } = std.ui
+let { OP_BACKDROP, OP_CLIP, OP_CLIP_POP, OP_GLYPH, OP_RECT, OP_ROUND_RECT, OP_ROUND_TOP, OP_SHADOW, ... } = std.ui
 
 let Expect = {
     checks: 0
@@ -192,6 +192,13 @@ let PaintCheck = {
                         visit(flat.length, depth)
                     } else {
                         visit(i + 7, depth)
+                    }
+                } else if op == OP_BACKDROP {
+                    if i + 8 >= flat.length {
+                        out.push("backdrop-truncated " + i)
+                        visit(flat.length, depth)
+                    } else {
+                        visit(i + 9, depth)
                     }
                 } else if op == OP_GLYPH {
                     if i + 11 >= flat.length {

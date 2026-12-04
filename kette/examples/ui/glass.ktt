@@ -1,0 +1,16 @@
+// Liquid glass demo.
+// Run: cargo run --release -p vm -- kette/examples/ui/glass.ktt
+
+KetteTools.evalFile("kette/std/startup.ktt")
+
+globalThis.app = {}
+std.packages.addRoot(app, "kette/examples/ui", "app")
+std.packages.ensure("app")
+
+app.sceneName = "glass_scene"
+app.ui_app.run({
+    title: "kette liquid glass"
+    width: 1000
+    height: 700
+    showFps: 1
+})

@@ -18,11 +18,11 @@ struct Group {
 
 struct PushData {
     uint instances;
+    uint instance_base;
     float screen_width;
     float screen_height;
-    float pad;
     uint sampler;
-    float pad2;
+    uint backdrop;
     float pad3;
     float pad4;
     uint groups;
@@ -80,9 +80,23 @@ float3 srgbToLinear(float3 c) {
     return lerp(low, high, step(0.04045, c));
 }
 
+// 0.5 * erfc(x / sqrt(2)): a gaussian-blurred half-plane edge.
+float gaussianEdge(float distance, float sigma) {
+    float x = distance / (sigma * 1.41421356237);
+    float ax = abs(x);
+    float t = 1.0 / (1.0 + 0.3275911 * ax);
+    float poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 +
+        t * (-1.453152027 + t * 1.061405429))));
+    float erf = 1.0 - poly * exp(-ax * ax);
+    if (x < 0.0) {
+        erf = -erf;
+    }
+    return 0.5 * (1.0 - erf);
+}
+
 [shader("vertex")]
 VertexOutput vertexMain(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
-    Instance instance = instance_buffers[pc.instances][instance_id];
+    Instance instance = instance_buffers[pc.instances][instance_id + pc.instance_base];
 
     uint packed_atlas = uint(instance.px_atlas + 0.5);
     float px_range = float(packed_atlas & 15u);
@@ -140,6 +154,30 @@ float4 fragmentMain(VertexOutput input) : SV_Target0 {
         discard;
     }
 
+    if (input.mode > 4.5) {
+        float2 halfSize = input.size * 0.5;
+        float2 p = input.local - halfSize;
+        float radius = clamp(input.shape.x, 0.0, min(halfSize.x, halfSize.y));
+        float2 q = abs(p) - (halfSize - radius);
+        float dist = length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
+        float mask = saturate(0.5 - dist);
+        if (mask <= 0.0) {
+            discard;
+        }
+
+        float2 screen = float2(pc.screen_width, pc.screen_height);
+        float2 uv = input.world / screen;
+        float4 blurred = sampled_images[pc.backdrop].Sample(samplers[pc.sampler], uv);
+        float3 tint = srgbToLinear(input.color.rgb);
+        float3 color = lerp(blurred.rgb, tint, input.color.a);
+        float luma = dot(color, float3(0.2126, 0.7152, 0.0722));
+        color = lerp(float3(luma, luma, luma), color, 1.15);
+
+        float noise = frac(sin(dot(input.world, float2(12.9898, 78.233))) * 43758.5453);
+        color += (noise - 0.5) * 0.012;
+        return float4(color, mask);
+    }
+
     if (input.mode > 1.5) {
         float2 inset = input.inset;
         float2 inner = max(input.size - inset * 2.0, float2(0.0, 0.0));
@@ -155,7 +193,9 @@ float4 fragmentMain(VertexOutput input) : SV_Target0 {
         if (input.mode > 2.5) {
             alpha = saturate(0.5 - dist);
         } else {
-            alpha = saturate(1.0 - smoothstep(0.0, max(input.shape.y, 0.001), dist)) * input.color.a;
+            // CSS-style blur radius: standard deviation is half the radius.
+            float sigma = max(input.shape.y * 0.5, 0.001);
+            alpha = gaussianEdge(dist, sigma) * input.color.a;
         }
         return float4(srgbToLinear(input.color.rgb), alpha);
     }

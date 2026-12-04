@@ -8,8 +8,17 @@ let win = Widgets.Window("w", 20, 20, 200, 150, Widgets.Box(0, 0, rgb(1, 2, 3)))
 space.root.addChild(win)
 space.pulse()
 
-let br = win.children[win.children.length - 1]
-let tl = win.children[5]
+let find = |parent, name| {
+    let found = null
+    parent.children.forEach(|child| {
+        if child.name == name {
+            found = child
+        }
+    })
+    found
+}
+let br = find(win, "resize-br")
+let tl = find(win, "resize-tl")
 Test.assert(br.cursor, "nwse")
 Test.assert(tl.cursor, "nwse")
 
@@ -45,7 +54,7 @@ let textWin = Widgets.Window("text", 20, 200, 420, 180, text)
 space.root.addChild(textWin)
 space.pulse()
 let before = text.data.lineCount
-let textBr = textWin.children[textWin.children.length - 1]
+let textBr = find(textWin, "resize-br")
 textBr.dispatchEvent(DragStartEvent.create({ x: 100, y: 100 }))
 textBr.dispatchEvent(DragEvent.create({ x: -240, y: 0 }))
 space.pulse()

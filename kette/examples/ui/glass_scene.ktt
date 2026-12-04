@@ -1,0 +1,90 @@
+let ui = std.ui
+
+let build = |width, height, font| {
+    let space = ui.Space.new(width, height)
+    space.root.color = ui.rgb(18, 22, 34)
+
+    let panel = |x, y, w, h, color, radius| {
+        let node = ui.Widgets.Box(w, h, color)
+        node.radius = radius
+        node.constraints.position = { x, y }
+        node.x = x
+        node.y = y
+        node.w = w
+        node.h = h
+        node
+    }
+
+    space.root.addChild(panel(-80, -60, 460, 300, ui.rgb(44, 104, 156), 36))
+    space.root.addChild(panel(330, 40, 520, 260, ui.rgb(154, 76, 96), 48))
+    space.root.addChild(panel(80, 330, 620, 300, ui.rgb(46, 126, 104), 42))
+    space.root.addChild(panel(700, 380, 360, 320, ui.rgb(152, 118, 52), 30))
+
+    let label = |text, color, w| {
+        let node = ui.Widgets.Text(text, color)
+        node.data.font = font
+        node.constraints.width = ui.Resizer.exact(w)
+        node
+    }
+
+    let glassWindow = |title, x, y, w, h, tint, alpha, blur| {
+        let body = ui.Widgets.Col(ui.Insets.all(14), 6, [
+            label(title, ui.rgb(244, 248, 255), w - 28),
+            label("Blurred and refracted backdrop", ui.rgb(212, 226, 244), w - 28),
+            label("blur " + blur + "  tint " + alpha, ui.rgb(190, 208, 230), w - 28)
+        ])
+        let window = ui.Widgets.Window(title, x, y, w, h, body)
+        window.color = 0
+        window.radius = 14
+        window.children[0].children[0].roundTop = 14
+        window.children[0].children[0].color = ui.rgb(38, 56, 88)
+        window.setBackdrop(ui.Glass.new(tint, alpha, blur))
+        window.clearShadow()
+        window
+    }
+
+    let solidBody = ui.Widgets.Col(ui.Insets.all(14), 6, [
+        label("Opaque window", ui.rgb(24, 28, 36), 250),
+        label("Edges behind the glass", ui.rgb(80, 90, 108), 250)
+    ])
+    let solid = ui.Widgets.Window("Solid", 300, 150, 300, 180, solidBody)
+    solid.radius = 14
+    solid.children[0].children[0].roundTop = 14
+    space.root.addChild(solid)
+
+    space.root.addChild(glassWindow(
+        "Liquid glass",
+        90,
+        90,
+        380,
+        230,
+        ui.rgb(230, 242, 255),
+        0.18,
+        24
+    ))
+    space.root.addChild(glassWindow(
+        "More refraction",
+        360,
+        240,
+        400,
+        250,
+        ui.rgb(255, 238, 224),
+        0.22,
+        36
+    ))
+
+    let blurBody = ui.Widgets.Col(ui.Insets.all(14), 6, [
+        label("Content blur", ui.rgb(244, 248, 255), 210),
+        label("This subtree is rendered to a layer", ui.rgb(212, 226, 244), 210),
+        label("and blurred before compositing", ui.rgb(190, 208, 230), 210)
+    ])
+    let blurred = ui.Widgets.Window("Layer", 760, 110, 240, 170, blurBody)
+    blurred.setBlur(ui.Blur.new(10))
+    space.root.addChild(blurred)
+
+    space
+}
+
+{
+    build,
+}

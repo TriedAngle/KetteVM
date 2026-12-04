@@ -12,9 +12,6 @@ let GRID_COLS = 5
 let GRID_ROWS = 6
 
 let TURNS = 6.283185307179586
-let sineAt = |angle| { angle.sin() }
-let cosineAt = |angle| { angle.cos() }
-
 let BODY_COLORS = [
     ui.rgb(245, 245, 248),
     ui.rgb(240, 246, 250),
@@ -171,8 +168,8 @@ let launchWorker = |state, index, win, motion, control| {
                 if motion.angle >= TURNS {
                     motion.angle = motion.angle - TURNS
                 }
-                x = motion.cx + cosineAt(motion.angle) * motion.rx - motion.w / 2
-                y = motion.cy + sineAt(motion.angle) * motion.ry - motion.h / 2
+                x = motion.cx + motion.angle.cos() * motion.rx - motion.w / 2
+                y = motion.cy + motion.angle.sin() * motion.ry - motion.h / 2
             } else {
                 motion.x = motion.x + motion.vx
                 motion.y = motion.y + motion.vy
@@ -200,11 +197,11 @@ let launchWorker = |state, index, win, motion, control| {
             posY.store((y * 1000).floor())
             if control != null {
                 frame = frame + 1
-                let wave = 0.5 + 0.5 * sineAt(frame * 0.045 + control.phase)
+                let wave = 0.5 + 0.5 * (frame * 0.045 + control.phase).sin()
                 let split = control.spanMin + (control.spanMax - control.spanMin) * wave
                 splitAt.store((split * 1000).floor())
                 if control.vsplitter != null and frame % 2 == 0 {
-                    let wave = 0.5 + 0.5 * sineAt(frame * 0.037 + control.phase * 2.1)
+                    let wave = 0.5 + 0.5 * (frame * 0.037 + control.phase * 2.1).sin()
                     vsplitAt.store(((20 + 34 * wave) * 1000).floor())
                 }
             }
@@ -235,17 +232,32 @@ let build = |width, height, font| {
     let state = {
         stop: AtomicI64.new(0)
         workers: []
+        wobbleWindows: []
         boundsW: AtomicI64.new(width)
         boundsH: AtomicI64.new(height)
     }
     app.stressState = state
 
     let space = ui.Space.new(width, height)
-    space.animating = 1
     space.filter(ui.SpaceResizeEvent, |e| {
         state.boundsW.store(e.width)
         state.boundsH.store(e.height)
     })
+
+    let panel = |x, y, w, h, color, radius| {
+        let node = ui.Widgets.Box(w, h, color)
+        node.radius = radius
+        node.constraints.position = { x, y }
+        node.x = x
+        node.y = y
+        node.w = w
+        node.h = h
+        node
+    }
+    space.root.addChild(panel(width * -0.08, height * -0.10, width * 0.58, height * 0.44, ui.rgb(44, 104, 156), 48))
+    space.root.addChild(panel(width * 0.42, height * -0.06, width * 0.62, height * 0.40, ui.rgb(154, 76, 96), 56))
+    space.root.addChild(panel(width * 0.04, height * 0.48, width * 0.66, height * 0.46, ui.rgb(46, 126, 104), 50))
+    space.root.addChild(panel(width * 0.72, height * 0.54, width * 0.42, height * 0.46, ui.rgb(152, 118, 52), 42))
 
     let cellW = width / GRID_COLS
     let cellH = height / GRID_ROWS
@@ -265,6 +277,7 @@ let build = |width, height, font| {
         let radiusX = cellW * (0.18 + (index % 3) * 0.08)
         let radiusY = cellH * (0.16 + (index % 4) * 0.06)
 
+        let glassy = family == 0
         let content = null
         let control = null
         if wobble {
@@ -275,6 +288,10 @@ let build = |width, height, font| {
         } else {
             let mode = if bounce { "bounce / main" } else { "circle / main" }
             content = makeTextBody(index, font, mode, w)
+            if glassy {
+                content.children[0].color = ui.rgb(248, 250, 255)
+                content.children[1].color = ui.rgb(206, 222, 240)
+            }
         }
 
         let startX = 0
@@ -283,8 +300,8 @@ let build = |width, height, font| {
             startX = cx - w / 2 + (index % 3) * 14
             startY = cy - h / 2 + (index % 4) * 10
         } else {
-            startX = cx + cosineAt(angle) * radiusX - w / 2
-            startY = cy + sineAt(angle) * radiusY - h / 2
+            startX = cx + angle.cos() * radiusX - w / 2
+            startY = cy + angle.sin() * radiusY - h / 2
         }
         startX = clamp(startX, 0, (0).max(width - w))
         startY = clamp(startY, 0, (0).max(height - h))
@@ -293,6 +310,13 @@ let build = |width, height, font| {
         win.color = BODY_COLORS[index % BODY_COLORS.length]
         let bar = win.children[0].children[0]
         bar.color = BAR_COLORS[index % BAR_COLORS.length]
+        if glassy {
+            win.color = 0
+            win.radius = 12
+            bar.roundTop = 12
+            win.setBackdrop(ui.Glass.new(ui.rgb(232, 242, 255), 0.24, 20))
+            win.clearShadow()
+        }
 
         let motion = {
             w: w
@@ -311,9 +335,16 @@ let build = |width, height, font| {
         }
 
         space.root.addChild(win)
+        if wobble {
+            state.wobbleWindows.push(win)
+        }
         launchWorker(state, index, win, motion, control)
         index = index + 1
     }
+
+    state.wobbleWindows.forEach(|win| {
+        space.animateShader(win, 8)
+    })
 
     state.workers.forEach(|worker| {
         worker.start()

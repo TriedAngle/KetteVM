@@ -1,0 +1,75 @@
+// Frame-driven animation tasks. The apply callback mutates normal properties,
+// which dirty and damage through the regular UI path.
+let AnimationTraits = {
+    new: |duration, apply| {
+        let animation = self.clone()
+        animation.duration = duration
+        animation.apply = apply
+        animation.active = 0
+        animation.elapsed = 0
+        animation.last = 0
+        animation.onDone = null
+        animation.space = null
+        animation
+    }
+
+    loop: |apply| {
+        self.new(0, apply)
+    }
+
+    start: |space| {
+        if self.active == 0 {
+            self.space = space
+            self.active = 1
+            self.elapsed = 0
+            self.last = space.time
+            space.animations.push(self)
+            space.requestPulse()
+        }
+        self
+    }
+
+    stop: {
+        self.active = 0
+        self
+    }
+
+    tick: {
+        if self.active == 0 {
+            return false
+        }
+        let now = self.space.time
+        let dt = (now - self.last).max(0)
+        self.last = now
+        if self.duration > 0 {
+            self.elapsed = self.elapsed + dt
+            let progress = (self.elapsed / self.duration).min(1)
+            self.apply(progress)
+            if progress >= 1 {
+                self.active = 0
+                if self.onDone != null {
+                    self.onDone()
+                }
+                return false
+            }
+        } else {
+            self.apply(0)
+        }
+        self.active == 1
+    }
+}
+
+let Animation = {
+    traits*: AnimationTraits
+    duration: 0
+    active: 0
+    elapsed: 0
+    last: 0
+    apply: null
+    onDone: null
+    space: null
+}
+
+{
+    Animation,
+}

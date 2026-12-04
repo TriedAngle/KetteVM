@@ -17,15 +17,39 @@ let IDLE_WAIT = 0.5
 
 let UiPush = struct({
     instances: u32
+    instance_base: u32
     screen_width: f32
     screen_height: f32
-    pad: f32
     sampler: u32
-    pad2: f32
+    backdrop: u32
     pad3: f32
     pad4: f32
     groups: u32
     time: f32
+})
+
+let BlurPush = struct({
+    source: u32
+    sampler: u32
+    texel_x: f32
+    texel_y: f32
+    dir_x: f32
+    dir_y: f32
+    sigma: f32
+    pad: f32
+})
+
+let LayerPush = struct({
+    image: u32
+    sampler: u32
+    screen_x: f32
+    screen_y: f32
+    x: f32
+    y: f32
+    width: f32
+    height: f32
+    radius: f32
+    pad0: f32
 })
 
 let CompositePush = struct({
@@ -269,13 +293,15 @@ let fillOps = |list, from, to, instances, startX, startY, startW, startH, startG
                 let color = list[i + 9]
                 let offsetX = list[i + 10]
                 let offsetY = list[i + 11]
-                let pad = spread + blur
+                // Three sigma of margin contains the gaussian tail; spread
+                // grows the silhouette itself.
+                let margin = blur * 1.5
                 writePanel(
-                    x + offsetX - pad,
-                    y + offsetY - pad,
-                    w + pad * 2,
-                    h + pad * 2,
-                    pad,
+                    x + offsetX - spread - margin,
+                    y + offsetY - spread - margin,
+                    w + spread * 2 + margin * 2,
+                    h + spread * 2 + margin * 2,
+                    margin,
                     radius + spread,
                     blur,
                     alpha,
@@ -305,6 +331,17 @@ let fillOps = |list, from, to, instances, startX, startY, startW, startH, startG
                     4
                 )
                 i = i + 7
+            } else if item == ui.OP_BACKDROP {
+                writePanel(
+                    list[i + 1], list[i + 2], list[i + 3], list[i + 4],
+                    0,
+                    list[i + 5],
+                    list[i + 8],
+                    (list[i + 7] * 255).floor(),
+                    list[i + 6],
+                    5
+                )
+                i = i + 9
             } else if item == ui.OP_CLIP {
                 let at = depth * 4
                 stack[at] = clipX
@@ -373,30 +410,32 @@ let segmentInstances = |seg, space, segmentData, sceneW, sceneH, baseCount| {
     )
 }
 
-let repackSegments = |space, segmentData, instanceBuffer, sceneW, sceneH| {
+let repackSegments = |space, segmentData, instanceBuffer, sceneW, sceneH, barrierData| {
     let cursor = 0
     space.plan.forEach(|seg| {
-        let start = cursor
-        let total = segmentInstances(seg, space, segmentData, sceneW, sceneH, start)
-        let count = total - start
-        let slack = SLACK_MIN.max((count / 4).floor())
-        let capacity = count + slack
-        if start + capacity > CAPACITY {
-            capacity = count.max(CAPACITY - start)
+        if seg.kind < 2 {
+            let start = cursor
+            let total = segmentInstances(seg, space, segmentData, sceneW, sceneH, start)
+            let count = total - start
+            let slack = SLACK_MIN.max((count / 4).floor())
+            let capacity = count + slack
+            if start + capacity > CAPACITY {
+                capacity = count.max(CAPACITY - start)
+            }
+            let gap = start + count
+            let end = start + capacity
+            while gap < end {
+                let base = gap * FLOATS
+                segmentData[base + 2] = 0.0
+                segmentData[base + 3] = 0.0
+                segmentData[base + 13] = 0.0
+                gap = gap + 1
+            }
+            seg.start = start
+            seg.count = count
+            seg.capacity = capacity
+            cursor = start + capacity
         }
-        let gap = start + count
-        let end = start + capacity
-        while gap < end {
-            let base = gap * FLOATS
-            segmentData[base + 2] = 0.0
-            segmentData[base + 3] = 0.0
-            segmentData[base + 13] = 0.0
-            gap = gap + 1
-        }
-        seg.start = start
-        seg.count = count
-        seg.capacity = capacity
-        cursor = start + capacity
     })
     if cursor > 0 {
         tgpu.bufferWrite(
@@ -405,16 +444,22 @@ let repackSegments = |space, segmentData, instanceBuffer, sceneW, sceneH| {
             segmentData.cast(ffi.u8),
             cursor * INSTANCE_BYTES
         )
+        let total = cursor * FLOATS
+        let i = 0
+        while i < total {
+            barrierData[i] = segmentData[i]
+            i = i + 1
+        }
     }
     cursor
 }
 
 // Regenerate only the segments the UI reported as changed. Slack keeps a
 // changing segment in place instead of repacking the whole plan.
-let applySegments = |space, segmentData, instanceBuffer, sceneW, sceneH, currentCount| {
+let applySegments = |space, segmentData, instanceBuffer, sceneW, sceneH, currentCount, barrierData| {
     let changes = space.takeSegmentChanges()
     if changes.full == 1 {
-        return repackSegments(space, segmentData, instanceBuffer, sceneW, sceneH)
+        return repackSegments(space, segmentData, instanceBuffer, sceneW, sceneH, barrierData)
     }
     let repack = 0
     changes.segments.forEach(|seg| {
@@ -440,12 +485,18 @@ let applySegments = |space, segmentData, instanceBuffer, sceneW, sceneH, current
                     segmentData.cast(ffi.u8),
                     upload * INSTANCE_BYTES
                 )
+                let total = upload * FLOATS
+                let i = 0
+                while i < total {
+                    barrierData[seg.start * FLOATS + i] = segmentData[i]
+                    i = i + 1
+                }
             }
             seg.count = count
         }
     })
     if repack == 1 {
-        repackSegments(space, segmentData, instanceBuffer, sceneW, sceneH)
+        repackSegments(space, segmentData, instanceBuffer, sceneW, sceneH, barrierData)
     } else {
         currentCount
     }
@@ -475,6 +526,79 @@ let uploadGroups = |space, groupBuffer, groupData| {
         groupData.cast(ffi.u8),
         count * GROUP_BYTES
     )
+}
+
+// Backdrop instances are render barriers: everything before one is the source
+// for its blurred layer.
+let collectBarriers = |space, segmentData, groupData| {
+    let barriers = []
+    space.plan.forEach(|seg| {
+        if seg.kind < 2 {
+            let i = seg.start
+            let end = seg.start + seg.count
+            while i < end {
+                let base = i * FLOATS
+                let packed = (segmentData[base + 13] + 0.5).floor()
+                let mode = (packed % 8).floor()
+                if mode == 5 and segmentData[base + 2] > 0 and segmentData[base + 3] > 0 {
+                    let group = (packed / 8).floor()
+                    let groupBase = group * GROUP_FLOATS
+                    let x = segmentData[base + 0] + groupData[groupBase + 0]
+                    let y = segmentData[base + 1] + groupData[groupBase + 1]
+                    let blur = segmentData[base + 7]
+                    let margin = blur * 1.5 + 1
+                    barriers.push({
+                        index: i
+                        x0: x - margin
+                        y0: y - margin
+                        x1: x + segmentData[base + 2] + margin
+                        y1: y + segmentData[base + 3] + margin
+                        nodeX0: x
+                        nodeY0: y
+                        nodeX1: x + segmentData[base + 2]
+                        nodeY1: y + segmentData[base + 3]
+                        sigma: blur * 0.5
+                    })
+                }
+                i = i + 1
+            }
+        }
+    })
+    barriers
+}
+
+// A blurred paint boundary is a composition layer. Its subtree segments are
+// contiguous, so the first and last instance offsets define the layer range.
+let collectLayers = |space| {
+    let layers = []
+    let current = null
+    space.plan.forEach(|seg| {
+        if seg.kind == 2 {
+            current = { node: seg.node, start: -1, end: -1 }
+        } else if seg.kind == 3 {
+            if current != null and current.start >= 0 {
+                let node = current.node
+                node.ensureSpatial()
+                node.ensureEffectInsets()
+                current.x0 = node.worldX - node.effectL
+                current.y0 = node.worldY - node.effectT
+                current.x1 = node.worldX + node.w + node.effectR
+                current.y1 = node.worldY + node.h + node.effectB
+                current.nodeX0 = node.worldX
+                current.nodeY0 = node.worldY
+                current.nodeX1 = node.worldX + node.w
+                current.nodeY1 = node.worldY + node.h
+                layers.push(current)
+            }
+            current = null
+        } else if current != null and seg.count > 0 {
+            if current.start < 0 {
+                current.start = seg.start
+            }
+            current.end = seg.start + seg.count
+        }
+    })
+    layers
 }
 
 let loadScene = |width, height| {
@@ -693,6 +817,32 @@ let run = |options| {
         blend: tgpu.Blend.disabled
     })
 
+    let blur_shader = gpu.shaderSlang("kette/examples/ui/blur.slang")
+    let blur_push = gpu.pushConstants(BlurPush)
+    let blur_pipeline = gpu.renderPipeline({
+        shader: blur_shader
+        vertexEntry: "vertexMain"
+        fragmentEntry: "fragmentMain"
+        colorFormats: [color_format]
+        bindless,
+        pushConstants: blur_push
+        cull: tgpu.CullMode.none
+        blend: tgpu.Blend.disabled
+    })
+
+    let layer_shader = gpu.shaderSlang("kette/examples/ui/layer.slang")
+    let layer_push = gpu.pushConstants(LayerPush)
+    let layer_pipeline = gpu.renderPipeline({
+        shader: layer_shader
+        vertexEntry: "vertexMain"
+        fragmentEntry: "fragmentMain"
+        colorFormats: [color_format]
+        bindless,
+        pushConstants: layer_push
+        cull: tgpu.CullMode.none
+        blend: tgpu.Blend.alpha
+    })
+
     // The UI renders into a persistent offscreen image. Damage rectangles
     // scissor the redraw; the composite pass copies the image to the swapchain.
     let offscreen = null
@@ -748,6 +898,123 @@ let run = |options| {
         offscreen_height = h
     }
     makeOffscreen(width, height)
+
+    let scratch_h = null
+    let scratch_v = null
+    let scratch_h_sampled = -1
+    let scratch_v_sampled = -1
+    let makeScratch = |w, h| {
+        if scratch_h != null {
+            gpu.deviceWaitIdle()
+            tgpu.viewImageDestroy(scratch_h)
+            tgpu.viewImageDestroy(scratch_v)
+        }
+        let create = || {
+            tgpu.textureCreate(
+                queue,
+                gpu.device,
+                tgpu.viewImageDesc({
+                    image: tgpu.imageDesc({
+                        format: color_format
+                        width: w
+                        height: h
+                        usage: tgpu.ImageUsage.sampled ||| tgpu.ImageUsage.colorAttachment
+                        memory: tgpu.MemoryPreset.gpuOnly
+                        hostAccess: tgpu.HostAccess.none
+                        initialLayout: tgpu.ImageLayout.null
+                    })
+                    sampler: tgpu.samplerDesc({
+                        mag: tgpu.Filter.linear
+                        min: tgpu.Filter.linear
+                        mipmap: tgpu.SamplerMipmapMode.nearest
+                        addressU: tgpu.SamplerAddressMode.clampToEdge
+                        addressV: tgpu.SamplerAddressMode.clampToEdge
+                        addressW: tgpu.SamplerAddressMode.clampToEdge
+                    })
+                }),
+                empty_data,
+                0
+            )
+        }
+        scratch_h = create()
+        scratch_v = create()
+        if scratch_h_sampled < 0 {
+            scratch_h_sampled = gpu.bindlessAddSampledImage({
+                bindless,
+                image: scratch_h,
+                layout: tgpu.ImageLayout.fragment
+            })
+            scratch_v_sampled = gpu.bindlessAddSampledImage({
+                bindless,
+                image: scratch_v,
+                layout: tgpu.ImageLayout.fragment
+            })
+        } else {
+            gpu.bindlessUpdateSampledImage({
+                bindless,
+                handle: scratch_h_sampled,
+                image: scratch_h,
+                layout: tgpu.ImageLayout.fragment
+            })
+            gpu.bindlessUpdateSampledImage({
+                bindless,
+                handle: scratch_v_sampled,
+                image: scratch_v,
+                layout: tgpu.ImageLayout.fragment
+            })
+        }
+        ui_push.backdrop = scratch_v_sampled
+    }
+    makeScratch(width, height)
+
+    let layer_image = null
+    let layer_sampled = -1
+    let makeLayer = |w, h| {
+        if layer_image != null {
+            gpu.deviceWaitIdle()
+            tgpu.viewImageDestroy(layer_image)
+        }
+        layer_image = tgpu.textureCreate(
+            queue,
+            gpu.device,
+            tgpu.viewImageDesc({
+                image: tgpu.imageDesc({
+                    format: color_format
+                    width: w
+                    height: h
+                    usage: tgpu.ImageUsage.sampled ||| tgpu.ImageUsage.colorAttachment
+                    memory: tgpu.MemoryPreset.gpuOnly
+                    hostAccess: tgpu.HostAccess.none
+                    initialLayout: tgpu.ImageLayout.null
+                })
+                sampler: tgpu.samplerDesc({
+                    mag: tgpu.Filter.linear
+                    min: tgpu.Filter.linear
+                    mipmap: tgpu.SamplerMipmapMode.nearest
+                    addressU: tgpu.SamplerAddressMode.clampToEdge
+                    addressV: tgpu.SamplerAddressMode.clampToEdge
+                    addressW: tgpu.SamplerAddressMode.clampToEdge
+                })
+            }),
+            empty_data,
+            0
+        )
+        if layer_sampled < 0 {
+            layer_sampled = gpu.bindlessAddSampledImage({
+                bindless,
+                image: layer_image,
+                layout: tgpu.ImageLayout.fragment
+            })
+        } else {
+            gpu.bindlessUpdateSampledImage({
+                bindless,
+                handle: layer_sampled,
+                image: layer_image,
+                layout: tgpu.ImageLayout.fragment
+            })
+        }
+    }
+    makeLayer(width, height)
 
     let space = try {
         loadScene(width, height)
@@ -809,7 +1076,8 @@ let run = |options| {
             let elapsed = now - fps.start
             if elapsed >= 0.5 {
                 let value = ((fps.frames / elapsed) * 10).round() / 10
-                fps.text.data.text = "FPS " + value
+                let active = fps.frames >= 4
+                fps.text.data.text = if active { "FPS " + value } else { "FPS idle" }
                 fps.text.markLayout()
                 fps.frames = 0
                 fps.start = now
@@ -962,6 +1230,7 @@ let run = |options| {
     })
 
     let segment_data = ffi.array(ffi.f32, CAPACITY * FLOATS).new()
+    let barrier_data = ffi.array(ffi.f32, CAPACITY * FLOATS).new()
     let attachments = gpu.array(tgpu.ColorAttachment, 1)
     let render_info = gpu.own(tgpu.renderDesc({ colorCount: 1, colors: attachments }))
     ui_push.instances = instance_index
@@ -974,6 +1243,362 @@ let run = |options| {
         })
     }
 
+    let drawInstances = |recorder, view, first, count, loadOp, clip, clearColor| {
+        gpu.writeColorAttachment({
+            attachments,
+            index: 0
+            view
+            layout: tgpu.ImageLayout.color
+            load: loadOp
+            store: tgpu.StoreOp.store
+            clearColor
+        })
+        render_info.width = extent.width
+        render_info.height = extent.height
+        ui_push.instance_base = first
+        gpu.render({
+            recorder,
+            desc: render_info
+            pipeline,
+            bindless,
+            pushConstants: ui_push
+        }, |r| {
+            let x = 0
+            let y = 0
+            let width = extent.width
+            let height = extent.height
+            if clip != null {
+                x = clip.x0.floor()
+                y = clip.y0.floor()
+                let right = extent.width.min(clip.x1.ceil())
+                let bottom = extent.height.min(clip.y1.ceil())
+                width = (0).max(right - x)
+                height = (0).max(bottom - y)
+            }
+            gpu.recorderScissor({ recorder: r, x, y, width, height })
+            if count > 0 {
+                gpu.recorderDraw({
+                    recorder: r,
+                    firstVertex: 0
+                    vertexCount: 6
+                    firstInstance: 0
+                    instanceCount: count
+                })
+            }
+        })
+    }
+
+    let drawUi = |recorder, first, count, loadOp, clip| {
+        drawInstances(
+            recorder,
+            tgpu.viewImageView(offscreen),
+            first,
+            count,
+            loadOp,
+            clip,
+            [0.05, 0.05, 0.06, 1.0]
+        )
+    }
+
+    let blurCapture = |recorder, barrier, dirty| {
+        let x0 = (0).max(barrier.x0.floor())
+        let y0 = (0).max(barrier.y0.floor())
+        let x1 = extent.width.min(barrier.x1.ceil())
+        let y1 = extent.height.min(barrier.y1.ceil())
+        if dirty != null {
+            let margin = (barrier.nodeX0 - barrier.x0).max(0)
+            x0 = (0).max((dirty.x0.max(barrier.nodeX0) - margin).floor())
+            y0 = (0).max((dirty.y0.max(barrier.nodeY0) - margin).floor())
+            x1 = extent.width.min((dirty.x1.min(barrier.nodeX1) + margin).ceil())
+            y1 = extent.height.min((dirty.y1.min(barrier.nodeY1) + margin).ceil())
+        }
+        if x1 <= x0 or y1 <= y0 {
+            return
+        }
+        let width = x1 - x0
+        let height = y1 - y0
+        render_info.width = extent.width
+        render_info.height = extent.height
+
+        gpu.recorderTransitionImage({
+            recorder,
+            image: offscreen,
+            layout: tgpu.ImageLayout.fragment
+        })
+        gpu.recorderTransitionImage({
+            recorder,
+            image: scratch_h,
+            layout: tgpu.ImageLayout.color
+        })
+        blur_push.source = offscreen_sampled
+        blur_push.sampler = ui_push.sampler
+        blur_push.texel_x = 1.0 / extent.width
+        blur_push.texel_y = 1.0 / extent.height
+        blur_push.dir_x = 1.0
+        blur_push.dir_y = 0.0
+        blur_push.sigma = barrier.sigma
+        gpu.writeColorAttachment({
+            attachments,
+            index: 0
+            view: tgpu.viewImageView(scratch_h)
+            layout: tgpu.ImageLayout.color
+            load: tgpu.LoadOp.dontCare
+            store: tgpu.StoreOp.store
+            clearColor: [0.0, 0.0, 0.0, 1.0]
+        })
+        gpu.render({
+            recorder,
+            desc: render_info
+            pipeline: blur_pipeline
+            bindless,
+            pushConstants: blur_push
+        }, |r| {
+            gpu.recorderScissor({ recorder: r, x: x0, y: y0, width, height })
+            gpu.recorderDraw({
+                recorder: r
+                firstVertex: 0
+                vertexCount: 3
+                firstInstance: 0
+                instanceCount: 1
+            })
+        })
+        gpu.recorderTransitionImage({
+            recorder,
+            image: scratch_h,
+            layout: tgpu.ImageLayout.fragment
+        })
+        gpu.recorderTransitionImage({
+            recorder,
+            image: scratch_v,
+            layout: tgpu.ImageLayout.color
+        })
+        blur_push.source = scratch_h_sampled
+        blur_push.dir_x = 0.0
+        blur_push.dir_y = 1.0
+        gpu.writeColorAttachment({
+            attachments,
+            index: 0
+            view: tgpu.viewImageView(scratch_v)
+            layout: tgpu.ImageLayout.color
+            load: tgpu.LoadOp.dontCare
+            store: tgpu.StoreOp.store
+            clearColor: [0.0, 0.0, 0.0, 1.0]
+        })
+        gpu.render({
+            recorder,
+            desc: render_info
+            pipeline: blur_pipeline
+            bindless,
+            pushConstants: blur_push
+        }, |r| {
+            gpu.recorderScissor({ recorder: r, x: x0, y: y0, width, height })
+            gpu.recorderDraw({
+                recorder: r
+                firstVertex: 0
+                vertexCount: 3
+                firstInstance: 0
+                instanceCount: 1
+            })
+        })
+        gpu.recorderTransitionImage({
+            recorder,
+            image: scratch_v,
+            layout: tgpu.ImageLayout.fragment
+        })
+        gpu.recorderTransitionImage({
+            recorder,
+            image: offscreen,
+            layout: tgpu.ImageLayout.color
+        })
+    }
+
+    let renderLayer = |recorder, layer, clip| {
+        let node = layer.node
+        let sigma = node.effects.blur.radius * 0.5
+        let x0 = (0).max(layer.x0.floor())
+        let y0 = (0).max(layer.y0.floor())
+        let x1 = extent.width.min(layer.x1.ceil())
+        let y1 = extent.height.min(layer.y1.ceil())
+        if clip != null {
+            x0 = (0).max((clip.x0.max(layer.x0)).floor())
+            y0 = (0).max((clip.y0.max(layer.y0)).floor())
+            x1 = extent.width.min((clip.x1.min(layer.x1)).ceil())
+            y1 = extent.height.min((clip.y1.min(layer.y1)).ceil())
+        }
+        if x1 <= x0 or y1 <= y0 {
+            return
+        }
+        let layerClip = { x0: x0, y0: y0, x1: x1, y1: y1 }
+        let composite = {
+            x0: (0).max(layer.nodeX0.floor())
+            y0: (0).max(layer.nodeY0.floor())
+            x1: extent.width.min(layer.nodeX1.ceil())
+            y1: extent.height.min(layer.nodeY1.ceil())
+        }
+        if clip != null {
+            composite.x0 = (composite.x0).max(clip.x0)
+            composite.y0 = (composite.y0).max(clip.y0)
+            composite.x1 = (composite.x1).min(clip.x1)
+            composite.y1 = (composite.y1).min(clip.y1)
+        }
+
+        gpu.recorderTransitionImage({
+            recorder,
+            image: layer_image,
+            layout: tgpu.ImageLayout.color
+        })
+        drawInstances(
+            recorder,
+            tgpu.viewImageView(layer_image),
+            layer.start,
+            layer.end - layer.start,
+            tgpu.LoadOp.clear,
+            layerClip,
+            [0.0, 0.0, 0.0, 0.0]
+        )
+        gpu.recorderTransitionImage({
+            recorder,
+            image: layer_image,
+            layout: tgpu.ImageLayout.fragment
+        })
+
+        render_info.width = extent.width
+        render_info.height = extent.height
+        gpu.recorderTransitionImage({
+            recorder,
+            image: scratch_h,
+            layout: tgpu.ImageLayout.color
+        })
+        blur_push.source = layer_sampled
+        blur_push.sampler = ui_push.sampler
+        blur_push.texel_x = 1.0 / extent.width
+        blur_push.texel_y = 1.0 / extent.height
+        blur_push.dir_x = 1.0
+        blur_push.dir_y = 0.0
+        blur_push.sigma = sigma
+        gpu.writeColorAttachment({
+            attachments,
+            index: 0
+            view: tgpu.viewImageView(scratch_h)
+            layout: tgpu.ImageLayout.color
+            load: tgpu.LoadOp.dontCare
+            store: tgpu.StoreOp.store
+            clearColor: [0.0, 0.0, 0.0, 0.0]
+        })
+        gpu.render({
+            recorder,
+            desc: render_info
+            pipeline: blur_pipeline
+            bindless,
+            pushConstants: blur_push
+        }, |r| {
+            gpu.recorderScissor({
+                recorder: r
+                x: x0
+                y: y0
+                width: x1 - x0
+                height: y1 - y0
+            })
+            gpu.recorderDraw({
+                recorder: r
+                firstVertex: 0
+                vertexCount: 3
+                firstInstance: 0
+                instanceCount: 1
+            })
+        })
+        gpu.recorderTransitionImage({
+            recorder,
+            image: scratch_h,
+            layout: tgpu.ImageLayout.fragment
+        })
+        gpu.recorderTransitionImage({
+            recorder,
+            image: scratch_v,
+            layout: tgpu.ImageLayout.color
+        })
+        blur_push.source = scratch_h_sampled
+        blur_push.dir_x = 0.0
+        blur_push.dir_y = 1.0
+        gpu.writeColorAttachment({
+            attachments,
+            index: 0
+            view: tgpu.viewImageView(scratch_v)
+            layout: tgpu.ImageLayout.color
+            load: tgpu.LoadOp.dontCare
+            store: tgpu.StoreOp.store
+            clearColor: [0.0, 0.0, 0.0, 0.0]
+        })
+        gpu.render({
+            recorder,
+            desc: render_info
+            pipeline: blur_pipeline
+            bindless,
+            pushConstants: blur_push
+        }, |r| {
+            gpu.recorderScissor({
+                recorder: r
+                x: x0
+                y: y0
+                width: x1 - x0
+                height: y1 - y0
+            })
+            gpu.recorderDraw({
+                recorder: r
+                firstVertex: 0
+                vertexCount: 3
+                firstInstance: 0
+                instanceCount: 1
+            })
+        })
+        gpu.recorderTransitionImage({
+            recorder,
+            image: scratch_v,
+            layout: tgpu.ImageLayout.fragment
+        })
+
+        layer_push.image = scratch_v_sampled
+        layer_push.sampler = ui_push.sampler
+        layer_push.screen_x = extent.width
+        layer_push.screen_y = extent.height
+        layer_push.x = layer.nodeX0
+        layer_push.y = layer.nodeY0
+        layer_push.width = layer.nodeX1 - layer.nodeX0
+        layer_push.height = layer.nodeY1 - layer.nodeY0
+        layer_push.radius = node.radius
+        gpu.writeColorAttachment({
+            attachments,
+            index: 0
+            view: tgpu.viewImageView(offscreen)
+            layout: tgpu.ImageLayout.color
+            load: tgpu.LoadOp.load
+            store: tgpu.StoreOp.store
+            clearColor: [0.05, 0.05, 0.06, 1.0]
+        })
+        gpu.render({
+            recorder,
+            desc: render_info
+            pipeline: layer_pipeline
+            bindless,
+            pushConstants: layer_push
+        }, |r| {
+            gpu.recorderScissor({
+                recorder: r
+                x: composite.x0.floor()
+                y: composite.y0.floor()
+                width: (0).max(composite.x1.ceil() - composite.x0.floor())
+                height: (0).max(composite.y1.ceil() - composite.y0.floor())
+            })
+            gpu.recorderDraw({
+                recorder: r
+                firstVertex: 0
+                vertexCount: 3
+                firstInstance: 0
+                instanceCount: 1
+            })
+        })
+    }
+
     let lastRenderVersion = 0
     let lastCursor = null
     let lastTime = 0
@@ -982,7 +1607,7 @@ let run = |options| {
 
     while window.isOpen() {
         let rendered = 0
-        if space.isPulseRequested() or exposed == 1 {
+        if space.isPulseRequested() or space.shaderNodes.length > 0 or exposed == 1 {
             // Short run-loop wait services the macOS input method; pure polling
             // starves it while animations keep requesting frames.
             window.waitEventsTimeout(0.001)
@@ -1026,13 +1651,15 @@ let run = |options| {
         }
 
         if space.renderVersion != lastRenderVersion or resized or exposed == 1 or
-            space.animating == 1 {
+            space.shaderNodes.length > 0 {
             let acquired = gpu.acquireFrame(swapchain)
             let frame = acquired.frame
             extent = acquired.extent
 
             if offscreen == null or offscreen_width != extent.width or offscreen_height != extent.height {
                 makeOffscreen(extent.width, extent.height)
+                makeScratch(extent.width, extent.height)
+                makeLayer(extent.width, extent.height)
                 space.invalidatePaint()
                 space.pulse()
             }
@@ -1043,21 +1670,128 @@ let run = |options| {
                 instance_buffer,
                 extent.width,
                 extent.height,
-                instanceCount
+                instanceCount,
+                barrier_data
             )
             uploadGroups(space, group_buffer, group_data)
 
             ui_push.screen_width = extent.width
             ui_push.screen_height = extent.height
             ui_push.time = window.time()
+            ui_push.backdrop = scratch_v_sampled
+
+            let shaderDirty = null
+            if space.shaderNodes.length > 0 {
+                space.shaderNodes.forEach(|entry| {
+                    let node = entry.node
+                    node.ensureSpatial()
+                    let x0 = (node.worldX - entry.padding).max(node.clipX0)
+                    let y0 = (node.worldY - entry.padding).max(node.clipY0)
+                    let x1 = (node.worldX + node.w + entry.padding).min(node.clipX1)
+                    let y1 = (node.worldY + node.h + entry.padding).min(node.clipY1)
+                    if x1 > x0 and y1 > y0 {
+                        if shaderDirty == null {
+                            shaderDirty = { x0: x0, y0: y0, x1: x1, y1: y1 }
+                        } else {
+                            if x0 < shaderDirty.x0 { shaderDirty.x0 = x0 }
+                            if y0 < shaderDirty.y0 { shaderDirty.y0 = y0 }
+                            if x1 > shaderDirty.x1 { shaderDirty.x1 = x1 }
+                            if y1 > shaderDirty.y1 { shaderDirty.y1 = y1 }
+                        }
+                    }
+                })
+            }
+
+            let barriers = collectBarriers(space, barrier_data, group_data)
+            let layers = collectLayers(space)
+            let effects = []
+            barriers.forEach(|barrier| {
+                effects.push({ kind: 1, position: barrier.index, barrier: barrier })
+            })
+            layers.forEach(|layer| {
+                let nested = false
+                barriers.forEach(|barrier| {
+                    if barrier.index > layer.start and barrier.index < layer.end {
+                        nested = true
+                    }
+                })
+                if !nested {
+                    effects.push({ kind: 2, position: layer.start, layer: layer })
+                }
+            })
+            effects.sort(|a, b| {
+                if a.position < b.position { -1 } else if a.position > b.position { 1 } else { 0 }
+            })
 
             let full = if space.damageFull == 1 or resized or exposed == 1 or
-                space.animating == 1 or space.damage == null {
+                (space.damage == null and shaderDirty == null) {
                 1
             } else {
                 0
             }
-            let damage = space.damage
+            let dirty = if full == 1 { null } else {
+                let d = null
+                if space.damage != null {
+                    d = {
+                        x0: space.damage.x0
+                        y0: space.damage.y0
+                        x1: space.damage.x1
+                        y1: space.damage.y1
+                    }
+                }
+                if shaderDirty != null {
+                    if d == null {
+                        d = {
+                            x0: shaderDirty.x0
+                            y0: shaderDirty.y0
+                            x1: shaderDirty.x1
+                            y1: shaderDirty.y1
+                        }
+                    } else {
+                        if shaderDirty.x0 < d.x0 { d.x0 = shaderDirty.x0 }
+                        if shaderDirty.y0 < d.y0 { d.y0 = shaderDirty.y0 }
+                        if shaderDirty.x1 > d.x1 { d.x1 = shaderDirty.x1 }
+                        if shaderDirty.y1 > d.y1 { d.y1 = shaderDirty.y1 }
+                    }
+                }
+                effects.forEach(|effect| {
+                    if effect.kind == 1 {
+                        let barrier = effect.barrier
+                        if barrier.x0 < d.x1 and barrier.y0 < d.y1 and
+                            barrier.x1 > d.x0 and barrier.y1 > d.y0 {
+                            let margin = (barrier.nodeX0 - barrier.x0).max(0)
+                            let x0 = (d.x0 - margin).max(barrier.nodeX0)
+                            let y0 = (d.y0 - margin).max(barrier.nodeY0)
+                            let x1 = (d.x1 + margin).min(barrier.nodeX1)
+                            let y1 = (d.y1 + margin).min(barrier.nodeY1)
+                            if x1 > x0 and y1 > y0 {
+                                if x0 < d.x0 { d.x0 = x0 }
+                                if y0 < d.y0 { d.y0 = y0 }
+                                if x1 > d.x1 { d.x1 = x1 }
+                                if y1 > d.y1 { d.y1 = y1 }
+                            }
+                        }
+                    } else {
+                        let layer = effect.layer
+                        if layer.x0 < d.x1 and layer.y0 < d.y1 and
+                            layer.x1 > d.x0 and layer.y1 > d.y0 {
+                            let left = (layer.nodeX0 - layer.x0).max(0)
+                            let top = (layer.nodeY0 - layer.y0).max(0)
+                            let right = (layer.x1 - layer.nodeX1).max(0)
+                            let bottom = (layer.y1 - layer.nodeY1).max(0)
+                            let x0 = (d.x0 - left).max(layer.x0)
+                            let y0 = (d.y0 - top).max(layer.y0)
+                            let x1 = (d.x1 + right).min(layer.x1)
+                            let y1 = (d.y1 + bottom).min(layer.y1)
+                            if x0 < d.x0 { d.x0 = x0 }
+                            if y0 < d.y0 { d.y0 = y0 }
+                            if x1 > d.x1 { d.x1 = x1 }
+                            if y1 > d.y1 { d.y1 = y1 }
+                        }
+                    }
+                })
+                d
+            }
 
             let recorder = gpu.recorderBegin({ queue, })
             gpu.recorderTransitionImage({
@@ -1066,43 +1800,49 @@ let run = |options| {
                 layout: tgpu.ImageLayout.color
             })
 
-            gpu.writeColorAttachment({
-                attachments,
-                index: 0
-                view: tgpu.viewImageView(offscreen)
-                layout: tgpu.ImageLayout.color
-                load: if full == 1 { tgpu.LoadOp.clear } else { tgpu.LoadOp.load }
-                store: tgpu.StoreOp.store
-                clearColor: [0.05, 0.05, 0.06, 1.0]
-            })
-
-            render_info.width = extent.width
-            render_info.height = extent.height
-
-            gpu.render({
-                recorder,
-                desc: render_info
-                pipeline,
-                bindless,
-                pushConstants: ui_push
-            }, |recorder| {
-                if full == 0 {
-                    gpu.recorderScissor({
-                        recorder,
-                        x: damage.x0
-                        y: damage.y0
-                        width: damage.x1 - damage.x0
-                        height: damage.y1 - damage.y0
-                    })
-                }
-                gpu.recorderDraw({
+            let firstLoad = if full == 1 { tgpu.LoadOp.clear } else { tgpu.LoadOp.load }
+            let cursor = 0
+            effects.forEach(|effect| {
+                let position = effect.position
+                drawUi(
                     recorder,
-                    firstVertex: 0
-                    vertexCount: 6
-                    firstInstance: 0
-                    instanceCount: instanceCount
-                })
+                    cursor,
+                    position - cursor,
+                    if cursor == 0 { firstLoad } else { tgpu.LoadOp.load },
+                    dirty
+                )
+                if effect.kind == 1 {
+                    let barrier = effect.barrier
+                    let changed = full == 1 or (
+                        dirty != null and
+                        barrier.x0 < dirty.x1 and barrier.y0 < dirty.y1 and
+                        barrier.x1 > dirty.x0 and barrier.y1 > dirty.y0
+                    )
+                    if changed {
+                        blurCapture(recorder, barrier, dirty)
+                        drawUi(recorder, barrier.index, 1, tgpu.LoadOp.load, dirty)
+                    }
+                    cursor = barrier.index + 1
+                } else {
+                    let layer = effect.layer
+                    let changed = full == 1 or (
+                        dirty != null and
+                        layer.x0 < dirty.x1 and layer.y0 < dirty.y1 and
+                        layer.x1 > dirty.x0 and layer.y1 > dirty.y0
+                    )
+                    if changed {
+                        renderLayer(recorder, layer, dirty)
+                    }
+                    cursor = layer.end
+                }
             })
+            drawUi(
+                recorder,
+                cursor,
+                instanceCount - cursor,
+                if cursor == 0 { firstLoad } else { tgpu.LoadOp.load },
+                dirty
+            )
 
             gpu.recorderTransitionImage({
                 recorder,
@@ -1169,10 +1909,6 @@ let run = |options| {
             rendered = 1
         }
 
-        if space.animating == 1 {
-            space.requestPulse()
-        }
-
         let now = window.time()
         if lastTime > 0 {
             space.tick(((now - lastTime) * 1000).floor())
@@ -1191,11 +1927,21 @@ let run = |options| {
     if app.font != null and app.font.destroy != null {
         app.font.destroy()
     }
+    if scratch_h != null {
+        gpu.deviceWaitIdle()
+        tgpu.viewImageDestroy(scratch_h)
+        tgpu.viewImageDestroy(scratch_v)
+    }
+    if layer_image != null {
+        gpu.deviceWaitIdle()
+        tgpu.viewImageDestroy(layer_image)
+    }
     if offscreen != null {
         gpu.deviceWaitIdle()
         tgpu.viewImageDestroy(offscreen)
     }
     segment_data.free()
+    barrier_data.free()
     empty_data.free()
     gpu.dispose()
     window.dispose()

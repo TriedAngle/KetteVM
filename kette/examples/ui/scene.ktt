@@ -87,11 +87,7 @@ let build = |width, height, font| {
     popup.radius = 8
     popup.borderColor = 0
     popup.borderWidth = 0
-    popup.shadow = 1
-    popup.shadowColor = ui.rgb(0, 0, 0)
-    popup.shadowBlur = 12
-    popup.shadowOffset = 4
-    popup.shadowExtent = 18
+    popup.setShadow(ui.Shadow.new(ui.rgb(0, 0, 0), 12, 4))
     popup.clip = 1
     popup.constraints.width = ui.Resizer.exact(260)
     popup.constraints.height = ui.Resizer.exact(64)
@@ -126,7 +122,7 @@ let build = |width, height, font| {
     space.root.addChild(controls_window)
     space.root.addChild(wobble_window)
     space.root.addChild(popup)
-    space.animating = 1
+    space.animateShader(wobble_window, 8)
     space.defer(|| {
         space.keyboard.focus(controls_input)
     })

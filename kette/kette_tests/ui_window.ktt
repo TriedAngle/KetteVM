@@ -1,0 +1,49 @@
+std.packages.ensure("std.ui")
+
+let { ClickEvent, Space, Widgets, rgb, ... } = std.ui
+
+let space = Space.new(400, 300)
+let content = Widgets.Box(0, 0, rgb(30, 40, 50))
+let win = Widgets.Window("w", 10, 10, 200, 150, content)
+space.root.addChild(win)
+space.pulse()
+
+let body = win.children[0]
+Test.assert(win.data.minimized, 0)
+Test.assert(win.h, 150)
+Test.assert(body.children.length, 2)
+Test.assert(body.children[0].name, "titlebar")
+
+win.data.minimize()
+space.pulse()
+Test.assert(win.data.minimized, 1)
+Test.assert(win.data.restoreH, 150)
+Test.assert(win.h, 24)
+Test.assert(body.children.length, 1)
+Test.assert(body.children[0].name, "titlebar")
+Test.assert(content.owner, null)
+Test.assert(content.space, null)
+
+win.data.restore()
+space.pulse()
+Test.assert(win.data.minimized, 0)
+Test.assert(win.h, 150)
+Test.assert(body.children.length, 2)
+Test.assert(content.owner, body)
+Test.assert(content.space, space)
+
+win.data.toggleMinimize()
+space.pulse()
+Test.assert(win.h, 24)
+win.data.toggleMinimize()
+space.pulse()
+Test.assert(win.h, 150)
+
+let control = win.children[win.children.length - 1]
+Test.assert(space.pick(win.x + control.x + 15, win.y + control.y + 12) == control, true)
+control.dispatchEvent(ClickEvent.create({}))
+space.pulse()
+Test.assert(win.h, 24)
+win.data.restore()
+space.pulse()
+Test.assert(win.h, 150)

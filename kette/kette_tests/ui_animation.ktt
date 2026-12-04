@@ -1,0 +1,55 @@
+std.packages.ensure("std.ui")
+
+let { Animation, Space, Widgets, rgb, ... } = std.ui
+
+let space = Space.new(200, 100)
+let box = Widgets.Box(20, 20, rgb(1, 2, 3))
+space.root.addChild(box)
+space.pulse()
+
+let values = []
+let animation = Animation.new(100, |t| {
+    values.push(t)
+    box.color = rgb(10, 20, 30)
+    box.markPaint()
+})
+space.animate(animation)
+Test.assert(space.hasWork(), true)
+
+space.pulse()
+Test.assert(values.length, 1)
+Test.assert(values[0], 0)
+
+space.tick(50)
+space.pulse()
+Test.assert(values.length, 2)
+Test.assert(values[1], 0.5)
+
+space.tick(50)
+space.pulse()
+Test.assert(values.length, 3)
+Test.assert(values[2], 1)
+Test.assert(animation.active, 0)
+Test.assert(space.animations.length, 0)
+
+let ticks = { value: 0 }
+let loop = Animation.loop(|| {
+    ticks.value = ticks.value + 1
+    space.queueDamage(box)
+})
+space.animate(loop)
+space.tick(16)
+space.pulse()
+space.tick(16)
+space.pulse()
+Test.assert(ticks.value >= 2, true)
+Test.assert(space.animations.length, 1)
+loop.stop()
+space.pulse()
+Test.assert(space.animations.length, 0)
+
+space.animateShader(box, 4)
+Test.assert(space.shaderNodes.length, 1)
+Test.assert(space.shaderNodes[0].padding, 4)
+space.stopShader(box)
+Test.assert(space.shaderNodes.length, 0)

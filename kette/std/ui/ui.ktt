@@ -6,7 +6,7 @@ let { Condition, Mutex, ... } = std.sync
 let Thread = std.threads.Thread
 let { Resizer, Spec, ... } = std.ui
 let { ClickEvent, DoubleClickEvent, DragEndEvent, DragEvent, DragEventValue, DragStartEvent, Event, EventDispatch, EventTargetTraits, EventTraits, EventType, EventTypeTraits, KeyDownEvent, KeyEvent, KeyEventValue, KeyUpEvent, MouseDownEvent, MouseEnterEvent, MouseEvent, MouseEventValue, MouseLeaveEvent, MouseMoveEvent, MouseUpEvent, ScrollEvent, SpaceEvent, SpaceEventValue, SpaceRefreshEvent, SpaceResizeEvent, TextInputEvent, UIEventValue, defineFields, ... } = std.ui
-let { Node, NodeTraits, OP_ARITY, OP_CLIP, OP_CLIP_POP, OP_GLYPH, OP_RECT, OP_ROUND_RECT, OP_ROUND_TOP, OP_SHADOW, Paint, RectVisual, Splitter, VisualTraits, Widgets, Windows, rgb, ... } = std.ui
+let { Node, NodeTraits, OP_ARITY, OP_BACKDROP, OP_CLIP, OP_CLIP_POP, OP_GLYPH, OP_RECT, OP_ROUND_RECT, OP_ROUND_TOP, OP_SHADOW, Paint, RectVisual, Splitter, VisualTraits, Widgets, Windows, rgb, ... } = std.ui
 
 let DAMAGE_LIMIT = 64
 let DAMAGE_FULL_RATIO = 0.6
@@ -378,6 +378,8 @@ let SpaceTraits = {
         s.time = 0
         s.tasks = Queue.new()
         s.events = Queue.new()
+        s.animations = []
+        s.shaderNodes = []
         s.pulseRequested = AtomicI64.new(1)
         s.inPulse = 0
         s.frameId = 0
@@ -474,6 +476,46 @@ let SpaceTraits = {
         self
     }
 
+    animate: |animation| {
+        animation.start(self)
+    }
+
+    // Shader-time animation is renderer state. It keeps presenting frames but
+    // does not dirty the node or its paint list.
+    animateShader: |node, padding| {
+        self.shaderNodes.push({
+            node: node
+            padding: if padding == null { 0 } else { padding }
+        })
+        self.requestPulse()
+        self
+    }
+
+    stopShader: |node| {
+        let keep = []
+        self.shaderNodes.forEach(|entry| {
+            if entry.node != node {
+                keep.push(entry)
+            }
+        })
+        self.shaderNodes = keep
+        self
+    }
+
+    runAnimations: {
+        let active = []
+        self.animations.forEach(|animation| {
+            if animation.tick() {
+                active.push(animation)
+            }
+        })
+        self.animations = active
+        if active.length > 0 {
+            self.requestPulse()
+        }
+        self
+    }
+
     dispatchEvent: |event| {
         if self.owner != Thread.current() {
             throw IllegalStateError("dispatchEvent must run on the space owner thread")
@@ -490,6 +532,7 @@ let SpaceTraits = {
         self.pulseRequested.load() != 0 or
             !self.tasks.isEmpty() or
             !self.events.isEmpty() or
+            self.animations.length > 0 or
             self.layoutDirty.length > 0 or
             self.paintDirty.length > 0
     }
@@ -839,6 +882,19 @@ let SpaceTraits = {
                     }
                     let child = item.node
                     let childOps = child.pList
+                    let blurred = child.effects != null and child.effects.blur != null
+                    if blurred {
+                        out.push({
+                            kind: 2
+                            node: child
+                            from: 0
+                            to: 0
+                            start: 0
+                            count: 0
+                            capacity: 0
+                            revision: 0
+                        })
+                    }
                     emit(
                         child,
                         childOps,
@@ -846,6 +902,18 @@ let SpaceTraits = {
                         if childOps == null { 0 } else { childOps.length },
                         out
                     )
+                    if blurred {
+                        out.push({
+                            kind: 3
+                            node: child
+                            from: 0
+                            to: 0
+                            start: 0
+                            count: 0
+                            capacity: 0
+                            revision: 0
+                        })
+                    }
                     i = i + 1
                     runStart = i
                 } else {
@@ -911,7 +979,7 @@ let SpaceTraits = {
                 seg.capacity = prev.capacity
                 seg.revision = prev.revision
             }
-            if seg.node != null {
+            if seg.node != null and seg.kind < 2 {
                 seg.node.pSegments.push(seg)
             }
             index = index + 1
@@ -1103,6 +1171,7 @@ let SpaceTraits = {
         try {
             self.runTasks()
             self.dispatchEvents()
+            self.runAnimations()
             self.runLayout()
             self.runPaint()
         } catch (e) {
@@ -1134,6 +1203,8 @@ let Space = {
     time: 0
     tasks: null
     events: null
+    animations: null
+    shaderNodes: null
     filters: null
     handlers: null
     mouse: null
@@ -1146,7 +1217,6 @@ let Space = {
     layoutDirty: null
     paintDirty: null
     paintVersion: 0
-    animating: 0
     cursor: "arrow"
     // Damage in space coordinates: merged rectangle, raw list and full fallback.
     damage: null
@@ -1198,6 +1268,9 @@ let Dump = {
                 } else if op == OP_ROUND_TOP {
                     print("round-top " + flat[i + 1] + " " + flat[i + 2] + " " + flat[i + 3] + " " + flat[i + 4])
                     visit(i + 7)
+                } else if op == OP_BACKDROP {
+                    print("backdrop " + flat[i + 1] + " " + flat[i + 2] + " " + flat[i + 3] + " " + flat[i + 4])
+                    visit(i + 9)
                 } else if op == OP_CLIP {
                     print("clip " + flat[i + 1] + " " + flat[i + 2] + " " + flat[i + 3] + " " + flat[i + 4])
                     visit(i + 5)
