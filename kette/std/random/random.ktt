@@ -9,7 +9,7 @@ let between = |from, to| {
     from + unit() * (to - from)
 }
 let int = |from, to| {
-    from + Math.floor(unit() * (to - from + 1))
+    from + (unit() * (to - from + 1)).floor()
 }
 
 

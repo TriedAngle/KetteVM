@@ -45,6 +45,6 @@ impl HeapObjectRaw for Float {
 
 impl EdgeVisitable for Float {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
     }
 }

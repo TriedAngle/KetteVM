@@ -3,8 +3,14 @@ use crate::{
     Header, Heap, HeapObject, LanguageMode, NativeIndex, ObjectKind, OptionGcSlot, SlotName, Smi,
     Tagged, Value, Visitor,
 };
+#[cfg(feature = "jit")]
+use crate::{JitCode, JitEntry};
 use core::alloc::Layout;
 use core::cell::Cell;
+#[cfg(feature = "jit")]
+use core::ptr::NonNull;
+#[cfg(feature = "jit")]
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 /// Packed frame facts and callable flags.
 ///
@@ -208,6 +214,10 @@ pub struct CallableInfoObject {
     /// Inline-cache state for this function's property-access sites;
     /// the hole while the function has no feedback slots.
     pub feedback: OptionGcSlot<FeedbackVector>,
+    /// Stable JIT publication point; null until the function is compiled.
+    /// The entry lives outside the moving heap and is never visited.
+    #[cfg(feature = "jit")]
+    pub jit_entry: AtomicPtr<JitEntry>,
     pub name: GcSlot,
     /// Frame facts, language mode, kind and tail-callability. Plain words:
     /// immutable after publication, and never visited by the collector.
@@ -357,6 +367,9 @@ impl HeapObject for CallableInfoObject {
             }
         }
         self.feedback.clear(heap);
+        #[cfg(feature = "jit")]
+        self.jit_entry
+            .store(core::ptr::null_mut(), Ordering::Relaxed);
         self.name.init(heap.known().the_hole.get(heap).erase());
     }
 
@@ -371,7 +384,7 @@ impl HeapObject for CallableInfoObject {
 
 impl EdgeVisitable for CallableInfoObject {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit(self.function_data.as_raw());
         visitor.visit(self.constants.as_raw());
         visitor.visit(self.handlers.as_raw());
@@ -409,6 +422,24 @@ impl CallableInfoObject {
     #[inline]
     pub fn code<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, Code>> {
         self.function_data.get(heap).get_as::<Code>(heap)
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub fn jit_entry(&self) -> Option<NonNull<JitEntry>> {
+        NonNull::new(self.jit_entry.load(Ordering::Acquire))
+    }
+
+    #[cfg(feature = "jit")]
+    pub fn attach_jit_entry(&self, entry: NonNull<JitEntry>) {
+        self.jit_entry.store(entry.as_ptr(), Ordering::Release);
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub fn compiled_entry(&self) -> Option<NonNull<JitCode>> {
+        // Safety: a non-null JitEntry is VM-owned and outlives the callable.
+        unsafe { self.jit_entry()?.as_ref() }.code()
     }
 
     /// The packed frame facts for a frame push.
@@ -514,6 +545,9 @@ impl CallableInfoObject {
         self.flags.set(other.flags.get());
         self.metadata.set(other.metadata.get());
         self.source_span.set(other.source_span.get());
+        #[cfg(feature = "jit")]
+        self.jit_entry
+            .store(core::ptr::null_mut(), Ordering::Relaxed);
     }
 
     /// Attach the (already allocated) inline-cache state.

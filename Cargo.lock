@@ -216,7 +216,7 @@ name = "heap_utils"
 version = "0.1.0"
 dependencies = [
  "heap_api",
- "libc",
+ "syscalls",
 ]
 
 [[package]]
@@ -1114,6 +1114,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "syscalls"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "test-spans"
 version = "0.1.0"
 dependencies = [
@@ -1307,6 +1314,7 @@ dependencies = [
  "libc",
  "libffi",
  "structures",
+ "syscalls",
  "trace",
 ]
 

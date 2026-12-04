@@ -8,7 +8,7 @@ use bytecode::{
 use kette_syntax::ast::{
     AssignExpr, AstNode, AtomLiteral, BinaryExpr, BitString, CallExpr, Expr, ForExpr, GetExpr,
     IfExpr, IndexExpr, LetStmt, MatchArm, MatchExpr, Object, ObjectEntry, Pattern, PatternValue,
-    SendExpr, SlotEntry, SlotKind, Stmt, ThrowExpr, TryExpr, UnaryExpr, WhileExpr,
+    SendExpr, Slot, SlotEntry, SlotKind, Stmt, ThrowExpr, TryExpr, UnaryExpr, WhileExpr,
 };
 use kette_syntax::ops::{AssignOp, BinaryOp};
 use kette_syntax::resolve::{Binding, BindingId, BindingKind, Resolution, Resolved};
@@ -53,6 +53,16 @@ pub fn generate(
         bytecode::validate(&program)
     );
     Ok(program)
+}
+
+fn pattern_name(pattern: Pattern<'_>) -> Option<Box<[u8]>> {
+    let token = match pattern {
+        Pattern::Name(name) => name.name()?,
+        Pattern::Type(pattern) => pattern.binding()?,
+        Pattern::Alias(pattern) => pattern.alias()?,
+        _ => return None,
+    };
+    Some(token.text().as_bytes().to_vec().into_boxed_slice())
 }
 
 #[derive(Clone, Copy)]
@@ -259,10 +269,11 @@ impl<'a> FunctionGen<'a> {
             && self.frame.context_slots == 0
             && self.frame.rest.is_none();
         let span = self.span();
+        let name = self.inferred_name();
         let mut function = self
             .b
             .finish(FunctionMeta {
-                name: None,
+                name,
                 kind: CallableKind::Method,
                 length: self.frame.params.len() as u32,
                 strict: true,
@@ -271,6 +282,51 @@ impl<'a> FunctionGen<'a> {
             .expect("kette function builder invariants");
         function.tail_callable = tail_callable;
         function
+    }
+
+    /// A function literal takes its name from the binding or slot it is
+    /// directly assigned to.
+    fn inferred_name(&self) -> Option<Box<[u8]>> {
+        let FrameKind::Object(node) = self.frame.kind else {
+            return None;
+        };
+        let mut syntax = SyntaxNode::new(self.tree, node);
+        let mut parent = syntax.parent()?;
+        while parent.kind() == SyntaxKind::Paren {
+            syntax = parent;
+            parent = syntax.parent()?;
+        }
+        match parent.kind() {
+            SyntaxKind::LetStmt => {
+                let statement = LetStmt::cast(parent)?;
+                let pattern = statement.pattern()?;
+                pattern_name(pattern)
+            }
+            SyntaxKind::Slot => {
+                let slot = Slot::cast(parent)?;
+                if slot.value()?.syntax().id() != syntax.id() {
+                    return None;
+                }
+                slot.key_text()
+                    .map(|name| name.as_bytes().to_vec().into_boxed_slice())
+            }
+            SyntaxKind::AssignExpr => {
+                let assignment = AssignExpr::cast(parent)?;
+                if assignment.value()?.syntax().id() != syntax.id() {
+                    return None;
+                }
+                match assignment.place()? {
+                    Expr::Get(get) => get
+                        .name()
+                        .map(|name| name.text().as_bytes().to_vec().into_boxed_slice()),
+                    Expr::Atom(atom) => atom
+                        .token()
+                        .map(|name| name.text().as_bytes().to_vec().into_boxed_slice()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     fn span(&self) -> SourceSpan {

@@ -1,8 +1,8 @@
 use crate::{
     Atom, AtomicGcSlot, AtomicMaybeWeakGcSlot, AtomicOptionGcSlot, Cell, Compare, DenseString,
     EdgeVisitable, FixedArray, GcSlot, Handle, Header, Heap, HeapObject, MaybeWeak, NativeIndex,
-    ObjectKind, OptionGcSlot, PrototypeInfo, Smi, StringRef, Symbol, Tagged, Value, Visitor,
-    WeakFixedArray,
+    ObjectKind, OptionGcSlot, PrototypeInfo, Smi, StringRef, Symbol, Tagged, TransitionArray,
+    Value, Visitor, WeakFixedArray, Word,
 };
 use core::alloc::Layout;
 
@@ -184,6 +184,20 @@ impl Map {
             .is_some_and(|d| d.flags().is_writable())
     }
 
+    pub fn transition_array<'a>(&self, heap: &'a Heap) -> Option<TransitionArray<'a>> {
+        self.transitions.load(heap).map(TransitionArray::new)
+    }
+
+    pub fn transition_array_from_word<'a>(
+        &self,
+        heap: &'a Heap,
+        word: Word,
+    ) -> Option<TransitionArray<'a>> {
+        self.transitions
+            .decode(heap, word)
+            .map(TransitionArray::new)
+    }
+
     pub fn find_transition<'a>(
         &self,
         heap: &'a Heap,
@@ -191,20 +205,12 @@ impl Map {
         flags: SlotFlags,
         pair: Option<(Tagged<'a, Value>, Tagged<'a, Value>)>,
     ) -> Option<Tagged<'a, Map>> {
-        let array = self.transitions.load(heap)?;
-        let pairs = array.as_slice();
-        debug_assert!(
-            pairs.len() % 2 == 0,
-            "transition pairs are flat [name, map]"
-        );
-        for entry in pairs.as_chunks::<2>().0 {
-            if !entry[0].get(heap).ptr_eq(name.erase()) {
+        let array = self.transition_array(heap)?;
+        for i in 0..array.count(heap) {
+            if !array.key(heap, i).ptr_eq(name.erase()) {
                 continue;
             }
-            let Some(target) = entry[1].get_strong(heap) else {
-                continue;
-            };
-            let Some(target) = target.get_as::<Map>(heap) else {
+            let Some(target) = array.target(heap, i) else {
                 continue;
             };
 
@@ -239,20 +245,12 @@ impl Map {
         heap: &'a Heap,
         name: Tagged<'a, SlotName>,
     ) -> Option<Tagged<'a, Map>> {
-        let array = self.transitions.load(heap)?;
-        let pairs = array.as_slice();
-        debug_assert!(
-            pairs.len() % 2 == 0,
-            "transition pairs are flat [name, map]"
-        );
-        for entry in pairs.as_chunks::<2>().0 {
-            if !entry[0].get(heap).ptr_eq(name.erase()) {
+        let array = self.transition_array(heap)?;
+        for i in 0..array.count(heap) {
+            if !array.key(heap, i).ptr_eq(name.erase()) {
                 continue;
             }
-            let Some(target) = entry[1].get_strong(heap) else {
-                continue;
-            };
-            let Some(target) = target.get_as::<Map>(heap) else {
+            let Some(target) = array.target(heap, i) else {
                 continue;
             };
             if target.descriptor_count() + 1 == self.descriptor_count()
@@ -273,16 +271,12 @@ impl Map {
         sentinel: Tagged<'a, Symbol>,
         matches: impl Fn(Tagged<'a, Map>) -> bool,
     ) -> Option<Tagged<'a, Map>> {
-        let array = self.transitions.load(heap)?;
-        let pairs = array.as_slice();
-        for entry in pairs.as_chunks::<2>().0 {
-            if !entry[0].get(heap).ptr_eq(sentinel.erase()) {
+        let array = self.transition_array(heap)?;
+        for i in 0..array.count(heap) {
+            if !array.key(heap, i).ptr_eq(sentinel.erase()) {
                 continue;
             }
-            let Some(target) = entry[1].get_strong(heap) else {
-                continue;
-            };
-            let Some(target) = target.get_as::<Map>(heap) else {
+            let Some(target) = array.target(heap, i) else {
                 continue;
             };
             if matches(target) {
@@ -414,12 +408,12 @@ impl HeapObject for Map {
 
 impl EdgeVisitable for Map {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit(self.prototype.as_raw());
         visitor.visit(self.pred.as_raw());
-        visitor.visit(self.transitions.as_raw());
-        visitor.visit(self.prototype_info.as_raw());
-        visitor.visit(self.prototype_validity_cell.as_raw());
+        visitor.visit_map_transitions(self.transitions.as_raw());
+        visitor.visit_atomic(self.prototype_info.as_raw());
+        visitor.visit_atomic(self.prototype_validity_cell.as_raw());
         for d in self.descriptors() {
             visitor.visit(d.name.as_raw());
             visitor.visit(d.value.as_raw());
@@ -910,7 +904,7 @@ impl HeapObject for AccessorPair {
 
 impl EdgeVisitable for AccessorPair {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit(self.get.as_raw());
         visitor.visit(self.set.as_raw());
     }
@@ -1010,7 +1004,7 @@ impl HeapObject for AccessorInfo {
 
 impl EdgeVisitable for AccessorInfo {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit(self.data.as_raw());
     }
 }

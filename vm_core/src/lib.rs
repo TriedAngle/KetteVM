@@ -1,4 +1,4 @@
-use crate::threading::{ThreadRegistry, create_thread_object};
+use crate::threading::ThreadRegistry;
 use core::{cell::Cell as StdCell, ptr::NonNull};
 use std::time::{Duration, Instant};
 use std::{
@@ -21,6 +21,8 @@ pub mod ic;
 pub mod interner;
 pub mod interpreter;
 pub mod intrinsics;
+#[cfg(feature = "jit")]
+pub mod jit;
 pub mod json;
 pub mod language;
 pub mod lookup;
@@ -32,6 +34,7 @@ pub mod prototype;
 pub mod realm;
 pub mod source;
 pub mod stack;
+pub mod stub_cache;
 pub mod threading;
 pub mod tools;
 pub mod transition;
@@ -84,6 +87,8 @@ pub use heap::{
 };
 pub use interner::StringInterner;
 pub use interpreter::{Acc, Ctx, Ops, Regs, Unwind};
+#[cfg(feature = "jit")]
+pub use jit::{JIT_CALL_THRESHOLD, JIT_LOOP_THRESHOLD, JitCode, JitEntry, JitEntryState, JitState};
 pub use language::{LanguageMode, MODE_SLOPPY, MODE_STRICT, mode_from_strict};
 
 pub use intrinsics::VmCore;
@@ -106,9 +111,10 @@ pub use objects::{
     Range, RangeInit, SCOPE_DECLARATION, SCOPE_REPL, SCOPE_SCRIPT, ScopeInfo, ScopeInfoInit,
     ScriptContextTable, ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags, SlotName,
     StringData, StringOwn, StringRef, Symbol, ThreadKind, ThreadObject, ThreadObjectInit,
-    ThreadStatus, TypeInfo, TypeInfoInit, Utf8String, WeakFixedArray, WeakFixedArrayInit,
-    WrapperKind, decode_wtf8, flatten, info_is_immutable, info_is_lexical, info_mode, key_hash,
-    object_kind, object_layout, string_content_hash, string_content_hash_units, visit_object,
+    ThreadStatus, TransitionArray, TypeInfo, TypeInfoInit, Utf8String, WeakFixedArray,
+    WeakFixedArrayInit, WrapperKind, decode_wtf8, flatten, info_is_immutable, info_is_lexical,
+    info_mode, key_hash, object_kind, object_layout, string_content_hash,
+    string_content_hash_units, visit_object,
 };
 pub use prototype::{Prototype, PrototypeRegistry, ShapeChange};
 pub use realm::{PrimitiveKind, Realm};
@@ -207,6 +213,8 @@ pub struct SharedVM {
     /// Installed runtimes in `add` order; a [`RuntimeId`] indexes this.
     runtimes: [Box<dyn ErasedRuntimeState>; RUNTIME_SLOTS],
     installed: [bool; RUNTIME_SLOTS],
+    #[cfg(feature = "jit")]
+    jit: JitState,
     /// Source languages available to `KetteTools.eval`.
     eval_languages: Vec<EvalLanguage>,
     /// Weak slots the GC clears when their targets die; used for tests and
@@ -939,6 +947,8 @@ impl SharedVM {
             state.visit_edges(visitor);
         }
         self.threads.visit_edges(visitor);
+        #[cfg(feature = "jit")]
+        self.jit.visit_roots(visitor);
     }
 
     fn gc_host(&self) -> GcHost {
@@ -947,6 +957,19 @@ impl SharedVM {
             visit_roots: host_visit_roots,
             layout_of: host_layout_of,
             visit_object: host_visit_object,
+            compact_transitions: host_compact_transitions,
+        }
+    }
+
+    fn compact_transitions(&self, arrays: &[usize]) {
+        self.heap.clear_stub_cache();
+        let hole = (self.known.the_hole.raw().to_bits() & !TAG_MASK) as usize;
+        for &addr in arrays {
+            if addr == hole {
+                continue;
+            }
+            let young = |value: Value| self.heap.is_young(value);
+            unsafe { TransitionArray::compact_at(addr, young) };
         }
     }
 }
@@ -962,6 +985,11 @@ fn host_layout_of(addr: ObjectAddr) -> core::alloc::Layout {
 
 fn host_visit_object(addr: ObjectAddr, visitor: &mut dyn Visitor) {
     unsafe { visit_object(addr, visitor) }
+}
+
+fn host_compact_transitions(ctx: *const (), arrays: &[usize]) {
+    let shared = unsafe { &*(ctx as *const SharedVM) };
+    shared.compact_transitions(arrays);
 }
 
 impl EdgeVisitable for ThreadState {
@@ -1040,7 +1068,7 @@ impl Thread {
 
         let main_state = Arc::clone(&self.state);
         if main_state.thread_object(&self.heap).is_none() {
-            create_thread_object(&self.vm, &mut self.heap, &main_state);
+            threading::create_thread_object(&self.vm, &mut self.heap, &main_state);
         }
         let result = main_state.handle_scope(|scope| {
             let object = main_state
@@ -1217,6 +1245,8 @@ impl VM {
                 Box::new(UninstalledRuntime) as Box<dyn ErasedRuntimeState>
             }),
             installed: [false; RUNTIME_SLOTS],
+            #[cfg(feature = "jit")]
+            jit: JitState::default(),
             eval_languages: Vec::new(),
             weak_slots: Mutex::new(Vec::new()),
             source_info: AtomicU8::new(bytecode::SourceInfo::Lazy.as_u8()),
@@ -1243,6 +1273,37 @@ impl VM {
 
     pub fn heap(&self) -> &GlobalHeap {
         &self.shared.heap
+    }
+
+    /// Enable JIT bookkeeping. Callables materialized afterwards receive a
+    /// stable `JitEntry`; earlier functions stay interpreted.
+    #[cfg(feature = "jit")]
+    pub fn enable_jit(&self) {
+        self.shared.jit.enable();
+    }
+
+    #[cfg(feature = "jit")]
+    pub fn disable_jit(&self) {
+        self.shared.jit.disable();
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub fn jit(&self) -> &JitState {
+        &self.shared.jit
+    }
+
+    /// Register a JIT backend. Hotness requests are only queued while a
+    /// backend is registered; the backend consumes them through [`VM::jit`].
+    #[cfg(feature = "jit")]
+    pub fn register_jit(&self) -> bool {
+        self.shared.jit.register()
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub fn jit_enabled(&self) -> bool {
+        self.shared.jit.is_enabled()
     }
 
     pub fn is_shutdown(&self) -> bool {

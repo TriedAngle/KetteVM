@@ -22,6 +22,7 @@ impl Roots {
             visit_roots,
             layout_of,
             visit_object,
+            compact_transitions,
         });
         boxed
     }
@@ -31,6 +32,8 @@ impl Roots {
             .push(unsafe { RawCell::from_word(ptr.as_ptr() as Word | STRONG_PTR) });
     }
 }
+
+fn compact_transitions(_ctx: *const (), _arrays: &[usize]) {}
 
 fn visit_roots(ctx: *const (), visitor: &mut dyn Visitor) {
     let roots = unsafe { &*(ctx as *const Roots) };

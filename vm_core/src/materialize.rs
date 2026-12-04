@@ -250,6 +250,12 @@ fn materialize_function<'s>(
         },
         scope,
     );
+    #[cfg(feature = "jit")]
+    if let Some(entry) = vm.jit().new_entry() {
+        info.as_tagged(heap).attach_jit_entry(entry);
+        // Safety: entries are VM-owned and live until teardown.
+        unsafe { entry.as_ref() }.attach_info(info.as_tagged(heap));
+    }
     if function.feedback_count > 0 {
         let feedback = heap.allocate_handle::<FeedbackVector>(
             FeedbackVectorInit {

@@ -3,6 +3,8 @@
 //! keep inlining into interpreter crates across the crate boundary;
 //! raise paths stay cold and out of line.
 
+#[cfg(feature = "jit")]
+use crate::JitEntry;
 #[cfg(debug_assertions)]
 use crate::stack::StackStamp;
 use crate::{
@@ -12,6 +14,8 @@ use crate::{
 };
 use bytecode::Opcode;
 use core::cell::Cell;
+#[cfg(feature = "jit")]
+use core::ptr::NonNull;
 
 /// Loop back-edge ticks between safepoint polls.
 pub const SAFEPOINT_INTERVAL: u32 = 1 << 12;
@@ -194,6 +198,13 @@ fn frame_runtime_id(state: &ThreadState, heap: &Heap, base: usize) -> RuntimeId 
         .runtime()
 }
 
+#[cfg(feature = "jit")]
+#[inline(always)]
+fn frame_jit_entry(state: &ThreadState, heap: &Heap, base: usize) -> Option<NonNull<JitEntry>> {
+    let header = state.stack().frame_header(base);
+    header.callable(heap).callable_info(heap)?.jit_entry()
+}
+
 pub struct Ctx<'s> {
     vm: &'s VM,
     state: &'s ThreadState,
@@ -214,6 +225,9 @@ pub struct Ctx<'s> {
     /// a frame switch only when the runtime changes, so the native path is
     /// one load with no branch.
     runtime: Cell<(RuntimeId, &'s dyn ErasedRuntimeState)>,
+    /// Cached hotness entry of the current frame.
+    #[cfg(feature = "jit")]
+    jit: Cell<Option<NonNull<JitEntry>>>,
     /// Lazily resolved realm of `runtime`; invalidated on a runtime switch.
     realm: Cell<RealmCache<'s>>,
 }
@@ -241,6 +255,8 @@ impl<'s> Ctx<'s> {
             throw_pc: Cell::new(0),
             reload_pc: Cell::new(usize::MAX),
             runtime: Cell::new((runtime_id, runtime)),
+            #[cfg(feature = "jit")]
+            jit: Cell::new(frame_jit_entry(state, heap, base_anchor)),
             realm: Cell::new(RealmCache::Unknown),
         }
     }
@@ -304,6 +320,18 @@ impl<'s> Ctx<'s> {
         self.state.frame_base()
     }
 
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub fn jit_entry(&self) -> Option<NonNull<JitEntry>> {
+        self.jit.get()
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub fn set_jit_entry(&self, entry: Option<NonNull<JitEntry>>) {
+        self.jit.set(entry);
+    }
+
     #[inline(always)]
     pub fn base_anchor(&self) -> usize {
         self.base_anchor
@@ -323,6 +351,8 @@ impl<'s> Ctx<'s> {
     #[inline(always)]
     pub fn set_frame_base(&self, base: usize) {
         self.state.set_frame_base(base);
+        #[cfg(feature = "jit")]
+        self.jit.set(frame_jit_entry(self.state, self.heap(), base));
         self.set_frame_runtime(frame_runtime_id(self.state, self.heap(), base));
     }
 
@@ -352,6 +382,8 @@ impl<'s> Ctx<'s> {
         let code = state.stack().frame_header(base).code(self.heap());
         self.state.set_frame_base(base);
         self.code.set(code.as_ptr());
+        #[cfg(feature = "jit")]
+        self.jit.set(frame_jit_entry(self.state, self.heap(), base));
         self.set_frame_runtime(code.as_ref().runtime());
     }
 

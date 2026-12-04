@@ -204,7 +204,7 @@ impl HeapObject for CValue {
 
 impl EdgeVisitable for CValue {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit(self.slots.as_raw());
         visitor.visit(self.elements.as_raw());
         visitor.visit(self.ty.as_raw());
@@ -270,7 +270,7 @@ impl HeapObject for ForeignLibrary {
 
 impl EdgeVisitable for ForeignLibrary {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit(self.handle.as_raw());
         visitor.visit(self.path.as_raw());
     }
@@ -530,7 +530,7 @@ impl HeapObject for TypeInfo {
 
 impl EdgeVisitable for TypeInfo {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit(self.name.as_raw());
         visitor.visit(self.pointee.as_raw());
         visitor.visit(self.element.as_raw());

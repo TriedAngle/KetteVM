@@ -1,0 +1,36 @@
+let Jit = KetteTools.primitives.jit
+let Thread = KetteTools.primitives.thread
+
+// Snapshot fields: 0 token, 1 reason, 2 name, 3 bytecode, 4 constants,
+// 5 handlers, 6 registerCount, 7 formalMin, 8 kind, 9 flags, 10 sourceUnit,
+// 11 sourceStart, 12 sourceEnd, 13 tailCallable, 14 feedback.
+
+let queue = Jit.register()
+
+let run = {
+    while true {
+        if !queue.wait(100) {
+            continue
+        }
+        let batch = queue.nextBatch(8)
+        batch.forEach(|request| {
+            let [token, reason] = request
+            let info = queue.requestInfo(token)
+            let name = info[2]
+            if name == null {
+                print("jit submit: <anonymous>")
+            } else {
+                print("jit submit: " + name)
+            }
+            queue.fail(token, "compiler not implemented")
+        })
+    }
+}
+
+let worker = Thread.newPlatform("kette-jit", run)
+worker.start()
+
+{
+    queue: queue,
+    run: run,
+}

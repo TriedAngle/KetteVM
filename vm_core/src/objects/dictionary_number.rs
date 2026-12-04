@@ -469,7 +469,7 @@ impl HeapObject for NumberDictionary {
 
 impl EdgeVisitable for NumberDictionary {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit(self.capacity.as_raw());
         visitor.visit(self.nof.as_raw());
         visitor.visit(self.nod.as_raw());

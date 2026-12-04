@@ -90,6 +90,7 @@ fn multi_parent_name_load_returns_the_parent() {
             name,
             false,
             None,
+            None,
         );
 
         let heap = thread.heap();
@@ -131,6 +132,7 @@ fn multi_parent_cached_miss_invalidates_when_parent_gains_property() {
             Some(home.erase()),
             y,
             true,
+            None,
             None,
         );
         {
@@ -193,6 +195,7 @@ fn multi_parent_ic_invalidates_on_parent_shape_change() {
             x,
             false,
             None,
+            None,
         );
         {
             let heap = thread.heap();
@@ -242,6 +245,7 @@ fn multi_parent_ic_invalidates_on_parent_shape_change() {
             Some(home.erase()),
             x,
             false,
+            None,
             None,
         );
         let heap = thread.heap();

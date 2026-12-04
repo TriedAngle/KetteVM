@@ -56,7 +56,7 @@ let DelaySchedulerTraits = {
     siftUp: |index| {
         let current = index
         while current > 0 {
-            let parent = Math.floor((current - 1) / 4)
+            let parent = ((current - 1) / 4).floor()
             if self.heap[parent].when <= self.heap[current].when {
                 break
             }

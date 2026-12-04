@@ -21,14 +21,14 @@ let Font = {
             HEX.byteSlice(index, index + 1)
         }
         let hex = |n| {
-            "" + digit(Math.floor(n / 4096) % 16) + digit(Math.floor(n / 256) % 16) +
-                digit(Math.floor(n / 16) % 16) + digit(n % 16)
+            "" + digit((n / 4096).floor() % 16) + digit((n / 256).floor() % 16) +
+                digit((n / 16).floor() % 16) + digit(n % 16)
         }
         if code <= 65535 {
             JSON.parse("\"\\u" + hex(code) + "\"")
         } else {
             let v = code - 65536
-            let hi = 55296 + Math.floor(v / 1024)
+            let hi = 55296 + (v / 1024).floor()
             let lo = 56320 + (v % 1024)
             JSON.parse("\"\\u" + hex(hi) + "\\u" + hex(lo) + "\"")
         }

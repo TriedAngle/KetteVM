@@ -108,7 +108,7 @@ impl HeapObjectRaw for FixedArray<Value> {
 
 impl<T: 'static> EdgeVisitable for FixedArray<T> {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         let size = self.size.to_smi().value() as usize;
         for i in 0..size {
             visitor.visit(self.element_slot(i).as_raw());
@@ -206,10 +206,10 @@ impl<T: 'static> HeapObject for WeakFixedArray<T> {
 
 impl<T: 'static> EdgeVisitable for WeakFixedArray<T> {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         let size = self.size.to_smi().value() as usize;
         for i in 0..size {
-            visitor.visit(self.element_slot(i).as_raw());
+            visitor.visit_atomic(self.element_slot(i).as_raw());
         }
     }
 }

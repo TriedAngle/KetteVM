@@ -69,8 +69,8 @@ impl HeapObject for PrototypeInfo {
 
 impl EdgeVisitable for PrototypeInfo {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
-        visitor.visit(self.prototype_users.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
+        visitor.visit_atomic(self.prototype_users.as_raw());
         visitor.visit(self.users_len.as_raw());
         visitor.visit(self.registry_slot.as_raw());
     }

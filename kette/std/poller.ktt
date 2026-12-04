@@ -126,7 +126,7 @@ let PollerTraits = {
 
     blockFor: |id| {
         let blocks = self.blocks.load()
-        let index = Math.floor(id / SLOT_BLOCK)
+        let index = (id / SLOT_BLOCK).floor()
         if index >= blocks.length {
             return null
         }
@@ -146,7 +146,7 @@ let PollerTraits = {
             id = self.next.load()
             self.next.store(id + 1)
         }
-        let blockIndex = Math.floor(id / SLOT_BLOCK)
+        let blockIndex = (id / SLOT_BLOCK).floor()
         let blocks = self.blocks.load()
         if blockIndex >= blocks.length {
             let grown = []
@@ -232,7 +232,7 @@ let PollerTraits = {
             let id = events[index]
             let mask = events[index + 1]
             if id != 0 {
-                let generation = Math.floor(id / TAG_BASE)
+                let generation = (id / TAG_BASE).floor()
                 let slot = id - generation * TAG_BASE
                 let block = self.blockFor(slot)
                 if block != null {

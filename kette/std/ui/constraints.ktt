@@ -130,7 +130,7 @@ let LayoutTraits = {
         if spec.mode == :exact {
             spec.size
         } else if spec.mode == :atMost {
-            Math.min(content, spec.size)
+            content.min(spec.size)
         } else {
             content
         }
@@ -164,7 +164,7 @@ let LayoutTraits = {
 
     // Bloc's measurementSpecFor:usedSize:resizer: mapping.
     childSpec: |parentSpec, resizer, used| {
-        let avail = Math.max(0, parentSpec.size - used)
+        let avail = (0).max(parentSpec.size - used)
         if resizer.kind == :exact {
             Spec.exact(resizer.value)
         } else if resizer.kind == :matchParent {
@@ -195,8 +195,8 @@ let LeafLayoutTraits = {
 
     measure: |n, wSpec, hSpec| {
         let pad = n.constraints.padding
-        let innerW = if wSpec.mode == :unbounded { 0 } else { Math.max(0, wSpec.size - pad.width) }
-        let innerH = if hSpec.mode == :unbounded { 0 } else { Math.max(0, hSpec.size - pad.height) }
+        let innerW = if wSpec.mode == :unbounded { 0 } else { (0).max(wSpec.size - pad.width) }
+        let innerH = if hSpec.mode == :unbounded { 0 } else { (0).max(hSpec.size - pad.height) }
         let innerWSpec = if wSpec.mode == :unbounded {
             Spec.unbounded(0)
         } else if wSpec.mode == :exact {
@@ -248,8 +248,8 @@ let LeafLayoutTraits = {
         n.w = w
         n.h = h
         let pad = n.constraints.padding
-        let innerW = Math.max(0, w - pad.width)
-        let innerH = Math.max(0, h - pad.height)
+        let innerW = (0).max(w - pad.width)
+        let innerH = (0).max(h - pad.height)
         let count = n.children.length
         let* visit = |i| {
             if i < count {
@@ -283,8 +283,8 @@ let FrameLayoutTraits = {
 
     measure: |n, wSpec, hSpec| {
         let pad = n.constraints.padding
-        let innerW = if wSpec.mode == :unbounded { 0 } else { Math.max(0, wSpec.size - pad.width) }
-        let innerH = if hSpec.mode == :unbounded { 0 } else { Math.max(0, hSpec.size - pad.height) }
+        let innerW = if wSpec.mode == :unbounded { 0 } else { (0).max(wSpec.size - pad.width) }
+        let innerH = if hSpec.mode == :unbounded { 0 } else { (0).max(hSpec.size - pad.height) }
         let innerWSpec = if wSpec.mode == :unbounded {
             Spec.unbounded(0)
         } else if wSpec.mode == :exact {
@@ -308,12 +308,12 @@ let FrameLayoutTraits = {
                 let c = n.children[i]
                 let mg = c.constraints.margin
                 let cw = if c.constraints.frame.h == :stretch and wSpec.mode != :unbounded {
-                    Spec.exact(Math.max(0, innerW - mg.width))
+                    Spec.exact((0).max(innerW - mg.width))
                 } else {
                     self.childSpec(innerWSpec, c.constraints.width, mg.width)
                 }
                 let ch = if c.constraints.frame.v == :stretch and hSpec.mode != :unbounded {
-                    Spec.exact(Math.max(0, innerH - mg.height))
+                    Spec.exact((0).max(innerH - mg.height))
                 } else {
                     self.childSpec(innerHSpec, c.constraints.height, mg.height)
                 }
@@ -345,8 +345,8 @@ let FrameLayoutTraits = {
         n.w = w
         n.h = h
         let pad = n.constraints.padding
-        let innerW = Math.max(0, w - pad.width)
-        let innerH = Math.max(0, h - pad.height)
+        let innerW = (0).max(w - pad.width)
+        let innerH = (0).max(h - pad.height)
         let count = n.children.length
         let* visit = |i| {
             if i < count {
@@ -357,14 +357,14 @@ let FrameLayoutTraits = {
                 let hAlign = c.constraints.frame.h
                 let vAlign = c.constraints.frame.v
                 let cx = if hAlign == :center {
-                    pad.l + mg.l + Math.floor((innerW - mw - mg.width) / 2)
+                    pad.l + mg.l + ((innerW - mw - mg.width) / 2).floor()
                 } else if hAlign == :end {
                     pad.l + innerW - mw - mg.r
                 } else {
                     pad.l + mg.l
                 }
                 let cy = if vAlign == :center {
-                    pad.t + mg.t + Math.floor((innerH - mh - mg.height) / 2)
+                    pad.t + mg.t + ((innerH - mh - mg.height) / 2).floor()
                 } else if vAlign == :end {
                     pad.t + innerH - mh - mg.b
                 } else {
@@ -498,7 +498,7 @@ let LinearLayoutTraits = {
     crossChildSpec: |n, crossSpec, child| {
         let align = child.constraints.linear.cross
         if align == :stretch and crossSpec.mode != :unbounded {
-            let size = Math.max(0, self.innerCross(n, crossSpec) - self.marginCross(child))
+            let size = (0).max(self.innerCross(n, crossSpec) - self.marginCross(child))
             Spec.exact(size)
         } else {
             self.childSpec(
@@ -524,7 +524,7 @@ let LinearLayoutTraits = {
     }
 
     measureWeighted: |n, child, mainSpec, crossSpec, share| {
-        let main = Spec.exact(Math.max(0, share - self.marginMain(child)))
+        let main = Spec.exact((0).max(share - self.marginMain(child)))
         let cross = self.crossChildSpec(n, crossSpec, child)
         if self.isHorizontal() {
             child.measure(main, cross)
@@ -570,13 +570,13 @@ let LinearLayoutTraits = {
                 }
                 visitWeighted(0)
             } else {
-                let avail = Math.max(0, self.innerMain(n, mainSpec) - fixed - gapTotal)
+                let avail = (0).max(self.innerMain(n, mainSpec) - fixed - gapTotal)
                 let* visitWeighted = |i| {
                     if i < count {
                         let child = n.children[i]
                         let weight = child.constraints.linear.weight
                         if weight > 0 {
-                            let share = Math.floor(avail * weight / totalWeight)
+                            let share = (avail * weight / totalWeight).floor()
                             self.measureWeighted(n, child, mainSpec, crossSpec, share)
                         }
                         visitWeighted(i + 1)
@@ -600,7 +600,7 @@ let LinearLayoutTraits = {
                     }
                 }
                 sumWeighted(0)
-                let remainder = Math.floor(avail - allocated)
+                let remainder = (avail - allocated).floor()
                 if remainder > 0 and lastWeighted >= 0 {
                     let child = n.children[lastWeighted]
                     let share = self.mainOf(child.measured.w, child.measured.h) + remainder
@@ -674,7 +674,7 @@ let LinearLayoutTraits = {
         let extra = innerMain - used - gapTotal
         let start = if extra > 0 {
             if self.mainAlign == :center {
-                Math.floor(extra / 2)
+                (extra / 2).floor()
             } else if self.mainAlign == :end {
                 extra
             } else {
@@ -699,10 +699,10 @@ let LinearLayoutTraits = {
                     if horizontal { child.constraints.margin.l } else { child.constraints.margin.t }
                 )
                 let crossSize = self.crossOf(mw, mh)
-                let crossExtra = Math.max(0, innerCross - crossSize - self.marginCross(child))
+                let crossExtra = (0).max(innerCross - crossSize - self.marginCross(child))
                 let align = child.constraints.linear.cross
                 let crossOffset = if align == :center {
-                    Math.floor(crossExtra / 2)
+                    (crossExtra / 2).floor()
                 } else if align == :end {
                     crossExtra
                 } else {
@@ -1081,7 +1081,7 @@ let TextLayoutTraits = {
             return 0
         }
         self.ensureMetrics(t)
-        let lineIndex = Math.floor(y / t.font.lineHeight)
+        let lineIndex = (y / t.font.lineHeight).floor()
         if lineIndex < 0 { lineIndex = 0 }
         if lineIndex >= t.lines.length { lineIndex = t.lines.length - 1 }
         let line = t.lines[lineIndex]
@@ -1102,8 +1102,8 @@ let TextLayoutTraits = {
         let t = n.data
         let padW = n.constraints.padding.width
         let padH = n.constraints.padding.height
-        let specWidth = if wSpec.mode == :unbounded { MAX_SIZE } else { Math.max(1, wSpec.size - padW) }
-        let maxWidth = Math.max(1, Math.min(specWidth, n.constraints.maxW - padW))
+        let specWidth = if wSpec.mode == :unbounded { MAX_SIZE } else { (1).max(wSpec.size - padW) }
+        let maxWidth = (1).max(specWidth.min(n.constraints.maxW - padW))
         let m = Measure.new()
         if t.font != null {
             self.ensureMetrics(t)
@@ -1128,9 +1128,9 @@ let TextLayoutTraits = {
                 self.ensureLineData(t)
             }
         } else {
-            let maxChars = Math.max(1, Math.floor(maxWidth / t.cw))
+            let maxChars = (1).max((maxWidth / t.cw).floor())
             let wrapped = self.wrapCount(t.text, t.cw, maxChars)
-            let natural = self.wrapCount(t.text, t.cw, Math.floor(MAX_SIZE / t.cw))
+            let natural = self.wrapCount(t.text, t.cw, (MAX_SIZE / t.cw).floor())
             let contentW = wrapped.maxLineChars * t.cw + padW
             let contentH = wrapped.lines * t.ch + padH
             let naturalW = natural.maxLineChars * t.cw + padW

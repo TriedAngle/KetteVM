@@ -141,7 +141,7 @@ impl HeapObject for NameToIndexHashTable {
 
 impl EdgeVisitable for NameToIndexHashTable {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit(self.capacity.as_raw());
         visitor.visit(self.count.as_raw());
         for i in 0..self.capacity() {
@@ -347,7 +347,7 @@ impl HeapObject for ScriptContextTable {
 
 impl EdgeVisitable for ScriptContextTable {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit(self.capacity.as_raw());
         visitor.visit(self.length.as_raw());
         visitor.visit(self.names.as_raw());

@@ -9,7 +9,9 @@ libc = { workspace = true }
 heap_api = { path = "../collectors/heap_api" }
 bytecode = { path = "../bytecode" }
 structures = { path = "../structures" }
+syscalls = { path = "../syscalls" }
 trace = { path = "../trace" }
 
 [features]
 stress-minor-gc = []
+jit = []

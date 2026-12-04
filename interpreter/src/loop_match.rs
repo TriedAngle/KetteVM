@@ -1,11 +1,8 @@
 use crate::RootsArg;
 use crate::handler;
-use crate::slow::match_slow_construct;
-use crate::utils::{
-    CallFault, ConstructStart, StagedCall, bound_apply_staged, call_native_target,
-    call_scatter_start, call_scatter_start_sized, call_window_start, construct_native,
-    construct_start, load_operator, proxy_apply_staged, raise_fault, resolve_target,
-};
+use crate::slow;
+use crate::utils;
+use crate::utils::{CallFault, ConstructStart, StagedCall};
 
 use bytecode::Opcode;
 use handler_derive::match_step;
@@ -141,7 +138,7 @@ macro_rules! reenter {
 /// exception may collect), and re-enter at the faulting instruction.
 macro_rules! raise {
     ($ctx:expr, $acc:expr, $pc:expr, $err:expr) => {{
-        *$acc = Acc::set(raise_fault($ctx, $err));
+        *$acc = Acc::set(utils::raise_fault($ctx, $err));
         $ctx.reload_code();
         $ctx.set_throw_pc($pc);
         throw_ptr()
@@ -268,7 +265,7 @@ fn start<'b>(
         Some(CallTarget::Proxy(_)) | Some(CallTarget::Bound { .. }) => {
             bail!(vm, heap, state, VmError::NotCallable)
         }
-        Some(CallTarget::Native(rt)) => Ok(call_native_target(
+        Some(CallTarget::Native(rt)) => Ok(utils::call_native_target(
             vm,
             runtime,
             heap,
@@ -293,6 +290,15 @@ fn start<'b>(
                 Some(nt) => nt.as_tagged(heap).erase(),
                 None => vm.known().undefined.get(heap).erase(),
             };
+            #[cfg(feature = "jit")]
+            let jit_entry = info.jit_entry();
+            // Safety: JIT entries are VM-owned and outlive every callable reference.
+            #[cfg(feature = "jit")]
+            let jit = jit_entry.and_then(|entry| unsafe { entry.as_ref() }.code());
+            #[cfg(feature = "jit")]
+            if let Some(entry) = jit_entry {
+                vm.jit().note_call(heap, entry);
+            }
             let frame = match stack.push_frame_values(
                 heap,
                 FrameMeta::ROOT,
@@ -316,6 +322,10 @@ fn start<'b>(
             state.set_frame_active(true);
 
             let mut ctx = Ctx::new(vm, state, heap, frame.base);
+            #[cfg(feature = "jit")]
+            if let Some(code) = jit {
+                utils::enter_compiled(&mut ctx, code);
+            }
             let value = dispatch(&mut ctx)?;
             Ok(value.get(heap))
         }
@@ -511,6 +521,8 @@ pub fn call_enter<'h>(
             set_acc!(acc, roots.undefined.get(ctx.heap()).erase());
             ctx.code_ptr()
         }
+        #[cfg(feature = "jit")]
+        Ok(StagedCall::Jit { code }) => utils::enter_compiled(ctx, code),
         Ok(StagedCall::Native {
             rt,
             callee_reg,
@@ -522,12 +534,12 @@ pub fn call_enter<'h>(
         }
         Ok(StagedCall::Proxy { callee_reg, staged }) => {
             let regs = ctx.regs();
-            let v = proxy_apply_staged(ctx, callee_reg, staged);
+            let v = utils::proxy_apply_staged(ctx, callee_reg, staged);
             reenter!(ctx, regs, acc, pc, next_pc, v.get(ctx.heap()))
         }
         Ok(StagedCall::Bound { callee_reg, staged }) => {
             let regs = ctx.regs();
-            let v = bound_apply_staged(ctx, callee_reg, staged);
+            let v = utils::bound_apply_staged(ctx, callee_reg, staged);
             reenter!(ctx, regs, acc, pc, next_pc, v.get(ctx.heap()))
         }
     }
@@ -550,6 +562,10 @@ pub fn op_jump_loop<'h, const STRIDE: usize>(
     decode!(JumpLoop, ip, ctx, ops, _next, pc, _next_pc);
     let off = ops.signed::<0>();
     let target_pc = (pc as isize + off as isize) as usize;
+    #[cfg(feature = "jit")]
+    if let Some(entry) = ctx.jit_entry() {
+        ctx.vm().jit().note_loop(ctx.heap(), entry);
+    }
     if ctx.safepoint_tick() {
         let state = ctx.state();
         // The accumulator is a raw local: park it in the rooted slot
@@ -579,7 +595,7 @@ pub fn op_call<'h, const STRIDE: usize>(
 ) -> *const u8 {
     decode!(Call, ip, ctx, ops, _next, pc, next_pc);
     let callee = regs.get(ops.signed::<0>(), ctx.heap());
-    let staged = call_window_start::<STRIDE>(
+    let staged = utils::call_window_start::<STRIDE>(
         ctx,
         roots,
         pc,
@@ -606,7 +622,7 @@ pub fn op_call_no_feedback<'h, const STRIDE: usize>(
         .stack()
         .window(ctx.frame_base(), ops.signed::<1>(), ops.unsigned::<2>());
     let size = base::<STRIDE>() + STRIDE * const { Opcode::CallNoFeedback.operands().len() };
-    let result = resolve_target(
+    let result = utils::resolve_target(
         ctx,
         roots,
         pc,
@@ -629,7 +645,7 @@ pub fn op_call_function<'h, const STRIDE: usize, const ARGC: usize>(
         0 => {
             decode!(CallFunction0, ip, ctx, ops, _next, pc, next_pc);
             let callee = regs.get(ops.signed::<0>(), ctx.heap());
-            let staged = call_scatter_start::<STRIDE, false>(
+            let staged = utils::call_scatter_start::<STRIDE, false>(
                 ctx,
                 roots,
                 pc,
@@ -645,7 +661,7 @@ pub fn op_call_function<'h, const STRIDE: usize, const ARGC: usize>(
             decode!(CallFunction1, ip, ctx, ops, _next, pc, next_pc);
             let callee = regs.get(ops.signed::<0>(), ctx.heap());
             let arg0 = regs.get(ops.signed::<1>(), ctx.heap());
-            let staged = call_scatter_start::<STRIDE, false>(
+            let staged = utils::call_scatter_start::<STRIDE, false>(
                 ctx,
                 roots,
                 pc,
@@ -662,7 +678,7 @@ pub fn op_call_function<'h, const STRIDE: usize, const ARGC: usize>(
             let callee = regs.get(ops.signed::<0>(), ctx.heap());
             let arg0 = regs.get(ops.signed::<1>(), ctx.heap());
             let arg1 = regs.get(ops.signed::<2>(), ctx.heap());
-            let staged = call_scatter_start::<STRIDE, false>(
+            let staged = utils::call_scatter_start::<STRIDE, false>(
                 ctx,
                 roots,
                 pc,
@@ -690,7 +706,7 @@ pub fn op_call_method<'h, const STRIDE: usize, const ARGC: usize>(
             decode!(CallMethod0, ip, ctx, ops, _next, pc, next_pc);
             let callee = regs.get(ops.signed::<0>(), ctx.heap());
             let recv = regs.get(ops.signed::<1>(), ctx.heap());
-            let staged = call_scatter_start::<STRIDE, true>(
+            let staged = utils::call_scatter_start::<STRIDE, true>(
                 ctx,
                 roots,
                 pc,
@@ -707,7 +723,7 @@ pub fn op_call_method<'h, const STRIDE: usize, const ARGC: usize>(
             let callee = regs.get(ops.signed::<0>(), ctx.heap());
             let recv = regs.get(ops.signed::<1>(), ctx.heap());
             let arg0 = regs.get(ops.signed::<2>(), ctx.heap());
-            let staged = call_scatter_start::<STRIDE, true>(
+            let staged = utils::call_scatter_start::<STRIDE, true>(
                 ctx,
                 roots,
                 pc,
@@ -725,7 +741,7 @@ pub fn op_call_method<'h, const STRIDE: usize, const ARGC: usize>(
             let recv = regs.get(ops.signed::<1>(), ctx.heap());
             let arg0 = regs.get(ops.signed::<2>(), ctx.heap());
             let arg1 = regs.get(ops.signed::<3>(), ctx.heap());
-            let staged = call_scatter_start::<STRIDE, true>(
+            let staged = utils::call_scatter_start::<STRIDE, true>(
                 ctx,
                 roots,
                 pc,
@@ -878,7 +894,7 @@ pub fn step_binary_op<'h, const STRIDE: usize>(
     let callee_reg = ops.signed::<0>();
     let recv_reg = ops.signed::<1>();
     let arg_reg = ops.signed::<2>();
-    let staged = load_operator(
+    let staged = utils::load_operator(
         ctx,
         regs,
         recv_reg,
@@ -893,7 +909,7 @@ pub fn step_binary_op<'h, const STRIDE: usize>(
         let callee = regs.get(callee_reg, heap);
         let recv = regs.get(recv_reg, heap);
         let arg = regs.get(arg_reg, heap);
-        call_scatter_start_sized::<STRIDE, true, false>(
+        utils::call_scatter_start_sized::<STRIDE, true, false>(
             ctx,
             roots,
             pc,
@@ -919,7 +935,7 @@ pub fn step_unary_op<'h, const STRIDE: usize>(
     decode!(UnaryOp, ip, ctx, ops, _next, pc, next_pc);
     let callee_reg = ops.signed::<0>();
     let recv_reg = ops.signed::<1>();
-    let staged = load_operator(
+    let staged = utils::load_operator(
         ctx,
         regs,
         recv_reg,
@@ -933,7 +949,7 @@ pub fn step_unary_op<'h, const STRIDE: usize>(
         let heap = ctx.heap();
         let callee = regs.get(callee_reg, heap);
         let recv = regs.get(recv_reg, heap);
-        call_scatter_start_sized::<STRIDE, true, false>(
+        utils::call_scatter_start_sized::<STRIDE, true, false>(
             ctx,
             roots,
             pc,
@@ -962,13 +978,13 @@ pub fn op_construct<'h, const STRIDE: usize>(
     let count = ops.unsigned::<2>();
     let size = base::<STRIDE>() + STRIDE * const { Opcode::Construct.operands().len() };
 
-    match construct_start(ctx, pc, size, regs, callee_reg, args_base, count) {
+    match utils::construct_start(ctx, pc, size, regs, callee_reg, args_base, count) {
         Ok(ConstructStart::Frame) => {
             set_acc!(acc, roots.undefined.get(ctx.heap()).erase());
             ctx.code_ptr()
         }
         Ok(ConstructStart::Native(rt)) => {
-            let v = construct_native(ctx, rt, callee_reg, args_base, count);
+            let v = utils::construct_native(ctx, rt, callee_reg, args_base, count);
             reenter!(ctx, regs, acc, pc, next_pc, v)
         }
         Ok(ConstructStart::Slow) => {
@@ -976,7 +992,7 @@ pub fn op_construct<'h, const STRIDE: usize>(
             // instruction pointer before the slow body decodes operands.
             ctx.reload_code();
             let ip = offset(ctx, pc);
-            match_slow_construct::<STRIDE>(ip, regs, acc, ctx, roots, f64::NAN)
+            slow::match_slow_construct::<STRIDE>(ip, regs, acc, ctx, roots, f64::NAN)
         }
         Err(e) => raise!(ctx, acc, pc, e),
     }

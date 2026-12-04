@@ -191,10 +191,7 @@ while window.isOpen() {
     }
 
     let now = window.time()
-    let measured = Math.max(
-        1.0 / 240.0,
-        Math.min(now - last_time, 1.0 / 15.0)
-    )
+    let measured = (1.0 / 240.0).max((now - last_time).min(1.0 / 15.0))
     last_time = now
     smoothed_dt = smoothed_dt * 0.9 + measured * 0.1
 
@@ -224,7 +221,7 @@ while window.isOpen() {
     })
     gpu.recorderDispatch({
         recorder,
-        x: Math.ceil(PARTICLE_COUNT / 256)
+        x: (PARTICLE_COUNT / 256).ceil()
         y: 1
         z: 1
     })
@@ -237,8 +234,8 @@ while window.isOpen() {
     })
     gpu.recorderDispatch({
         recorder,
-        x: Math.ceil(extent.width / 16)
-        y: Math.ceil(extent.height / 16)
+        x: (extent.width / 16).ceil()
+        y: (extent.height / 16).ceil()
         z: 1
     })
 

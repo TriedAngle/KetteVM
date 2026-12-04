@@ -66,7 +66,7 @@ let lineOf = |map, byte| {
     let low = 0
     let high = map.lineStarts.length - 1
     while low < high {
-        let mid = Math.floor((low + high + 1) / 2)
+        let mid = ((low + high + 1) / 2).floor()
         if map.lineStarts[mid] <= byte {
             low = mid
         } else {
@@ -79,7 +79,7 @@ let excessAt = |map, byte| {
     let low = 0
     let high = map.shifts.length
     while low < high {
-        let mid = Math.floor((low + high) / 2)
+        let mid = ((low + high) / 2).floor()
         if map.shifts[mid][0] <= byte {
             low = mid + 1
         } else {
@@ -114,7 +114,7 @@ let byteAt = |map, position| {
     let high = if line + 1 < map.lineStarts.length { map.lineStarts[line + 1] } else { map.bytes }
     let target = map.lineUnits[line] + position.character
     while low < high {
-        let mid = Math.floor((low + high) / 2)
+        let mid = ((low + high) / 2).floor()
         if unitAt(map, mid) < target {
             low = mid + 1
         } else {
@@ -274,7 +274,7 @@ let tokenAtPosition = |tree, map, position| {
     let low = 0
     let high = tree.tokenCount
     while low < high {
-        let mid = Math.floor((low + high) / 2)
+        let mid = ((low + high) / 2).floor()
         let start = positionOf(map, tree.tokenStart(mid))
         if position.line > start.line or (position.line == start.line and position.character >= start.character) {
             low = mid + 1
@@ -301,7 +301,7 @@ let tokenAtOffset = |tree, offset| {
     let low = 0
     let high = tree.tokenCount
     while low < high {
-        let mid = Math.floor((low + high) / 2)
+        let mid = ((low + high) / 2).floor()
         if tree.tokenStart(mid) <= offset {
             low = mid + 1
         } else {

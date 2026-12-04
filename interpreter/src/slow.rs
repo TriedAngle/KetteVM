@@ -1261,6 +1261,7 @@ macro_rules! named_load_slow {
                     scope.handle(name.as_tagged(heap).erase().as_name()),
                     true,
                     realm,
+                    None,
                 );
                 Acc::set(out.as_tagged(heap).erase())
             });
@@ -1342,6 +1343,7 @@ pub fn global_load_body<'a>(
                 Some(global_handle.erase()),
                 scope.handle(name.as_tagged(heap).erase().as_name()),
                 false,
+                None,
                 None,
             );
         }

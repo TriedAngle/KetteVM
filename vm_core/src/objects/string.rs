@@ -728,7 +728,7 @@ impl HeapObject for DenseString {
 
 impl EdgeVisitable for DenseString {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
     }
 }
 
@@ -876,7 +876,7 @@ impl HeapObject for Utf8String {
 
 impl EdgeVisitable for Utf8String {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
     }
 }
 
@@ -1062,7 +1062,7 @@ impl HeapObject for ExternalString {
 
 impl EdgeVisitable for ExternalString {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit(self.owner.as_raw());
     }
 }

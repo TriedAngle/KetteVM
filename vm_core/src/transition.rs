@@ -1,14 +1,98 @@
 use crate::{
-    AccessorInfo, AccessorPair, AllocToken, Compare, DETAILS_ACCESSOR, DETAILS_CONFIGURABLE,
+    AccessorInfo, AccessorPair, Compare, DETAILS_ACCESSOR, DETAILS_CONFIGURABLE,
     DETAILS_ENUMERABLE, DETAILS_WRITABLE, ElementsKind, FixedArray, Handle, HandleScope, Heap, Key,
-    Map, MapInit, MapKind, MaybeWeak, NameDictionary, NameDictionaryInit, Object, ObjectKind,
-    Prototype, Result, ShapeChange, SlotFlags, SlotName, Smi, Symbol, Tagged, ThreadState, VM,
-    Value, VmError, WeakFixedArray, WeakFixedArrayInit, bail,
+    Map, MapInit, MapKind, NameDictionary, NameDictionaryInit, Object, ObjectKind, Prototype,
+    Result, ShapeChange, SlotFlags, SlotName, Smi, Symbol, Tagged, ThreadState, TransitionArray,
+    VM, Value, VmError, bail,
 };
-use core::alloc::Layout;
 
 /// Above this many named descriptors, ordinary objects use a name dictionary.
 const MAX_FAST_PROPERTIES: usize = 1024;
+
+fn transition_slack(count: usize) -> usize {
+    if count < 4 { 1 } else { count / 4 }
+}
+
+fn desired_capacity(count: usize) -> usize {
+    count + 1 + transition_slack(count)
+}
+
+enum Install<'s> {
+    Installed,
+    Existing(Handle<'s, Map>),
+}
+
+/// Append `target` to `parent`'s transition table. `find` rechecks under
+/// the lock; growth allocates outside it.
+fn install_transition<'s>(
+    heap: &mut Heap,
+    scope: &'s HandleScope<'_>,
+    parent: Handle<'_, Map>,
+    key: Handle<'_, Value>,
+    target: Handle<'_, Map>,
+    find: impl Fn(&Heap) -> Option<Handle<'s, Map>>,
+) -> Install<'s> {
+    loop {
+        let new_capacity = {
+            let _guard = heap.transition_lock().lock().unwrap();
+            let parent_ref = parent.as_tagged(heap);
+            if let Some(existing) = find(heap) {
+                return Install::Existing(existing);
+            }
+            let word = parent_ref.transitions.load_word(heap);
+            let array = parent_ref.transition_array_from_word(heap, word);
+            let count = array.map_or(0, |array| array.count(heap));
+            let capacity = array.map_or(0, |array| array.capacity());
+            let desired = desired_capacity(count);
+            if let Some(array) = array {
+                if count < capacity && capacity <= desired + desired / 2 + 8 {
+                    let child = target.as_tagged(heap);
+                    child.pred.set(heap, child.erase(), parent_ref);
+                    array.push(heap, key.as_tagged(heap), child);
+                    return Install::Installed;
+                }
+            }
+            desired_capacity(count)
+        };
+
+        let fresh =
+            scope.handle(heap.allocate_hole_weak_array(TransitionArray::HEADER + 2 * new_capacity));
+
+        let _guard = heap.transition_lock().lock().unwrap();
+        let parent_ref = parent.as_tagged(heap);
+        if let Some(existing) = find(heap) {
+            return Install::Existing(existing);
+        }
+        let word = parent_ref.transitions.load_word(heap);
+        let old = parent_ref.transition_array_from_word(heap, word);
+        let count = old.map_or(0, |array| array.count(heap));
+        if count + 1 > new_capacity {
+            continue;
+        }
+        let fresh = TransitionArray::new(fresh.as_tagged(heap));
+        if let Some(old) = old {
+            for i in 0..old.count(heap) {
+                let Some(target) = old.target(heap, i) else {
+                    continue;
+                };
+                let Some(key) = old.key_strong(heap, i) else {
+                    continue;
+                };
+                fresh.push(heap, key, target);
+            }
+        }
+        let child = target.as_tagged(heap);
+        child.pred.set(heap, child.erase(), parent_ref);
+        fresh.push(heap, key.as_tagged(heap), child);
+        match parent_ref
+            .transitions
+            .publish(heap, parent_ref.erase(), word, fresh.array())
+        {
+            Ok(()) => return Install::Installed,
+            Err(_) => continue,
+        }
+    }
+}
 
 fn is_index_name(heap: &Heap, name: Handle<'_, SlotName>) -> bool {
     let name = name.as_tagged(heap).erase();
@@ -163,7 +247,8 @@ impl Transition {
                 return target.as_handle(scope);
             }
 
-            let parent_ref = parent(heap);
+            let parent_handle = scope.handle(parent(heap));
+            let parent_ref = parent_handle.as_tagged(heap);
             let old_row = match change {
                 Change::Append => None,
                 Change::Replace { index } => {
@@ -174,11 +259,8 @@ impl Transition {
                 }
             };
             let kind = parent_ref.kind();
-            let descriptor_count = parent_ref.descriptor_count();
             let value_slot_count = parent_ref.value_slot_count();
             let prototype = scope.handle(parent_ref.prototype.get(heap));
-            let pairs_len = parent_ref.transitions.load(heap).map_or(0, |a| a.len());
-
             let grow = !flags.is_accessor()
                 && match change {
                     Change::Append => true,
@@ -190,86 +272,60 @@ impl Transition {
                 }
                 _ => value_slot_count,
             };
-            let appends = usize::from(matches!(change, Change::Append));
 
-            let map_layout = Map::layout_for(descriptor_count + appends);
-            let pairs_layout = WeakFixedArray::<Value>::layout_for(pairs_len + 2);
-            let total = match &row {
-                DescriptorValue::Accessor(..) => AllocToken::total_for(&[
-                    Layout::new::<AccessorPair>(),
-                    map_layout,
-                    pairs_layout,
-                ]),
-                _ => AllocToken::total_for(&[map_layout, pairs_layout]),
+            let mut descriptors: Vec<(Handle<'_, SlotName>, SlotFlags, Handle<'_, Value>)> =
+                parent_ref
+                    .descriptors()
+                    .iter()
+                    .map(|d| {
+                        (
+                            scope.handle(d.name(heap)),
+                            d.flags(),
+                            scope.handle(d.value.get(heap)),
+                        )
+                    })
+                    .collect();
+
+            let row_value = match &row {
+                DescriptorValue::Accessor(get, set) => {
+                    let pair = heap.allocate_handle::<AccessorPair>((*get, *set), scope);
+                    scope.handle(pair.as_tagged(heap).erase())
+                }
+                DescriptorValue::Native(value) => scope.handle(value.as_tagged(heap)),
+                DescriptorValue::Data => scope.handle(Smi::new(row_offset as i64)),
             };
+            let name_handle = scope.handle(name.as_tagged(heap));
+            match change {
+                Change::Append => descriptors.push((name_handle, flags, row_value)),
+                Change::Replace { index } => descriptors[index] = (name_handle, flags, row_value),
+            }
 
-            let attempt = heap.allocate_token_enter_heap(total, |token, heap| {
-                let parent_ref = parent(heap);
-                let word = parent_ref.transitions.load_word(heap);
-                let old = parent_ref.transitions.decode(heap, word);
-                if old.map_or(0, |a| a.len()) != pairs_len {
-                    token.discard_remaining();
-                    return None;
-                }
-
-                let name_word = name.as_tagged(heap);
-                let row_value = match &row {
-                    DescriptorValue::Accessor(get, set) => {
-                        scope.handle(token.allocate::<AccessorPair>((*get, *set)).erase())
-                    }
-                    DescriptorValue::Native(value) => scope.handle(value.as_tagged(heap)),
-                    DescriptorValue::Data => scope.handle(Smi::new(row_offset as i64)),
-                };
-
-                let mut descriptors: Vec<(Handle<'_, SlotName>, SlotFlags, Handle<'_, Value>)> =
-                    parent_ref
-                        .descriptors()
-                        .iter()
-                        .map(|d| {
-                            (
-                                scope.handle(d.name(heap)),
-                                d.flags(),
-                                scope.handle(d.value.get(heap)),
-                            )
-                        })
-                        .collect();
-                let name_handle = scope.handle(name_word);
-                match change {
-                    Change::Append => descriptors.push((name_handle, flags, row_value)),
-                    Change::Replace { index } => {
-                        descriptors[index] = (name_handle, flags, row_value)
-                    }
-                }
-                let child = token.allocate::<Map>(MapInit {
+            let child = heap.allocate_handle::<Map>(
+                MapInit {
                     kind,
                     value_slot_count: value_slot_count + usize::from(grow),
                     descriptors: &descriptors,
                     prototype,
-                });
-                child.pred.set(heap, child.erase(), parent_ref);
+                },
+                scope,
+            );
 
-                let mut pairs: Vec<Tagged<'_, MaybeWeak<Value>>> =
-                    Vec::with_capacity(pairs_len + 2);
-                if let Some(old) = old {
-                    for entry in old.as_slice().as_chunks::<2>().0 {
-                        pairs.push(entry[0].get(heap));
-                        pairs.push(entry[1].get(heap));
+            let key_handle = scope.handle(name.as_tagged(heap).erase());
+            let find = |heap: &Heap| {
+                let pair_values = match &row {
+                    DescriptorValue::Accessor(get, set) => {
+                        Some((get.as_tagged(heap), set.as_tagged(heap)))
                     }
-                }
-                pairs.push(name_word.erase().as_maybe_weak());
-                pairs.push(child.erase().as_weak());
-                let pairs = token.allocate::<WeakFixedArray>(WeakFixedArrayInit { values: &pairs });
-
-                match parent_ref
-                    .transitions
-                    .publish(heap, parent_ref.erase(), word, pairs)
-                {
-                    Ok(()) => Some(child.as_handle(scope)),
-                    Err(_) => None,
-                }
-            });
-            if let Some(child) = attempt {
-                return child;
+                    _ => None,
+                };
+                parent_handle
+                    .as_tagged(heap)
+                    .find_transition(heap, name.as_tagged(heap), flags, pair_values)
+                    .map(|target| target.as_handle(scope))
+            };
+            match install_transition(heap, scope, parent_handle, key_handle, child, find) {
+                Install::Installed => return child,
+                Install::Existing(existing) => return existing,
             }
         }
     }
@@ -319,71 +375,44 @@ impl Transition {
                 return target.as_handle(scope);
             }
 
-            let parent_ref = parent(heap);
+            let parent_handle = scope.handle(parent(heap));
+            let parent_ref = parent_handle.as_tagged(heap);
             let kind = change.kind(heap, parent_ref.kind());
-            let descriptor_count = parent_ref.descriptor_count();
             let value_slot_count = parent_ref.value_slot_count();
             let prototype = change.prototype(heap, scope, parent_ref);
-            let pairs_len = parent_ref.transitions.load(heap).map_or(0, |a| a.len());
 
-            let map_layout = Map::layout_for(descriptor_count);
-            let pairs_layout = WeakFixedArray::<Value>::layout_for(pairs_len + 2);
-            let total = AllocToken::total_for(&[map_layout, pairs_layout]);
+            let descriptors: Vec<(Handle<'_, SlotName>, SlotFlags, Handle<'_, Value>)> = parent_ref
+                .descriptors()
+                .iter()
+                .map(|d| {
+                    (
+                        scope.handle(d.name(heap)),
+                        d.flags(),
+                        scope.handle(d.value.get(heap)),
+                    )
+                })
+                .collect();
+            let sentinel = scope.handle(change.sentinel(heap).erase());
 
-            let attempt = heap.allocate_token_enter_heap(total, |token, heap| {
-                let parent_ref = parent(heap);
-                let word = parent_ref.transitions.load_word(heap);
-                let old = parent_ref.transitions.decode(heap, word);
-                if old.map_or(0, |a| a.len()) != pairs_len {
-                    token.discard_remaining();
-                    return None;
-                }
-
-                let descriptors: Vec<(Handle<'_, SlotName>, SlotFlags, Handle<'_, Value>)> =
-                    parent_ref
-                        .descriptors()
-                        .iter()
-                        .map(|d| {
-                            (
-                                scope.handle(d.name(heap)),
-                                d.flags(),
-                                scope.handle(d.value.get(heap)),
-                            )
-                        })
-                        .collect();
-                let child = token.allocate::<Map>(MapInit {
+            let child = heap.allocate_handle::<Map>(
+                MapInit {
                     kind,
                     value_slot_count,
                     descriptors: &descriptors,
                     prototype,
-                });
-                child.pred.set(heap, child.erase(), parent_ref);
+                },
+                scope,
+            );
 
-                let sentinel = change.sentinel(heap);
-                let mut pairs: Vec<Tagged<'_, MaybeWeak<Value>>> =
-                    Vec::with_capacity(pairs_len + 2);
-                if let Some(old) = old {
-                    for entry in old.as_slice().as_chunks::<2>().0 {
-                        pairs.push(entry[0].get(heap));
-                        pairs.push(entry[1].get(heap));
-                    }
-                }
-                pairs.push(sentinel.erase().as_maybe_weak());
-                pairs.push(child.erase().as_weak());
-                let pairs = token.allocate::<WeakFixedArray>(WeakFixedArrayInit { values: &pairs });
-
-                match parent_ref
-                    .transitions
-                    .publish(heap, parent_ref.erase(), word, pairs)
-                {
-                    Ok(()) => Some(child.as_handle(scope)),
-                    Err(_) => None,
-                }
-            });
-            if let Some(child) = attempt {
-                return child;
+            let find = |heap: &Heap| {
+                change
+                    .find(heap, parent_handle.as_tagged(heap))
+                    .map(|target| target.as_handle(scope))
+            };
+            match install_transition(heap, scope, parent_handle, sentinel, child, find) {
+                Install::Installed => return child,
+                Install::Existing(existing) => return existing,
             }
-            // another thread published first: retry the lookup
         }
     }
 
@@ -546,8 +575,8 @@ impl Transition {
                 .map(|d| d.offset())
                 .min()
                 .unwrap_or(parent.value_slot_count());
-            // names are rooted here and re-anchored in the allocating
-            // closures: a Tagged cannot escape this non-allocating region
+            // names are rooted here and re-anchored after allocating below:
+            // a Tagged cannot escape this non-allocating region
             let mut surviving: Vec<(Handle<'_, SlotName>, SlotFlags, Handle<'_, Value>)> =
                 Vec::with_capacity(descriptors.len() - 1);
             let mut values: Vec<Handle<'_, Value>> = obj.slots(heap).as_slice()[..base]
@@ -597,80 +626,44 @@ impl Transition {
                 .map(|m| m.as_handle(scope));
             if let Some(existing) = existing {
                 // only this receiver's slots need compacting
-                let values = scope.stage_handles(&values);
-                heap.allocate_token_enter_heap(
-                    FixedArray::<Value>::layout_for(values.len()),
-                    |token, heap| {
-                        let obj = receiver.as_tagged(heap);
-                        let slots = token.allocate::<FixedArray>(values);
-                        let host = receiver.as_tagged(heap).erase();
-                        obj.slots.set(heap, host, slots);
-                        Prototype::shape_changed(heap, obj.map(heap), ShapeChange::INVALIDATE_ONLY);
-                        obj.header.set_map(heap, host, existing.as_tagged(heap));
-                    },
-                );
+                let slots = heap.allocate_handle::<FixedArray>(scope.stage_handles(&values), scope);
+                let obj = receiver.as_tagged(heap);
+                let host = receiver.as_tagged(heap).erase();
+                obj.slots.set(heap, host, slots.as_tagged(heap));
+                Prototype::shape_changed(heap, obj.map(heap), ShapeChange::INVALIDATE_ONLY);
+                obj.header.set_map(heap, host, existing.as_tagged(heap));
                 return;
             }
 
-            let pairs_len = receiver
-                .as_tagged(heap)
-                .map(heap)
-                .transitions
-                .load(heap)
-                .map_or(0, |a| a.len());
+            let parent_handle = scope.handle(receiver.as_tagged(heap).map(heap));
 
-            let map_layout = Map::layout_for(surviving.len());
-            let pairs_layout = WeakFixedArray::<Value>::layout_for(pairs_len + 2);
-            let slots_layout = FixedArray::<Value>::layout_for(values.len());
-            let total = AllocToken::total_for(&[map_layout, pairs_layout, slots_layout]);
-            let values = scope.stage_handles(&values);
-            let published = heap.allocate_token_enter_heap(total, |token, heap| {
-                let obj = receiver.as_tagged(heap);
-                let parent = obj.map(heap);
-                // re-derive the publication after the reservation; see
-                // Transition::target for the same-length invariant
-                let word = parent.transitions.load_word(heap);
-                let old = parent.transitions.decode(heap, word);
-                if old.map_or(0, |a| a.len()) != pairs_len {
-                    token.discard_remaining();
-                    return None;
-                }
-                let child = token.allocate::<Map>(MapInit {
+            let child = heap.allocate_handle::<Map>(
+                MapInit {
                     kind,
                     value_slot_count: values.len(),
                     descriptors: &surviving,
                     prototype,
-                });
-                child.pred.set(heap, child.erase(), parent);
-                let name_word = name.as_tagged(heap);
-                let mut pairs: Vec<Tagged<'_, MaybeWeak<Value>>> =
-                    Vec::with_capacity(pairs_len + 2);
-                if let Some(old) = old {
-                    for entry in old.as_slice().as_chunks::<2>().0 {
-                        pairs.push(entry[0].get(heap));
-                        pairs.push(entry[1].get(heap));
-                    }
+                },
+                scope,
+            );
+            let slots = heap.allocate_handle::<FixedArray>(scope.stage_handles(&values), scope);
+            let key_handle = scope.handle(name.as_tagged(heap).erase());
+            let find = |heap: &Heap| {
+                parent_handle
+                    .as_tagged(heap)
+                    .find_remove_transition(heap, name.as_tagged(heap))
+                    .map(|target| target.as_handle(scope))
+            };
+            match install_transition(heap, scope, parent_handle, key_handle, child, find) {
+                Install::Installed => {
+                    let obj = receiver.as_tagged(heap);
+                    let host = receiver.as_tagged(heap).erase();
+                    obj.slots.set(heap, host, slots.as_tagged(heap));
+                    Prototype::shape_changed(heap, obj.map(heap), ShapeChange::INVALIDATE_ONLY);
+                    obj.header.set_map(heap, host, child.as_tagged(heap));
+                    return;
                 }
-                pairs.push(name_word.erase().as_maybe_weak());
-                pairs.push(child.erase().as_weak());
-                let pairs = token.allocate::<WeakFixedArray>(WeakFixedArrayInit { values: &pairs });
-                let slots = token.allocate::<FixedArray>(values);
-                match parent
-                    .transitions
-                    .publish(heap, parent.erase(), word, pairs)
-                {
-                    Ok(()) => {
-                        let host = receiver.as_tagged(heap).erase();
-                        obj.slots.set(heap, host, slots);
-                        Prototype::shape_changed(heap, obj.map(heap), ShapeChange::INVALIDATE_ONLY);
-                        obj.header.set_map(heap, host, child);
-                        Some(())
-                    }
-                    Err(_) => None,
-                }
-            });
-            if published.is_some() {
-                return;
+                Install::Existing(_) => continue,
             }
             // lost a race: retry — the find above converges on the
             // winner's shared child map, or re-extends the longer array

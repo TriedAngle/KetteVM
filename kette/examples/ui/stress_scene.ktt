@@ -1,0 +1,327 @@
+// Window stress scene: every window is driven by its own platform thread.
+// Workers compute positions and post them to the main thread with MainThread.run.
+
+let ui = std.ui
+let Thread = std.threads.Thread
+let MainThread = std.main_thread.MainThread
+let AtomicI64 = std.atomic.AtomicI64
+
+let WINDOW_COUNT = 28
+let TICK_MS = 8
+let GRID_COLS = 5
+let GRID_ROWS = 6
+
+let TURNS = 6.283185307179586
+let sineAt = |angle| { angle.sin() }
+let cosineAt = |angle| { angle.cos() }
+
+let BODY_COLORS = [
+    ui.rgb(245, 245, 248),
+    ui.rgb(240, 246, 250),
+    ui.rgb(248, 244, 238),
+    ui.rgb(242, 242, 246),
+]
+let BAR_COLORS = [
+    ui.rgb(62, 92, 140),
+    ui.rgb(74, 112, 98),
+    ui.rgb(136, 88, 64),
+    ui.rgb(96, 78, 132),
+]
+let LEFT_COLORS = [
+    ui.rgb(82, 116, 158),
+    ui.rgb(92, 138, 116),
+    ui.rgb(152, 104, 76),
+]
+let RIGHT_COLORS = [
+    ui.rgb(58, 72, 98),
+    ui.rgb(62, 88, 78),
+    ui.rgb(104, 72, 58),
+]
+
+let clamp = |value, low, high| {
+    if value < low {
+        return low
+    }
+    if value > high {
+        return high
+    }
+    value
+}
+
+let makeLabel = |text, color, font, width| {
+    let label = ui.Widgets.Text(text, color)
+    label.data.font = font
+    label.constraints.width = ui.Resizer.exact(width)
+    label
+}
+
+let makeTextBody = |index, font, mode, width| {
+    let heading = makeLabel("window " + index, ui.rgb(24, 28, 36), font, width - 20)
+    let detail = makeLabel(mode, ui.rgb(84, 94, 116), font, width - 20)
+    ui.Widgets.Col(ui.Insets.all(10), 4, [heading, detail])
+}
+
+let makeWobbleBody = |index, font, width| {
+    let title = makeLabel("wobble " + index + " ~ 波浪文字", ui.rgb(168, 84, 36), font, width - 20)
+    title.data.wobble = 2 + index % 5
+    let detail = makeLabel("bouncing glyphs", ui.rgb(110, 74, 48), font, width - 20)
+    ui.Widgets.Col(ui.Insets.all(10), 4, [title, detail])
+}
+
+let makeSeparatorBody = |index, font, width| {
+    let leftLabel = makeLabel("A" + index, ui.rgb(245, 245, 245), font, 90)
+    let rightLabel = makeLabel("B" + index, ui.rgb(245, 245, 245), font, 90)
+    let nestedBody = null
+    let vsplitter = null
+    if index % 2 == 0 {
+        let top = ui.Widgets.Col(ui.Insets.all(2), 0, [rightLabel])
+        top.color = ui.rgb(78, 104, 86)
+        top.clip = 1
+        let bottomLabel = makeLabel("C" + index, ui.rgb(245, 245, 245), font, 90)
+        let bottom = ui.Widgets.Col(ui.Insets.all(2), 0, [bottomLabel])
+        bottom.color = ui.rgb(96, 72, 58)
+        bottom.clip = 1
+        let start = 26
+        top.constraints.height = ui.Resizer.exact(start)
+        top.h = start
+        nestedBody = ui.Splitter.col(ui.Insets.all(4), 4, top, bottom, ui.rgb(220, 180, 70))
+        vsplitter = nestedBody.children[1]
+        vsplitter.data.minLeft = 16
+        vsplitter.data.minRight = 18
+        nestedBody.constraints.linear.weight = 1
+        nestedBody.constraints.linear.cross = :stretch
+    }
+
+    let left = ui.Widgets.Col(ui.Insets.all(8), 0, [leftLabel])
+    left.color = LEFT_COLORS[index % LEFT_COLORS.length]
+    left.clip = 1
+    let rightChildren = []
+    if nestedBody != null {
+        rightChildren.push(nestedBody)
+    } else {
+        rightChildren.push(rightLabel)
+    }
+    let right = ui.Widgets.Col(ui.Insets.all(8), 4, rightChildren)
+    right.color = RIGHT_COLORS[index % RIGHT_COLORS.length]
+    right.clip = 1
+    let row = ui.Splitter.row(ui.Insets.all(8), 8, left, right, ui.rgb(183, 183, 42))
+    let splitter = row.children[1]
+    let start = (width * (0.28 + (index % 4) * 0.08)).floor()
+    left.constraints.width = ui.Resizer.exact(start)
+    left.w = start
+    {
+        splitter: splitter
+        left: left
+        vsplitter: vsplitter
+        body: row
+        spanMin: 44
+        spanMax: (52).max(width - 90)
+        phase: index * 0.9
+    }
+}
+
+let launchWorker = |state, index, win, motion, control| {
+    let stop = state.stop
+    let boundsW = state.boundsW
+    let boundsH = state.boundsH
+    let posX = AtomicI64.new(0)
+    let posY = AtomicI64.new(0)
+    let splitAt = AtomicI64.new(-1000)
+    let vsplitAt = AtomicI64.new(0)
+    let pending = AtomicI64.new(0)
+
+    // The task is allocated once; workers only update atomics and coalesce
+    // their posts, so the main queue never fills with per-tick closures.
+    let apply = || {
+        pending.store(0)
+        if stop.load() == 0 {
+            let x = posX.load() / 1000.0
+            let y = posY.load() / 1000.0
+            win.constraints.position.x = x
+            win.constraints.position.y = y
+            win.x = x
+            win.y = y
+            win.requestPaint()
+            if control != null {
+                let split = splitAt.load() / 1000.0
+                if split >= 0 and control.splitter.owner != null and control.splitter.owner.w > 0 {
+                    ui.Splitter.resize(control.splitter, split - control.left.w)
+                }
+                if control.vsplitter != null and control.vsplitter.owner != null and
+                    control.vsplitter.owner.h > 0 {
+                    let target = vsplitAt.load() / 1000.0
+                    if target > 0 {
+                        let top = control.vsplitter.data.left
+                        ui.Splitter.resize(control.vsplitter, target - top.h)
+                    }
+                }
+            }
+        }
+    }
+
+    let worker = Thread.newPlatform("ui-stress-" + index, {
+        let frame = 0
+        while stop.load() == 0 {
+            let maxW = (1).max(boundsW.load())
+            let maxH = (1).max(boundsH.load())
+            let x = 0
+            let y = 0
+            if motion.kind == "circle" {
+                motion.angle = motion.angle + motion.speed
+                if motion.angle >= TURNS {
+                    motion.angle = motion.angle - TURNS
+                }
+                x = motion.cx + cosineAt(motion.angle) * motion.rx - motion.w / 2
+                y = motion.cy + sineAt(motion.angle) * motion.ry - motion.h / 2
+            } else {
+                motion.x = motion.x + motion.vx
+                motion.y = motion.y + motion.vy
+                if motion.x < 0 {
+                    motion.x = 0
+                    motion.vx = -motion.vx
+                } else if motion.x + motion.w > maxW {
+                    motion.x = maxW - motion.w
+                    motion.vx = -motion.vx
+                }
+                if motion.y < 0 {
+                    motion.y = 0
+                    motion.vy = -motion.vy
+                } else if motion.y + motion.h > maxH {
+                    motion.y = maxH - motion.h
+                    motion.vy = -motion.vy
+                }
+                x = motion.x
+                y = motion.y
+            }
+            x = clamp(x, 0, (0).max(maxW - motion.w))
+            y = clamp(y, 0, (0).max(maxH - motion.h))
+
+            posX.store((x * 1000).floor())
+            posY.store((y * 1000).floor())
+            if control != null {
+                frame = frame + 1
+                let wave = 0.5 + 0.5 * sineAt(frame * 0.045 + control.phase)
+                let split = control.spanMin + (control.spanMax - control.spanMin) * wave
+                splitAt.store((split * 1000).floor())
+                if control.vsplitter != null and frame % 2 == 0 {
+                    let wave = 0.5 + 0.5 * sineAt(frame * 0.037 + control.phase * 2.1)
+                    vsplitAt.store(((20 + 34 * wave) * 1000).floor())
+                }
+            }
+            if pending.compareExchange(0, 1) == 0 {
+                MainThread.run(apply)
+            }
+            Thread.sleep(TICK_MS)
+        }
+    })
+    state.workers.push(worker)
+}
+
+let stopWorkers = {
+    let state = app.stressState
+    if state != null {
+        state.stop.store(1)
+        state.workers.forEach(|worker| {
+            if worker.isAlive() {
+                worker.join()
+            }
+        })
+        app.stressState = null
+    }
+}
+
+let build = |width, height, font| {
+    stopWorkers()
+    let state = {
+        stop: AtomicI64.new(0)
+        workers: []
+        boundsW: AtomicI64.new(width)
+        boundsH: AtomicI64.new(height)
+    }
+    app.stressState = state
+
+    let space = ui.Space.new(width, height)
+    space.animating = 1
+    space.filter(ui.SpaceResizeEvent, |e| {
+        state.boundsW.store(e.width)
+        state.boundsH.store(e.height)
+    })
+
+    let cellW = width / GRID_COLS
+    let cellH = height / GRID_ROWS
+    let index = 0
+    while index < WINDOW_COUNT {
+        let family = index % 5
+        let separator = family == 2 or family == 4
+        let wobble = family == 3
+        let bounce = family == 3 or family == 4
+        let w = if separator { 216 } else if wobble { 232 } else { 196 }
+        let h = if separator { 140 } else { 116 }
+        let column = index % GRID_COLS
+        let row = (index / GRID_COLS).floor()
+        let cx = cellW * (column + 0.5)
+        let cy = cellH * (row + 0.5)
+        let angle = index * 0.73
+        let radiusX = cellW * (0.18 + (index % 3) * 0.08)
+        let radiusY = cellH * (0.16 + (index % 4) * 0.06)
+
+        let content = null
+        let control = null
+        if wobble {
+            content = makeWobbleBody(index, font, w)
+        } else if separator {
+            control = makeSeparatorBody(index, font, w)
+            content = control.body
+        } else {
+            let mode = if bounce { "bounce / main" } else { "circle / main" }
+            content = makeTextBody(index, font, mode, w)
+        }
+
+        let startX = 0
+        let startY = 0
+        if bounce {
+            startX = cx - w / 2 + (index % 3) * 14
+            startY = cy - h / 2 + (index % 4) * 10
+        } else {
+            startX = cx + cosineAt(angle) * radiusX - w / 2
+            startY = cy + sineAt(angle) * radiusY - h / 2
+        }
+        startX = clamp(startX, 0, (0).max(width - w))
+        startY = clamp(startY, 0, (0).max(height - h))
+
+        let win = ui.Widgets.Window("stress " + index, startX, startY, w, h, content)
+        win.color = BODY_COLORS[index % BODY_COLORS.length]
+        let bar = win.children[0].children[0]
+        bar.color = BAR_COLORS[index % BAR_COLORS.length]
+
+        let motion = {
+            w: w
+            h: h
+            kind: if bounce { "bounce" } else { "circle" }
+            x: startX
+            y: startY
+            vx: if index % 2 == 0 { 2.0 + index % 3 } else { -(2.0 + index % 4) }
+            vy: if index % 3 == 0 { 1.8 + index % 4 } else { -(1.8 + index % 3) }
+            cx: cx
+            cy: cy
+            rx: radiusX
+            ry: radiusY
+            angle: angle
+            speed: 0.014 + (index % 5) * 0.003
+        }
+
+        space.root.addChild(win)
+        launchWorker(state, index, win, motion, control)
+        index = index + 1
+    }
+
+    state.workers.forEach(|worker| {
+        worker.start()
+    })
+    space
+}
+
+{
+    build,
+    stopWorkers,
+}

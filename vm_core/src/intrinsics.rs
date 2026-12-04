@@ -3,6 +3,8 @@
 //! the array exotic object's `length` accessor.
 
 use crate::ffi::bindings;
+#[cfg(feature = "jit")]
+use crate::jit;
 use crate::json;
 use crate::poller;
 use crate::{
@@ -265,6 +267,8 @@ impl Runtime for VmCore {
         bindings::install(vm)?;
         threading::install(vm)?;
         poller::install(vm)?;
+        #[cfg(feature = "jit")]
+        jit::install(vm)?;
         Ok(())
     }
 }

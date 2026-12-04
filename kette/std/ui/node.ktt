@@ -114,13 +114,24 @@ let SplitterVisual = {
     paint: |node, list, x, y| {
         let data = node.data
         let color = if data.hover == 1 { data.hoverColor } else { data.color }
-        let cx = x + Math.floor((node.w - 6) / 2)
-        Paint.rect(list, cx, y, 6, node.h, color)
-        if node.h > 28 {
-            let dy = y + Math.floor(node.h / 2) - 8
-            Paint.rect(list, cx - 1, dy, 8, 2, color)
-            Paint.rect(list, cx - 1, dy + 7, 8, 2, color)
-            Paint.rect(list, cx - 1, dy + 14, 8, 2, color)
+        if data.horizontal == 1 {
+            let cy = y + ((node.h - 6) / 2).floor()
+            Paint.rect(list, x, cy, node.w, 6, color)
+            if node.w > 28 {
+                let dx = x + (node.w / 2).floor() - 8
+                Paint.rect(list, dx, cy - 1, 2, 8, color)
+                Paint.rect(list, dx + 7, cy - 1, 2, 8, color)
+                Paint.rect(list, dx + 14, cy - 1, 2, 8, color)
+            }
+        } else {
+            let cx = x + ((node.w - 6) / 2).floor()
+            Paint.rect(list, cx, y, 6, node.h, color)
+            if node.h > 28 {
+                let dy = y + (node.h / 2).floor() - 8
+                Paint.rect(list, cx - 1, dy, 8, 2, color)
+                Paint.rect(list, cx - 1, dy + 7, 8, 2, color)
+                Paint.rect(list, cx - 1, dy + 14, 8, 2, color)
+            }
         }
         node
     }
@@ -816,8 +827,8 @@ let Flow = {
                     out = out + " "
                 }
             } else {
-                let from = Math.max(start, itemStart)
-                let to = Math.min(end, itemEnd)
+                let from = start.max(itemStart)
+                let to = end.min(itemEnd)
                 if from < to {
                     out = out + item.text.byteSlice(from - itemStart, to - itemStart)
                 }
@@ -1020,7 +1031,7 @@ let FlowLayoutTraits = {
         }
         let finishLine = || {
             if line != null {
-                let extra = Math.floor((line.height - line.textHeight) / 2)
+                let extra = ((line.height - line.textHeight) / 2).floor()
                 let baseline = lineY + extra + line.ascent
                 let penX = 0
                 let lineRuns = []
@@ -1038,7 +1049,7 @@ let FlowLayoutTraits = {
                             node: a.embed
                             itemIndex: a.itemIndex
                             x: penX
-                            y: lineY + Math.floor((line.height - a.height) / 2)
+                            y: lineY + ((line.height - a.height) / 2).floor()
                             w: a.width
                             h: a.height
                         }
@@ -1142,7 +1153,7 @@ let FlowLayoutTraits = {
         let maxWidth = if n.data.wrap == 0 or wSpec.mode == :unbounded {
             MAX_SIZE
         } else {
-            Math.max(1, wSpec.size - pad.width)
+            (1).max(wSpec.size - pad.width)
         }
         let layout = if n.data.layout != null and n.data.layoutWidth == maxWidth {
             n.data.layout
@@ -1175,7 +1186,7 @@ let FlowLayoutTraits = {
         let innerW = if n.data.wrap == 0 {
             MAX_SIZE
         } else {
-            Math.max(1, w - pad.width)
+            (1).max(w - pad.width)
         }
         let layout = if n.data.layout != null and n.data.layoutWidth == innerW {
             n.data.layout
@@ -1490,7 +1501,7 @@ let Widgets = {
         text.data.font = font
         text.constraints.width = Resizer.fitLimited(MAX_SIZE)
         text.mouseEnabled = 0
-        let caretHeight = Math.floor(font.lineHeight)
+        let caretHeight = font.lineHeight.floor()
         let caret = self.Box(2, caretHeight, rgb(40, 40, 40))
         caret.mouseEnabled = 0
         let row = self.Row(Insets.all(8), 0, [text, caret])
@@ -1592,8 +1603,8 @@ let Widgets = {
         bar.on(DragEvent, |e| {
             if move.active == 1 {
                 e.consume()
-                n.constraints.position.x = Math.floor(e.x - move.dx)
-                n.constraints.position.y = Math.floor(e.y - move.dy)
+                n.constraints.position.x = (e.x - move.dx).floor()
+                n.constraints.position.y = (e.y - move.dy).floor()
                 n.x = n.constraints.position.x
                 n.y = n.constraints.position.y
                 n.requestPaint()
@@ -1730,17 +1741,24 @@ let Widgets = {
 }
 
 let Splitter = {
-    new: |left, right, color| {
-        let s = Widgets.Box(8, 0, 0)
-        s.name = "splitter"
-        s.cursor = "ew"
+    new: |left, right, color, horizontal| {
+        let horizontal = if horizontal == null { 0 } else { horizontal }
+        let s = if horizontal == 1 { Widgets.Box(0, 8, 0) } else { Widgets.Box(8, 0, 0) }
+        s.name = if horizontal == 1 { "splitter-h" } else { "splitter" }
+        s.cursor = if horizontal == 1 { "ns" } else { "ew" }
         s.visuals = SplitterVisual
-        s.constraints.width = Resizer.exact(8)
-        s.constraints.height = Resizer.matchParent
+        if horizontal == 1 {
+            s.constraints.width = Resizer.matchParent
+            s.constraints.height = Resizer.exact(8)
+        } else {
+            s.constraints.width = Resizer.exact(8)
+            s.constraints.height = Resizer.matchParent
+        }
         s.data = {
             left: left
             right: right
             color: color
+            horizontal: horizontal
             hoverColor: rgb(183, 183, 42)
             hover: 0
             minLeft: 40
@@ -1754,17 +1772,18 @@ let Splitter = {
             s.data.hover = 0
             s.markPaint()
         })
-        let drag = { active: 0, lastX: 0 }
+        let drag = { active: 0, last: 0 }
         s.on(DragStartEvent, |e| {
             e.consume()
             drag.active = 1
-            drag.lastX = e.x
+            drag.last = if horizontal == 1 { e.y } else { e.x }
         })
         s.on(DragEvent, |e| {
             if drag.active == 1 {
                 e.consume()
-                self.resize(s, e.x - drag.lastX)
-                drag.lastX = e.x
+                let current = if horizontal == 1 { e.y } else { e.x }
+                self.resize(s, current - drag.last)
+                drag.last = current
             }
         })
         s.on(DragEndEvent, |e| {
@@ -1792,20 +1811,48 @@ let Splitter = {
         row
     }
 
+    col: |padding, gap, top, bottom, color| {
+        top.constraints.linear.weight = 0
+        if top.constraints.linear.cross == :auto {
+            top.constraints.linear.cross = :stretch
+        }
+        bottom.constraints.height = Resizer.fit
+        bottom.constraints.linear.weight = 1
+        if bottom.constraints.linear.cross == :auto {
+            bottom.constraints.linear.cross = :stretch
+        }
+        let col = Widgets.Col(padding, 0, [top, self.new(top, bottom, color, 1), bottom])
+        col.constraints.width = Resizer.matchParent
+        col.constraints.height = Resizer.fit
+        col
+    }
+
     resize: |s, delta| {
-        let row = s.owner
-        if row == null { return s }
-        let left = s.data.left
-        let count = row.children.length
-        let gaps = if count > 1 { row.layout.gap * (count - 1) } else { 0 }
-        let max = row.w - row.constraints.padding.width - gaps -
-            s.w - s.constraints.margin.width - s.data.right.constraints.margin.width - s.data.minRight
-        let width = left.w + delta
-        if width < s.data.minLeft { width = s.data.minLeft }
-        if width > max { width = max }
-        left.constraints.width = Resizer.exact(width)
-        left.w = width
-        row.markLayout()
+        let parent = s.owner
+        if parent == null { return s }
+        let first = s.data.left
+        let count = parent.children.length
+        let gaps = if count > 1 { parent.layout.gap * (count - 1) } else { 0 }
+        if s.data.horizontal == 1 {
+            let max = parent.h - parent.constraints.padding.height - gaps -
+                s.h - s.constraints.margin.height -
+                s.data.right.constraints.margin.height - s.data.minRight
+            let height = first.h + delta
+            if height < s.data.minLeft { height = s.data.minLeft }
+            if height > max { height = max }
+            first.constraints.height = Resizer.exact(height)
+            first.h = height
+        } else {
+            let max = parent.w - parent.constraints.padding.width - gaps -
+                s.w - s.constraints.margin.width -
+                s.data.right.constraints.margin.width - s.data.minRight
+            let width = first.w + delta
+            if width < s.data.minLeft { width = s.data.minLeft }
+            if width > max { width = max }
+            first.constraints.width = Resizer.exact(width)
+            first.w = width
+        }
+        parent.markLayout()
         s
     }
 }
@@ -2014,8 +2061,8 @@ let RichTextVisual = {
             let pad = node.constraints.padding
             let viewTop = node.data.viewportY0
             let viewBottom = node.data.viewportY1
-            let start = Math.min(node.data.selectionStart, node.data.selectionEnd)
-            let end = Math.max(node.data.selectionStart, node.data.selectionEnd)
+            let start = node.data.selectionStart.min(node.data.selectionEnd)
+            let end = node.data.selectionStart.max(node.data.selectionEnd)
             if start < end {
                 layout.lines.forEach(|line| {
                     if viewTop == null or (line.y + line.height >= viewTop and line.y <= viewBottom) {
@@ -2033,8 +2080,8 @@ let RichTextVisual = {
                                 )
                             }
                         } else {
-                            let from = Math.max(entry.start, start - itemOffset)
-                            let to = Math.min(entry.end, end - itemOffset)
+                            let from = entry.start.max(start - itemOffset)
+                            let to = entry.end.min(end - itemOffset)
                             if from < to {
                                 let first = 0
                                 let i = entry.start
@@ -2131,9 +2178,9 @@ let RichText = {
             } else {
                 32
             }
-            let chunk = Math.max(1, lineHeight * 4)
-            let anchor = Math.floor(scrollY / chunk) * chunk
-            let y0 = Math.max(0, anchor - chunk)
+            let chunk = (1).max(lineHeight * 4)
+            let anchor = (scrollY / chunk).floor() * chunk
+            let y0 = (0).max(anchor - chunk)
             let y1 = anchor + viewportH + chunk
             let changed = n.data.viewportY0 != y0 or n.data.viewportY1 != y1
             if changed {
@@ -2254,8 +2301,8 @@ let RichText = {
         n.on(KeyDownEvent, |e| {
             let command = (e.modifiers &&& 8) != 0 or (e.modifiers &&& 2) != 0
             if command and e.key == 'C' {
-                let start = Math.min(n.data.selectionStart, n.data.selectionEnd)
-                let end = Math.max(n.data.selectionStart, n.data.selectionEnd)
+                let start = n.data.selectionStart.min(n.data.selectionEnd)
+                let end = n.data.selectionStart.max(n.data.selectionEnd)
                 if start < end and std.sys != null and std.sys.copyText != null {
                     std.sys.copyText(Flow.selectedText(n.data, start, end))
                 }
@@ -2293,7 +2340,7 @@ let ScrollLayoutTraits = {
         let availableW = if wSpec.mode == :unbounded {
             MAX_SIZE
         } else {
-            Math.max(1, wSpec.size - pad.width)
+            (1).max(wSpec.size - pad.width)
         }
         let contentSpec = if n.data.content.constraints.width.kind == :exact {
             Spec.exact(n.data.content.constraints.width.value)
@@ -2312,7 +2359,7 @@ let ScrollLayoutTraits = {
         let viewportH = if hSpec.mode == :unbounded {
             cm.h
         } else {
-            Math.max(1, hSpec.size - pad.height)
+            (1).max(hSpec.size - pad.height)
         }
         n.data.contentW = cm.w
         n.data.contentH = cm.h
@@ -2335,20 +2382,20 @@ let ScrollLayoutTraits = {
         n.w = w
         n.h = h
         let pad = n.constraints.padding
-        let viewportW = Math.max(1, w - pad.width)
-        let viewportH = Math.max(1, h - pad.height)
+        let viewportW = (1).max(w - pad.width)
+        let viewportH = (1).max(h - pad.height)
         let contentW = if n.data.horizontal == 1 {
-            Math.max(n.data.contentW, viewportW)
+            n.data.contentW.max(viewportW)
         } else {
             viewportW
         }
-        let contentH = Math.max(n.data.contentH, viewportH)
+        let contentH = n.data.contentH.max(viewportH)
         n.data.contentW = contentW
         n.data.contentH = contentH
         n.data.viewportW = viewportW
         n.data.viewportH = viewportH
-        let maxX = Math.max(0, contentW - viewportW)
-        let maxY = Math.max(0, contentH - viewportH)
+        let maxX = (0).max(contentW - viewportW)
+        let maxY = (0).max(contentH - viewportH)
         if n.data.scrollX > maxX { n.data.scrollX = maxX }
         if n.data.scrollY > maxY { n.data.scrollY = maxY }
         n.data.content.arrange(
@@ -2380,10 +2427,10 @@ let ScrollVisual = {
         let bar = 8
         if data.contentH > data.viewportH {
             let maxScroll = data.contentH - data.viewportH
-            let thumbHeight = Math.max(24, Math.floor(data.viewportH * data.viewportH / data.contentH))
+            let thumbHeight = (24).max((data.viewportH * data.viewportH / data.contentH).floor())
             let travel = data.viewportH - thumbHeight
             let offset = if maxScroll > 0 {
-                Math.floor(data.scrollY * travel / maxScroll)
+                (data.scrollY * travel / maxScroll).floor()
             } else {
                 0
             }
@@ -2393,10 +2440,10 @@ let ScrollVisual = {
         }
         if data.contentW > data.viewportW {
             let maxScroll = data.contentW - data.viewportW
-            let thumbWidth = Math.max(24, Math.floor(data.viewportW * data.viewportW / data.contentW))
+            let thumbWidth = (24).max((data.viewportW * data.viewportW / data.contentW).floor())
             let travel = data.viewportW - thumbWidth
             let offset = if maxScroll > 0 {
-                Math.floor(data.scrollX * travel / maxScroll)
+                (data.scrollX * travel / maxScroll).floor()
             } else {
                 0
             }
@@ -2410,10 +2457,10 @@ let ScrollVisual = {
 
 let scrollNode = |view, dx, dy| {
     let data = view.data
-    let maxX = Math.max(0, data.contentW - data.viewportW)
-    let maxY = Math.max(0, data.contentH - data.viewportH)
-    let nextX = Math.min(maxX, Math.max(0, data.scrollX + dx))
-    let nextY = Math.min(maxY, Math.max(0, data.scrollY + dy))
+    let maxX = (0).max(data.contentW - data.viewportW)
+    let maxY = (0).max(data.contentH - data.viewportH)
+    let nextX = maxX.min((0).max(data.scrollX + dx))
+    let nextY = maxY.min((0).max(data.scrollY + dy))
     if nextX != data.scrollX or nextY != data.scrollY {
         data.scrollX = nextX
         data.scrollY = nextY

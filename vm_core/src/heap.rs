@@ -1,3 +1,4 @@
+use crate::stub_cache::StubCache;
 use crate::{
     AllocError, FeedbackVector, FixedArray, Float, GcHost, Handle, HandleScope, HandleSlice,
     HeapBackend, HeapObject, HeapObjectRaw, HeapStats, HoleArrayInit, LocalHeap, Map, MaybeWeak,
@@ -9,7 +10,7 @@ use core::{
     alloc::Layout, cell::Cell, marker::PhantomData, ops::FnOnce, ptr::NonNull,
     sync::atomic::Ordering,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub struct AllocToken<'heap> {
     heap: &'heap mut Heap,
@@ -30,6 +31,11 @@ impl<'heap> AllocToken<'heap> {
         total: Layout,
         kind: TlabKind,
     ) -> Self {
+        debug_assert_ne!(
+            kind,
+            TlabKind::Large,
+            "allocation token must not be backed by a large page"
+        );
         Self {
             heap,
             next: Cell::new(raw.as_ptr()),
@@ -382,6 +388,20 @@ unsafe impl<T> Send for AtomicMaybeWeakGcSlot<T> {}
 unsafe impl<T> Sync for AtomicMaybeWeakGcSlot<T> {}
 
 impl<T> AtomicMaybeWeakGcSlot<T> {
+    /// An empty weak slot. `get_strong` reports `None` until a weak value is
+    /// stored.
+    ///
+    /// # Safety
+    /// The caller must publish no value before the slot is first visited or
+    /// explicitly initialized.
+    pub unsafe fn uninit() -> Self {
+        // Safety: a Smi placeholder is a valid visited word; `get_strong`
+        // rejects it before it can be interpreted as a pointer.
+        Self {
+            slot: unsafe { MaybeWeakGcSlot::from_value(Value::from_bits(0)) },
+        }
+    }
+
     #[inline(always)]
     pub fn load_word(&self, order: Ordering) -> Word {
         self.slot.as_raw().load_atomic(order)
@@ -881,6 +901,8 @@ pub struct Heap {
     tlab: Tlab,
     known: *const WellKnown,
     prototype_registry: *const PrototypeRegistry,
+    stub_cache: Arc<Mutex<StubCache>>,
+    transition_lock: Arc<Mutex<()>>,
     #[cfg(feature = "stress-minor-gc")]
     stress_armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -950,6 +972,18 @@ impl Heap {
     pub fn write_barrier(&self, host: Tagged<'_, Value>, slot: &RawCell, value: Tagged<'_, Value>) {
         self.local()
             .write_barrier(host.raw().to_bits(), slot, value.raw().to_bits())
+    }
+
+    pub fn is_young(&self, value: Value) -> bool {
+        self.local().is_young(value.to_bits())
+    }
+
+    pub fn stub_cache(&self) -> &Mutex<StubCache> {
+        &self.stub_cache
+    }
+
+    pub fn transition_lock(&self) -> &Mutex<()> {
+        &self.transition_lock
     }
 
     #[inline]
@@ -1805,6 +1839,8 @@ impl core::fmt::Debug for Heap {
 
 pub struct GlobalHeap {
     shared: Arc<dyn SharedHeap>,
+    stub_cache: Arc<Mutex<StubCache>>,
+    transition_lock: Arc<Mutex<()>>,
     #[cfg(feature = "stress-minor-gc")]
     stress_armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -1813,6 +1849,8 @@ impl GlobalHeap {
     pub fn new(shared: Arc<dyn SharedHeap>) -> Self {
         Self {
             shared,
+            stub_cache: Arc::new(Mutex::new(StubCache::new())),
+            transition_lock: Arc::new(Mutex::new(())),
             #[cfg(feature = "stress-minor-gc")]
             stress_armed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -1840,6 +1878,8 @@ impl GlobalHeap {
             tlab: Tlab::empty(),
             known: known as *const WellKnown,
             prototype_registry: prototype_registry as *const PrototypeRegistry,
+            stub_cache: Arc::clone(&self.stub_cache),
+            transition_lock: Arc::clone(&self.transition_lock),
             #[cfg(feature = "stress-minor-gc")]
             stress_armed: std::sync::Arc::clone(&self.stress_armed),
         }
@@ -1873,6 +1913,10 @@ impl GlobalHeap {
 
     pub fn is_young(&self, value: Value) -> bool {
         self.shared.is_young(value.to_bits())
+    }
+
+    pub fn clear_stub_cache(&self) {
+        self.stub_cache.lock().unwrap().clear();
     }
 
     pub fn stats(&self) -> HeapStats {

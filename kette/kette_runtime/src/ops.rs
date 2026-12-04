@@ -95,10 +95,73 @@ macro_rules! numeric_binary {
     };
 }
 
+macro_rules! numeric_unary {
+    ($name:ident, $body:expr) => {
+        pub fn $name<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+            let HostCtx {
+                vm, heap, state, ..
+            } = ctx;
+            let Some(a) = number(call.receiver.as_tagged(heap), heap) else {
+                raise!(vm, heap, state, VmError::InvalidOperandType)
+            };
+            let op: fn(f64) -> f64 = $body;
+            heap.new_number(op(a))
+        }
+    };
+}
+
+macro_rules! numeric_integral {
+    ($name:ident, $body:expr) => {
+        pub fn $name<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+            let HostCtx {
+                vm, heap, state, ..
+            } = ctx;
+            let receiver = call.receiver.as_tagged(heap);
+            let smi = receiver.smi_bits();
+            if let Some(bits) = smi {
+                return Tagged::from_smi_bits(bits).erase();
+            }
+            let Some(a) = number(receiver, heap) else {
+                raise!(vm, heap, state, VmError::InvalidOperandType)
+            };
+            let op: fn(f64) -> f64 = $body;
+            heap.new_number(op(a))
+        }
+    };
+}
+
+fn round_number(value: f64) -> f64 {
+    if value.is_nan() || value.is_infinite() || value == 0.0 {
+        value
+    } else if (-0.5..0.0).contains(&value) {
+        -0.0
+    } else {
+        (value + 0.5).floor()
+    }
+}
+
+numeric_unary!(round, round_number);
+numeric_unary!(sin, |a| a.sin());
+numeric_unary!(cos, |a| a.cos());
+numeric_unary!(tan, |a| a.tan());
+numeric_unary!(asin, |a| a.asin());
+numeric_unary!(acos, |a| a.acos());
+numeric_unary!(atan, |a| a.atan());
+numeric_unary!(sqrt, |a| a.sqrt());
+numeric_unary!(log, |a| a.ln());
+numeric_integral!(floor, |a| a.floor());
+numeric_integral!(ceil, |a| a.ceil());
+numeric_integral!(trunc, |a| a.trunc());
+numeric_unary!(abs, |a| a.abs());
+
 numeric_binary!(number_add, |a, b| a + b);
 numeric_binary!(number_mul, |a, b| a * b);
 numeric_binary!(number_div, |a, b| a / b);
 numeric_binary!(number_rem, |a, b| a % b);
+numeric_binary!(atan2, |a, b| a.atan2(b));
+numeric_binary!(pow, |a, b| a.powf(b));
+numeric_binary!(min, |a, b| a.min(b));
+numeric_binary!(max, |a, b| a.max(b));
 
 macro_rules! numeric_compare {
     ($name:ident, $body:expr) => {

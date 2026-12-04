@@ -39,6 +39,17 @@
 
 - `ui/scene.ktt`: the reloadable UI scene used by `window.ktt` and the live image.
 
+- `ui/stress.ktt`: moves 28 windows from 28 platform threads. Workers post
+  positions to the main thread through `MainThread.run`; some windows follow
+  overlapping circle paths, others bounce, and the separator and wobble
+  windows animate their contents. Some separator windows also contain a
+  nested horizontal split. It also loads `tool.jit`, so submitted hot
+  functions print as `jit submit: <name>`.
+
+  ```sh
+  cargo run --release -- kette/examples/ui/stress.ktt
+  ```
+
 - `tgpu/particles.ktt`: renders 10,000 GPU particles with tgpu.
 
   ```sh

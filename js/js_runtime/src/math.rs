@@ -11,6 +11,13 @@ register_natives! {
     math_log,
     math_pow,
     math_sqrt,
+    math_sin,
+    math_cos,
+    math_tan,
+    math_asin,
+    math_acos,
+    math_atan,
+    math_atan2,
     math_abs,
     math_floor,
     math_ceil,
@@ -136,6 +143,71 @@ fn js_round(x: f64) -> f64 {
         return -0.0;
     }
     (x + 0.5).floor()
+}
+
+/// `Math.sin(x)`
+/// [ES 22.1.2.30](https://tc39.es/ecma262/#sec-math.sin)
+fn math_sin<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
+    math_unary(vm, heap, state, args, f64::sin)
+}
+
+/// `Math.cos(x)`
+/// [ES 22.1.2.12](https://tc39.es/ecma262/#sec-math.cos)
+fn math_cos<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
+    math_unary(vm, heap, state, args, f64::cos)
+}
+
+/// `Math.tan(x)`
+/// [ES 22.1.2.33](https://tc39.es/ecma262/#sec-math.tan)
+fn math_tan<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
+    math_unary(vm, heap, state, args, f64::tan)
+}
+
+/// `Math.asin(x)`
+/// [ES 22.1.2.4](https://tc39.es/ecma262/#sec-math.asin)
+fn math_asin<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
+    math_unary(vm, heap, state, args, f64::asin)
+}
+
+/// `Math.acos(x)`
+/// [ES 22.1.2.2](https://tc39.es/ecma262/#sec-math.acos)
+fn math_acos<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
+    math_unary(vm, heap, state, args, f64::acos)
+}
+
+/// `Math.atan(x)`
+/// [ES 22.1.2.6](https://tc39.es/ecma262/#sec-math.atan)
+fn math_atan<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
+    math_unary(vm, heap, state, args, f64::atan)
+}
+
+/// `Math.atan2(y, x)`
+/// [ES 22.1.2.8](https://tc39.es/ecma262/#sec-math.atan2)
+fn math_atan2<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
+    let y = rt_try!(heap, arg_as_f64(vm, heap, state, args, 0));
+    let x = rt_try!(heap, arg_as_f64(vm, heap, state, args, 1));
+    heap.new_number(y.atan2(x))
 }
 
 /// `Math.abs(x)` (ES 22.1.2.1).

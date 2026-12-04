@@ -14,7 +14,7 @@ let Expect = {
 
     near: |actual, expected, label| {
         self.checks = self.checks + 1
-        if Math.abs(actual - expected) > 0.01 {
+        if (actual - expected).abs() > 0.01 {
             self.failures = self.failures + 1
             print("FAIL " + label + ": " + actual + " != " + expected)
         }
@@ -69,10 +69,10 @@ let LayoutCheck = {
         if padding.width > n.w { out.push(path + " pad-width") }
         if padding.height > n.h { out.push(path + " pad-height") }
         if n.measured != null {
-            if Math.abs(n.measured.w - n.w) > 0.01 {
+            if (n.measured.w - n.w).abs() > 0.01 {
                 out.push(path + " measured-w " + n.measured.w + " != " + n.w)
             }
-            if Math.abs(n.measured.h - n.h) > 0.01 {
+            if (n.measured.h - n.h).abs() > 0.01 {
                 out.push(path + " measured-h " + n.measured.h + " != " + n.h)
             }
         }
@@ -97,10 +97,10 @@ let LayoutCheck = {
             if i < count {
                 let c = n.children[i]
                 let m = c.measured
-                if Math.abs(c.w - m.w) > 0.01 {
+                if (c.w - m.w).abs() > 0.01 {
                     out.push(path + "." + i + " w " + c.w + " != " + m.w)
                 }
-                if Math.abs(c.h - m.h) > 0.01 {
+                if (c.h - m.h).abs() > 0.01 {
                     out.push(path + "." + i + " h " + c.h + " != " + m.h)
                 }
                 let mm = if horizontal { c.constraints.margin.width } else { c.constraints.margin.height }
@@ -117,14 +117,14 @@ let LayoutCheck = {
                         (if horizontal { p.x } else { p.y }) +
                             (if horizontal { p.w } else { p.h }) + pMargin + gap + mainStart
                     }
-                    if Math.abs(actualMain - expected) > 0.01 {
+                    if (actualMain - expected).abs() > 0.01 {
                         out.push(path + "." + i + " main-pos " + actualMain + " != " + expected)
                     }
                 }
                 let align = c.constraints.linear.cross
                 if align == :auto or align == :start {
                     let expected = (if horizontal { pad.t } else { pad.l }) + crossStart
-                    if Math.abs(actualCross - expected) > 0.01 {
+                    if (actualCross - expected).abs() > 0.01 {
                         out.push(path + "." + i + " cross-pos " + actualCross + " != " + expected)
                     }
                 }
@@ -146,7 +146,7 @@ let LayoutCheck = {
         }
         visit(0)
         if weighted > 0 {
-            if Math.abs(used + gaps - innerMain) > 1.01 {
+            if (used + gaps - innerMain).abs() > 1.01 {
                 out.push(path + " weighted-sum " + (used + gaps) + " != " + innerMain)
             }
         } else if used + gaps > innerMain + 0.01 {

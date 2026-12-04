@@ -123,6 +123,10 @@ impl LocalHeap for DummyLocalHeap {
 
     fn write_barrier(&self, _host: Word, _slot: &RawCell, _value: Word) {}
 
+    fn is_young(&self, _value: Word) -> bool {
+        false
+    }
+
     fn collection_requested(&self) -> bool {
         false
     }

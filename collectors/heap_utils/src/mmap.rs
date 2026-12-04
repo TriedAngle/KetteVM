@@ -1,85 +1,57 @@
-use core::ptr::NonNull;
+use core::alloc::Layout;
 use heap_api::{AllocError, HeapPtr};
+use syscalls::{Mapping, page_size};
 
 /// Lazily-committed anonymous memory mapping. Pages are provided by the OS
 /// on first touch; nothing is committed up front.
 pub struct MMapBuffer {
-    start: HeapPtr<u8>,
-    size: usize,
+    mapping: Mapping,
 }
 
 impl MMapBuffer {
     pub fn new(size: usize) -> Result<Self, AllocError> {
-        let page = page_size();
-        let size = size.next_multiple_of(page);
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON | map_noreserve(),
-                -1,
-                0,
+        let mapping = Mapping::reserve(size).map_err(|_| {
+            AllocError::OutOfMemory(
+                Layout::from_size_align(size, page_size()).expect("mapping layout"),
             )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(AllocError::OutOfMemory(
-                core::alloc::Layout::from_size_align(size, page).unwrap(),
-            ));
-        }
-        // Safety: mmap returned a live mapping of `size` bytes.
-        let start = unsafe { HeapPtr::from_non_null(NonNull::new_unchecked(ptr.cast())) };
-        Ok(Self { start, size })
+        })?;
+        Ok(Self { mapping })
     }
 
     pub fn start(&self) -> HeapPtr<u8> {
-        self.start
+        // Safety: the mapping owns a live page-aligned allocation.
+        unsafe { HeapPtr::from_non_null(self.mapping.start()) }
     }
 
     pub fn size(&self) -> usize {
-        self.size
+        self.mapping.len()
     }
 
     pub fn contains(&self, addr: usize) -> bool {
-        (self.start.addr()..self.start.addr() + self.size).contains(&addr)
+        self.mapping.contains(addr)
     }
 
     /// The `len` bytes at `offset`, as a pointer into the mapping.
     pub fn region(&self, offset: usize, len: usize) -> HeapPtr<u8> {
-        assert!(
-            offset.checked_add(len).is_some_and(|end| end <= self.size),
+        debug_assert!(
+            offset
+                .checked_add(len)
+                .is_some_and(|end| end <= self.size()),
             "region outside the mapping"
         );
+        if len > 0 {
+            self.mapping
+                .commit(offset, len)
+                .expect("failed to commit mapping region");
+        }
         // Safety: the mapping covers `offset..offset + len` and never moves.
-        unsafe { self.start.offset(offset) }
+        unsafe { HeapPtr::from_non_null(self.mapping.pointer_at(offset)) }
     }
 
     pub fn decommit(&self, addr: HeapPtr<u8>, len: usize) {
         debug_assert!(self.contains(addr.addr()));
-        unsafe {
-            libc::madvise(addr.as_non_null().as_ptr().cast(), len, libc::MADV_DONTNEED);
-        }
+        let base = self.mapping.start().as_ptr() as usize;
+        let offset = addr.addr() - base;
+        let _ = self.mapping.decommit(offset, len);
     }
-}
-
-impl Drop for MMapBuffer {
-    fn drop(&mut self) {
-        unsafe {
-            libc::munmap(self.start.as_non_null().as_ptr().cast(), self.size);
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn map_noreserve() -> libc::c_int {
-    libc::MAP_NORESERVE
-}
-
-#[cfg(not(target_os = "linux"))]
-fn map_noreserve() -> libc::c_int {
-    0
-}
-
-fn page_size() -> usize {
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
 }

@@ -1,0 +1,19 @@
+// Smoke test for the self-registering Kette JIT.
+// Loads tool.jit, calls a function past the JIT call threshold, and lets the
+// JIT worker print the submitted function's name (or <anonymous>).
+KetteTools.evalFile("kette/std/startup.ktt")
+
+if globalThis.tool == null {
+    globalThis.tool = {}
+}
+std.packages.addRoot(tool, "kette/tools", "tool")
+std.packages.ensure("tool.jit")
+
+let Thread = std.threads.Thread
+let hot = |x| { x + 1 }
+let i = 0
+while i < 10050 {
+    hot(i)
+    i = i + 1
+}
+Thread.sleep(250)

@@ -20,7 +20,9 @@ pub struct LargePage {
 impl LargePage {
     fn allocate(size: usize) -> Result<Self, AllocError> {
         let mapping = MMapBuffer::new(size)?;
-        let base = mapping.start().addr();
+        // Commit the object pages now; the heap's reservation stays lazy.
+        let object = mapping.region(0, size);
+        let base = object.addr();
         let remembered = Bitmap::new(base, size, 8);
         Ok(Self {
             mapping,

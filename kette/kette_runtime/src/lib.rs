@@ -95,6 +95,23 @@ impl Runtime for KetteRuntime {
         let shl = vm.register_native(ops::number_shift_left);
         let shr = vm.register_native(ops::number_shift_right);
         let bnot = vm.register_native(ops::number_bnot);
+        let sin = vm.register_native(ops::sin);
+        let cos = vm.register_native(ops::cos);
+        let tan = vm.register_native(ops::tan);
+        let asin = vm.register_native(ops::asin);
+        let acos = vm.register_native(ops::acos);
+        let atan = vm.register_native(ops::atan);
+        let atan2 = vm.register_native(ops::atan2);
+        let num_floor = vm.register_native(ops::floor);
+        let num_ceil = vm.register_native(ops::ceil);
+        let num_round = vm.register_native(ops::round);
+        let num_trunc = vm.register_native(ops::trunc);
+        let num_abs = vm.register_native(ops::abs);
+        let num_sqrt = vm.register_native(ops::sqrt);
+        let num_log = vm.register_native(ops::log);
+        let num_pow = vm.register_native(ops::pow);
+        let num_min = vm.register_native(ops::min);
+        let num_max = vm.register_native(ops::max);
         let string_add = vm.register_native(ops::string_add);
         let string_lt = vm.register_native(ops::string_lt);
         let string_lte = vm.register_native(ops::string_lte);
@@ -640,6 +657,38 @@ impl Runtime for KetteRuntime {
                 0,
                 Some(callable_map),
             );
+            for traits in [float_traits, number_traits] {
+                for (name, index, length) in [
+                    ("sin", sin, 0),
+                    ("cos", cos, 0),
+                    ("tan", tan, 0),
+                    ("asin", asin, 0),
+                    ("acos", acos, 0),
+                    ("atan", atan, 0),
+                    ("atan2", atan2, 1),
+                    ("sqrt", num_sqrt, 0),
+                    ("log", num_log, 0),
+                    ("pow", num_pow, 1),
+                    ("floor", num_floor, 0),
+                    ("ceil", num_ceil, 0),
+                    ("round", num_round, 0),
+                    ("trunc", num_trunc, 0),
+                    ("abs", num_abs, 0),
+                    ("min", num_min, 1),
+                    ("max", num_max, 1),
+                ] {
+                    Object::add_method_with_map(
+                        thread_vm,
+                        heap,
+                        &scope,
+                        traits,
+                        name,
+                        index,
+                        length,
+                        Some(callable_map),
+                    );
+                }
+            }
             for (name, index, length) in [
                 ("+", string_add, 1),
                 ("<", string_lt, 1),

@@ -26,6 +26,7 @@ pub mod script_context;
 pub mod string;
 pub mod symbol;
 pub mod thread;
+pub mod transition_array;
 
 pub use array::{FixedArray, HoleArrayInit, WeakFixedArray, WeakFixedArrayInit};
 pub use atom::Atom;
@@ -73,6 +74,7 @@ pub use string::{
 };
 pub use symbol::Symbol;
 pub use thread::{ThreadKind, ThreadObject, ThreadObjectInit, ThreadStatus};
+pub use transition_array::TransitionArray;
 
 use crate::{
     AtomicGcSlot, EdgeVisitable, Heap, ObjectAddr, STRONG_PTR, Tagged, Value, Visitor, WEAK_PTR,

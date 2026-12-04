@@ -80,6 +80,17 @@ impl RawCell {
 
 pub trait Visitor {
     fn visit(&mut self, cell: &RawCell);
+
+    /// Visit a slot published with atomic stores/CAS.
+    #[inline(always)]
+    fn visit_atomic(&mut self, cell: &RawCell) {
+        self.visit(cell);
+    }
+
+    /// Visit a map's transition table.
+    fn visit_map_transitions(&mut self, cell: &RawCell) {
+        self.visit_atomic(cell);
+    }
 }
 
 impl<V: Visitor + ?Sized> Visitor for &mut V {
@@ -106,6 +117,8 @@ pub struct GcHost {
     pub layout_of: fn(addr: ObjectAddr) -> Layout,
     /// Trace the object at `addr`
     pub visit_object: fn(addr: ObjectAddr, visitor: &mut dyn Visitor),
+    /// Compact transition tables after weak references have been settled.
+    pub compact_transitions: fn(ctx: *const (), arrays: &[usize]),
 }
 
 unsafe impl Send for GcHost {}
@@ -133,6 +146,7 @@ pub trait LocalHeap: Send {
     /// allocate or enter the VM.
     fn exclusive(&self, work: &mut dyn FnMut());
     fn gc_in_progress(&self) -> bool;
+    fn is_young(&self, value: Word) -> bool;
 }
 
 pub trait SharedHeap: Send + Sync {

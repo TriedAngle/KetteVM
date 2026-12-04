@@ -1330,7 +1330,7 @@ impl HeapObject for Object {
 
 impl EdgeVisitable for Object {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit(self.slots.as_raw());
         visitor.visit(self.elements.as_raw());
     }

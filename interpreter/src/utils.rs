@@ -1,5 +1,9 @@
 use crate::{Ctx, Regs, RootsArg};
 use bytecode::Opcode;
+#[cfg(feature = "jit")]
+use core::ptr::NonNull;
+#[cfg(feature = "jit")]
+use vm_core::JitCode;
 use vm_core::{
     Acc, Args, CallInfo, CallTarget, Callee, ErasedRuntimeState, Errors, FeedbackVector,
     FunctionKind, Handle, HandleScope, HandleSlice, Heap, HostCtx, NativeIndex, Object, Tagged,
@@ -37,6 +41,9 @@ pub fn call_native_target<'a>(
 pub enum StagedCall {
     /// a frame was pushed and made current: enter it at pc 0
     Frame,
+    /// a frame was pushed and the callee has a compiled native entry
+    #[cfg(feature = "jit")]
+    Jit { code: NonNull<JitCode> },
     /// a rooted argument window for a runtime callee; `callee_reg` is the
     /// callee's register in the current frame
     Native {
@@ -49,6 +56,18 @@ pub enum StagedCall {
     /// a bound function over a staged window
     Bound { callee_reg: i32, staged: Args },
 }
+
+/// Enter a compiled native body on the live interpreter frame.
+///
+/// The JIT entry ABI is not wired up yet; this is the single transition
+/// point that will tail-call the machine-code entry.
+#[cfg(feature = "jit")]
+#[cold]
+#[inline(never)]
+pub fn enter_compiled(_ctx: &mut Ctx<'_>, _code: NonNull<JitCode>) -> ! {
+    unimplemented!("compiled JIT entry is not implemented yet")
+}
+
 /// Why a call/construct fast path could not produce a staged call.
 #[derive(Copy, Clone, Debug)]
 pub enum CallFault {
@@ -81,6 +100,15 @@ pub fn push_callee_frame<'a>(
     let meta = x.caller_meta(pc + size, pc);
     let heap = x.heap();
     let undefined = roots.undefined.get(heap).erase();
+    #[cfg(feature = "jit")]
+    let jit_entry = callee.info.jit_entry();
+    // Safety: JIT entries are VM-owned and outlive every callable reference.
+    #[cfg(feature = "jit")]
+    let jit = jit_entry.and_then(|entry| unsafe { entry.as_ref() }.code());
+    #[cfg(feature = "jit")]
+    if let Some(entry) = jit_entry {
+        x.vm().jit().note_call(heap, entry);
+    }
     // the pushed frame's code, straight from the callee's info:
     // `push_frame` does not allocate, so it cannot go stale
     let bytecode = callee.info.as_ref().code(heap).expect("bytecode callee");
@@ -88,6 +116,12 @@ pub fn push_callee_frame<'a>(
         return Err(CallFault::Raise(VmError::StackOverflow));
     };
     x.switch_frame_code(frame.base, bytecode.as_ptr(), bytecode.as_ref().runtime());
+    #[cfg(feature = "jit")]
+    x.set_jit_entry(jit_entry);
+    #[cfg(feature = "jit")]
+    if let Some(code) = jit {
+        return Ok(StagedCall::Jit { code });
+    }
     Ok(StagedCall::Frame)
 }
 
@@ -105,6 +139,15 @@ pub fn push_callee_frame_values<'a>(
     let meta = x.caller_meta(pc + size, pc);
     let heap = x.heap();
     let undefined = roots.undefined.get(heap).erase();
+    #[cfg(feature = "jit")]
+    let jit_entry = callee.info.jit_entry();
+    // Safety: JIT entries are VM-owned and outlive every callable reference.
+    #[cfg(feature = "jit")]
+    let jit = jit_entry.and_then(|entry| unsafe { entry.as_ref() }.code());
+    #[cfg(feature = "jit")]
+    if let Some(entry) = jit_entry {
+        x.vm().jit().note_call(heap, entry);
+    }
     let bytecode = callee.info.as_ref().code(heap).expect("bytecode callee");
     let Some(frame) = x
         .stack()
@@ -113,6 +156,12 @@ pub fn push_callee_frame_values<'a>(
         return Err(CallFault::Raise(VmError::StackOverflow));
     };
     x.switch_frame_code(frame.base, bytecode.as_ptr(), bytecode.as_ref().runtime());
+    #[cfg(feature = "jit")]
+    x.set_jit_entry(jit_entry);
+    #[cfg(feature = "jit")]
+    if let Some(code) = jit {
+        return Ok(StagedCall::Jit { code });
+    }
     Ok(StagedCall::Frame)
 }
 
@@ -340,6 +389,15 @@ pub fn load_operator(
         regs.set(callee_reg, callee);
         return Ok(());
     }
+    let base = ctx.frame_base();
+    let name = ctx
+        .stack()
+        .callable(heap, base)
+        .constant_slot_name(heap, name_idx);
+    if let Some(LoadHit::Value(callee)) = InlineCache::try_stub_load(heap, recv, name, realm) {
+        regs.set(callee_reg, callee);
+        return Ok(());
+    }
     resolve_operator(ctx, regs, recv_reg, name_idx, load_fb, callee_reg)
 }
 
@@ -447,6 +505,7 @@ fn resolve_operator(
             name,
             realm.is_none(),
             realm,
+            realm.map(|realm| scope.handle(realm.object_prototype.get(heap).erase())),
         );
         Ok(())
     })
@@ -738,6 +797,12 @@ pub fn construct_start(
         return Ok(ConstructStart::Slow);
     }
     let bytecode = info.as_ref().code(x.heap()).expect("bytecode callee");
+    #[cfg(feature = "jit")]
+    let jit_entry = info.jit_entry();
+    #[cfg(feature = "jit")]
+    if let Some(entry) = jit_entry {
+        x.vm().jit().note_call(x.heap(), entry);
+    }
     let Some(frame) = x.stack().push_frame(
         x.heap(),
         x.caller_meta(pc + size, pc),
@@ -752,6 +817,8 @@ pub fn construct_start(
         return Err(CallFault::Raise(VmError::StackOverflow));
     };
     x.switch_frame_code(frame.base, bytecode.as_ptr(), bytecode.as_ref().runtime());
+    #[cfg(feature = "jit")]
+    x.set_jit_entry(jit_entry);
     Ok(ConstructStart::Frame)
 }
 

@@ -59,7 +59,7 @@ impl HeapObject for Symbol {
 
 impl EdgeVisitable for Symbol {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit(self.description.as_raw());
     }
 }

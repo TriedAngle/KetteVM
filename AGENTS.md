@@ -14,10 +14,10 @@ we strive for perfection not for legacy.
 avoid writing helper functions with only 1-2 line bodies.
 
 ## Visibility
-Never use `pub(crate)`, always plain `pub` for anything that needs to be accessible across module, or just plain "private" fn for module local functions.
+Never use `pub(crate)`, or `pub(super), always plain `pub` for anything that needs to be accessible across module, or just plain "private" fn for module local functions.
 
 ## Imports and cross module references
-never use `crate::module::Type/function` inside code, always import Type/function instead.
+never use `crate::module::Type/function` inside code, always import Type, and for function use the `module::function`
 
 ## Comments
 - do not use special characters outside of ascii (unless if it **really** makes sense)

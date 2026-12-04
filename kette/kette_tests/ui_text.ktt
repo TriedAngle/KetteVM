@@ -6,9 +6,9 @@ let { DragEvent, Font, Insets, KeyDownEvent, MouseDownEvent, OP_GLYPH, Paint, Re
 let json = JSON.parse(std.sys.file.File.open("kette/kette_tests/assets/atlas.json").readText())
 let font = Font.fromJson(json, 20)
 
-Test.assert(Math.round(font.lineHeight), 29)
-Test.assert(Math.round(font.ascender), 23)
-Test.assert(Math.round(font.advanceChar("A")), 12)
+Test.assert(font.lineHeight.round(), 29)
+Test.assert(font.ascender.round(), 23)
+Test.assert((font.advanceChar("A")).round(), 12)
 Test.assert(font.advanceChar("你"), 20)
 Test.assert(font.glyphForChar("你") != null, true)
 Test.assert(font.glyphForChar("!") != null, true)

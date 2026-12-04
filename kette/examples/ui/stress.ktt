@@ -1,0 +1,29 @@
+// Window stress test: every window is moved by its own platform thread.
+// Run: cargo run --release -- kette/examples/ui/stress.ktt
+
+KetteTools.evalFile("kette/std/startup.ktt")
+
+// Enable the JIT before loading the app so its callables get hotness entries.
+if globalThis.tool == null {
+    globalThis.tool = {}
+}
+std.packages.addRoot(tool, "kette/tools", "tool")
+std.packages.ensure("tool.jit")
+print("jit: enabled, waiting for hot functions")
+
+globalThis.app = {}
+std.packages.addRoot(app, "kette/examples/ui", "app")
+std.packages.ensure("app")
+
+app.sceneName = "stress_scene"
+app.ui_app.run({
+    title: "kette ui stress"
+    width: 1280
+    height: 820
+    showFps: 1
+    onClose: || {
+        if app.stress_scene != null {
+            app.stress_scene.stopWorkers()
+        }
+    }
+})

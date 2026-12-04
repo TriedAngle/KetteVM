@@ -291,6 +291,10 @@ impl MarkSweepState {
             return;
         }
         let host = self.host();
+        // Sweep assistants do not participate in the safepoint; stop them and
+        // let any in-flight chunk finish before evacuating the nursery.
+        self.sweep_signal.pause();
+        self.wait_for_chunk_boundary();
         // Only a fallback full collection stops the pool.
         let mut full = false;
         self.safepoint
@@ -299,6 +303,8 @@ impl MarkSweepState {
             });
         if full {
             self.kick_assistants(&host, requester);
+        } else {
+            self.sweep_signal.resume();
         }
     }
 
@@ -312,8 +318,8 @@ impl MarkSweepState {
         let starved = self.heap.available_chunks() < 2 * young.len();
         if starved {
             if fallback_to_full {
-                // A full collection re-flags every chunk.
-                self.sweep_signal.pause();
+                // A full collection re-flags every chunk. The caller holds the
+                // sweep pause so no assistant can race the evacuation.
                 let completed = self.full_collect_stw(host);
                 if let Some(live) = completed {
                     self.update_threshold(live);
@@ -346,19 +352,28 @@ impl MarkSweepState {
         job.drain();
 
         // Weak young targets settle after the strong closure.
-        for cell in job.deferred_weak {
+        for (cell, atomic) in job.deferred_weak {
             // Safety: deferred weak cells are root slots owned by the heap.
             let cell = unsafe { cell.as_ref() };
-            let word = cell.load();
+            let word = if atomic {
+                cell.load_atomic(Ordering::Acquire)
+            } else {
+                cell.load()
+            };
             if word & TAG_MASK == WEAK_PTR && word != CLEARED {
                 let addr = (word & !TAG_MASK) as usize;
                 if self.is_young_addr(addr) {
                     let target = self.reservation.object(addr);
                     let header = target.header_word();
-                    if header & TAG_MASK == FORWARD_TAG {
-                        cell.store_raw((header & !TAG_MASK) as Word | WEAK_PTR);
+                    let value = if header & TAG_MASK == FORWARD_TAG {
+                        (header & !TAG_MASK) as Word | WEAK_PTR
                     } else {
-                        cell.store_raw(CLEARED);
+                        CLEARED
+                    };
+                    if atomic {
+                        cell.store_atomic(value, Ordering::Release);
+                    } else {
+                        cell.store_raw(value);
                     }
                 }
             }
@@ -569,6 +584,8 @@ impl MarkSweepState {
         join_marking(&job, true);
         self.sweep_signal.end_mark();
         job.settle_weaks();
+        let arrays = std::mem::take(&mut *job.transition_arrays.lock().unwrap());
+        (host.compact_transitions)(host.ctx, &arrays);
         *self.mark_job.lock().unwrap() = None;
     }
 }
@@ -664,7 +681,9 @@ struct MarkJob {
     host: GcHost,
     worklist: Mutex<Vec<ObjectAddr>>,
     /// Weak cells settled after the closure.
-    deferred_weak: Mutex<Vec<CellRef>>,
+    deferred_weak: Mutex<Vec<(CellRef, bool)>>,
+    /// Transition tables to compact.
+    transition_arrays: Mutex<Vec<usize>>,
     roots_scanned: AtomicBool,
     active: AtomicUsize,
     done: AtomicBool,
@@ -678,6 +697,7 @@ impl MarkJob {
             host,
             worklist: Mutex::new(Vec::new()),
             deferred_weak: Mutex::new(Vec::new()),
+            transition_arrays: Mutex::new(Vec::new()),
             roots_scanned: AtomicBool::new(false),
             active: AtomicUsize::new(0),
             done: AtomicBool::new(false),
@@ -714,10 +734,6 @@ impl MarkJob {
         Some(unsafe { ObjectAddr::from_addr(addr) })
     }
 
-    fn claim(&self, cell: &RawCell) -> Option<ObjectAddr> {
-        self.claim_word(cell.load())
-    }
-
     fn steal(&self, local: &mut Vec<ObjectAddr>) {
         let mut worklist = self.worklist.lock().unwrap();
         let take = MARK_BATCH.min(worklist.len());
@@ -740,10 +756,14 @@ impl MarkJob {
             .unwrap()
             .drain(..)
             .collect::<Vec<_>>();
-        for cell in cells {
+        for (cell, atomic) in cells {
             // Safety: deferred weak cells are root slots owned by the heap.
             let cell = unsafe { cell.as_ref() };
-            let word = cell.load();
+            let word = if atomic {
+                cell.load_atomic(Ordering::Acquire)
+            } else {
+                cell.load()
+            };
             if word & TAG_MASK == WEAK_PTR && word != CLEARED {
                 let addr = (word & !TAG_MASK) as usize;
                 let marked = if self.reservation.contains(addr) {
@@ -753,7 +773,11 @@ impl MarkJob {
                         .is_some_and(|page| page.object_base() == addr && page.is_marked())
                 };
                 if !marked {
-                    cell.store_raw(CLEARED);
+                    if atomic {
+                        cell.store_atomic(CLEARED, Ordering::Release);
+                    } else {
+                        cell.store_raw(CLEARED);
+                    }
                 }
             }
         }
@@ -764,12 +788,11 @@ struct RootScanner<'a> {
     job: &'a MarkJob,
 }
 
-impl Visitor for RootScanner<'_> {
-    fn visit(&mut self, cell: &RawCell) {
-        let word = cell.load();
+impl RootScanner<'_> {
+    fn visit_word(&mut self, word: Word, cell: &RawCell, atomic: bool) {
         let tag = word & TAG_MASK;
         if tag == STRONG_PTR {
-            if let Some(addr) = self.job.claim(cell) {
+            if let Some(addr) = self.job.claim_word(word) {
                 self.job.worklist.lock().unwrap().push(addr);
             }
         } else if tag == WEAK_PTR && word != CLEARED {
@@ -777,8 +800,20 @@ impl Visitor for RootScanner<'_> {
                 .deferred_weak
                 .lock()
                 .unwrap()
-                .push(CellRef::from_ref(cell));
+                .push((CellRef::from_ref(cell), atomic));
         }
+    }
+}
+
+impl Visitor for RootScanner<'_> {
+    fn visit(&mut self, cell: &RawCell) {
+        let word = cell.load();
+        self.visit_word(word, cell, false);
+    }
+
+    fn visit_atomic(&mut self, cell: &RawCell) {
+        let word = cell.load_atomic(Ordering::Acquire);
+        self.visit_word(word, cell, true);
     }
 }
 
@@ -787,9 +822,8 @@ struct Marker<'a> {
     local: Vec<ObjectAddr>,
 }
 
-impl Visitor for Marker<'_> {
-    fn visit(&mut self, cell: &RawCell) {
-        let word = cell.load();
+impl Marker<'_> {
+    fn visit_word(&mut self, word: Word, cell: &RawCell, atomic: bool) {
         let tag = word & TAG_MASK;
         if tag == STRONG_PTR {
             if let Some(addr) = self.job.claim_word(word) {
@@ -803,8 +837,32 @@ impl Visitor for Marker<'_> {
                 .deferred_weak
                 .lock()
                 .unwrap()
-                .push(CellRef::from_ref(cell));
+                .push((CellRef::from_ref(cell), atomic));
         }
+    }
+}
+
+impl Visitor for Marker<'_> {
+    fn visit(&mut self, cell: &RawCell) {
+        let word = cell.load();
+        self.visit_word(word, cell, false);
+    }
+
+    fn visit_atomic(&mut self, cell: &RawCell) {
+        let word = cell.load_atomic(Ordering::Acquire);
+        self.visit_word(word, cell, true);
+    }
+
+    fn visit_map_transitions(&mut self, cell: &RawCell) {
+        let word = cell.load_atomic(Ordering::Acquire);
+        if word & TAG_MASK == STRONG_PTR {
+            self.job
+                .transition_arrays
+                .lock()
+                .unwrap()
+                .push((word & !TAG_MASK) as usize);
+        }
+        self.visit_word(word, cell, true);
     }
 }
 
@@ -849,7 +907,7 @@ struct MinorJob<'a> {
     host: GcHost,
     promote: Vec<(Arc<Chunk>, usize)>,
     worklist: Vec<ObjectAddr>,
-    deferred_weak: Vec<CellRef>,
+    deferred_weak: Vec<(CellRef, bool)>,
     survivors: usize,
 }
 
@@ -936,22 +994,40 @@ struct MinorScanner<'a, 'b> {
     job: &'a mut MinorJob<'b>,
 }
 
-impl Visitor for MinorScanner<'_, '_> {
-    fn visit(&mut self, cell: &RawCell) {
-        let word = cell.load();
+impl MinorScanner<'_, '_> {
+    fn visit_word(&mut self, word: Word, cell: &RawCell, atomic: bool) {
         let tag = word & TAG_MASK;
         if tag == STRONG_PTR {
             let addr = (word & !TAG_MASK) as usize;
             if self.job.is_young(addr) {
                 let addr = self.job.state.reservation.object(addr);
-                cell.store_raw(self.job.evacuate(addr).addr() as Word | STRONG_PTR);
+                let value = self.job.evacuate(addr).addr() as Word | STRONG_PTR;
+                if atomic {
+                    cell.store_atomic(value, Ordering::Release);
+                } else {
+                    cell.store_raw(value);
+                }
             }
         } else if tag == WEAK_PTR && word != CLEARED {
             let addr = (word & !TAG_MASK) as usize;
             if self.job.is_young(addr) {
-                self.job.deferred_weak.push(CellRef::from_ref(cell));
+                self.job
+                    .deferred_weak
+                    .push((CellRef::from_ref(cell), atomic));
             }
         }
+    }
+}
+
+impl Visitor for MinorScanner<'_, '_> {
+    fn visit(&mut self, cell: &RawCell) {
+        let word = cell.load();
+        self.visit_word(word, cell, false);
+    }
+
+    fn visit_atomic(&mut self, cell: &RawCell) {
+        let word = cell.load_atomic(Ordering::Acquire);
+        self.visit_word(word, cell, true);
     }
 }
 
@@ -1122,6 +1198,10 @@ impl LocalHeap for MarkSweepLocal {
 
     fn write_barrier(&self, host: Word, slot: &RawCell, value: Word) {
         self.state.write_barrier(host, slot, value);
+    }
+
+    fn is_young(&self, value: Word) -> bool {
+        self.state.is_young_addr((value & !TAG_MASK) as usize)
     }
 
     fn collection_requested(&self) -> bool {

@@ -162,7 +162,7 @@ impl HeapObject for ScopeInfo {
 
 impl EdgeVisitable for ScopeInfo {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit(self.flags.as_raw());
         visitor.visit(self.local_count.as_raw());
         for slot in self.data_slots() {
@@ -222,7 +222,7 @@ impl HeapObject for ContextObject {
 
 impl EdgeVisitable for ContextObject {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit(self.outer.as_raw());
         visitor.visit(self.slots.as_raw());
         visitor.visit(self.scope_info.as_raw());
@@ -348,6 +348,6 @@ impl HeapObject for HandlerTable {
 
 impl EdgeVisitable for HandlerTable {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
     }
 }

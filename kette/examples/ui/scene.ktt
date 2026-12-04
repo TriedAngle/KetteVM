@@ -41,7 +41,7 @@ let build = |width, height, font| {
     )
     text_body.data = {
         onResize: |ww, hh| {
-            let width = Math.max(60, ww - 2 - 12 - 10 - 110)
+            let width = (60).max(ww - 2 - 12 - 10 - 110)
             text.constraints.width = ui.Resizer.exact(width)
             text.markLayout()
         }
@@ -101,8 +101,8 @@ let build = |width, height, font| {
     controls_button.on(ui.MouseEnterEvent, |e| {
         ui.Windows.raise(space.root, popup)
         popup.setVisible(1)
-        popup.constraints.position.x = Math.floor(e.x) + 12
-        popup.constraints.position.y = Math.floor(e.y) + 12
+        popup.constraints.position.x = e.x.floor() + 12
+        popup.constraints.position.y = e.y.floor() + 12
         popup.x = popup.constraints.position.x
         popup.y = popup.constraints.position.y
         popup.requestPaint()

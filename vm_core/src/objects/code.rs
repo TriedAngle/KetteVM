@@ -94,7 +94,7 @@ impl HeapObject for Code {
 
 impl EdgeVisitable for Code {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit(self.size.as_raw());
     }
 }

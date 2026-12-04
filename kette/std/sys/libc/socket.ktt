@@ -70,7 +70,7 @@ let makeAddress = |host, port| {
         address[0] = 2
         address[1] = 0
     }
-    address[2] = Math.floor(port / 256) % 256
+    address[2] = (port / 256).floor() % 256
     address[3] = port % 256
     address[4] = parts[0]
     address[5] = parts[1]

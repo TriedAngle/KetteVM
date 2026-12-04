@@ -102,7 +102,7 @@ impl HeapObject for Atom {
 
 impl EdgeVisitable for Atom {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit(self.name.as_raw());
     }
 }

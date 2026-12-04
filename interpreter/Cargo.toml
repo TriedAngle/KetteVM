@@ -18,4 +18,5 @@ mark_sweep = { path = "../collectors/mark_sweep" }
 default = ["star_fusion"]
 fast = []
 star_fusion = []
+jit = ["vm_core/jit"]
 stress-minor-gc = ["vm_core/stress-minor-gc"]

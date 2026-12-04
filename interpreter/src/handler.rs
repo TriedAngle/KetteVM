@@ -309,7 +309,10 @@ fn global_load_fast<'a>(
         match hit {
             LoadHit::Value(v) => return GlobalLoadFast::Value(v),
             LoadHit::Getter(getter) => return GlobalLoadFast::Getter(getter),
-            _ => {}
+            LoadHit::NotFound => {
+                return GlobalLoadFast::Value(heap.known().undefined.get(heap).erase());
+            }
+            LoadHit::NativeGetter(_) => {}
         }
     }
     match InlineCache::try_load_global_lexical(heap, vector, fb_slot) {
@@ -391,6 +394,18 @@ pub fn op_load_named_property(frame: Frame) {
         } => InlineCache::try_load_resume(heap, obj, map, pairs, start),
         MonoProbe::Miss | MonoProbe::NotReceiver => None,
     };
+    let hit = match hit {
+        Some(hit) => Some(hit),
+        None => {
+            let base = frame.ctx().frame_base();
+            let name = frame
+                .ctx()
+                .stack()
+                .callable(heap, base)
+                .constant_slot_name(heap, frame.unsigned::<1>());
+            InlineCache::try_stub_load(heap, recv, name, frame.ctx().realm())
+        }
+    };
     if let Some(hit) = hit {
         match hit {
             LoadHit::Value(v) => {
@@ -405,7 +420,10 @@ pub fn op_load_named_property(frame: Frame) {
                 frame.set_acc(accessor);
                 tail!(slow_named_native_getter)
             }
-            _ => {}
+            LoadHit::NotFound => {
+                frame.set_acc(heap.known().undefined.get(heap).erase());
+                next!()
+            }
         }
     }
     tail!(slow_named_load)

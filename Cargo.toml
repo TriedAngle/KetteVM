@@ -19,6 +19,7 @@ members = [
     "js/js_runtime",
     "kette/kette_runtime",
     "structures",
+    "syscalls",
     "trace",
     "vm",
     "vm_core",

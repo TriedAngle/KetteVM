@@ -45,7 +45,7 @@ impl HeapObject for AtomicI64Object {
 
 impl EdgeVisitable for AtomicI64Object {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
     }
 }
 
@@ -119,7 +119,7 @@ impl HeapObject for AtomicRefObject {
 
 impl EdgeVisitable for AtomicRefObject {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
-        visitor.visit(self.value.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
+        visitor.visit_atomic(self.value.as_raw());
     }
 }

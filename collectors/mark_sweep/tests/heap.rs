@@ -118,8 +118,11 @@ fn host_with(roots: &Roots, visit_object: fn(HeapPtr<()>, &mut dyn Visitor)) -> 
         visit_roots,
         layout_of,
         visit_object,
+        compact_transitions,
     }
 }
+
+fn compact_transitions(_ctx: *const (), _arrays: &[usize]) {}
 
 fn host_for(roots: &Roots) -> GcHost {
     fn visit_object(_addr: HeapPtr<()>, _visitor: &mut dyn Visitor) {}
@@ -150,6 +153,7 @@ macro_rules! fixed_host {
                 visit_roots,
                 layout_of,
                 visit_object,
+                compact_transitions,
             }
         }
     };

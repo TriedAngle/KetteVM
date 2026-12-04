@@ -1,0 +1,6 @@
+{
+    requires: []
+    units: [
+        { file: "jit.ktt", into: "tool.jit" },
+    ]
+}

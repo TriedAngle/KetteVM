@@ -10,8 +10,8 @@ let build = |width, height, font| {
         "Kette Editor",
         48,
         48,
-        Math.max(360, width - 96),
-        Math.max(240, height - 96),
+        (360).max(width - 96),
+        (240).max(height - 96),
         editor
     )
     space.root.addChild(win)

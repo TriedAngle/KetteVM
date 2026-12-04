@@ -2,8 +2,8 @@ use crate::{
     AccessorPair, CallTarget, CallableInfoObject, Cell, ContextObject, DataHandler,
     DataHandlerInit, DenseString, FeedbackVector, FixedArray, FunctionKind, Handle, HandleScope,
     Heap, LanguageMode, Map, MaybeWeak, NativeIndex, Object, ObjectKind, Prototype, Realm,
-    ShapeChange, SiteRead, SlotName, Smi, Tagged, Value, WeakFixedArray, WeakFixedArrayInit,
-    info_is_immutable,
+    STRONG_PTR, ShapeChange, SiteRead, SlotName, Smi, TAG_MASK, Tagged, Value, WeakFixedArray,
+    WeakFixedArrayInit, info_is_immutable,
 };
 
 /// Beyond this many live (map, handler) pairs a site goes megamorphic.
@@ -68,6 +68,82 @@ pub fn handler_kind_name(kind: i64) -> &'static str {
 }
 const GLOBAL_LEXICAL_INFO_SHIFT: i64 = 32;
 const GLOBAL_LEXICAL_SLOT_MASK: i64 = 0xffff_ffff;
+
+fn stub_offsets(heap: &Heap, name: Tagged<SlotName>, map: Tagged<Map>) -> (usize, usize) {
+    let name_word = name.raw().to_bits();
+    let map_word = map.raw().to_bits();
+    let hash = crate::key_hash(heap, name.erase()) as u64;
+    let primary = (map_word ^ (map_word >> 12)).wrapping_add(hash) as usize;
+    let secondary = name_word.wrapping_add(map_word) as usize;
+    let secondary = (secondary + (secondary >> 10)) as usize;
+    (primary, secondary)
+}
+
+fn stub_old(heap: &Heap, value: Value) -> bool {
+    if !value.is_ptr() {
+        return true;
+    }
+    let strong = Value::from_bits((value.to_bits() & !TAG_MASK) | STRONG_PTR);
+    !heap.is_young(strong)
+}
+
+fn stub_get<'a>(
+    heap: &'a Heap,
+    name: Tagged<'a, SlotName>,
+    map: Tagged<'a, Map>,
+) -> Option<Tagged<'a, MaybeWeak<Value>>> {
+    if !stub_old(heap, name.erase().raw()) || !stub_old(heap, map.erase().raw()) {
+        return None;
+    }
+    let (primary, secondary) = stub_offsets(heap, name, map);
+    let name_word = name.raw().to_bits();
+    let map_word = map.raw().to_bits();
+    let word = heap
+        .stub_cache()
+        .lock()
+        .unwrap()
+        .get(name_word, map_word, primary, secondary)?;
+    // Cached handler word; the table is cleared at full GC.
+    Some(unsafe { Tagged::from_maybe_weak_unchecked(Value::from_bits(word)) })
+}
+
+fn stub_insert(
+    heap: &Heap,
+    name: Tagged<'_, SlotName>,
+    map: Tagged<'_, Map>,
+    handler: Tagged<'_, MaybeWeak<Value>>,
+) {
+    if !stub_old(heap, name.erase().raw()) || !stub_old(heap, map.erase().raw()) {
+        return;
+    }
+    let handler = handler.raw();
+    if handler.is_ptr() {
+        let strong = Value::from_bits((handler.to_bits() & !TAG_MASK) | STRONG_PTR);
+        if heap.is_young(strong) {
+            return;
+        }
+    }
+    let (primary, secondary) = stub_offsets(heap, name, map);
+    heap.stub_cache().lock().unwrap().insert(
+        name.raw().to_bits(),
+        map.raw().to_bits(),
+        handler.to_bits(),
+        primary,
+        secondary,
+    );
+}
+
+/// Look up a cached handler.
+fn probe_stub_load<'a>(
+    heap: &'a Heap,
+    receiver: Tagged<'a, Value>,
+    name: Tagged<'a, SlotName>,
+    realm: Option<&'a Realm>,
+) -> Option<LoadHit<'a>> {
+    let (identity, start) = ic_origin(heap, receiver, realm)?;
+    let handler = stub_get(heap, name, identity)?;
+    apply_load_handler(heap, start, handler)
+}
 
 /// Element-load payload flags.
 const ELEMENT_HOLEY: i64 = 1 << 0;
@@ -1228,6 +1304,15 @@ impl InlineCache {
         apply_load_handler(heap, obj, handler)
     }
 
+    pub fn try_stub_load<'a>(
+        heap: &'a Heap,
+        receiver: Tagged<'a, Value>,
+        name: Tagged<'a, SlotName>,
+        realm: Option<&'a Realm>,
+    ) -> Option<LoadHit<'a>> {
+        probe_stub_load(heap, receiver, name, realm)
+    }
+
     #[inline]
     pub fn try_load_global_lexical<'a>(
         heap: &'a Heap,
@@ -1293,6 +1378,7 @@ impl InlineCache {
         name: Handle<'_, SlotName>,
         cache_non_existent: bool,
         realm: Option<&Realm>,
+        fallback: Option<Handle<'_, Value>>,
     ) {
         let Some(vector) = vector else { return };
         let Some(receiver) = receiver else { return };
@@ -1305,11 +1391,37 @@ impl InlineCache {
         let start = scope.handle(start.erase());
         let vector = scope.handle(vector.as_tagged(heap));
         let name = scope.handle(name.as_tagged(heap));
-        let plan = analyze_load(heap, scope, start, receiver.as_tagged(heap), identity, name);
+        let mut plan = analyze_load(heap, scope, start, receiver.as_tagged(heap), identity, name);
+        let mut guard_holder = false;
+        if plan.non_existent()
+            && let Some(fallback) = fallback
+        {
+            let retry = analyze_load(
+                heap,
+                scope,
+                fallback,
+                receiver.as_tagged(heap),
+                identity,
+                name,
+            );
+            if !retry.non_existent() {
+                plan = retry;
+                guard_holder = true;
+            }
+        }
+        if guard_holder && let Some(holder) = plan.holder {
+            // The holder is not on the receiver's prototype chain; guard the
+            // handler on the holder itself so replacing the method invalidates it.
+            plan.receiver_map = scope.handle(holder.as_tagged(heap).map(heap));
+        }
         if plan.non_existent() && !cache_non_existent {
             return;
         }
         let handler = plan.into_handler(heap, scope);
+        let word = handler.word(heap);
+        if word.is_ptr() || !decode_handler_smi(word).is_some_and(|(kind, _)| kind == KIND_SLOW) {
+            stub_insert(heap, name.as_tagged(heap), identity.as_tagged(heap), word);
+        }
         update_site(heap, scope, vector, slot, &identity, &handler);
     }
 

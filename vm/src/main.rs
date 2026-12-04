@@ -41,11 +41,14 @@ fn main() {
     trace::init();
     let mut files = Vec::new();
     let mut repl_language = None;
+    let mut jitless = false;
     let all: Vec<String> = std::env::args().skip(1).collect();
     let (vm_arguments, _program_arguments) = split_arguments(&all);
     let mut args = vm_arguments.iter().cloned().peekable();
     while let Some(arg) = args.next() {
-        if arg == "--repl" {
+        if arg == "--jitless" {
+            jitless = true;
+        } else if arg == "--repl" {
             let language = args.peek().and_then(|next| Language::parse(next));
             repl_language = Some(match language {
                 Some(language) => {
@@ -90,6 +93,13 @@ fn main() {
 
     vm.arm_gc_stress();
     let mut thread = vm.attach();
+
+    #[cfg(feature = "jit")]
+    if jitless || std::env::var("KETTEVM_JIT").is_ok_and(|value| value == "0") {
+        vm.disable_jit();
+    }
+    #[cfg(not(feature = "jit"))]
+    let _ = jitless;
 
     let mut batches: Vec<(Language, Vec<String>)> = Vec::new();
     for path in files {

@@ -193,7 +193,7 @@ impl BitArray {
 
 impl EdgeVisitable for BitArray {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit(self.origin.as_raw());
     }
 }

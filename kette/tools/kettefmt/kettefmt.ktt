@@ -392,7 +392,7 @@ if pending.length == 0 {
     sys.exit(1)
 }
 
-threads = Math.floor(threads)
+threads = threads.floor()
 if !(threads >= 1) {
     threads = 1
 }
@@ -490,7 +490,7 @@ let process = {
 let workers = if count == 0 {
     0
 } else {
-    Math.min(threads, count)
+    threads.min(count)
 }
 
 let started = []

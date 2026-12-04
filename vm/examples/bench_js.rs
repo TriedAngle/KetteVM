@@ -13,6 +13,10 @@ fn run<I: Interpreter>(src: &str) {
         .expect("vm core")
         .add::<JSRuntime>()
         .expect("js runtime");
+    #[cfg(feature = "jit")]
+    if std::env::var("KETTEVM_JIT").is_ok_and(|value| value == "0") {
+        vm.disable_jit();
+    }
     let program =
         JavascriptCompiler::compile(&vm, src, SourceMode::Script, bytecode::SourceInfo::Lazy)
             .expect("compile");

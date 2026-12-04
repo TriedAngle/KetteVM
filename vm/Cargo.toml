@@ -25,8 +25,11 @@ mark_sweep = { path = "../collectors/mark_sweep" }
 trace = { path = "../trace" }
 
 [features]
+default = ["jit"]
 stress-minor-gc = ["vm_core/stress-minor-gc"]
 # Select the tail-call ("become") interpreter over the match-loop one.
 # Requires a nightly toolchain (explicit_tail_calls / rust_preserve_none_cc).
 fast = ["interpreter/fast"]
+# Compile JIT bookkeeping and entry checks. Runtime enablement is separate.
+jit = ["interpreter/jit", "vm_core/jit"]
 # Keep TSan's fiber tracking in sync with stackful continuations.

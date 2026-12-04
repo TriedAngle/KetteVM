@@ -1,11 +1,13 @@
 let Queue = std.collections.queue.Queue
 let { Condition, Mutex, ... } = std.sync
 let Thread = std.threads.Thread
+let AtomicI64 = std.atomic.AtomicI64
 
 let tasks = Queue.new()
 let owner = null
 let installed = 0
 let waker = null
+let wakePending = AtomicI64.new(0)
 
 let install = {
     owner = Thread.current()
@@ -28,7 +30,9 @@ let wake = {
 
 let run = |task| {
     tasks.push(task)
-    wake()
+    if wakePending.compareExchange(0, 1) == 0 {
+        wake()
+    }
 }
 
 let runSync = |task| {
@@ -40,7 +44,7 @@ let runSync = |task| {
     let finished = false
     let result = null
     let failure = null
-    tasks.push({
+    run({
         try {
             result = task()
         } catch (error) {
@@ -51,7 +55,6 @@ let runSync = |task| {
         condition.signal()
         lock.unlock()
     })
-    wake()
     lock.lock()
     while !finished {
         condition.await(lock)
@@ -64,8 +67,15 @@ let runSync = |task| {
 }
 
 let pump = {
+    wakePending.store(0)
+    // Snapshot the queue so producers cannot keep pump from returning.
+    let batch = []
     let task = tasks.tryTake()
     while task != null {
+        batch.push(task)
+        task = tasks.tryTake()
+    }
+    batch.forEach(|task| {
         try {
             task()
         } catch (error) {
@@ -74,8 +84,7 @@ let pump = {
                 std.sys.writeStderr("main: " + message + "\n")
             }
         }
-        task = tasks.tryTake()
-    }
+    })
 }
 
 let MainThread = {

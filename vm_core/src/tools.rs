@@ -491,14 +491,97 @@ impl KetteTools {
         heap.known().undefined.get(heap).erase()
     }
 
-    /// Snapshot a function's inline-cache state into a normal array.
+    /// Snapshot one callable's feedback vector.
     ///
     /// One entry per feedback site: `[stateKind, state, handlerKind, handler]`.
-    /// `state` is the cached map (mono), a copied normal array of
-    /// `[map, handler, ...]` (poly), or null. `handler` is the decoded
-    /// directive payload or an object identity. Internal objects (maps and
-    /// handler objects) are reported by identity as a Smi, so the snapshot is
-    /// always printable and never aliases the live feedback vector.
+    /// `state` is the cached map identity (mono), a copied normal array
+    /// (poly), or null. `handler` is the decoded directive payload or an
+    /// object identity. Internal objects are reported by identity as a Smi,
+    /// so the snapshot is printable and does not alias the live vector.
+    pub fn feedback_snapshot<'s>(
+        vm: &VM,
+        heap: &mut Heap,
+        scope: &'s HandleScope<'_>,
+        info: Handle<'_, CallableInfoObject>,
+    ) -> Handle<'s, Value> {
+        let Some(feedback) = info.as_tagged(heap).feedback(heap) else {
+            return scope.handle(heap.new_array(scope, HandleSlice::EMPTY).erase());
+        };
+        let vector = scope.handle(feedback);
+        let sites = vector.as_tagged(heap).len() / 2;
+        let null = scope.handle(heap.known().null.get(heap).erase());
+        let mut entries = Vec::with_capacity(sites);
+        for site in 0..sites {
+            let pair = vector.as_tagged(heap).read_pair(heap, site * 2);
+            let handler = pair.handler.as_strong();
+            let (handler_kind, handler_handle) = if pair.handler.is_cleared()
+                || handler.is_some_and(|value| value.ptr_eq(heap.known().the_hole.get(heap)))
+            {
+                ("none", null)
+            } else if let Some(word) = pair.handler.to_i64() {
+                (
+                    handler_kind_name(word & 0xff),
+                    scope.handle(Smi::new(word >> 8).into_tagged()),
+                )
+            } else if let Some(strong) = handler {
+                ("object", scope.handle(identity(strong)))
+            } else {
+                ("dead", null)
+            };
+            let (state_kind, state_handle) = if pair.state.is_cleared() {
+                ("cleared", null)
+            } else if pair.state.is_weak_ptr() {
+                match pair.state.as_strong() {
+                    Some(map) => ("mono", scope.handle(identity(map.erase()))),
+                    None => ("cleared", null),
+                }
+            } else if let Some(strong) = pair.state.as_strong() {
+                if strong.ptr_eq(heap.known().the_hole.get(heap)) {
+                    ("unset", null)
+                } else if strong.ptr_eq(heap.known().megamorphic_symbol.get(heap)) {
+                    ("megamorphic", null)
+                } else if let Some(pairs) = strong.get_as::<WeakFixedArray>(heap) {
+                    let staged = {
+                        let mut values = Vec::with_capacity(pairs.len());
+                        for i in 0..pairs.len() {
+                            let entry = pairs.get(heap, i);
+                            let value = if let Some(word) = entry.to_i64() {
+                                Smi::new(word >> 8).into_tagged()
+                            } else if let Some(value) = entry.as_strong() {
+                                if value.ptr_eq(heap.known().the_hole.get(heap)) {
+                                    null.as_tagged(heap)
+                                } else {
+                                    identity(value)
+                                }
+                            } else {
+                                null.as_tagged(heap)
+                            };
+                            values.push(value);
+                        }
+                        scope.stage(&values)
+                    };
+                    ("poly", scope.handle(heap.new_array(scope, staged).erase()))
+                } else {
+                    ("strong", scope.handle(identity(strong)))
+                }
+            } else {
+                ("unset", null)
+            };
+            let state_kind = vm.interner().intern_str(heap, scope, state_kind);
+            let handler_kind = vm.interner().intern_str(heap, scope, handler_kind);
+            let words = [
+                state_kind.as_tagged(heap).erase(),
+                state_handle.as_tagged(heap).erase(),
+                handler_kind.as_tagged(heap).erase(),
+                handler_handle.as_tagged(heap).erase(),
+            ];
+            let staged = scope.stage(&words);
+            entries.push(scope.handle(heap.new_array(scope, staged)));
+        }
+        let staged = scope.stage_handles(&entries);
+        scope.handle(heap.new_array(scope, staged).erase())
+    }
+
     pub fn read_feedback_vector<'a>(
         ctx: HostCtx<'a>,
         _call: CallInfo<'_>,
@@ -517,7 +600,6 @@ impl KetteTools {
             );
         }
         state.handle_scope(|scope| {
-            let null = scope.handle(heap.known().null.get(heap).erase());
             let Some(object) = args
                 .get_handle(heap, 0)
                 .as_tagged(heap)
@@ -540,81 +622,7 @@ impl KetteTools {
                     "readFeedbackVector expects a function",
                 );
             };
-            let Some(feedback) = info.feedback(heap) else {
-                return heap.new_array(&scope, HandleSlice::EMPTY).erase();
-            };
-            let vector = scope.handle(feedback);
-            let sites = vector.as_tagged(heap).len() / 2;
-            let mut entries = Vec::with_capacity(sites);
-            for site in 0..sites {
-                let pair = vector.as_tagged(heap).read_pair(heap, site * 2);
-                let handler = pair.handler.as_strong();
-                let (handler_kind, handler_handle) = if pair.handler.is_cleared()
-                    || handler.is_some_and(|value| value.ptr_eq(heap.known().the_hole.get(heap)))
-                {
-                    ("none", null)
-                } else if let Some(word) = pair.handler.to_i64() {
-                    (
-                        handler_kind_name(word & 0xff),
-                        scope.handle(Smi::new(word >> 8).into_tagged()),
-                    )
-                } else if let Some(strong) = handler {
-                    ("object", scope.handle(identity(strong)))
-                } else {
-                    ("dead", null)
-                };
-                let (state_kind, state_handle) = if pair.state.is_cleared() {
-                    ("cleared", null)
-                } else if pair.state.is_weak_ptr() {
-                    match pair.state.as_strong() {
-                        Some(map) => ("mono", scope.handle(identity(map.erase()))),
-                        None => ("cleared", null),
-                    }
-                } else if let Some(strong) = pair.state.as_strong() {
-                    if strong.ptr_eq(heap.known().the_hole.get(heap)) {
-                        ("unset", null)
-                    } else if strong.ptr_eq(heap.known().megamorphic_symbol.get(heap)) {
-                        ("megamorphic", null)
-                    } else if let Some(pairs) = strong.get_as::<WeakFixedArray>(heap) {
-                        let staged = {
-                            let mut values = Vec::with_capacity(pairs.len());
-                            for i in 0..pairs.len() {
-                                let entry = pairs.get(heap, i);
-                                let value = if let Some(word) = entry.to_i64() {
-                                    Smi::new(word >> 8).into_tagged()
-                                } else if let Some(value) = entry.as_strong() {
-                                    if value.ptr_eq(heap.known().the_hole.get(heap)) {
-                                        null.as_tagged(heap)
-                                    } else {
-                                        identity(value)
-                                    }
-                                } else {
-                                    null.as_tagged(heap)
-                                };
-                                values.push(value);
-                            }
-                            scope.stage(&values)
-                        };
-                        ("poly", scope.handle(heap.new_array(&scope, staged).erase()))
-                    } else {
-                        ("strong", scope.handle(identity(strong)))
-                    }
-                } else {
-                    ("unset", null)
-                };
-                let state_kind = vm.interner().intern_str(heap, &scope, state_kind);
-                let handler_kind = vm.interner().intern_str(heap, &scope, handler_kind);
-                let words = [
-                    state_kind.as_tagged(heap).erase(),
-                    state_handle.as_tagged(heap).erase(),
-                    handler_kind.as_tagged(heap).erase(),
-                    handler_handle.as_tagged(heap).erase(),
-                ];
-                let staged = scope.stage(&words);
-                entries.push(scope.handle(heap.new_array(&scope, staged)));
-            }
-            let staged = scope.stage_handles(&entries);
-            heap.new_array(&scope, staged).erase()
+            Self::feedback_snapshot(vm, heap, &scope, scope.handle(info)).as_tagged(heap)
         })
     }
 

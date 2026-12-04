@@ -79,13 +79,13 @@ let build = |font| {
             let popupH = 96
             state.popupText.data.text = message
             state.popupText.markLayout()
-            let x = Math.floor(state.rich.worldX + p.x)
-            let y = Math.floor(state.rich.worldY + pad.t + rect.y + rect.h + 4)
+            let x = (state.rich.worldX + p.x).floor()
+            let y = (state.rich.worldY + pad.t + rect.y + rect.h + 4).floor()
             if x + popupW > rootW - 8 {
-                x = Math.max(8, rootW - popupW - 8)
+                x = (8).max(rootW - popupW - 8)
             }
             if y + popupH > rootH - 8 {
-                y = Math.max(8, state.rich.worldY + pad.t + rect.y - popupH - 4)
+                y = (8).max(state.rich.worldY + pad.t + rect.y - popupH - 4)
             }
             state.popup.constraints.position.x = x
             state.popup.constraints.position.y = y

@@ -52,10 +52,10 @@ fn transition_target<'a>(
     map: Tagged<'a, Map>,
     name: Tagged<'a, SlotName>,
 ) -> Option<Tagged<'a, Value>> {
-    let array = map.transitions.load(heap)?;
-    for entry in array.as_slice().as_chunks::<2>().0 {
-        if entry[0].get(heap).ptr_eq(name.erase()) {
-            return entry[1].get_strong(heap);
+    let array = map.transition_array(heap)?;
+    for i in 0..array.count(heap) {
+        if array.key(heap, i).ptr_eq(name.erase()) {
+            return array.target(heap, i).map(|target| target.erase());
         }
     }
     None
@@ -385,6 +385,96 @@ fn unused_whole_subtree_is_collected() {
         assert!(
             transition_target(heap, root, name_a.as_tagged(heap)).is_none(),
             "an unreferenced subtree must not be retained"
+        );
+    });
+}
+
+#[test]
+fn dead_transition_entries_are_compacted_by_gc() {
+    let mut thread = test_vm();
+
+    thread.handle_scope(|thread, scope| {
+        let name_a = intern_name(thread, &scope, "a");
+        let name_b = intern_name(thread, &scope, "b");
+        let root_handle = thread.heap().known().object_initial_map.root_handle();
+
+        thread.handle_scope(|thread, inner| {
+            let dead = thread
+                .heap()
+                .new_object(&inner, root_handle, HandleSlice::EMPTY)
+                .as_handle(&inner);
+            add_prop(thread, &inner, dead, name_a, 1);
+        });
+
+        thread.heap().collect();
+
+        let heap = thread.heap();
+        let root = root_handle.as_tagged(heap);
+        let array = root
+            .transition_array(heap)
+            .expect("transition array remains");
+        assert_eq!(
+            array.count(heap),
+            0,
+            "the dead transition must be compacted by gc"
+        );
+        assert!(transition_target(heap, root, name_a.as_tagged(heap)).is_none());
+
+        let live = thread
+            .heap()
+            .new_object(&scope, root_handle, HandleSlice::EMPTY)
+            .as_handle(&scope);
+        add_prop(thread, &scope, live, name_b, 2);
+
+        let heap = thread.heap();
+        let root = root_handle.as_tagged(heap);
+        let array = root.transition_array(heap).expect("append published");
+        assert_eq!(array.count(heap), 1);
+        assert!(transition_target(heap, root, name_a.as_tagged(heap)).is_none());
+        assert!(transition_target(heap, root, name_b.as_tagged(heap)).is_some());
+    });
+}
+
+#[test]
+fn transition_appends_reuse_slack_capacity() {
+    let mut thread = test_vm();
+
+    thread.handle_scope(|thread, scope| {
+        let name_a = intern_name(thread, &scope, "a");
+        let name_b = intern_name(thread, &scope, "b");
+        let root_handle = thread.heap().known().object_initial_map.root_handle();
+
+        let obj = thread
+            .heap()
+            .new_object(&scope, root_handle, HandleSlice::EMPTY)
+            .as_handle(&scope);
+        add_prop(thread, &scope, obj, name_a, 1);
+
+        let heap = thread.heap();
+        let first = root_handle
+            .as_tagged(heap)
+            .transition_array(heap)
+            .expect("first transition array");
+        assert_eq!(first.count(heap), 1);
+        assert!(first.capacity() >= 2, "first array needs slack");
+        let first_word = first.array().raw().to_bits();
+
+        let other = thread
+            .heap()
+            .new_object(&scope, root_handle, HandleSlice::EMPTY)
+            .as_handle(&scope);
+        add_prop(thread, &scope, other, name_b, 2);
+
+        let heap = thread.heap();
+        let second = root_handle
+            .as_tagged(heap)
+            .transition_array(heap)
+            .expect("second transition array");
+        assert_eq!(second.count(heap), 2);
+        assert_eq!(
+            second.array().raw().to_bits(),
+            first_word,
+            "the append must use the existing slack"
         );
     });
 }

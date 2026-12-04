@@ -68,7 +68,7 @@ impl HeapObject for ProxyObject {
 
 impl EdgeVisitable for ProxyObject {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit(self.target.as_raw());
         visitor.visit(self.handler.as_raw());
     }

@@ -291,6 +291,13 @@ pub struct BuiltinIndices {
     pub object_is_frozen: NativeIndex,
     pub object_is_sealed: NativeIndex,
     pub math_sqrt: NativeIndex,
+    pub math_sin: NativeIndex,
+    pub math_cos: NativeIndex,
+    pub math_tan: NativeIndex,
+    pub math_asin: NativeIndex,
+    pub math_acos: NativeIndex,
+    pub math_atan: NativeIndex,
+    pub math_atan2: NativeIndex,
     pub math_abs: NativeIndex,
     pub math_floor: NativeIndex,
     pub math_ceil: NativeIndex,
@@ -1840,6 +1847,45 @@ pub fn install_builtins(vm: &mut VM, state: &mut JSRuntime) {
             "sqrt",
             idx.math_sqrt,
             1,
+        );
+        Object::add_method(thread_vm, heap, &scope, math_object, "sin", idx.math_sin, 1);
+        Object::add_method(thread_vm, heap, &scope, math_object, "cos", idx.math_cos, 1);
+        Object::add_method(thread_vm, heap, &scope, math_object, "tan", idx.math_tan, 1);
+        Object::add_method(
+            thread_vm,
+            heap,
+            &scope,
+            math_object,
+            "asin",
+            idx.math_asin,
+            1,
+        );
+        Object::add_method(
+            thread_vm,
+            heap,
+            &scope,
+            math_object,
+            "acos",
+            idx.math_acos,
+            1,
+        );
+        Object::add_method(
+            thread_vm,
+            heap,
+            &scope,
+            math_object,
+            "atan",
+            idx.math_atan,
+            1,
+        );
+        Object::add_method(
+            thread_vm,
+            heap,
+            &scope,
+            math_object,
+            "atan2",
+            idx.math_atan2,
+            2,
         );
         Object::add_method(thread_vm, heap, &scope, math_object, "log", idx.math_log, 1);
         Object::add_method(thread_vm, heap, &scope, math_object, "pow", idx.math_pow, 2);

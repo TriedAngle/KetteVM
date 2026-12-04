@@ -60,7 +60,7 @@ impl HeapObject for Cell {
 
 impl EdgeVisitable for Cell {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
-        visitor.visit(self.maybe_value.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
+        visitor.visit_atomic(self.maybe_value.as_raw());
     }
 }

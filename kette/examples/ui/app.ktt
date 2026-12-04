@@ -40,15 +40,15 @@ let hex4 = |n| {
     let digit = |index| {
         HEX.byteSlice(index, index + 1)
     }
-    "" + digit(Math.floor(n / 4096) % 16) + digit(Math.floor(n / 256) % 16) +
-        digit(Math.floor(n / 16) % 16) + digit(n % 16)
+    "" + digit((n / 4096).floor() % 16) + digit((n / 256).floor() % 16) +
+        digit((n / 16).floor() % 16) + digit(n % 16)
 }
 let codepointText = |code| {
     if code < 65536 {
         return JSON.parse("\"\\u" + hex4(code) + "\"")
     }
     let n = code - 65536
-    let hi = 55296 + Math.floor(n / 1024)
+    let hi = 55296 + (n / 1024).floor()
     let lo = 56320 + n % 1024
     JSON.parse("\"\\u" + hex4(hi) + "\\u" + hex4(lo) + "\"")
 }
@@ -81,10 +81,10 @@ let fillOps = |list, from, to, instances, startX, startY, startW, startH, startG
             instances[base + 9] = clipY
             instances[base + 10] = clipX + clipW
             instances[base + 11] = clipY + clipH
-            let red = Math.floor(color / 65536) % 256
-            let green = Math.floor(color / 256) % 256
+            let red = (color / 65536).floor() % 256
+            let green = (color / 256).floor() % 256
             let blue = color % 256
-            instances[base + 12] = Math.floor(pxRange + 0.5) + atlas * 16 + wobble * 8192
+            instances[base + 12] = (pxRange + 0.5).floor() + atlas * 16 + wobble * 8192
             instances[base + 13] = group * 8 + mode
             instances[base + 14] = green * 256 + blue
             instances[base + 15] = alpha * 256 + red
@@ -98,8 +98,8 @@ let fillOps = |list, from, to, instances, startX, startY, startW, startH, startG
         }
         if count < CAPACITY {
             let base = count * FLOATS
-            let red = Math.floor(color / 65536) % 256
-            let green = Math.floor(color / 256) % 256
+            let red = (color / 65536).floor() % 256
+            let green = (color / 256).floor() % 256
             let blue = color % 256
             instances[base + 0] = x
             instances[base + 1] = y
@@ -265,7 +265,7 @@ let fillOps = |list, from, to, instances, startX, startY, startW, startH, startG
                 let radius = list[i + 5]
                 let blur = list[i + 6]
                 let spread = list[i + 7]
-                let alpha = Math.floor(list[i + 8] * 255)
+                let alpha = (list[i + 8] * 255).floor()
                 let color = list[i + 9]
                 let offsetX = list[i + 10]
                 let offsetY = list[i + 11]
@@ -379,10 +379,10 @@ let repackSegments = |space, segmentData, instanceBuffer, sceneW, sceneH| {
         let start = cursor
         let total = segmentInstances(seg, space, segmentData, sceneW, sceneH, start)
         let count = total - start
-        let slack = Math.max(SLACK_MIN, Math.floor(count / 4))
+        let slack = SLACK_MIN.max((count / 4).floor())
         let capacity = count + slack
         if start + capacity > CAPACITY {
-            capacity = Math.max(count, CAPACITY - start)
+            capacity = count.max(CAPACITY - start)
         }
         let gap = start + count
         let end = start + capacity
@@ -478,7 +478,8 @@ let uploadGroups = |space, groupBuffer, groupData| {
 }
 
 let loadScene = |width, height| {
-    app.scene.build(width, height, app.font)
+    let name = if app.sceneName != null { app.sceneName } else { "scene" }
+    app[name].build(width, height, app.font)
 }
 
 let sceneError = |error| {
@@ -497,7 +498,10 @@ let failedScene = |width, height| {
 let run = |options| {
     MainThread.install()
 
-    let window = glfw.Window.new("kette ui", 800, 600, {
+    let title = if options.title != null { options.title } else { "kette ui" }
+    let windowWidth = if options.width != null { options.width } else { 800 }
+    let windowHeight = if options.height != null { options.height } else { 600 }
+    let window = glfw.Window.new(title, windowWidth, windowHeight, {
         clientApi: glfw.ClientApi.none
     })
     let { width, height, ... } = window.framebufferSize()
@@ -752,6 +756,67 @@ let run = |options| {
         failedScene(width, height)
     }
     app.space = space
+    let fps = {
+        node: null
+        text: null
+        width: 0
+        frames: 0
+        start: 0
+    }
+    let placeFps = |sceneWidth| {
+        if fps.node != null and fps.width != sceneWidth {
+            fps.width = sceneWidth
+            let x = (8).max(sceneWidth - 136)
+            fps.node.constraints.position.x = x
+            fps.node.constraints.position.y = 10
+            fps.node.x = x
+            fps.node.y = 10
+            fps.node.requestPaint()
+        }
+    }
+    let installFps = |s| {
+        if options.showFps != 1 {
+            fps.node = null
+            return
+        }
+        let label = ui.Widgets.Text("FPS --", ui.rgb(240, 240, 244))
+        label.data.font = app.font
+        label.mouseEnabled = 0
+        label.constraints.width = ui.Resizer.exact(116)
+        let hud = ui.Widgets.Col(ui.Insets.all(4), 0, [label])
+        hud.name = "fps"
+        hud.color = ui.rgb(16, 16, 20)
+        hud.radius = 6
+        hud.clip = 1
+        hud.mouseEnabled = 0
+        hud.paintBoundary = 1
+        hud.constraints.width = ui.Resizer.exact(124)
+        hud.constraints.height = ui.Resizer.exact(38)
+        hud.constraints.position = { x: 12, y: 10 }
+        s.root.addChild(hud)
+        fps.node = hud
+        fps.text = label
+        fps.width = 0
+        fps.frames = 0
+        fps.start = window.time()
+        placeFps(width)
+    }
+    let updateFps = |now, rendered| {
+        if fps.node != null {
+            if rendered == 1 {
+                fps.frames = fps.frames + 1
+            }
+            let elapsed = now - fps.start
+            if elapsed >= 0.5 {
+                let value = ((fps.frames / elapsed) * 10).round() / 10
+                fps.text.data.text = "FPS " + value
+                fps.text.markLayout()
+                fps.frames = 0
+                fps.start = now
+            }
+        }
+    }
+    installFps(space)
     let wake = || {
         window.postEmptyEvent()
     }
@@ -759,8 +824,8 @@ let run = |options| {
     let pointer = window.cursorFramebuffer()
     let initialPosition = window.position()
     let initialCursor = window.cursor()
-    pointer.screenX = initialPosition.x + Math.floor(initialCursor.x)
-    pointer.screenY = initialPosition.y + Math.floor(initialCursor.y)
+    pointer.screenX = initialPosition.x + initialCursor.x.floor()
+    pointer.screenY = initialPosition.y + initialCursor.y.floor()
     let exposed = 0
     let actions = {
         reload: null
@@ -803,6 +868,7 @@ let run = |options| {
             space = next
             app.space = space
             installShortcuts(space)
+            installFps(space)
         }
     }
 
@@ -840,8 +906,8 @@ let run = |options| {
         let cursor = window.cursor()
         pointer.x = x
         pointer.y = y
-        pointer.screenX = position.x + Math.floor(cursor.x)
-        pointer.screenY = position.y + Math.floor(cursor.y)
+        pointer.screenX = position.x + cursor.x.floor()
+        pointer.screenY = position.y + cursor.y.floor()
         space.enqueueEvent(ui.MouseMoveEvent.create({
             x,
             y,
@@ -915,6 +981,7 @@ let run = |options| {
     let group_data = ffi.array(ffi.f32, GROUP_CAPACITY * GROUP_FLOATS).new()
 
     while window.isOpen() {
+        let rendered = 0
         if space.isPulseRequested() or exposed == 1 {
             // Short run-loop wait services the macOS input method; pure polling
             // starves it while animations keep requesting frames.
@@ -923,6 +990,9 @@ let run = |options| {
             window.waitEventsTimeout(IDLE_WAIT)
         }
         MainThread.pump()
+        if fps.node != null {
+            ui.Windows.raise(space.root, fps.node)
+        }
         if space.cursor != lastCursor {
             window.setCursorName(space.cursor)
             lastCursor = space.cursor
@@ -935,6 +1005,7 @@ let run = |options| {
             window.waitEventsTimeout(IDLE_WAIT)
             continue
         }
+        placeFps(frame_width)
         let resized = frame_width != extent.width or frame_height != extent.height
         if resized {
             extent.width = frame_width
@@ -1095,6 +1166,7 @@ let run = |options| {
             space.clearDamage()
             lastRenderVersion = space.renderVersion
             exposed = 0
+            rendered = 1
         }
 
         if space.animating == 1 {
@@ -1103,9 +1175,10 @@ let run = |options| {
 
         let now = window.time()
         if lastTime > 0 {
-            space.tick(Math.floor((now - lastTime) * 1000))
+            space.tick(((now - lastTime) * 1000).floor())
         }
         lastTime = now
+        updateFps(now, rendered)
     }
 
     if options.onClose != null and options.onClose != null {

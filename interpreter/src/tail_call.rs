@@ -10,10 +10,11 @@ use vm_core::{
 };
 
 use crate::handler;
-use crate::slow::*;
+use crate::slow;
 #[cfg(feature = "star_fusion")]
 use crate::star_lookahead;
-use crate::utils::*;
+use crate::utils;
+use crate::utils::{ConstructStart, StagedCall};
 
 /// Instruction Pointer
 #[macro_export]
@@ -158,18 +159,20 @@ macro_rules! call_enter {
     ($op:ident, $result:expr, $pc:expr, $regs:expr, $acc:expr, $ctx:expr, $table:expr, $roots:expr, $float:expr) => {{
         let (acc, value) = match $result {
             Ok(StagedCall::Frame) => ($acc, false),
+            #[cfg(feature = "jit")]
+            Ok(StagedCall::Jit { code }) => utils::enter_compiled($ctx, code),
             Ok(StagedCall::Native {
                 rt,
                 callee_reg,
                 staged,
             }) => (Acc::set($ctx.call_native(rt, callee_reg, staged)), true),
             Ok(StagedCall::Proxy { callee_reg, staged }) => {
-                (proxy_apply_staged($ctx, callee_reg, staged), true)
+                (utils::proxy_apply_staged($ctx, callee_reg, staged), true)
             }
             Ok(StagedCall::Bound { callee_reg, staged }) => {
-                (bound_apply_staged($ctx, callee_reg, staged), true)
+                (utils::bound_apply_staged($ctx, callee_reg, staged), true)
             }
-            Err(fault) => (Acc::set(raise_fault($ctx, fault)), true),
+            Err(fault) => (Acc::set(utils::raise_fault($ctx, fault)), true),
         };
         if value {
             $ctx.reload_code();
@@ -378,7 +381,7 @@ fn enter<'a, 't>(
         Some(CallTarget::Proxy(_)) | Some(CallTarget::Bound { .. }) => {
             bail!(vm, heap, state, VmError::NotCallable)
         }
-        Some(CallTarget::Native(rt)) => Ok(Acc::set(call_native_target(
+        Some(CallTarget::Native(rt)) => Ok(Acc::set(utils::call_native_target(
             vm,
             runtime,
             heap,
@@ -403,6 +406,15 @@ fn enter<'a, 't>(
                 Some(nt) => nt.as_tagged(heap).erase(),
                 None => vm.known().undefined.get(heap).erase(),
             };
+            #[cfg(feature = "jit")]
+            let jit_entry = info.jit_entry();
+            // Safety: JIT entries are VM-owned
+            #[cfg(feature = "jit")]
+            let jit = jit_entry.and_then(|entry| unsafe { entry.as_ref() }.code());
+            #[cfg(feature = "jit")]
+            if let Some(entry) = jit_entry {
+                vm.jit().note_call(heap, entry);
+            }
             let frame = match stack.push_frame_values(
                 heap,
                 FrameMeta::ROOT,
@@ -426,6 +438,10 @@ fn enter<'a, 't>(
             state.set_frame_active(true);
 
             let mut ctx = Ctx::new(vm, state, heap, frame.base);
+            #[cfg(feature = "jit")]
+            if let Some(code) = jit {
+                utils::enter_compiled(&mut ctx, code);
+            }
             let ip = ctx.code_ptr();
             let regs = ctx.regs();
             let table = TableArg::new(&TABLE);
@@ -604,6 +620,10 @@ pub extern "rust-preserve-none" fn throw_dispatch<'h, const STRIDE: usize>(
 #[handler_tail_call(JumpLoop)]
 fn op_jump_loop(frame: Frame) {
     let target = frame.ip().wrapping_offset(frame.signed::<0>() as isize);
+    #[cfg(feature = "jit")]
+    if let Some(entry) = frame.ctx().jit_entry() {
+        frame.ctx().vm().jit().note_loop(frame.ctx().heap(), entry);
+    }
     if frame.ctx().safepoint_tick() {
         let pc = target as usize - frame.ctx().code_ptr() as usize;
         let fault = frame.ip() as usize - frame.ctx().code_ptr() as usize;
@@ -690,7 +710,7 @@ fn op_return(frame: Frame) {
 fn op_call(frame: Frame) {
     let pc = frame.pc();
     let callee = frame.regs().get(frame.signed::<0>(), frame.ctx().heap());
-    let result = call_window_start::<STRIDE>(
+    let result = utils::call_window_start::<STRIDE>(
         frame.ctx_ref(),
         roots,
         pc,
@@ -714,7 +734,7 @@ fn op_call_no_feedback(frame: Frame) {
         frame.signed::<1>(),
         frame.unsigned::<2>(),
     );
-    let result = resolve_target(
+    let result = utils::resolve_target(
         frame.ctx_ref(),
         roots,
         pc,
@@ -731,7 +751,7 @@ fn op_call_method0(frame: Frame) {
     let pc = frame.pc();
     let callee = frame.regs().get(frame.signed::<0>(), frame.ctx().heap());
     let recv = frame.regs().get(frame.signed::<1>(), frame.ctx().heap());
-    let result = call_scatter_start::<STRIDE, true>(
+    let result = utils::call_scatter_start::<STRIDE, true>(
         frame.ctx_ref(),
         roots,
         pc,
@@ -750,7 +770,7 @@ fn op_call_method1(frame: Frame) {
     let callee = frame.regs().get(frame.signed::<0>(), frame.ctx().heap());
     let recv = frame.regs().get(frame.signed::<1>(), frame.ctx().heap());
     let arg0 = frame.regs().get(frame.signed::<2>(), frame.ctx().heap());
-    let result = call_scatter_start::<STRIDE, true>(
+    let result = utils::call_scatter_start::<STRIDE, true>(
         frame.ctx_ref(),
         roots,
         pc,
@@ -770,7 +790,7 @@ fn op_call_method2(frame: Frame) {
     let recv = frame.regs().get(frame.signed::<1>(), frame.ctx().heap());
     let arg0 = frame.regs().get(frame.signed::<2>(), frame.ctx().heap());
     let arg1 = frame.regs().get(frame.signed::<3>(), frame.ctx().heap());
-    let result = call_scatter_start::<STRIDE, true>(
+    let result = utils::call_scatter_start::<STRIDE, true>(
         frame.ctx_ref(),
         roots,
         pc,
@@ -790,7 +810,7 @@ fn op_binary_op(frame: Frame) {
     let callee_reg = frame.signed::<0>();
     let recv_reg = frame.signed::<1>();
     let arg_reg = frame.signed::<2>();
-    let staged = match load_operator(
+    let staged = match utils::load_operator(
         frame.ctx(),
         frame.regs(),
         recv_reg,
@@ -804,7 +824,7 @@ fn op_binary_op(frame: Frame) {
             let callee = regs.get(callee_reg, heap);
             let recv = regs.get(recv_reg, heap);
             let arg = regs.get(arg_reg, heap);
-            call_scatter_start_sized::<STRIDE, true, false>(
+            utils::call_scatter_start_sized::<STRIDE, true, false>(
                 frame.ctx_ref(),
                 roots,
                 pc,
@@ -827,7 +847,7 @@ fn op_unary_op(frame: Frame) {
     let size = (if STRIDE == 2 { 2 } else { 1 }) + STRIDE * Opcode::UnaryOp.operands().len();
     let callee_reg = frame.signed::<0>();
     let recv_reg = frame.signed::<1>();
-    let staged = match load_operator(
+    let staged = match utils::load_operator(
         frame.ctx(),
         frame.regs(),
         recv_reg,
@@ -840,7 +860,7 @@ fn op_unary_op(frame: Frame) {
             let heap = frame.ctx().heap();
             let callee = regs.get(callee_reg, heap);
             let recv = regs.get(recv_reg, heap);
-            call_scatter_start_sized::<STRIDE, true, false>(
+            utils::call_scatter_start_sized::<STRIDE, true, false>(
                 frame.ctx_ref(),
                 roots,
                 pc,
@@ -861,7 +881,7 @@ fn op_unary_op(frame: Frame) {
 fn op_call_function0(frame: Frame) {
     let pc = frame.pc();
     let callee = frame.regs().get(frame.signed::<0>(), frame.ctx().heap());
-    let result = call_scatter_start::<STRIDE, false>(
+    let result = utils::call_scatter_start::<STRIDE, false>(
         frame.ctx_ref(),
         roots,
         pc,
@@ -879,7 +899,7 @@ fn op_call_function1(frame: Frame) {
     let pc = frame.pc();
     let callee = frame.regs().get(frame.signed::<0>(), frame.ctx().heap());
     let arg0 = frame.regs().get(frame.signed::<1>(), frame.ctx().heap());
-    let result = call_scatter_start::<STRIDE, false>(
+    let result = utils::call_scatter_start::<STRIDE, false>(
         frame.ctx_ref(),
         roots,
         pc,
@@ -898,7 +918,7 @@ fn op_call_function2(frame: Frame) {
     let callee = frame.regs().get(frame.signed::<0>(), frame.ctx().heap());
     let arg0 = frame.regs().get(frame.signed::<1>(), frame.ctx().heap());
     let arg1 = frame.regs().get(frame.signed::<2>(), frame.ctx().heap());
-    let result = call_scatter_start::<STRIDE, false>(
+    let result = utils::call_scatter_start::<STRIDE, false>(
         frame.ctx_ref(),
         roots,
         pc,
@@ -919,7 +939,7 @@ fn op_construct(frame: Frame) {
     let callee_reg = frame.signed::<0>();
     let args_base = frame.signed::<1>();
     let count = frame.unsigned::<2>();
-    match construct_start(
+    match utils::construct_start(
         frame.ctx(),
         pc,
         size,
@@ -936,13 +956,13 @@ fn op_construct(frame: Frame) {
             become h(entry, regs, acc, frame.ctx(), table, roots, float)
         }
         Ok(ConstructStart::Native(rt)) => {
-            let val = construct_native(frame.ctx(), rt, callee_reg, args_base, count);
+            let val = utils::construct_native(frame.ctx(), rt, callee_reg, args_base, count);
             frame.set_acc(val);
             reenter!(pc)
         }
-        Ok(ConstructStart::Slow) => tail!(slow_construct),
+        Ok(ConstructStart::Slow) => tail!(slow::slow_construct),
         Err(fault) => {
-            frame.set_acc(raise_fault(frame.ctx(), fault));
+            frame.set_acc(utils::raise_fault(frame.ctx(), fault));
             tail!(throw_dispatch)
         }
     }

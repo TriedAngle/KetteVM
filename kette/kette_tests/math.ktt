@@ -1,0 +1,16 @@
+let near = |a, b| { (a - b).abs() < 0.000000000000001 }
+
+Test.assert((0).sin(), 0)
+Test.assert((0).cos(), 1)
+Test.assert((1).atan2(1), 0.7853981633974483)
+Test.assert(near((0.5).sin(), 0.479425538604203), true)
+Test.assert(near((0.5).cos(), 0.8775825618903728), true)
+Test.assert(near((0.5).tan(), 0.5463024898437905), true)
+Test.assert(near((0.5).asin(), 0.5235987755982989), true)
+Test.assert(near((0.5).acos(), 1.0471975511965979), true)
+Test.assert(near((0.5).atan(), 0.4636476090008061), true)
+Test.assert(near((0.5).atan2(0.5), 0.7853981633974483), true)
+Test.assert((1.5707963267948966).sin(), 1)
+Test.assert((0).cos(), 1)
+Test.assert((1).atan2(1), 0.7853981633974483)
+Test.assert((3.141592653589793).sin() < 0.000000000000001, true)

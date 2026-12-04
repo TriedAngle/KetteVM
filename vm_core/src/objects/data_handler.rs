@@ -103,7 +103,7 @@ impl HeapObject for DataHandler {
 
 impl EdgeVisitable for DataHandler {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit(self.validity_cell.as_raw());
         for slot in self.data_slots() {
             visitor.visit(slot.as_raw());

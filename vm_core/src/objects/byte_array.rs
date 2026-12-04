@@ -85,6 +85,6 @@ impl HeapObject for FixedByteArray {
 
 impl EdgeVisitable for FixedByteArray {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
     }
 }

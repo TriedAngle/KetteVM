@@ -191,9 +191,9 @@ impl HeapObject for FeedbackVector {
 
 impl EdgeVisitable for FeedbackVector {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
+        visitor.visit_atomic(self.header.map.as_raw());
         for i in 0..self.len() {
-            visitor.visit(self.slot(i).as_raw());
+            visitor.visit_atomic(self.slot(i).as_raw());
         }
     }
 }
