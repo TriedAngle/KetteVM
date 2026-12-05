@@ -275,6 +275,11 @@ impl<'a> Planner<'a> {
                     self.expr(value, frame);
                 }
             }
+            Stmt::Use(statement) => {
+                if let Some(value) = statement.value() {
+                    self.expr(value, frame);
+                }
+            }
             Stmt::Expr(statement) => {
                 if let Some(expr) = statement.expr() {
                     self.expr(expr, frame);
@@ -441,6 +446,11 @@ impl<'a> Planner<'a> {
                 ObjectEntry::Slot(_) | ObjectEntry::Params(_) => {}
                 ObjectEntry::Let(statement) => {
                     self.note_recursive_value(statement);
+                    if let Some(value) = statement.value() {
+                        self.expr(value, frame);
+                    }
+                }
+                ObjectEntry::Use(statement) => {
                     if let Some(value) = statement.value() {
                         self.expr(value, frame);
                     }

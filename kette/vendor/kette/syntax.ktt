@@ -1,7 +1,7 @@
-let Collection = std.collections.traits.Collection
-let ffi = std.ffi
-let kette = vendor.kette
-let raw = kette.raw
+use std.collections.traits { Collection }
+use std { ffi }
+use vendor { kette }
+use kette { raw }
 
 let TOKEN_BIT = 2147483648
 let NO_NODE = 4294967295
@@ -20,8 +20,8 @@ let KINDS = [
     :LetStar, :Ellipsis, :PlusEq, :MinusEq, :StarEq, :SlashEq, :PercentEq,
     :AndEq, :OrEq, :LtLtEq, :GtGtEq, :LtLtLtEq, :GtGtGtEq,
     :AmpAmpAmpEq, :PipePipePipeEq, :CaretCaretCaretEq,
-    :FatArrow, :Match, :Script, :Body,
-    :ExprStmt, :LetStmt, :Object, :Slot, :ParamList, :ArgList,
+    :FatArrow, :Match, :Use, :Script, :Body,
+    :ExprStmt, :LetStmt, :UseStmt, :Object, :Slot, :ParamList, :ArgList,
     :Array, :PatternName, :PatternArray, :Get, :Index, :Send, :Call,
     :AssignExpr, :Unary, :Binary, :ReturnStmt, :BreakStmt, :ContinueStmt, :ThrowExpr,
     :TryExpr, :IfExpr, :WhileExpr, :ForExpr, :Paren, :Atom, :ErrorNode, :PatternAlias,
@@ -43,7 +43,7 @@ let isTrivia = match |kind| {
 let isKeyword = match |kind| {
     :Let | :If | :Else | :While | :For | :In | :SelfKw | :Null
     | :True | :False | :Return | :Break | :Continue | :As | :SelfContext
-    | :Try | :Catch | :Throw | :LetStar | :Match => true
+    | :Try | :Catch | :Throw | :LetStar | :Match | :Use => true
     _ => false
 }
 

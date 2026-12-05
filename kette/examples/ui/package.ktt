@@ -3,6 +3,7 @@
     units: [
         { file: "scene.ktt", into: "app.scene" },
         { file: "glass_scene.ktt", into: "app.glass_scene" },
+        { file: "merge_scene.ktt", into: "app.merge_scene" },
         { file: "stress_scene.ktt", into: "app.stress_scene" },
         { file: "app.ktt", into: "app.ui_app" },
     ]

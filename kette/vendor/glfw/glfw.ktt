@@ -1,5 +1,5 @@
-let { ffi, sys, ... } = std
-let { Ptr, void, i32, u32, f64, CString, ... } = ffi
+use std { ffi, sys }
+use ffi { Ptr, void, i32, u32, f64, CString }
 let CLIENT_API = 139265
 let NO_API = 0
 

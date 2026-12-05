@@ -1,7 +1,7 @@
 std.packages.ensure("std.ui")
 std.packages.ensure("std.sys")
 
-let { Font, Flow, FlowLayout, Insets, MouseDownEvent, MouseLeaveEvent, MouseMoveEvent, DragEvent, KeyDownEvent, OP_GLYPH, OP_RECT, Paint, Resizer, RichText, Scroll, ScrollEvent, Space, Widgets, rgb, ... } = std.ui
+use std.ui { Font, Flow, FlowLayout, Insets, MouseDownEvent, MouseLeaveEvent, MouseMoveEvent, DragEvent, KeyDownEvent, OP_GLYPH, OP_RECT, Paint, Resizer, RichText, Scroll, ScrollEvent, Space, Widgets, rgb }
 
 let font = Font.fromJson(
     JSON.parse(std.sys.file.File.open("kette/kette_tests/assets/atlas.json").readText()),

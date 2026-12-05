@@ -1,6 +1,6 @@
-let ffi = std.ffi
-let u8 = std.ffi.u8
-let raw = std.sys.libc.raw
+use std { ffi }
+use std.ffi { u8 }
+use std.sys.libc { raw }
 
 let Seek = {
     SET: 0,

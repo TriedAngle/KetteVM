@@ -62,6 +62,7 @@ macro_rules! ast_enum {
 ast_node!(Script, Script);
 ast_node!(ExprStmt, ExprStmt);
 ast_node!(LetStmt, LetStmt);
+ast_node!(UseStmt, UseStmt);
 ast_node!(PatternName, PatternName);
 ast_node!(PatternArray, PatternArray);
 ast_node!(PatternAlias, PatternAlias);
@@ -130,6 +131,7 @@ ast_enum!(Expr {
 
 ast_enum!(Stmt {
     Let(LetStmt),
+    Use(UseStmt),
     Expr(ExprStmt),
 });
 
@@ -155,6 +157,7 @@ ast_enum!(ObjectEntry {
     Slot(SlotEntry),
     Params(ParamList),
     Let(LetStmt),
+    Use(UseStmt),
     Expr(ExprStmt),
 });
 
@@ -252,6 +255,11 @@ impl<'a> AtomLiteral<'a> {
 impl<'a> PatternField<'a> {
     pub fn key(self) -> Option<SyntaxToken<'a>> {
         Tokens::new(self.syntax).next_token()
+    }
+
+    pub fn is_self(self) -> bool {
+        self.key()
+            .is_some_and(|token| token.kind() == SyntaxKind::SelfKw)
     }
 
     pub fn pattern(self) -> Option<Pattern<'a>> {
@@ -672,6 +680,26 @@ impl<'a> LetStmt<'a> {
 
     pub fn is_recursive(self) -> bool {
         self.syntax.child_token_of_kind(LetStar).is_some()
+    }
+}
+
+impl<'a> UseStmt<'a> {
+    pub fn value(self) -> Option<Expr<'a>> {
+        self.syntax.child_as()
+    }
+
+    pub fn selection(self) -> Option<PatternObject<'a>> {
+        self.syntax.child_as()
+    }
+
+    pub fn alias(self) -> Option<SyntaxToken<'a>> {
+        let mut tokens = Tokens::new(self.syntax);
+        while let Some(token) = tokens.next_token() {
+            if token.kind() == As {
+                return tokens.next_token().filter(|token| token.kind().is_name());
+            }
+        }
+        None
     }
 }
 

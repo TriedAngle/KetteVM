@@ -5,7 +5,7 @@ KetteTools.evalFile("kette/std/startup.ktt")
 
 std.packages.ensure("vendor.raylib")
 
-let rb = vendor.raylib
+use vendor { raylib as rb }
 rb.InitWindow(800, 450, "kette + raylib")
 rb.SetTargetFPS(60)
 print(rb.GetScreenWidth())

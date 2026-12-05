@@ -1,7 +1,7 @@
 std.packages.ensure("std.ui")
 std.packages.ensure("std.sys")
 
-let { DragEvent, DragStartEvent, Font, Space, Widgets, rgb, ... } = std.ui
+use std.ui { DragEvent, DragStartEvent, Font, Space, Widgets, rgb }
 
 let space = Space.new(600, 400)
 let win = Widgets.Window("w", 20, 20, 200, 150, Widgets.Box(0, 0, rgb(1, 2, 3)))

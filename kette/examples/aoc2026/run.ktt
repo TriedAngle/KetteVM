@@ -3,8 +3,8 @@
 KetteTools.evalFile("kette/std/startup.ktt")
 std.packages.ensure("std.sys")
 
-let File = std.sys.file.File
-let args = std.sys.env.arguments
+use std.sys.file { File }
+use std.sys.env { arguments as args }
 let dayNumber = if args.length > 0 { args[0] * 1 } else { 0 }
 if dayNumber < 1 or dayNumber > 25 {
     print("usage: kettevm kette/examples/aoc2026/run.ktt -- <day 1..25> [--sample]")

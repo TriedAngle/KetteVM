@@ -1,6 +1,6 @@
-let IndexOutOfBounds = std.error.IndexOutOfBounds
-let ErrorTraits = std.error.traits.ErrorTraits
-let { Condition, Mutex, ... } = std.sync
+use std.error { IndexOutOfBounds }
+use std.error.traits { ErrorTraits }
+use std.sync { Condition, Mutex }
 
 let ChannelClosed = {
     traits*: ErrorTraits

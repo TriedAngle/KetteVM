@@ -1,4 +1,4 @@
-let sys = std.sys
+use std { sys }
 let seed = |value| {
     sys.raw.srand(value)
 }

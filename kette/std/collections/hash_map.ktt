@@ -1,5 +1,5 @@
-let { Collection, ... } = std.collections.traits
-let { NoSuchElementError, ... } = std.error
+use std.collections.traits { Collection }
+use std.error { NoSuchElementError }
 
 let HashMapTraits = {
     parent*: Collection

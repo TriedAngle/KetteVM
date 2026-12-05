@@ -1,5 +1,5 @@
-let ffi = std.ffi
-let { Ptr, i32, i64, u32, u64, f32, ... } = std.ffi
+use std { ffi }
+use std.ffi { Ptr, i32, i64, u32, u64, f32 }
 
 let lib = ffi.library("ucrtbase.dll")
 let WString = ffi.pointer(ffi.char16)

@@ -8,9 +8,9 @@ std.packages.ensure("std.random")
 std.packages.ensure("vendor.glfw")
 std.packages.ensure("vendor.tgpu")
 
-let range = std.collections.sequence.range
-let { ffi, random, sys, ... } = std
-let { glfw, tgpu, ... } = vendor
+use std.collections.sequence { range }
+use std { ffi, random, sys }
+use vendor { glfw, tgpu }
 let PARTICLE_COUNT = 10000
 let FLOATS_PER_PARTICLE = 8
 let PARTICLE_BYTES = PARTICLE_COUNT * FLOATS_PER_PARTICLE * 4

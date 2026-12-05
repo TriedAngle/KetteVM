@@ -1,8 +1,8 @@
-let { poller, ffi, ... } = std
-let { i32, u8, ... } = std.ffi
-let { READABLE, WRITABLE, ... } = std.poller
-let raw = std.sys.libc.raw
-let Thread = std.threads.Thread
+use std { poller, ffi }
+use std.ffi { i32, u8 }
+use std.poller { READABLE, WRITABLE }
+use std.sys.libc { raw }
+use std.threads { Thread }
 
 let AF_INET = 2
 let SOCK_STREAM = 1

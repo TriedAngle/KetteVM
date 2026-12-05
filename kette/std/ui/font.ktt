@@ -1,5 +1,5 @@
 // Font metrics and MSDF atlas lookup.
-let HashMap = std.collections.hash_map.HashMap
+use std.collections.hash_map { HashMap }
 let HEX = "0123456789abcdef"
 
 let Font = {

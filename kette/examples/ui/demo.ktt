@@ -5,7 +5,7 @@ KetteTools.evalFile("kette/std/startup.ktt")
 
 std.packages.ensure("std.ui")
 
-let ui = std.ui
+use std { ui }
 
 let SHOW_OPS = 0
 // 0 off, 1 ascii, 2 ansi

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::ast::{
     AstNode, Atom, Expr, ForExpr, IfExpr, Object, ObjectEntry, ParamList, Pattern, PatternValue,
-    Script, SlotEntry, Stmt, TryExpr, WhileExpr,
+    Script, SlotEntry, Stmt, TryExpr, UseStmt, WhileExpr,
 };
 use crate::name::{NameId, NameTable, SELF_NAME};
 use crate::{AstChildren, NodeId, SyntaxKind, SyntaxToken, TextRange, TokenId, Tree};
@@ -366,6 +366,13 @@ impl<'a> Resolver<'a> {
                     self.collect_expr(value, false);
                 }
             }
+            Stmt::Use(statement) => {
+                let scope = self.current_scope();
+                self.declare_use(scope, statement);
+                if let Some(value) = statement.value() {
+                    self.collect_expr(value, false);
+                }
+            }
             Stmt::Expr(statement) => {
                 if let Some(expr) = statement.expr() {
                     self.collect_expr(expr, false);
@@ -453,6 +460,113 @@ impl<'a> Resolver<'a> {
                 }
             }
             Pattern::Value(_) | Pattern::Atom(_) => {}
+        }
+    }
+
+    fn declare_use(&mut self, scope: ScopeId, statement: UseStmt<'a>) {
+        let whole = if let Some(token) = statement.alias() {
+            self.declare_token(scope, token, BindingKind::Let)
+        } else if statement.selection().is_none() {
+            let name = self.use_source_name(statement.value());
+            name.and_then(|name| {
+                let range = statement
+                    .value()
+                    .map(|value| value.syntax().text_range())
+                    .unwrap_or_else(|| statement.syntax().text_range());
+                Some(self.bind(
+                    scope,
+                    name,
+                    BindingKind::Let,
+                    range,
+                    Some(statement.syntax().id()),
+                    None,
+                ))
+            })
+        } else {
+            None
+        };
+        if let Some(binding) = whole {
+            self.resolutions[statement.syntax().id().0 as usize] = Some(Resolution::Local(binding));
+        }
+        if let Some(selection) = statement.selection() {
+            let inferred = self.use_source_name(statement.value());
+            self.declare_use_pattern(scope, Pattern::Object(selection), inferred, whole);
+        }
+    }
+
+    fn declare_use_pattern(
+        &mut self,
+        scope: ScopeId,
+        pattern: Pattern<'a>,
+        inferred: Option<NameId>,
+        whole: Option<BindingId>,
+    ) {
+        match pattern {
+            Pattern::Object(object) => {
+                for field in object.fields() {
+                    if field.is_self() {
+                        if let Some(token) = field.alias() {
+                            self.declare_token(scope, token, BindingKind::Let);
+                        } else if let Some(binding) = whole {
+                            self.resolutions[field.syntax().id().0 as usize] =
+                                Some(Resolution::Local(binding));
+                        } else if let Some(name) = inferred {
+                            let range = field
+                                .key()
+                                .map(|key| key.text_range())
+                                .unwrap_or_else(|| field.syntax().text_range());
+                            self.bind(
+                                scope,
+                                name,
+                                BindingKind::Let,
+                                range,
+                                Some(field.syntax().id()),
+                                None,
+                            );
+                        }
+                    } else if let Some(inner) = field.pattern() {
+                        let child = field
+                            .key()
+                            .filter(|key| key.kind().is_name())
+                            .and_then(|key| self.token_name(key));
+                        self.declare_use_pattern(scope, inner, child, None);
+                    } else if let Some(token) = field.alias().or_else(|| field.key()) {
+                        self.declare_token(scope, token, BindingKind::Let);
+                    }
+                }
+            }
+            Pattern::Alias(alias) => {
+                if let Some(inner) = alias.pattern() {
+                    self.declare_use_pattern(scope, inner, inferred, None);
+                }
+                if let Some(token) = alias.alias() {
+                    self.declare_token(scope, token, BindingKind::Let);
+                }
+            }
+            Pattern::Array(array) => {
+                for element in array.elements() {
+                    self.declare_use_pattern(scope, element, None, None);
+                }
+                if let Some(rest) = array.rest() {
+                    self.declare_token(scope, rest, BindingKind::Rest);
+                }
+            }
+            _ => self.declare_pattern(scope, pattern, BindingKind::Let),
+        }
+    }
+
+    fn use_source_name(&self, value: Option<Expr<'a>>) -> Option<NameId> {
+        match value? {
+            Expr::Get(get) => get
+                .name()
+                .filter(|token| token.kind() != SyntaxKind::SelfKw)
+                .and_then(|token| self.token_name(token)),
+            Expr::Atom(atom) => atom
+                .token()
+                .filter(|token| token.kind() != SyntaxKind::SelfKw)
+                .and_then(|token| self.token_name(token)),
+            Expr::Paren(paren) => self.use_source_name(paren.expr()),
+            _ => None,
         }
     }
 
@@ -803,6 +917,12 @@ impl<'a> Resolver<'a> {
                         self.collect_expr(value, false);
                     }
                 }
+                ObjectEntry::Use(statement) => {
+                    self.declare_use(scope, statement);
+                    if let Some(value) = statement.value() {
+                        self.collect_expr(value, false);
+                    }
+                }
                 ObjectEntry::Expr(statement) => {
                     if let Some(expr) = statement.expr() {
                         self.collect_expr(expr, false);
@@ -858,11 +978,89 @@ impl<'a> Resolver<'a> {
                     self.excluded.truncate(mark);
                 }
             }
+            Stmt::Use(statement) => {
+                if let Some(selection) = statement.selection() {
+                    for field in selection.fields() {
+                        if let Some(pattern) = field.pattern() {
+                            self.resolve_pattern_types(pattern, scope);
+                        }
+                    }
+                }
+                if let Some(value) = statement.value() {
+                    let mut bindings = Vec::new();
+                    self.use_bindings(statement, &mut bindings);
+                    let mark = self.excluded.len();
+                    self.excluded.extend(bindings);
+                    self.resolve_expr(value, scope);
+                    self.excluded.truncate(mark);
+                }
+            }
             Stmt::Expr(statement) => {
                 if let Some(expr) = statement.expr() {
                     self.resolve_expr(expr, scope);
                 }
             }
+        }
+    }
+
+    fn use_bindings(&self, statement: UseStmt<'a>, out: &mut Vec<BindingId>) {
+        if let Some(Resolution::Local(binding)) =
+            self.resolutions[statement.syntax().id().0 as usize]
+        {
+            out.push(binding);
+        }
+        if let Some(selection) = statement.selection() {
+            self.use_pattern_bindings(Pattern::Object(selection), out);
+        }
+    }
+
+    fn use_pattern_bindings(&self, pattern: Pattern<'a>, out: &mut Vec<BindingId>) {
+        match pattern {
+            Pattern::Object(object) => {
+                for field in object.fields() {
+                    if field.is_self() {
+                        if let Some(token) = field.alias() {
+                            if let Some(binding) = self.token_bindings[token.id().0 as usize] {
+                                out.push(binding);
+                            }
+                        } else if let Some(Resolution::Local(binding)) =
+                            self.resolutions[field.syntax().id().0 as usize]
+                        {
+                            out.push(binding);
+                        }
+                    } else if let Some(inner) = field.pattern() {
+                        self.use_pattern_bindings(inner, out);
+                    } else {
+                        let token = field.alias().or_else(|| field.key());
+                        if let Some(token) = token
+                            && let Some(binding) = self.token_bindings[token.id().0 as usize]
+                        {
+                            out.push(binding);
+                        }
+                    }
+                }
+            }
+            Pattern::Alias(alias) => {
+                if let Some(inner) = alias.pattern() {
+                    self.use_pattern_bindings(inner, out);
+                }
+                if let Some(token) = alias.alias()
+                    && let Some(binding) = self.token_bindings[token.id().0 as usize]
+                {
+                    out.push(binding);
+                }
+            }
+            Pattern::Array(array) => {
+                for element in array.elements() {
+                    self.use_pattern_bindings(element, out);
+                }
+                if let Some(rest) = array.rest()
+                    && let Some(binding) = self.token_bindings[rest.id().0 as usize]
+                {
+                    out.push(binding);
+                }
+            }
+            _ => self.pattern_bindings(pattern, out),
         }
     }
 
@@ -1062,6 +1260,23 @@ impl<'a> Resolver<'a> {
                         if !statement.is_recursive() {
                             self.excluded.extend(bindings);
                         }
+                        self.resolve_expr(value, scope);
+                        self.excluded.truncate(mark);
+                    }
+                }
+                ObjectEntry::Use(statement) => {
+                    if let Some(selection) = statement.selection() {
+                        for field in selection.fields() {
+                            if let Some(pattern) = field.pattern() {
+                                self.resolve_pattern_types(pattern, scope);
+                            }
+                        }
+                    }
+                    if let Some(value) = statement.value() {
+                        let mut bindings = Vec::new();
+                        self.use_bindings(statement, &mut bindings);
+                        let mark = self.excluded.len();
+                        self.excluded.extend(bindings);
                         self.resolve_expr(value, scope);
                         self.excluded.truncate(mark);
                     }

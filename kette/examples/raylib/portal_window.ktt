@@ -5,8 +5,8 @@ KetteTools.evalFile("kette/std/startup.ktt")
 
 std.packages.ensure("vendor.raylib")
 
-let raw = std.sys.raw
-let rb = vendor.raylib
+use std.sys { raw }
+use vendor { raylib as rb }
 // Release the external storage of a group of C values.
 let freeAll = |values| {
     let* free = |index| {

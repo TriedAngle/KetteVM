@@ -170,7 +170,7 @@ Test.assert(inspect("abc".map(|byte| { byte }).collectInto([]), 4), "[97, 98, 99
 Test.assert("abc".fold(0, |count, byte| { count + 1 }), 3)
 
 // Custom collections get the generic push-driver fallback.
-let { Collection, ... } = std.collections.traits
+use std.collections.traits { Collection }
 let Custom = {
     parent*: Collection
     size: { 3 }

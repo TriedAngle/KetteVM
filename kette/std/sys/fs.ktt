@@ -1,7 +1,7 @@
-let platform = std.sys.platform
+use std.sys { platform }
 
-let backend = platform.file
-let Seek = backend.Seek
+use platform { file as backend }
+use backend { Seek }
 
 let FileTraits = {
     open: |path, mode| {

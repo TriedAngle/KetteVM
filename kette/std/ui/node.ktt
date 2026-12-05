@@ -1,8 +1,8 @@
 // Flat node, visuals, widgets and paint operations.
-let IllegalStateError = std.error.IllegalStateError
-let Thread = std.threads.Thread
-let { Constraints, FrameLayout, Insets, LayoutTraits, LeafLayout, LinearLayout, MAX_SIZE, Measure, Resizer, Spec, TextLayout, ... } = std.ui
-let { ClickEvent, DoubleClickEvent, DragEndEvent, DragEvent, DragStartEvent, EventDispatch, EventTargetTraits, KeyDownEvent, MouseDownEvent, MouseEnterEvent, MouseLeaveEvent, MouseMoveEvent, ScrollEvent, TextInputEvent, setFields, ... } = std.ui
+use std.error { IllegalStateError }
+use std.threads { Thread }
+use std.ui { Constraints, FrameLayout, Insets, LayoutTraits, LeafLayout, LinearLayout, MAX_SIZE, Measure, Resizer, Spec, TextLayout }
+use std.ui { ClickEvent, DoubleClickEvent, DragEndEvent, DragEvent, DragStartEvent, EventDispatch, EventTargetTraits, KeyDownEvent, MouseDownEvent, MouseEnterEvent, MouseLeaveEvent, MouseMoveEvent, ScrollEvent, TextInputEvent, setFields }
 
 let OP_RECT = 1
 let OP_CLIP = 2
@@ -22,6 +22,9 @@ let rgb = |r, g, b| { r * 65536 + g * 256 + b }
 
 let VisualTraits = {
     paint: |node, list, x, y| {
+        if node.effects != null and node.effects.merge != null {
+            return node
+        }
         if node.color != 0 {
             if node.roundTop > 0 {
                 Paint.roundTop(list, x, y, node.w, node.h, node.roundTop, node.color)
@@ -130,6 +133,13 @@ let EffectsTraits = {
             if blur.r > r { r = blur.r }
             if blur.b > b { b = blur.b }
         }
+        if self.merge != null {
+            let merge = self.merge.radius
+            if merge > l { l = merge }
+            if merge > t { t = merge }
+            if merge > r { r = merge }
+            if merge > b { b = merge }
+        }
         { l, t, r, b }
     }
 }
@@ -139,6 +149,7 @@ let Effects = {
     shadow: null
     backdrop: null
     blur: null
+    merge: null
 }
 
 let ShadowTraits = {
@@ -232,6 +243,27 @@ let BlurTraits = {
 let Blur = {
     traits*: BlurTraits
     radius: 16
+}
+
+let MergeTraits = {
+    new: |radius| {
+        let merge = self.clone()
+        merge.radius = if radius == null { 16 } else { radius }
+        merge.above = 0
+        merge
+    }
+
+    over: |radius| {
+        let merge = self.new(radius)
+        merge.above = 1
+        merge
+    }
+}
+
+let Merge = {
+    traits*: MergeTraits
+    radius: 16
+    above: 0
 }
 
 let SplitterVisual = {
@@ -422,6 +454,20 @@ let NodeTraits = {
     clearBlur: {
         if self.effects != null and self.effects.blur != null {
             self.effects.blur = null
+            self.effectsChanged()
+        }
+        self
+    }
+
+    setMerge: |merge| {
+        self.ensureEffects()
+        self.effects.merge = merge
+        self.effectsChanged()
+    }
+
+    clearMerge: {
+        if self.effects != null and self.effects.merge != null {
+            self.effects.merge = null
             self.effectsChanged()
         }
         self
@@ -696,7 +742,7 @@ let NodeTraits = {
             if self.effects.shadow != null {
                 self.effects.shadow.paintBelow(self, list, x, y)
             }
-            if self.effects.backdrop != null {
+            if self.effects.backdrop != null and self.effects.merge == null {
                 self.effects.backdrop.paintBackdrop(self, list, x, y)
             }
         }
@@ -2864,6 +2910,7 @@ let Windows = {
     Shadow,
     Glass,
     Blur,
+    Merge,
     VisualTraits,
     RectVisual,
     SplitterVisual,

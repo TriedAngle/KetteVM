@@ -1,4 +1,4 @@
-let ui = std.ui
+use std { ui }
 
 let build = |width, height, font| {
     let space = ui.Space.new(width, height)

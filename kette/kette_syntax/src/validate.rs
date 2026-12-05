@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::ast::{
     AstNode, BinaryExpr, CallExpr, Expr, ForExpr, IfExpr, IndexExpr, LetStmt, Object, ObjectEntry,
-    SendExpr, Slot, SlotEntry, SlotKind, Stmt, ThrowExpr, TryExpr, UnaryExpr, WhileExpr,
+    SendExpr, Slot, SlotEntry, SlotKind, Stmt, ThrowExpr, TryExpr, UnaryExpr, UseStmt, WhileExpr,
 };
 use crate::{AstChildren, TextRange, Tree};
 
@@ -55,6 +55,7 @@ impl Validator {
     fn statement(&mut self, statement: Stmt<'_>) {
         match statement {
             Stmt::Let(statement) => self.let_statement(statement),
+            Stmt::Use(statement) => self.use_statement(statement),
             Stmt::Expr(statement) => {
                 if let Some(expr) = statement.expr() {
                     self.expr(expr);
@@ -64,6 +65,28 @@ impl Validator {
     }
 
     fn let_statement(&mut self, statement: LetStmt<'_>) {
+        if let Some(value) = statement.value() {
+            self.expr(value);
+        }
+    }
+
+    fn use_statement(&mut self, statement: UseStmt<'_>) {
+        if let Some(selection) = statement.selection() {
+            if selection.has_rest() {
+                self.error(
+                    selection.syntax().text_range(),
+                    "`...` is not needed in a `use` selection",
+                );
+            }
+            for field in selection.fields() {
+                if field.is_self() && field.pattern().is_some() {
+                    self.error(
+                        field.syntax().text_range(),
+                        "`self` in a `use` selection takes an optional name: `self as name`",
+                    );
+                }
+            }
+        }
         if let Some(value) = statement.value() {
             self.expr(value);
         }
@@ -275,6 +298,10 @@ impl Validator {
                 ObjectEntry::Let(statement) => {
                     seen_body = true;
                     self.let_statement(statement);
+                }
+                ObjectEntry::Use(statement) => {
+                    seen_body = true;
+                    self.use_statement(statement);
                 }
                 ObjectEntry::Expr(statement) => {
                     seen_body = true;

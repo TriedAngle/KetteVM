@@ -1,5 +1,5 @@
-let { ffi, sys, ... } = std
-let { Ptr, struct, void, bool, i32, u32, f32, f64, u8, CString, ... } = ffi
+use std { ffi, sys }
+use ffi { Ptr, struct, void, bool, i32, u32, f32, f64, u8, CString }
 
 let raylib_path = match sys.name {
     "macos" => "libraylib.dylib"

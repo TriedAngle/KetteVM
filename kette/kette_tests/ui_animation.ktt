@@ -1,6 +1,6 @@
 std.packages.ensure("std.ui")
 
-let { Animation, Space, Widgets, rgb, ... } = std.ui
+use std.ui { Animation, Space, Widgets, rgb }
 
 let space = Space.new(200, 100)
 let box = Widgets.Box(20, 20, rgb(1, 2, 3))

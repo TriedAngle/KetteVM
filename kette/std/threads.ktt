@@ -1,6 +1,5 @@
-let Thread = KetteTools.primitives.thread
-let platformSleep = Thread.sleep
-let platformParkNanos = Thread.parkNanos
+use KetteTools.primitives { thread as Thread }
+use Thread { sleep as platformSleep, parkNanos as platformParkNanos }
 
 let wake = |thread| { 
     if thread.unpark() {

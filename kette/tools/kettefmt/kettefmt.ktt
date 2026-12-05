@@ -17,12 +17,12 @@
 // Formatting is layout-preserving: indentation, spacing, comments, and blank
 // lines are normalized; lines are never joined or reflowed.
 
-let syntax = vendor.kette.syntax
-let HashMap = std.collections.hash_map.HashMap
-let sys = std.sys
-let { AtomicI64, ... } = std.atomic
-let { File, ... } = std.sys.file
-let { Thread, ... } = std.threads
+use vendor.kette { syntax }
+use std.collections.hash_map { HashMap }
+use std { sys }
+use std.atomic { AtomicI64 }
+use std.sys.file { File }
+use std.threads { Thread }
 
 let INDENT = "    "
 
@@ -120,7 +120,7 @@ let isWord = match |kind| {
     | :True | :False | :Null | :SelfKw
     | :Let | :LetStar | :Mod | :If | :Else | :While | :For | :In
     | :Return | :Break | :Continue | :As | :Try | :Catch | :Throw | :Match
-    | :SelfContext => true
+    | :Use | :SelfContext => true
     _ => false
 }
 

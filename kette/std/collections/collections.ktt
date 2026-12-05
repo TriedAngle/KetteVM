@@ -1,7 +1,7 @@
-let {
+use std.error {
     ElementDoesNotExist, IndexOutOfBounds, UnimplementedError,
-    ConcurrentModificationError, NoSuchElementError, IllegalStateError, ...
-} = std.error
+    ConcurrentModificationError, NoSuchElementError, IllegalStateError
+}
 
 let Collection = {
     size: { throw UnimplementedError("size") }

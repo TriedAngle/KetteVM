@@ -92,11 +92,13 @@ pub enum SyntaxKind {
     CaretCaretCaretEq,
     FatArrow,
     Match,
+    Use,
 
     Script,
     Body,
     ExprStmt,
     LetStmt,
+    UseStmt,
     Object,
     Slot,
     ParamList,
@@ -230,10 +232,12 @@ impl SyntaxKind {
         Self::CaretCaretCaretEq,
         Self::FatArrow,
         Self::Match,
+        Self::Use,
         Self::Script,
         Self::Body,
         Self::ExprStmt,
         Self::LetStmt,
+        Self::UseStmt,
         Self::Object,
         Self::Slot,
         Self::ParamList,
@@ -367,10 +371,12 @@ impl SyntaxKind {
             Self::CaretCaretCaretEq => "CaretCaretCaretEq",
             Self::FatArrow => "FatArrow",
             Self::Match => "Match",
+            Self::Use => "Use",
             Self::Script => "Script",
             Self::Body => "Body",
             Self::ExprStmt => "ExprStmt",
             Self::LetStmt => "LetStmt",
+            Self::UseStmt => "UseStmt",
             Self::Object => "Object",
             Self::Slot => "Slot",
             Self::ParamList => "ParamList",
@@ -452,6 +458,7 @@ impl SyntaxKind {
                 | Self::Catch
                 | Self::Throw
                 | Self::Match
+                | Self::Use
         )
     }
 }

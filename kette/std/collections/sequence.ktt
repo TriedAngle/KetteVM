@@ -1,7 +1,7 @@
-let { MutableCollection, MutableIndexable, ... } = std.collections.traits
-let {
-    ElementDoesNotExist, IndexOutOfBounds, ConcurrentModificationError, ...
-} = std.error
+use std.collections.traits { MutableCollection, MutableIndexable }
+use std.error {
+    ElementDoesNotExist, IndexOutOfBounds, ConcurrentModificationError
+}
 
 let range = |from, to| {
     Range.exclusive(from, to)

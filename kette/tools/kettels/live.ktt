@@ -3,16 +3,16 @@
 
 KetteTools.evalFile("kette/tools/kettels/boot.ktt")
 
-let sys = std.sys
-let { TcpStream, ... } = std.sys.socket
-let { Thread, ... } = std.threads
-let kls = tool.kettels
-let { MainThread, ... } = std.main_thread
+use std { sys }
+use std.sys.socket { TcpStream }
+use std.threads { Thread }
+use tool { kettels as kls }
+use std.main_thread { MainThread }
 
 globalThis.app = {}
 std.packages.addRoot(app, "kette/examples/ui", "app")
 std.packages.ensure("app")
-let { run, ... } = app.ui_app
+use app.ui_app { run }
 
 let connection = kls.Connection.new(TcpStream.fromFds(0, 1, false, kls.pool.ensurePoller()), "stdio", true)
 kls.startConnection(connection)

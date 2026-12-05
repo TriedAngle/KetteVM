@@ -1,6 +1,6 @@
-let ffi = std.ffi
-let u8 = std.ffi.u8
-let { name, platform, ... } = std.sys
+use std { ffi }
+use std.ffi { u8 }
+use std.sys { name, platform }
 
 let unavailable = |method| {
     throw "sockets are not implemented on windows: " + method

@@ -1,5 +1,4 @@
-let Jit = KetteTools.primitives.jit
-let Thread = KetteTools.primitives.thread
+use KetteTools.primitives { jit as Jit, thread as Thread }
 
 // Snapshot fields: 0 token, 1 reason, 2 name, 3 bytecode, 4 constants,
 // 5 handlers, 6 registerCount, 7 formalMin, 8 kind, 9 flags, 10 sourceUnit,

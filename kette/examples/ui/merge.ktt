@@ -1,0 +1,15 @@
+// Opt-in SDF merge demo.
+// Run: cargo run --release -p vm -- kette/examples/ui/merge.ktt
+
+KetteTools.evalFile("kette/std/startup.ktt")
+
+globalThis.app = {}
+std.packages.addRoot(app, "kette/examples/ui", "app")
+std.packages.ensure("app")
+
+app.sceneName = "merge_scene"
+app.ui_app.run({
+    title: "kette SDF merge"
+    width: 900
+    height: 600
+})

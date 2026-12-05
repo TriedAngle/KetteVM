@@ -1,4 +1,4 @@
-let { Condition, Mutex, ... } = std.sync
+use std.sync { Condition, Mutex }
 
 let QueueTraits = {
     new: {

@@ -3,8 +3,8 @@
 
 KetteTools.evalFile("kette/std/startup.ktt")
 
-let ffi = std.ffi
-let { void, i32, u64, ... } = ffi
+use std { ffi }
+use ffi { void, i32, u64 }
 let libc = ffi.library(null)
 
 let Comparator = ffi.fn([ffi.Ptr, ffi.Ptr], i32)

@@ -1,8 +1,7 @@
-let ffi = std.ffi
-let cstring = std.ffi.cstring
+use std { ffi }
+use std.ffi { cstring }
 
-let process = KetteTools.primitives.os
-let env = KetteTools.primitives.env
+use KetteTools.primitives { os as process, env }
 let backend = match process.name {
     "windows" => std.sys.windows
     _ => std.sys.libc

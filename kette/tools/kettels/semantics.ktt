@@ -1,6 +1,6 @@
 // Parsing, resolution, indexing, semantic tokens, and diagnostics.
-let kls = tool.kettels
-let syntax = vendor.kette.syntax
+use tool { kettels as kls }
+use vendor.kette { syntax }
 let LEGEND = [
     "keyword", "variable", "parameter", "property", "function", "method",
     "namespace", "enumMember", "string", "number", "comment", "operator",
@@ -174,7 +174,12 @@ let packageUnits = |connection, path| {
     let units = []
     if owner != null {
         ensureIndex(connection)
-        Object.getOwnPropertyNames(owner).forEach(|name| {
+        let names = if owner.keys != null {
+            owner.keys()
+        } else {
+            Object.getOwnPropertyNames(owner)
+        }
+        names.forEach(|name| {
             let file = owner[name]
             let locations = connection.index.globals[name]
             if locations != null {
@@ -272,7 +277,20 @@ let bindingValueNode = |tree, declaration| {
     }
     let node = token.parentId
     while node < tree.nodeCount {
-        if tree.nodeKind(node) == :LetStmt {
+        let kind = tree.nodeKind(node)
+        if kind == :UseStmt {
+            let count = tree.nodeChildCount(node)
+            let index = 0
+            while index < count {
+                let child = tree.nodeChild(node, index)
+                if !syntax.isTokenChild(child) {
+                    return child
+                }
+                index = index + 1
+            }
+            return null
+        }
+        if kind == :LetStmt {
             let count = tree.nodeChildCount(node)
             let value = null
             let after = false
@@ -293,6 +311,82 @@ let bindingValueNode = |tree, declaration| {
         node = tree.nodeParent(node)
     }
     null
+}
+let useSource = |tree, declaration| {
+    let token = kls.tokenAtOffset(tree, declaration.start)
+    if token == null {
+        return null
+    }
+    let field = token.parentId
+    while field < tree.nodeCount {
+        let kind = tree.nodeKind(field)
+        if kind == :PatternField {
+            break
+        }
+        if kind == :UseStmt {
+            return null
+        }
+        field = tree.nodeParent(field)
+    }
+    if field >= tree.nodeCount or tree.nodeKind(field) != :PatternField {
+        return null
+    }
+    let key = kls.tokenAtOffset(tree, tree.nodeStart(field))
+    if key == null or key.kind == :SelfKw {
+        return null
+    }
+    let selection = tree.nodeParent(field)
+    if selection >= tree.nodeCount or tree.nodeKind(selection) != :PatternObject {
+        return null
+    }
+    let statement = tree.nodeParent(selection)
+    if statement >= tree.nodeCount or tree.nodeKind(statement) != :UseStmt {
+        return null
+    }
+    let count = tree.nodeChildCount(statement)
+    let index = 0
+    while index < count {
+        let child = tree.nodeChild(statement, index)
+        if !syntax.isTokenChild(child) {
+            return {
+                value: child,
+                key: key.text,
+            }
+        }
+        index = index + 1
+    }
+    null
+}
+let resolveImport = |connection, tree, resolved, key, declaration| {
+    let source = useSource(tree, declaration)
+    if source == null {
+        return []
+    }
+    let text = kls.trimText(tree.nodeText(source.value))
+    let units = packageUnits(connection, text)
+    if units.length == 0 {
+        let root = kls.tokenAtOffset(tree, tree.nodeStart(source.value))
+        if root != null {
+            let binding = resolved.bindingAt(root)
+            if binding != null {
+                units = aliasUnits(connection, tree, resolved, key, resolved.binding(binding), 0)
+            }
+        }
+    }
+    if units.length == 0 {
+        return []
+    }
+    ensureIndex(connection)
+    let locations = connection.index.globals[source.key]
+    let result = []
+    if locations != null {
+        locations.forEach(|location| {
+            if units.includes(location.unit) {
+                result.push(location)
+            }
+        })
+    }
+    locationsFor(connection, result)
 }
 let aliasUnits = |connection, tree, resolved, key, declaration, depth| {
     if depth > 8 {
@@ -683,6 +777,8 @@ let publishDiagnostics = |connection, uri, source| {
     let receiverUnits = receiverUnits
     let suffixAfterDot = suffixAfterDot
     let bindingValueNode = bindingValueNode
+    let useSource = useSource
+    let resolveImport = resolveImport
     let aliasUnits = aliasUnits
     let packageUnits = packageUnits
     let packageMember = packageMember
@@ -721,6 +817,8 @@ let publishDiagnostics = |connection, uri, source| {
     receiverUnits,
     suffixAfterDot,
     bindingValueNode,
+    useSource,
+    resolveImport,
     aliasUnits,
     packageUnits,
     packageMember,

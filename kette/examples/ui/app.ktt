@@ -1,10 +1,9 @@
 // Shared GLFW/tgpu UI runner.
 
-let ffi = std.ffi
-let ui = std.ui
-let MainThread = std.main_thread.MainThread
-let { glfw, tgpu, ... } = vendor
-let { struct, u32, f32, ... } = ffi
+use std { ffi, ui }
+use std.main_thread { MainThread }
+use vendor { glfw, tgpu }
+use ffi { struct, u32, f32 }
 
 let CAPACITY = 8192
 let FLOATS = 16
@@ -13,6 +12,9 @@ let SLACK_MIN = 16
 let GROUP_CAPACITY = 4096
 let GROUP_FLOATS = 8
 let GROUP_BYTES = GROUP_FLOATS * 4
+let MERGE_CAPACITY = 256
+let MERGE_FLOATS = 8
+let MERGE_BYTES = MERGE_FLOATS * 4
 let IDLE_WAIT = 0.5
 
 let UiPush = struct({
@@ -50,6 +52,21 @@ let LayerPush = struct({
     height: f32
     radius: f32
     pad0: f32
+})
+
+let MergePush = struct({
+    shapes: u32
+    count: u32
+    screen_width: f32
+    screen_height: f32
+    merge_radius: f32
+    glass: u32
+    backdrop: u32
+    sampler: u32
+    tint: f32
+    tint_alpha: f32
+    pad0: f32
+    pad1: f32
 })
 
 let CompositePush = struct({
@@ -601,6 +618,92 @@ let collectLayers = |space| {
     layers
 }
 
+// Only nodes carrying a Merge effect participate. The first version renders
+// their backgrounds as one SDF union behind the normal UI layer.
+let collectMerges = |space| {
+    let solid = []
+    let glass = []
+    let solidAbove = []
+    let glassAbove = []
+    let solidRadius = 0
+    let glassRadius = 0
+    let solidAboveRadius = 0
+    let glassAboveRadius = 0
+    let material = null
+    let materialAbove = null
+    let* visit = |node| {
+        if node.effects != null and node.effects.merge != null {
+            if node.effects.backdrop != null {
+                if node.effects.merge.above == 1 {
+                    glassAbove.push(node)
+                    if node.effects.merge.radius > glassAboveRadius {
+                        glassAboveRadius = node.effects.merge.radius
+                    }
+                    if materialAbove == null {
+                        materialAbove = node.effects.backdrop
+                    }
+                } else {
+                    glass.push(node)
+                    if node.effects.merge.radius > glassRadius {
+                        glassRadius = node.effects.merge.radius
+                    }
+                    if material == null {
+                        material = node.effects.backdrop
+                    }
+                }
+            } else if node.effects.merge.above == 1 {
+                solidAbove.push(node)
+                if node.effects.merge.radius > solidAboveRadius {
+                    solidAboveRadius = node.effects.merge.radius
+                }
+            } else {
+                solid.push(node)
+                if node.effects.merge.radius > solidRadius {
+                    solidRadius = node.effects.merge.radius
+                }
+            }
+        }
+        node.children.forEach(|child| {
+            visit(child)
+        })
+    }
+    visit(space.root)
+
+    let makeGroup = |nodes, radius| {
+        if nodes.length == 0 {
+            return null
+        }
+        let x0 = 1000000000
+        let y0 = 1000000000
+        let x1 = -1000000000
+        let y1 = -1000000000
+        nodes.forEach(|node| {
+            node.ensureSpatial()
+            if node.worldX < x0 { x0 = node.worldX }
+            if node.worldY < y0 { y0 = node.worldY }
+            if node.worldX + node.w > x1 { x1 = node.worldX + node.w }
+            if node.worldY + node.h > y1 { y1 = node.worldY + node.h }
+        })
+        {
+            nodes: nodes
+            x0: x0 - radius
+            y0: y0 - radius
+            x1: x1 + radius
+            y1: y1 + radius
+            radius: radius
+        }
+    }
+
+    {
+        solid: makeGroup(solid, solidRadius)
+        glass: makeGroup(glass, glassRadius)
+        solidAbove: makeGroup(solidAbove, solidAboveRadius)
+        glassAbove: makeGroup(glassAbove, glassAboveRadius)
+        material: material
+        materialAbove: materialAbove
+    }
+}
+
 let loadScene = |width, height| {
     let name = if app.sceneName != null { app.sceneName } else { "scene" }
     app[name].build(width, height, app.font)
@@ -662,13 +765,28 @@ let run = |options| {
         hostAccess: tgpu.HostAccess.readWriteRandom
     })
 
+    let merge_buffer = gpu.buffer({
+        size: MERGE_CAPACITY * MERGE_BYTES
+        usage: tgpu.BufferUsage.storage
+        memory: tgpu.MemoryPreset.dynamic
+        hostAccess: tgpu.HostAccess.readWriteRandom
+    })
+    let merge_glass_buffer = gpu.buffer({
+        size: MERGE_CAPACITY * MERGE_BYTES
+        usage: tgpu.BufferUsage.storage
+        memory: tgpu.MemoryPreset.dynamic
+        hostAccess: tgpu.HostAccess.readWriteRandom
+    })
+
     let bindless = gpu.bindless({
-        maxReadBuffers: 1
+        maxReadBuffers: 3
         maxRwBuffers: 1
         maxSampledImages: 16
         maxSamplers: 1
     })
     let instance_index = tgpu.bindlessAddReadBuffer(bindless, instance_buffer)
+    let merge_index = tgpu.bindlessAddReadBuffer(bindless, merge_buffer)
+    let merge_glass_index = tgpu.bindlessAddReadBuffer(bindless, merge_glass_buffer)
     let group_index = tgpu.bindlessAddRwBuffer(bindless, group_buffer)
 
     let shader = gpu.shaderSlang("kette/examples/ui/shader.slang")
@@ -839,6 +957,20 @@ let run = |options| {
         colorFormats: [color_format]
         bindless,
         pushConstants: layer_push
+        cull: tgpu.CullMode.none
+        blend: tgpu.Blend.alpha
+    })
+
+    let merge_shader = gpu.shaderSlang("kette/examples/ui/merge.slang")
+    let merge_push = gpu.pushConstants(MergePush)
+    merge_push.shapes = merge_index
+    let merge_pipeline = gpu.renderPipeline({
+        shader: merge_shader
+        vertexEntry: "vertexMain"
+        fragmentEntry: "fragmentMain"
+        colorFormats: [color_format]
+        bindless,
+        pushConstants: merge_push
         cull: tgpu.CullMode.none
         blend: tgpu.Blend.alpha
     })
@@ -1231,6 +1363,7 @@ let run = |options| {
 
     let segment_data = ffi.array(ffi.f32, CAPACITY * FLOATS).new()
     let barrier_data = ffi.array(ffi.f32, CAPACITY * FLOATS).new()
+    let merge_data = ffi.array(ffi.f32, MERGE_CAPACITY * MERGE_FLOATS).new()
     let attachments = gpu.array(tgpu.ColorAttachment, 1)
     let render_info = gpu.own(tgpu.renderDesc({ colorCount: 1, colors: attachments }))
     ui_push.instances = instance_index
@@ -1268,8 +1401,8 @@ let run = |options| {
             let width = extent.width
             let height = extent.height
             if clip != null {
-                x = clip.x0.floor()
-                y = clip.y0.floor()
+                x = (0).max(clip.x0.floor())
+                y = (0).max(clip.y0.floor())
                 let right = extent.width.min(clip.x1.ceil())
                 let bottom = extent.height.min(clip.y1.ceil())
                 width = (0).max(right - x)
@@ -1298,6 +1431,290 @@ let run = |options| {
             clip,
             [0.05, 0.05, 0.06, 1.0]
         )
+    }
+
+    let fillMerge = |group, target| {
+        let count = 0
+        group.nodes.forEach(|node| {
+            if count < MERGE_CAPACITY {
+                node.ensureSpatial()
+                let base = count * MERGE_FLOATS
+                merge_data[base + 0] = node.worldX
+                merge_data[base + 1] = node.worldY
+                merge_data[base + 2] = node.w
+                merge_data[base + 3] = node.h
+                merge_data[base + 4] = node.radius
+                merge_data[base + 5] = node.color
+                merge_data[base + 6] = 0.0
+                merge_data[base + 7] = 0.0
+                count = count + 1
+            }
+        })
+        if count > 0 {
+            tgpu.bufferWrite(
+                target,
+                0,
+                merge_data.cast(ffi.u8),
+                count * MERGE_BYTES
+            )
+            merge_push.count = count
+            merge_push.screen_width = extent.width
+            merge_push.screen_height = extent.height
+            merge_push.merge_radius = group.radius
+        }
+        count
+    }
+
+    let drawMerge = |recorder, group, target, load, clip| {
+        let count = fillMerge(group, merge_buffer)
+        if count == 0 {
+            return false
+        }
+        merge_push.shapes = merge_index
+        merge_push.glass = 0
+
+        let x0 = (0).max(group.x0.floor())
+        let y0 = (0).max(group.y0.floor())
+        let x1 = extent.width.min(group.x1.ceil())
+        let y1 = extent.height.min(group.y1.ceil())
+        if clip != null {
+            x0 = (0).max((clip.x0.max(group.x0)).floor())
+            y0 = (0).max((clip.y0.max(group.y0)).floor())
+            x1 = extent.width.min((clip.x1.min(group.x1)).ceil())
+            y1 = extent.height.min((clip.y1.min(group.y1)).ceil())
+        }
+        if x1 <= x0 or y1 <= y0 {
+            return false
+        }
+
+        gpu.writeColorAttachment({
+            attachments,
+            index: 0
+            view: target
+            layout: tgpu.ImageLayout.color
+            load: load
+            store: tgpu.StoreOp.store
+            clearColor: [0.0, 0.0, 0.0, 0.0]
+        })
+        render_info.width = extent.width
+        render_info.height = extent.height
+        gpu.render({
+            recorder,
+            desc: render_info
+            pipeline: merge_pipeline
+            bindless,
+            pushConstants: merge_push
+        }, |r| {
+            gpu.recorderScissor({
+                recorder: r
+                x: x0
+                y: y0
+                width: x1 - x0
+                height: y1 - y0
+            })
+            gpu.recorderDraw({
+                recorder: r
+                firstVertex: 0
+                vertexCount: 3
+                firstInstance: 0
+                instanceCount: 1
+            })
+        })
+        true
+    }
+
+    let drawMergeGlass = |recorder, group, material, target, load, clip| {
+        let count = fillMerge(group, merge_glass_buffer)
+        if count == 0 {
+            return false
+        }
+        merge_push.shapes = merge_glass_index
+        merge_push.glass = 1
+        merge_push.backdrop = scratch_v_sampled
+        merge_push.sampler = ui_push.sampler
+        merge_push.tint = material.tint
+        merge_push.tint_alpha = material.tintAlpha
+
+        let margin = (material.blur * 1.5 + 1).max(group.radius)
+        let cx0 = if clip == null {
+            (0).max((group.x0 - margin).floor())
+        } else {
+            (0).max(((clip.x0 - margin).max(group.x0)).floor())
+        }
+        let cy0 = if clip == null {
+            (0).max((group.y0 - margin).floor())
+        } else {
+            (0).max(((clip.y0 - margin).max(group.y0)).floor())
+        }
+        let cx1 = if clip == null {
+            extent.width.min((group.x1 + margin).ceil())
+        } else {
+            extent.width.min(((clip.x1 + margin).min(group.x1)).ceil())
+        }
+        let cy1 = if clip == null {
+            extent.height.min((group.y1 + margin).ceil())
+        } else {
+            extent.height.min(((clip.y1 + margin).min(group.y1)).ceil())
+        }
+        if cx1 <= cx0 or cy1 <= cy0 {
+            return false
+        }
+        let captureWidth = cx1 - cx0
+        let captureHeight = cy1 - cy0
+
+        let x0 = (0).max(group.x0.floor())
+        let y0 = (0).max(group.y0.floor())
+        let x1 = extent.width.min(group.x1.ceil())
+        let y1 = extent.height.min(group.y1.ceil())
+        if clip != null {
+            x0 = (0).max((clip.x0.max(group.x0)).floor())
+            y0 = (0).max((clip.y0.max(group.y0)).floor())
+            x1 = extent.width.min((clip.x1.min(group.x1)).ceil())
+            y1 = extent.height.min((clip.y1.min(group.y1)).ceil())
+        }
+        if x1 <= x0 or y1 <= y0 {
+            return false
+        }
+
+        render_info.width = extent.width
+        render_info.height = extent.height
+        gpu.recorderTransitionImage({
+            recorder,
+            image: offscreen,
+            layout: tgpu.ImageLayout.fragment
+        })
+        gpu.recorderTransitionImage({
+            recorder,
+            image: scratch_h,
+            layout: tgpu.ImageLayout.color
+        })
+        blur_push.source = offscreen_sampled
+        blur_push.sampler = ui_push.sampler
+        blur_push.texel_x = 1.0 / extent.width
+        blur_push.texel_y = 1.0 / extent.height
+        blur_push.dir_x = 1.0
+        blur_push.dir_y = 0.0
+        blur_push.sigma = material.blur * 0.5
+        gpu.writeColorAttachment({
+            attachments,
+            index: 0
+            view: tgpu.viewImageView(scratch_h)
+            layout: tgpu.ImageLayout.color
+            load: tgpu.LoadOp.dontCare
+            store: tgpu.StoreOp.store
+            clearColor: [0.0, 0.0, 0.0, 1.0]
+        })
+        gpu.render({
+            recorder,
+            desc: render_info
+            pipeline: blur_pipeline
+            bindless,
+            pushConstants: blur_push
+        }, |r| {
+            gpu.recorderScissor({
+                recorder: r
+                x: cx0
+                y: cy0
+                width: captureWidth
+                height: captureHeight
+            })
+            gpu.recorderDraw({
+                recorder: r
+                firstVertex: 0
+                vertexCount: 3
+                firstInstance: 0
+                instanceCount: 1
+            })
+        })
+        gpu.recorderTransitionImage({
+            recorder,
+            image: scratch_h,
+            layout: tgpu.ImageLayout.fragment
+        })
+        gpu.recorderTransitionImage({
+            recorder,
+            image: scratch_v,
+            layout: tgpu.ImageLayout.color
+        })
+        blur_push.source = scratch_h_sampled
+        blur_push.dir_x = 0.0
+        blur_push.dir_y = 1.0
+        gpu.writeColorAttachment({
+            attachments,
+            index: 0
+            view: tgpu.viewImageView(scratch_v)
+            layout: tgpu.ImageLayout.color
+            load: tgpu.LoadOp.dontCare
+            store: tgpu.StoreOp.store
+            clearColor: [0.0, 0.0, 0.0, 1.0]
+        })
+        gpu.render({
+            recorder,
+            desc: render_info
+            pipeline: blur_pipeline
+            bindless,
+            pushConstants: blur_push
+        }, |r| {
+            gpu.recorderScissor({
+                recorder: r
+                x: cx0
+                y: cy0
+                width: captureWidth
+                height: captureHeight
+            })
+            gpu.recorderDraw({
+                recorder: r
+                firstVertex: 0
+                vertexCount: 3
+                firstInstance: 0
+                instanceCount: 1
+            })
+        })
+        gpu.recorderTransitionImage({
+            recorder,
+            image: scratch_v,
+            layout: tgpu.ImageLayout.fragment
+        })
+        gpu.recorderTransitionImage({
+            recorder,
+            image: offscreen,
+            layout: tgpu.ImageLayout.color
+        })
+
+        gpu.writeColorAttachment({
+            attachments,
+            index: 0
+            view: target
+            layout: tgpu.ImageLayout.color
+            load: load
+            store: tgpu.StoreOp.store
+            clearColor: [0.0, 0.0, 0.0, 0.0]
+        })
+        render_info.width = extent.width
+        render_info.height = extent.height
+        gpu.render({
+            recorder,
+            desc: render_info
+            pipeline: merge_pipeline
+            bindless,
+            pushConstants: merge_push
+        }, |r| {
+            gpu.recorderScissor({
+                recorder: r
+                x: x0
+                y: y0
+                width: x1 - x0
+                height: y1 - y0
+            })
+            gpu.recorderDraw({
+                recorder: r
+                firstVertex: 0
+                vertexCount: 3
+                firstInstance: 0
+                instanceCount: 1
+            })
+        })
+        true
     }
 
     let blurCapture = |recorder, barrier, dirty| {
@@ -1600,6 +2017,7 @@ let run = |options| {
     }
 
     let lastRenderVersion = 0
+    let lastOverlayVersion = 0
     let lastCursor = null
     let lastTime = 0
     let instanceCount = 0
@@ -1651,7 +2069,7 @@ let run = |options| {
         }
 
         if space.renderVersion != lastRenderVersion or resized or exposed == 1 or
-            space.shaderNodes.length > 0 {
+            space.shaderNodes.length > 0 or space.overlayVersion != lastOverlayVersion {
             let acquired = gpu.acquireFrame(swapchain)
             let frame = acquired.frame
             extent = acquired.extent
@@ -1664,6 +2082,11 @@ let run = |options| {
                 space.pulse()
             }
 
+            let baseChanged = space.renderVersion != lastRenderVersion or resized or
+                exposed == 1 or space.shaderNodes.length > 0
+            let merges = collectMerges(space)
+            let recorder = gpu.recorderBegin({ queue, })
+            if baseChanged {
             instanceCount = applySegments(
                 space,
                 segment_data,
@@ -1719,6 +2142,42 @@ let run = |options| {
                     effects.push({ kind: 2, position: layer.start, layer: layer })
                 }
             })
+            let mergeAt = 0
+            if space.plan.length > 0 {
+                let first = space.plan[0]
+                if first.kind == 0 {
+                    mergeAt = first.start + first.count
+                }
+            }
+            let mergeGroupAt = |group| {
+                let at = 1000000000
+                space.plan.forEach(|seg| {
+                    if seg.kind < 2 and seg.node != null and
+                        group.nodes.includes(seg.node) and seg.start < at {
+                        at = seg.start
+                    }
+                })
+                if at == 1000000000 {
+                    at = mergeAt
+                }
+                at
+            }
+            if merges.solid != null {
+                effects.push({
+                    kind: 3
+                    position: mergeGroupAt(merges.solid)
+                    group: merges.solid
+                })
+            }
+            if merges.glass != null {
+                effects.push({
+                    kind: 4
+                    position: mergeGroupAt(merges.glass)
+                    group: merges.glass
+                    material: merges.material
+                })
+            }
+
             effects.sort(|a, b| {
                 if a.position < b.position { -1 } else if a.position > b.position { 1 } else { 0 }
             })
@@ -1754,6 +2213,34 @@ let run = |options| {
                         if shaderDirty.y1 > d.y1 { d.y1 = shaderDirty.y1 }
                     }
                 }
+                if merges.solid != null and d != null and
+                    merges.solid.x0 < d.x1 and merges.solid.y0 < d.y1 and
+                    merges.solid.x1 > d.x0 and merges.solid.y1 > d.y0 {
+                    let margin = merges.solid.radius
+                    let x0 = (d.x0 - margin).max(merges.solid.x0)
+                    let y0 = (d.y0 - margin).max(merges.solid.y0)
+                    let x1 = (d.x1 + margin).min(merges.solid.x1)
+                    let y1 = (d.y1 + margin).min(merges.solid.y1)
+                    if x1 > x0 and y1 > y0 {
+                        if x0 < d.x0 { d.x0 = x0 }
+                        if y0 < d.y0 { d.y0 = y0 }
+                        if x1 > d.x1 { d.x1 = x1 }
+                        if y1 > d.y1 { d.y1 = y1 }
+                    }
+                }
+                if merges.glass != null and d != null {
+                    let margin = (merges.material.blur * 1.5 + 1).max(merges.glass.radius)
+                    let gx0 = (d.x0 - margin).max(merges.glass.x0)
+                    let gy0 = (d.y0 - margin).max(merges.glass.y0)
+                    let gx1 = (d.x1 + margin).min(merges.glass.x1)
+                    let gy1 = (d.y1 + margin).min(merges.glass.y1)
+                    if gx0 < d.x1 and gy0 < d.y1 and gx1 > d.x0 and gy1 > d.y0 {
+                        if gx0 < d.x0 { d.x0 = gx0 }
+                        if gy0 < d.y0 { d.y0 = gy0 }
+                        if gx1 > d.x1 { d.x1 = gx1 }
+                        if gy1 > d.y1 { d.y1 = gy1 }
+                    }
+                }
                 effects.forEach(|effect| {
                     if effect.kind == 1 {
                         let barrier = effect.barrier
@@ -1771,7 +2258,7 @@ let run = |options| {
                                 if y1 > d.y1 { d.y1 = y1 }
                             }
                         }
-                    } else {
+                    } else if effect.kind == 2 {
                         let layer = effect.layer
                         if layer.x0 < d.x1 and layer.y0 < d.y1 and
                             layer.x1 > d.x0 and layer.y1 > d.y0 {
@@ -1793,7 +2280,6 @@ let run = |options| {
                 d
             }
 
-            let recorder = gpu.recorderBegin({ queue, })
             gpu.recorderTransitionImage({
                 recorder,
                 image: offscreen,
@@ -1823,7 +2309,7 @@ let run = |options| {
                         drawUi(recorder, barrier.index, 1, tgpu.LoadOp.load, dirty)
                     }
                     cursor = barrier.index + 1
-                } else {
+                } else if effect.kind == 2 {
                     let layer = effect.layer
                     let changed = full == 1 or (
                         dirty != null and
@@ -1834,6 +2320,28 @@ let run = |options| {
                         renderLayer(recorder, layer, dirty)
                     }
                     cursor = layer.end
+                } else if effect.kind == 3 {
+                    let group = effect.group
+                    let changed = full == 1 or (
+                        dirty != null and
+                        group.x0 < dirty.x1 and group.y0 < dirty.y1 and
+                        group.x1 > dirty.x0 and group.y1 > dirty.y0
+                    )
+                    if changed {
+                        drawMerge(recorder, group, tgpu.viewImageView(offscreen), tgpu.LoadOp.load, dirty)
+                    }
+                    cursor = position
+                } else {
+                    let group = effect.group
+                    let changed = full == 1 or (
+                        dirty != null and
+                        group.x0 < dirty.x1 and group.y0 < dirty.y1 and
+                        group.x1 > dirty.x0 and group.y1 > dirty.y0
+                    )
+                    if changed {
+                        drawMergeGlass(recorder, group, effect.material, tgpu.viewImageView(offscreen), tgpu.LoadOp.load, dirty)
+                    }
+                    cursor = position
                 }
             })
             drawUi(
@@ -1843,6 +2351,7 @@ let run = |options| {
                 if cursor == 0 { firstLoad } else { tgpu.LoadOp.load },
                 dirty
             )
+            }
 
             gpu.recorderTransitionImage({
                 recorder,
@@ -1888,6 +2397,26 @@ let run = |options| {
                 })
             })
 
+            if merges.solidAbove != null {
+                drawMerge(
+                    recorder,
+                    merges.solidAbove,
+                    gpu.swapchainView({ swapchain, frame }),
+                    tgpu.LoadOp.load,
+                    null
+                )
+            }
+            if merges.glassAbove != null {
+                drawMergeGlass(
+                    recorder,
+                    merges.glassAbove,
+                    merges.materialAbove,
+                    gpu.swapchainView({ swapchain, frame }),
+                    tgpu.LoadOp.load,
+                    null
+                )
+            }
+
             gpu.recorderTransitionFrame({
                 recorder,
                 swapchain,
@@ -1905,6 +2434,7 @@ let run = |options| {
 
             space.clearDamage()
             lastRenderVersion = space.renderVersion
+            lastOverlayVersion = space.overlayVersion
             exposed = 0
             rendered = 1
         }
@@ -1942,6 +2472,7 @@ let run = |options| {
     }
     segment_data.free()
     barrier_data.free()
+    merge_data.free()
     empty_data.free()
     gpu.dispose()
     window.dispose()

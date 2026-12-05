@@ -1,10 +1,9 @@
-let { AtomicI64, AtomicRef, ... } = std.atomic
-let Mutex = std.sync.Mutex
-let { Thread, wake, ... } = std.threads
+use std.atomic { AtomicI64, AtomicRef }
+use std.sync.Mutex
+use std.threads { Thread, wake }
 
-let native = KetteTools.primitives.poller
-let READABLE = native.readable
-let WRITABLE = native.writable
+use KetteTools.primitives { poller as native }
+use native { readable as READABLE, writable as WRITABLE }
 let SLOT_BLOCK = 256
 let TAG_BASE = 4294967296
 

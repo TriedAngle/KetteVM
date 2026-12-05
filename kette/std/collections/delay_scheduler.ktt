@@ -1,5 +1,5 @@
-let { AtomicI64, AtomicRef, ... } = std.atomic
-let { Thread, wake, ... } = std.threads
+use std.atomic { AtomicI64, AtomicRef }
+use std.threads { Thread, wake }
 
 let DelayedTaskTraits = {
     new: |when, action| {

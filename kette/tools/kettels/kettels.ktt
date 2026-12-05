@@ -3,9 +3,9 @@
 
 KetteTools.evalFile("kette/tools/kettels/boot.ktt")
 
-let sys = std.sys
-let { TcpListener, TcpStream, ... } = std.sys.socket
-let kls = tool.kettels
+use std { sys }
+use std.sys.socket { TcpListener, TcpStream }
+use tool { kettels as kls }
 
 kls.hooks.onSave = |uri, text| {
     let path = kls.pathOf(uri)

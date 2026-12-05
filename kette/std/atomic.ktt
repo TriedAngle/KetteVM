@@ -1,5 +1,4 @@
-let AtomicI64 = KetteTools.primitives.atomic.AtomicI64
-let AtomicRef = KetteTools.primitives.atomic.AtomicRef
+use KetteTools.primitives.atomic { AtomicI64, AtomicRef }
 
 
 

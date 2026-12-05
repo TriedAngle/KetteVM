@@ -2,9 +2,9 @@
 // Run: cargo run -- kette/examples/user_scheduler.ktt
 
 KetteTools.evalFile("kette/std/startup.ktt")
-let Thread = std.threads.Thread
+use std.threads { Thread }
 
-let Mutex = std.sync.Mutex
+use std.sync { Mutex }
 let guard = Mutex.new()
 
 let text = ""

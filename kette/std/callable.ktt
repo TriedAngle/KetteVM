@@ -1,4 +1,4 @@
-let Callable = globalThis.Callable
+use globalThis { Callable }
 
 let Methods = {
     compose: |g| {

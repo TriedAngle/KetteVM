@@ -1,5 +1,5 @@
 // Source maps and text/position helpers for the image LSP.
-let sys = std.sys
+use std { sys }
 /// Returns the first index of `needle` at or after `from`, or -1.
 let findSubstring = |text, needle, from| {
     let i = from

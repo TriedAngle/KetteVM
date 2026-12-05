@@ -1,7 +1,7 @@
-let Queue = std.collections.queue.Queue
-let { Condition, Mutex, ... } = std.sync
-let Thread = std.threads.Thread
-let AtomicI64 = std.atomic.AtomicI64
+use std.collections.queue { Queue }
+use std.sync { Condition, Mutex }
+use std.threads { Thread }
+use std.atomic { AtomicI64 }
 
 let tasks = Queue.new()
 let owner = null

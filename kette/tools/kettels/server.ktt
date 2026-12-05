@@ -1,15 +1,15 @@
 // JSON-RPC transport, connection state, and request dispatch.
-let { ThreadPool, ... } = std.collections.pool
-let { Queue, ... } = std.collections.queue
-let { Mutex, ... } = std.sync
-let sys = std.sys
-let { File, ... } = std.sys.file
-let { Bytes, TcpListener, TcpStream, ... } = std.sys.socket
-let { AtomicI64, ... } = std.atomic
-let syntax = vendor.kette.syntax
-let { Thread, interrupt, ... } = std.threads
-let kls = tool.kettels
-let HashMap = std.collections.hash_map.HashMap
+use std.collections.pool { ThreadPool }
+use std.collections.queue { Queue }
+use std.sync { Mutex }
+use std { sys }
+use std.sys.file { File }
+use std.sys.socket { Bytes, TcpListener, TcpStream }
+use std.atomic { AtomicI64 }
+use vendor.kette { syntax }
+use std.threads { Thread, interrupt }
+use tool { kettels as kls }
+use std.collections.hash_map { HashMap }
 let pool = ThreadPool.newInline()
 let inbox = Queue.new()
 let logLock = Mutex.new()
@@ -664,14 +664,10 @@ let handleRequest = |connection, message| {
                     let binding = resolved.bindingAt(found)
                     if binding != null {
                         let declaration = resolved.binding(binding)
-                        let imported = if declaration.kind == "import" {
-                            kls.resolveImport(connection, key, declaration.name)
-                        } else {
-                            []
-                        }
+                        let imported = kls.resolveImport(connection, tree, resolved, key, declaration)
                         let value = if imported.length != 0 {
                             let location = imported[imported.length - 1]
-                            kls.hoverText(declaration.name + " (import)", kls.docForUnit(connection, location.unit, location.start), location.uri + ":" + (location.range.start.line + 1) + ":" + (location.range.start.character + 1))
+                            kls.hoverText(declaration.name + " (use)", kls.docForUnit(connection, location.unit, location.start), location.uri + ":" + (location.range.start.line + 1) + ":" + (location.range.start.character + 1))
                         } else {
                             let at = kls.positionOf(map, declaration.start)
                             kls.hoverText(declaration.name + " (" + declaration.kind + ")", kls.docAt(source, map, declaration.start), uri + ":" + (at.line + 1) + ":" + (at.character + 1))
@@ -751,16 +747,9 @@ let handleRequest = |connection, message| {
                     let binding = resolved.bindingAt(token)
                     if binding != null {
                         let declaration = resolved.binding(binding)
-                        if declaration.kind == "import" {
-                            let locations = kls.resolveImport(connection, key, declaration.name)
-                            if locations.length != 0 {
-                                connection.respond(id, locations)
-                            } else {
-                                connection.respond(id, [{
-                                    uri: key
-                                    range: kls.rangeOf(map, declaration.start, declaration.end)
-                                }])
-                            }
+                        let locations = kls.resolveImport(connection, tree, resolved, key, declaration)
+                        if locations.length != 0 {
+                            connection.respond(id, locations)
                         } else {
                             connection.respond(id, [{
                                 uri: key

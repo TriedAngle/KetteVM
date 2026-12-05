@@ -1,37 +1,9 @@
-let ffi = KetteTools.primitives.ffi
+use KetteTools.primitives { ffi }
 
-let void = ffi.void
-let bool = ffi.bool
-let char = ffi.char
-let char16 = ffi.char16
-let wchar = ffi.wchar
-let i8 = ffi.i8
-let u8 = ffi.u8
-let i16 = ffi.i16
-let u16 = ffi.u16
-let i32 = ffi.i32
-let u32 = ffi.u32
-let i64 = ffi.i64
-let u64 = ffi.u64
-let f32 = ffi.f32
-let f64 = ffi.f64
-let CString = ffi.CString
+use ffi { void, bool, char, char16, wchar, i8, u8, i16, u16, i32, u32, i64, u64, f32, f64, CString }
 let Ptr = ffi.pointer(ffi.void)
 
-let library = ffi.library
-let cstring = ffi.cstring
-let wstring = ffi.wstring
-let string_at = ffi.string_at
-let string = ffi.string
-let wstring_at = ffi.wstring_at
-let isNull = ffi.isNull
-let pointer = ffi.pointer
-let fn = ffi.fn
-let callback = ffi.callback
-let struct = ffi.struct
-let enum = ffi.enum
-let array = ffi.array
-let buffer = ffi.buffer
+use ffi { library, cstring, wstring, string_at, string, wstring_at, isNull, pointer, fn, callback, struct, enum, array, buffer }
 
 let freeAll = |values| {
     for value in values {

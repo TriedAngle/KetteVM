@@ -1,5 +1,5 @@
 // Scrollable rich text editor surface.
-let ui = std.ui
+use std { ui }
 
 let buildText = || {
     let text = ""

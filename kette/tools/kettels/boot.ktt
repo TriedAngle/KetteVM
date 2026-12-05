@@ -1,5 +1,5 @@
 // Loads std, the package roots, and kettels source tracking.
-let env = KetteTools.primitives.env
+use KetteTools.primitives { env }
 let loadedFiles = []
 
 KetteTools.setSourceInfo("complete")

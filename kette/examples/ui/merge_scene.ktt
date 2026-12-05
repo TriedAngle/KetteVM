@@ -1,0 +1,53 @@
+use std { ui }
+
+let build = |width, height, font| {
+    let space = ui.Space.new(width, height)
+    space.root.color = ui.rgb(18, 22, 34)
+
+    let blob = |x, y, w, h, color, radius, merge| {
+        let node = ui.Widgets.Box(w, h, color)
+        node.radius = radius
+        node.constraints.position = { x, y }
+        node.x = x
+        node.y = y
+        node.w = w
+        node.h = h
+        node.setMerge(ui.Merge.new(merge))
+        node
+    }
+
+    space.root.addChild(blob(90, 120, 260, 220, ui.rgb(52, 116, 176), 52, 36))
+    space.root.addChild(blob(300, 90, 250, 210, ui.rgb(170, 78, 112), 58, 36))
+    space.root.addChild(blob(500, 160, 300, 250, ui.rgb(58, 142, 120), 62, 36))
+    space.root.addChild(blob(260, 300, 280, 190, ui.rgb(176, 132, 58), 48, 36))
+
+    let title = ui.Widgets.Text("Only nodes with Merge enabled participate", ui.rgb(240, 244, 250))
+    title.data.font = font
+    title.constraints.position = { x: 90, y: 40 }
+    space.root.addChild(title)
+
+    let glassWindow = |text, x, y, w, h| {
+        let label = ui.Widgets.Text(text, ui.rgb(244, 248, 255))
+        label.data.font = font
+        label.constraints.width = ui.Resizer.exact(w - 28)
+        let body = ui.Widgets.Col(ui.Insets.all(14), 4, [label])
+        let window = ui.Widgets.Window(text, x, y, w, h, body)
+        window.color = 0
+        window.radius = 22
+        window.children[0].children[0].roundTop = 22
+        window.children[0].children[0].color = ui.rgb(38, 56, 88)
+        window.setBackdrop(ui.Glass.new(ui.rgb(226, 238, 255), 0.18, 24))
+        window.setMerge(ui.Merge.new(30))
+        window.clearShadow()
+        window
+    }
+
+    space.root.addChild(glassWindow("Merged glass A", 470, 270, 300, 220))
+    space.root.addChild(glassWindow("Merged glass B", 690, 340, 280, 200))
+
+    space
+}
+
+{
+    build,
+}

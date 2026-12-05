@@ -8,7 +8,7 @@ use bytecode::{
 use kette_syntax::ast::{
     AssignExpr, AstNode, AtomLiteral, BinaryExpr, BitString, CallExpr, Expr, ForExpr, GetExpr,
     IfExpr, IndexExpr, LetStmt, MatchArm, MatchExpr, Object, ObjectEntry, Pattern, PatternValue,
-    SendExpr, Slot, SlotEntry, SlotKind, Stmt, ThrowExpr, TryExpr, UnaryExpr, WhileExpr,
+    SendExpr, Slot, SlotEntry, SlotKind, Stmt, ThrowExpr, TryExpr, UnaryExpr, UseStmt, WhileExpr,
 };
 use kette_syntax::ops::{AssignOp, BinaryOp};
 use kette_syntax::resolve::{Binding, BindingId, BindingKind, Resolution, Resolved};
@@ -113,6 +113,7 @@ enum MatchTestKind {
     LengthAtLeast(usize),
     OwnSlotCountEq(usize),
     Present,
+    PresentProperty,
     Literal(MatchLiteral),
     UserType(NodeId),
     Value(u32),
@@ -185,6 +186,7 @@ struct MatchBuild<'a, 'f> {
     fail_message: ConstIdx,
     result: Option<Reg>,
     tail: bool,
+    use_selection: bool,
     end: Label,
     bind_done: Option<Label>,
     occurrences: Vec<MatchOccurrence>,
@@ -593,6 +595,7 @@ impl<'a> FunctionGen<'a> {
         let span = statement.syntax().text_range();
         let result = match statement {
             Stmt::Let(statement) => self.let_statement(statement),
+            Stmt::Use(statement) => self.use_statement(statement),
             Stmt::Expr(statement) => {
                 if let Some(expr) = statement.expr() {
                     self.expr(expr)?;
@@ -622,6 +625,7 @@ impl<'a> FunctionGen<'a> {
             match entry {
                 ObjectEntry::Slot(_) | ObjectEntry::Params(_) => {}
                 ObjectEntry::Let(statement) => self.let_statement(statement)?,
+                ObjectEntry::Use(statement) => self.use_statement(statement)?,
                 ObjectEntry::Expr(statement) => {
                     if let Some(expr) = statement.expr() {
                         let mut tailed = false;
@@ -738,6 +742,51 @@ impl<'a> FunctionGen<'a> {
         if let Some(pattern) = statement.pattern() {
             self.bind_pattern_acc(pattern)?;
         }
+        Ok(())
+    }
+
+    fn use_statement(&mut self, statement: UseStmt<'a>) -> Result<(), CompileError> {
+        let Some(value) = statement.value() else {
+            return self.err_node(statement.syntax().id(), "`use` statement without a source");
+        };
+        let temps = self.b.temp_scope();
+        let source = temps.temp();
+        self.expr(value)?;
+        self.b.store(source);
+        if let Some(Resolution::Local(binding) | Resolution::Upvar(binding)) =
+            self.resolved.resolution(statement.syntax().id())
+        {
+            self.b.load(source);
+            self.store_binding(binding)?;
+        }
+        if let Some(selection) = statement.selection() {
+            self.bind_use_selection(Pattern::Object(selection), source)?;
+        } else if self.resolved.resolution(statement.syntax().id()).is_none() {
+            return self.err_node(
+                statement.syntax().id(),
+                "cannot infer a name for `use`; add `as name`",
+            );
+        }
+        Ok(())
+    }
+
+    fn bind_use_selection(&mut self, pattern: Pattern<'a>, value: Reg) -> Result<(), CompileError> {
+        let done = self.b.new_label();
+        let message = Constant::String(
+            b"`use` selection did not match value"
+                .to_vec()
+                .into_boxed_slice(),
+        );
+        let message = self.b.constant(message);
+        {
+            let mut build =
+                MatchBuild::new(self, vec![value], message, None, false, done, Some(done));
+            build.use_selection = true;
+            build.add_bind(pattern)?;
+            let root = build.build()?;
+            build.emit(root)?;
+        }
+        self.b.bind(done);
         Ok(())
     }
 
@@ -2283,6 +2332,7 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
             fail_message,
             result,
             tail,
+            use_selection: false,
             end,
             bind_done,
             occurrences,
@@ -2472,7 +2522,7 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
                 for plan in &mut plans {
                     Self::push_demand(plan, test);
                 }
-                if !object.has_rest() {
+                if !self.use_selection && !object.has_rest() {
                     let named = object
                         .fields()
                         .filter(|field| {
@@ -2487,6 +2537,27 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
                     }
                 }
                 for field in object.fields() {
+                    if self.use_selection && field.is_self() {
+                        let binding = if let Some(token) = field.alias() {
+                            self.function.binding(token)?
+                        } else {
+                            match self.function.resolved.resolution(field.syntax().id()) {
+                                Some(Resolution::Local(binding) | Resolution::Upvar(binding)) => {
+                                    binding
+                                }
+                                _ => {
+                                    return self.function.err_node(
+                                        field.syntax().id(),
+                                        "cannot infer a name for `self`; write `self as name`",
+                                    );
+                                }
+                            }
+                        };
+                        for plan in &mut plans {
+                            plan.bindings.push((binding, occurrence));
+                        }
+                        continue;
+                    }
                     let Some(key) = field.key() else {
                         return self
                             .function
@@ -2507,7 +2578,14 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
                             self.intern_occurrence(occurrence, MatchAccess::Slot(name))
                         }
                     };
-                    let present = self.intern_test(child, MatchTestKind::Present);
+                    let present = self.intern_test(
+                        child,
+                        if self.use_selection {
+                            MatchTestKind::PresentProperty
+                        } else {
+                            MatchTestKind::Present
+                        },
+                    );
                     for plan in &mut plans {
                         Self::push_demand(plan, present);
                     }
@@ -3304,6 +3382,29 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
                 }
                 self.function.b.store(occurrence);
                 self.function.b.test_reference_equal(self.hole);
+                self.function.b.jump_if_truthy(no);
+            }
+            MatchTestKind::PresentProperty => {
+                let present = self.occurrences[test.occurrence as usize];
+                let base = present.base.expect("present occurrence has a base");
+                let base = self.occurrence_regs[base as usize];
+                match present.access {
+                    MatchAccess::Slot(name) => {
+                        let feedback = self.function.b.new_feedback();
+                        self.function.b.load_named_property(base, name, feedback);
+                    }
+                    MatchAccess::Index(index) => {
+                        self.function.b.load_smi(index as i32);
+                        let feedback = self.function.b.new_feedback();
+                        self.function.b.load_indexed(base, feedback);
+                    }
+                    MatchAccess::Root(_) | MatchAccess::ArraySource => {
+                        unreachable!("only slots and indexes are present tests")
+                    }
+                }
+                self.function.b.store(occurrence);
+                self.function.b.load_undefined();
+                self.function.b.test_reference_equal(occurrence);
                 self.function.b.jump_if_truthy(no);
             }
             MatchTestKind::Literal(literal) => {

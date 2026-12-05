@@ -1,6 +1,6 @@
-let AtomicI64 = std.atomic.AtomicI64
-let ErrorTraits = std.error.traits.ErrorTraits
-let { Thread, parkNanos, wake, ... } = std.threads
+use std.atomic { AtomicI64 }
+use std.error.traits { ErrorTraits }
+use std.threads { Thread, parkNanos, wake }
 
 let IllegalLockState = {
     traits*: ErrorTraits

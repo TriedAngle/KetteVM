@@ -551,6 +551,7 @@ fn keyword(text: &str) -> Option<SyntaxKind> {
         "catch" => Catch,
         "throw" => Throw,
         "match" => Match,
+        "use" => Use,
         _ => return None,
     })
 }

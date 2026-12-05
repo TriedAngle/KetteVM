@@ -1,10 +1,10 @@
 // Window stress scene: every window is driven by its own platform thread.
 // Workers compute positions and post them to the main thread with MainThread.run.
 
-let ui = std.ui
-let Thread = std.threads.Thread
-let MainThread = std.main_thread.MainThread
-let AtomicI64 = std.atomic.AtomicI64
+use std { ui }
+use std.threads { Thread }
+use std.main_thread { MainThread }
+use std.atomic { AtomicI64 }
 
 let WINDOW_COUNT = 28
 let TICK_MS = 8
@@ -317,6 +317,9 @@ let build = |width, height, font| {
             win.setBackdrop(ui.Glass.new(ui.rgb(232, 242, 255), 0.24, 20))
             win.clearShadow()
         }
+        if index == 2 or index == 3 {
+            win.setMerge(ui.Merge.new(28))
+        }
 
         let motion = {
             w: w
@@ -345,6 +348,54 @@ let build = |width, height, font| {
     state.wobbleWindows.forEach(|win| {
         space.animateShader(win, 8)
     })
+
+    let circles = []
+    let addCircle = |color, size, phase, orbit, wobble, speed, glass| {
+        let node = if glass {
+            ui.Widgets.Box(size, size, 0)
+        } else {
+            ui.Widgets.Box(size, size, color)
+        }
+        node.radius = size / 2
+        node.setMerge(ui.Merge.over(36))
+        if glass {
+            node.setBackdrop(ui.Glass.new(ui.rgb(226, 240, 255), 0.2, 24))
+            node.clearShadow()
+        }
+        space.root.addChild(node)
+        circles.push({
+            node: node
+            size: size
+            phase: phase
+            orbit: orbit
+            wobble: wobble
+            speed: speed
+        })
+    }
+
+    addCircle(ui.rgb(66, 132, 196), 120, 0.0, 90, 48, 0.9, false)
+    addCircle(ui.rgb(188, 86, 126), 120, 1.7, 90, 48, 0.9, false)
+    addCircle(ui.rgb(64, 154, 126), 120, 3.3, 90, 48, 0.9, false)
+    addCircle(ui.rgb(194, 146, 64), 120, 4.9, 90, 48, 0.9, false)
+    addCircle(0, 132, 0.8, 165, 38, 0.7, true)
+    addCircle(ui.rgb(230, 240, 255), 132, 3.9, 165, 38, 0.7, true)
+
+    let circleTick = 0
+    space.animate(ui.Animation.loop(|| {
+        circleTick = circleTick + 1
+        let time = circleTick * 0.02
+        circles.forEach(|circle| {
+            let angle = time * circle.speed + circle.phase
+            let radius = circle.orbit + circle.wobble * (time * 0.8 + circle.phase).sin()
+            let x = width * 0.5 + angle.cos() * radius - circle.size / 2
+            let y = height * 0.5 + angle.sin() * radius - circle.size / 2
+            circle.node.constraints.position.x = x
+            circle.node.constraints.position.y = y
+            circle.node.x = x
+            circle.node.y = y
+        })
+        space.touchOverlay()
+    }))
 
     state.workers.forEach(|worker| {
         worker.start()

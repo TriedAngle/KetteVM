@@ -1,5 +1,5 @@
 // Layout constraints, measurement specs, and layout strategies.
-let ffi = std.ffi
+use std { ffi }
 let MAX_SIZE = 1000000
 
 // Insets are used for both margin (outside) and padding (inside).

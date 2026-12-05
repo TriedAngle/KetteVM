@@ -1,6 +1,6 @@
 std.packages.ensure("std.ui")
 
-let { Blur, Glass, OP_ARITY, OP_BACKDROP, Paint, Shadow, Space, Widgets, rgb, ... } = std.ui
+use std.ui { Blur, Glass, Merge, OP_ARITY, OP_BACKDROP, Paint, Shadow, Space, Widgets, rgb }
 
 let space = Space.new(400, 300)
 let box = Widgets.Box(80, 60, rgb(20, 30, 40))
@@ -62,3 +62,11 @@ space.plan.forEach(|seg| {
 })
 Test.assert(layerBegin, true)
 Test.assert(layerEnd, true)
+
+let merged = Widgets.Box(50, 50, rgb(40, 50, 60))
+space.root.addChild(merged)
+merged.setMerge(Merge.new(20))
+space.pulse()
+Test.assert(merged.effects.merge.radius, 20)
+merged.setMerge(Merge.over(24))
+Test.assert(merged.effects.merge.above, 1)

@@ -1,6 +1,6 @@
-let { ffi, sys, ... } = std
-let HashMap = std.collections.hash_map.HashMap
-let { Ptr, struct, void, bool, i32, u32, f32, u8, u64, CString, ... } = ffi
+use std { ffi, sys }
+use std.collections.hash_map { HashMap }
+use ffi { Ptr, struct, void, bool, i32, u32, f32, u8, u64, CString }
 
 let tgpu_path = match sys.name {
     "macos" => "libtgpu.dylib"

@@ -6,9 +6,9 @@ KetteTools.evalFile("kette/std/startup.ktt")
 std.packages.ensure("std.sys")
 std.packages.ensure("vendor.glfw")
 
-let { ffi, sys, ... } = std
-let glfw = vendor.glfw
-let { void, i32, u32, f32, CString, ... } = ffi
+use std { ffi, sys }
+use vendor { glfw }
+use ffi { void, i32, u32, f32, CString }
 
 let gl_path = match sys.name {
     "macos" => "/System/Library/Frameworks/OpenGL.framework/OpenGL"

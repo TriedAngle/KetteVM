@@ -1,5 +1,5 @@
-let { Indexable, ... } = std.collections.traits
-let { HashMap, ... } = std.collections.hash_map
+use std.collections.traits { Indexable }
+use std.collections.hash_map { HashMap }
 
 let arrayCollection = {
     parent*: Indexable

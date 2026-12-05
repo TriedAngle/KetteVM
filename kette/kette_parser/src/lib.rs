@@ -291,6 +291,10 @@ impl<'a> Parser<'a> {
             self.parse_let()?;
             return Ok(());
         }
+        if token.kind == Use {
+            self.parse_use()?;
+            return Ok(());
+        }
         self.parse_expr_stmt()
     }
 
@@ -311,6 +315,20 @@ impl<'a> Parser<'a> {
         self.parse_pattern()?;
         self.expect(Assign)?;
         self.parse_expression()?;
+        Ok(self.finish())
+    }
+
+    fn parse_use(&mut self) -> Result<NodeId, ()> {
+        self.start(UseStmt);
+        self.expect(Use)?;
+        self.parse_expression()?;
+        if self.peek().kind == As && !self.peek().after_newline {
+            self.bump();
+            self.expect_name()?;
+        }
+        if self.peek().kind == LBrace && !self.peek().after_newline {
+            self.parse_object_pattern()?;
+        }
         Ok(self.finish())
     }
 
@@ -989,6 +1007,10 @@ impl<'a> Parser<'a> {
         let token = self.peek();
         if token.kind == Let || token.kind == LetStar {
             self.parse_let()?;
+            return Ok((false, false));
+        }
+        if token.kind == Use && self.peek2().0.kind != Colon {
+            self.parse_use()?;
             return Ok((false, false));
         }
 

@@ -1,4 +1,4 @@
-let { ffi, sys, ... } = std
+use std { ffi, sys }
 let name = match sys.name {
     "macos" => "libkette.dylib"
     "windows" => "kette.dll"
@@ -6,7 +6,7 @@ let name = match sys.name {
 }
 
 let lib = sys.lib(name)
-let { Ptr, i64, u8, u16, u32, u64, ... } = ffi
+use ffi { Ptr, i64, u8, u16, u32, u64 }
 
 let raw = {
     parse: lib.fn("kette_parse", [ffi.CString], Ptr),

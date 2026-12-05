@@ -1,6 +1,6 @@
-let { Indexable, ... } = std.collections.traits
-let { HashMap, ... } = std.collections.hash_map
-let { ElementDoesNotExist, ... } = std.error
+use std.collections.traits { Indexable }
+use std.collections.hash_map { HashMap }
+use std.error { ElementDoesNotExist }
 
 let Lazy = {
     parent*: Indexable

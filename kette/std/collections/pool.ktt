@@ -1,8 +1,8 @@
-let AtomicI64 = std.atomic.AtomicI64
-let DelayScheduler = std.collections.delay_scheduler.DelayScheduler
-let Poller = std.poller.Poller
-let Mutex = std.sync.Mutex
-let Thread = std.threads.Thread
+use std.atomic { AtomicI64 }
+use std.collections.delay_scheduler { DelayScheduler }
+use std.poller { Poller }
+use std.sync { Mutex }
+use std.threads { Thread }
 
 let WorkQueueTraits = {
     new: {

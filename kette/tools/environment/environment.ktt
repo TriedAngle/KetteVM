@@ -1,6 +1,6 @@
 // Minimal OS-like host that opens the editor in a window.
-let ui = std.ui
-let { Widgets, rgb, ... } = std.ui
+use std { ui }
+use std.ui { Widgets, rgb }
 
 let build = |width, height, font| {
     let space = ui.Space.new(width, height)
