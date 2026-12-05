@@ -1,0 +1,138 @@
+// Editor buffer model and file IO.
+globalThis.tool = {}
+std.packages.addRoot(tool, "kette/tools", "tool")
+std.packages.ensure("tool.editor")
+
+use std.sys.file { File }
+use tool.editor.buffer { Buffer, BufferSet }
+
+Test.case("buffer editing", || {
+    let buffer = Buffer.new("*scratch*")
+    Test.assert(buffer.text, "")
+    Test.assert(buffer.dirty, false)
+
+    buffer.insertText("hello")
+    Test.assert(buffer.text, "hello")
+    Test.assert(buffer.cursor, 5)
+    Test.assert(buffer.anchor, 5)
+    Test.assert(buffer.dirty, true)
+
+    buffer.deleteBackward()
+    Test.assert(buffer.text, "hell")
+    buffer.insertText("o world\nsecond")
+    Test.assert(buffer.text, "hello world\nsecond")
+    Test.assert(buffer.lineCount, 2)
+    Test.assert(buffer.line, 2)
+    Test.assert(buffer.column, 7)
+})
+
+Test.case("selection and movement", || {
+    let buffer = Buffer.new("*scratch*").insertText("one\ntwo\nthree")
+    buffer.moveHome(false)
+    Test.assert(buffer.cursor, 8)
+    buffer.moveVertical(-1, false)
+    Test.assert(buffer.cursor, 4)
+    buffer.moveEnd(false)
+    Test.assert(buffer.cursor, 7)
+    buffer.moveVertical(1, true)
+    Test.assert(buffer.cursor, 11)
+    Test.assert(buffer.hasSelection, true)
+    Test.assert(buffer.selectionStart, 7)
+    Test.assert(buffer.selectionEnd, 11)
+    buffer.deleteSelection()
+    Test.assert(buffer.text, "one\ntwoee")
+    buffer.selectAll()
+    Test.assert(buffer.selectionStart, 0)
+    Test.assert(buffer.selectionEnd, buffer.units)
+})
+
+Test.case("undo redo", || {
+    let buffer = Buffer.new("*scratch*")
+    buffer.insertText("abc")
+    buffer.insertText("def")
+    Test.assert(buffer.text, "abcdef")
+    buffer.undo()
+    Test.assert(buffer.text, "")
+    buffer.redo()
+    Test.assert(buffer.text, "abcdef")
+    buffer.deleteBackward()
+    Test.assert(buffer.text, "abcde")
+    buffer.undo()
+    Test.assert(buffer.text, "abcdef")
+})
+
+Test.case("save and load", || {
+    let path = "/tmp/kette_buffer_test.txt"
+    let buffer = Buffer.new("*scratch*").insertText("line one\nline two\n")
+    Test.assert(buffer.dirty, true)
+    buffer.saveAs(path)
+    Test.assert(buffer.path, path)
+    Test.assert(buffer.name, "kette_buffer_test.txt")
+    Test.assert(buffer.dirty, false)
+
+    let loaded = Buffer.new("*scratch*")
+    loaded.load(path)
+    Test.assert(loaded.text, "line one\nline two\n")
+    Test.assert(loaded.path, path)
+    Test.assert(loaded.dirty, false)
+    Test.assert(loaded.lineCount, 3)
+
+    loaded.setSelection(loaded.units, loaded.units)
+    loaded.insertText("changed")
+    Test.assert(loaded.dirty, true)
+    loaded.save(path)
+    Test.assert(loaded.dirty, false)
+})
+
+Test.case("pure buffer", || {
+    let buffer = Buffer.new("*scratch*")
+    buffer.insertText("no file here")
+    Test.assert(buffer.path, null)
+    Test.assert(buffer.diskChanged, false)
+    Test.assertThrows(|| {
+        buffer.save(null)
+    })
+    Test.assert(buffer.text, "no file here")
+})
+
+Test.case("detect disk changes", || {
+    let path = "/tmp/kette_buffer_conflict.txt"
+    let buffer = Buffer.new("*scratch*").insertText("one")
+    buffer.saveAs(path)
+    Test.assert(buffer.diskChanged, false)
+
+    with(File.open(path, "wb"), |file| {
+        file.writeText("external")
+    })
+    Test.assert(buffer.diskChanged, true)
+
+    buffer.insertText("two")
+    Test.assertThrows(|| {
+        buffer.save(null)
+    })
+    buffer.saveForce(null)
+    Test.assert(buffer.diskChanged, false)
+    let disk = with(File.open(path, "rb"), |file| {
+        file.readText()
+    })
+    Test.assert(disk, "onetwo")
+})
+
+Test.case("buffer set", || {
+    let path = "/tmp/kette_buffer_test.txt"
+    let set = BufferSet.new()
+    Test.assert(set.count, 1)
+    Test.assert(set.currentBuffer.name, "*scratch*")
+    let second = set.newBuffer("second")
+    Test.assert(set.count, 2)
+    Test.assert(set.currentBuffer == second, true)
+    let opened = set.open(path)
+    Test.assert(set.count, 3)
+    Test.assert(set.currentBuffer == opened, true)
+    Test.assert(opened.text, "line one\nline two\nchanged")
+    set.next()
+    Test.assert(set.count, 3)
+    set.previous()
+    set.closeCurrent()
+    Test.assert(set.count, 2)
+})

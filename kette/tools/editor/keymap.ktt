@@ -1,0 +1,395 @@
+// Named editor commands and their user-configurable key bindings.
+use std.sys { cwd, env, name }
+use std.sys.file { File }
+
+let SHIFT = 1
+let COMMAND = 2
+let ALT = 4
+
+let normalizeMods = |mods| {
+    let normalized = 0
+    if (mods &&& 1) != 0 {
+        normalized = normalized ||| SHIFT
+    }
+    if (mods &&& 4) != 0 {
+        normalized = normalized ||| ALT
+    }
+    if (mods &&& 8) != 0 or (mods &&& 2) != 0 {
+        normalized = normalized ||| COMMAND
+    }
+    normalized
+}
+
+let commandName = if name == "macos" { "Cmd" } else { "Ctrl" }
+
+let keyName = |key| {
+    if key == :escape {
+        "escape"
+    } else if key == :enter {
+        "enter"
+    } else if key == :tab {
+        "tab"
+    } else if key == :backspace {
+        "backspace"
+    } else if key == :delete {
+        "delete"
+    } else if key == :left {
+        "left"
+    } else if key == :right {
+        "right"
+    } else if key == :up {
+        "up"
+    } else if key == :down {
+        "down"
+    } else if key == :home {
+        "home"
+    } else if key == :end {
+        "end"
+    } else if key == :space {
+        "space"
+    } else {
+        try {
+            "" + key
+        } catch (e) {
+            "unknown"
+        }
+    }
+}
+
+let keyFromName = |key| {
+    if key == "escape" {
+        :escape
+    } else if key == "enter" {
+        :enter
+    } else if key == "tab" {
+        :tab
+    } else if key == "backspace" {
+        :backspace
+    } else if key == "delete" {
+        :delete
+    } else if key == "left" {
+        :left
+    } else if key == "right" {
+        :right
+    } else if key == "up" {
+        :up
+    } else if key == "down" {
+        :down
+    } else if key == "home" {
+        :home
+    } else if key == "end" {
+        :end
+    } else if key == "space" {
+        :space
+    } else {
+        key * 1
+    }
+}
+
+let keyLabel = |key| {
+    if key == :escape {
+        "Esc"
+    } else if key == :enter {
+        "Enter"
+    } else if key == :tab {
+        "Tab"
+    } else if key == :backspace {
+        "Backspace"
+    } else if key == :delete {
+        "Delete"
+    } else if key == :left {
+        "Left"
+    } else if key == :right {
+        "Right"
+    } else if key == :up {
+        "Up"
+    } else if key == :down {
+        "Down"
+    } else if key == :home {
+        "Home"
+    } else if key == :end {
+        "End"
+    } else if key == :space {
+        "Space"
+    } else {
+        try {
+            key.toChar()
+        } catch (e) {
+            "?"
+        }
+    }
+}
+
+let actionName = |action| {
+    if action == :open {
+        "open"
+    } else if action == :save {
+        "save"
+    } else if action == :saveAs {
+        "saveAs"
+    } else if action == :newBuffer {
+        "newBuffer"
+    } else if action == :nextBuffer {
+        "nextBuffer"
+    } else if action == :closeBuffer {
+        "closeBuffer"
+    } else if action == :forceClose {
+        "forceClose"
+    } else if action == :undo {
+        "undo"
+    } else if action == :redo {
+        "redo"
+    } else if action == :keybindings {
+        "keybindings"
+    } else if action == :lineStart {
+        "lineStart"
+    } else if action == :lineEnd {
+        "lineEnd"
+    } else {
+        ""
+    }
+}
+
+let actionFromName = |name| {
+    if name == "open" {
+        :open
+    } else if name == "save" {
+        :save
+    } else if name == "saveAs" {
+        :saveAs
+    } else if name == "newBuffer" {
+        :newBuffer
+    } else if name == "nextBuffer" {
+        :nextBuffer
+    } else if name == "closeBuffer" {
+        :closeBuffer
+    } else if name == "forceClose" {
+        :forceClose
+    } else if name == "undo" {
+        :undo
+    } else if name == "redo" {
+        :redo
+    } else if name == "keybindings" {
+        :keybindings
+    } else if name == "lineStart" {
+        :lineStart
+    } else if name == "lineEnd" {
+        :lineEnd
+    } else {
+        null
+    }
+}
+
+let defaults = || {
+    [
+        { action: :open, label: "Open file", key: 'O', mods: COMMAND },
+        { action: :save, label: "Save", key: 'S', mods: COMMAND },
+        { action: :saveAs, label: "Save as", key: 'S', mods: COMMAND ||| SHIFT },
+        { action: :newBuffer, label: "New buffer", key: 'N', mods: COMMAND },
+        { action: :nextBuffer, label: "Next buffer", key: 'B', mods: COMMAND },
+        { action: :closeBuffer, label: "Close buffer", key: 'W', mods: COMMAND },
+        { action: :forceClose, label: "Force close", key: 'W', mods: COMMAND ||| SHIFT },
+        { action: :undo, label: "Undo", key: 'Z', mods: COMMAND },
+        { action: :redo, label: "Redo", key: 'Z', mods: COMMAND ||| SHIFT },
+        { action: :keybindings, label: "Keybindings", key: 'K', mods: COMMAND },
+        { action: :lineStart, label: "Line start", key: :left, mods: COMMAND },
+        { action: :lineEnd, label: "Line end", key: :right, mods: COMMAND },
+    ]
+}
+
+let readFileText = |path| {
+    let text = null
+    try {
+        text = with(File.open(path, "rb"), |file| {
+            file.readText()
+        })
+    } catch (e) {
+        text = null
+    }
+    text
+}
+
+let defaultPath = || {
+    if globalThis.KETTE_EDITOR_KEYBINDS != null {
+        return globalThis.KETTE_EDITOR_KEYBINDS
+    }
+    let home = null
+    if env != null {
+        if env.HOME != null {
+            home = env.HOME
+        } else if env.USERPROFILE != null {
+            home = env.USERPROFILE
+        }
+    }
+    if home == null {
+        home = cwd
+    }
+    home + "/.kette-editor-keybinds.json"
+}
+
+let KeyMapTraits = {
+    new: {
+        let map = self.clone()
+        map.bindings = defaults()
+        map.path = defaultPath()
+        map
+    }
+
+    bindingFor: |action| {
+        let found = null
+        let i = 0
+        while i < self.bindings.length {
+            if self.bindings[i].action == action {
+                found = self.bindings[i]
+                break
+            }
+            i = i + 1
+        }
+        found
+    }
+
+    conflict: |key, mods, except| {
+        let found = null
+        let i = 0
+        while i < self.bindings.length {
+            let binding = self.bindings[i]
+            if binding.action != except and binding.key == key and binding.mods == mods {
+                found = binding
+                break
+            }
+            i = i + 1
+        }
+        found
+    }
+
+    lookup: |key, mods| {
+        let normalized = normalizeMods(mods)
+        let found = null
+        let i = 0
+        while i < self.bindings.length {
+            let binding = self.bindings[i]
+            if binding.key == key and binding.mods == normalized {
+                found = binding.action
+                break
+            }
+            i = i + 1
+        }
+        if found == null and (normalized &&& SHIFT) != 0 {
+            let withoutShift = normalized &&& (COMMAND ||| ALT)
+            i = 0
+            while i < self.bindings.length {
+                let binding = self.bindings[i]
+                if binding.key == key and binding.mods == withoutShift {
+                    found = binding.action
+                    break
+                }
+                i = i + 1
+            }
+        }
+        found
+    }
+
+    format: |binding| {
+        let parts = []
+        if (binding.mods &&& COMMAND) != 0 {
+            parts.push(commandName)
+        }
+        if (binding.mods &&& ALT) != 0 {
+            parts.push("Alt")
+        }
+        if (binding.mods &&& SHIFT) != 0 {
+            parts.push("Shift")
+        }
+        parts.push(keyLabel(binding.key))
+        parts.join("+")
+    }
+
+    rebind: |action, key, mods| {
+        let normalized = normalizeMods(mods)
+        let existing = self.conflict(key, normalized, action)
+        if existing != null {
+            return existing
+        }
+        let binding = self.bindingFor(action)
+        if binding != null {
+            binding.key = key
+            binding.mods = normalized
+            self.save()
+        }
+        null
+    }
+
+    resetDefaults: {
+        self.bindings = defaults()
+        self.save()
+        self
+    }
+
+    loadFrom: |path| {
+        let map = self.new()
+        map.path = path
+        let text = readFileText(path)
+        if text != null {
+            try {
+                let entries = JSON.parse(text)
+                if Array.isArray(entries) {
+                    entries.forEach(|entry| {
+                        let action = actionFromName("" + entry.action)
+                        if action != null {
+                            let binding = map.bindingFor(action)
+                            if binding != null {
+                                binding.key = keyFromName("" + entry.key)
+                                binding.mods = entry.mods * 1
+                            }
+                        }
+                    })
+                }
+            } catch (e) {
+                null
+            }
+        }
+        map
+    }
+
+    load: {
+        self.loadFrom(defaultPath())
+    }
+
+    saveTo: |path| {
+        let entries = []
+        self.bindings.forEach(|binding| {
+            entries.push({
+                action: actionName(binding.action)
+                key: keyName(binding.key)
+                mods: binding.mods
+            })
+        })
+        try {
+            with(File.open(path, "wb"), |file| {
+                file.writeText(JSON.stringify(entries))
+            })
+        } catch (e) {
+            null
+        }
+        self
+    }
+
+    save: {
+        self.saveTo(self.path)
+    }
+}
+
+let KeyMap = {
+    traits*: KeyMapTraits
+    bindings: null
+    path: null
+}
+
+{
+    KeyMap,
+    SHIFT,
+    COMMAND,
+    ALT,
+    normalizeMods,
+    commandName,
+}

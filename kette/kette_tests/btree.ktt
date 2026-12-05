@@ -1,0 +1,268 @@
+// Persistent B-tree rope.
+globalThis.tool = {}
+std.packages.addRoot(tool, "kette/tools", "tool")
+std.packages.ensure("tool.editor")
+
+use tool.editor.structures.btree { BTree }
+
+Test.case("empty tree", || {
+    let tree = BTree.new()
+    Test.assert(tree.units, 0)
+    Test.assert(tree.bytes, 0)
+    Test.assert(tree.scalars, 0)
+    Test.assert(tree.lineCount, 1)
+    Test.assert(tree.embeds, 0)
+    Test.assert(tree.text(), "")
+    Test.assert(tree.assertValid(), true)
+})
+
+Test.case("insert and read text", || {
+    let tree = BTree.new().insert(0, "hello")
+    Test.assert(tree.units, 5)
+    Test.assert(tree.text(), "hello")
+    Test.assert(tree.assertValid(), true)
+
+    tree = tree.insert(5, " world")
+    Test.assert(tree.text(), "hello world")
+
+    tree = tree.insert(0, ">> ")
+    Test.assert(tree.text(), ">> hello world")
+
+    tree = tree.insert(3, "there ")
+    Test.assert(tree.text(), ">> there hello world")
+    Test.assert(tree.assertValid(), true)
+})
+
+Test.case("utf8 and lines", || {
+    let tree = BTree.new().insert(0, "a😀你e\u0301\nsecond\nthird")
+    Test.assert(tree.text(), "a😀你e\u0301\nsecond\nthird")
+    Test.assert(tree.bytes, tree.units)
+    Test.assert(tree.scalars, 18)
+    Test.assert(tree.lineCount, 3)
+    Test.assert(tree.lineOf(0), 0)
+    Test.assert(tree.lineOf(tree.units), 2)
+    Test.assert(tree.lineStart(0), 0)
+    Test.assert(tree.lineStart(1), 12)
+    Test.assert(tree.lineStart(2), 19)
+    Test.assert(tree.lineEnd(0), 11)
+    Test.assert(tree.lineEnd(1), 18)
+    Test.assert(tree.lineEnd(2), tree.units)
+    Test.assert(tree.isBoundary(1), true)
+    Test.assert(tree.isBoundary(2), false)
+    Test.assert(tree.nextBoundary(1), 5)
+    Test.assert(tree.prevBoundary(5), 1)
+    Test.assert(tree.assertValid(), true)
+})
+
+Test.case("scalar boundaries are enforced", || {
+    let tree = BTree.new().insert(0, "😀")
+    Test.assert(tree.units, 4)
+    Test.assert(tree.isBoundary(0), true)
+    Test.assert(tree.isBoundary(1), false)
+    Test.assert(tree.isBoundary(4), true)
+    Test.assertThrows(|| {
+        tree.insert(1, "x")
+    })
+    Test.assertThrows(|| {
+        tree.remove(1, 2)
+    })
+    Test.assert(tree.text(), "😀")
+    Test.assert(tree.assertValid(), true)
+})
+
+Test.case("remove ranges", || {
+    let tree = BTree.new().insert(0, "0123456789")
+    tree = tree.remove(3, 7)
+    Test.assert(tree.text(), "012789")
+    tree = tree.remove(0, 3)
+    Test.assert(tree.text(), "789")
+    tree = tree.remove(1, 2)
+    Test.assert(tree.text(), "79")
+    tree = tree.remove(0, 2)
+    Test.assert(tree.text(), "")
+    Test.assert(tree.assertValid(), true)
+})
+
+Test.case("large edits split and merge", || {
+    let text = ""
+    let i = 0
+    while i < 200 {
+        text = text + "line " + i + "\n"
+        i = i + 1
+    }
+    let tree = BTree.new().insert(0, text)
+    Test.assert(tree.text(), text)
+    Test.assert(tree.lineCount, 201)
+    Test.assert(tree.assertValid(), true)
+
+    tree = tree.remove(0, 500)
+    Test.assert(tree.assertValid(), true)
+    Test.assert(tree.lineCount > 1, true)
+
+    tree = tree.insert(0, "prefix\n")
+    Test.assert(tree.textRange(0, 7), "prefix\n")
+    Test.assert(tree.assertValid(), true)
+})
+
+Test.case("embeds and styles", || {
+    let tree = BTree.new().insert(0, "ab")
+    tree = tree.insertEmbed(1, "EMBED")
+    tree = tree.insertStyled(3, "cd", 7)
+    Test.assert(tree.units, 5)
+    Test.assert(tree.embeds, 1)
+    Test.assert(tree.text(), "a bcd")
+    let pieces = tree.slice(0, tree.units)
+    Test.assert(pieces.length, 4)
+    Test.assert(pieces[1].embed, "EMBED")
+    Test.assert(pieces[1].units, 1)
+    Test.assert(pieces[3].style, 7)
+    Test.assert(tree.assertValid(), true)
+
+    tree = tree.remove(1, 2)
+    Test.assert(tree.embeds, 0)
+    Test.assert(tree.text(), "abcd")
+    Test.assert(tree.assertValid(), true)
+})
+
+Test.case("insert at every boundary", || {
+    let source = ""
+    let i = 0
+    while i < 40 {
+        source = source + "row " + i + "\n"
+        i = i + 1
+    }
+    let base = BTree.new().insert(0, source)
+    Test.assert(base.assertValid(), true)
+    let pos = 0
+    while pos <= base.units {
+        let tree = base.insert(pos, "|")
+        let expected = source.byteSlice(0, pos) + "|" + source.byteSlice(pos, source.size())
+        Test.assert(tree.text(), expected)
+        Test.assert(tree.assertValid(), true)
+        pos = pos + 17
+    }
+})
+
+Test.case("large paste and large delete", || {
+    let text = ""
+    let i = 0
+    while i < 200 {
+        text = text + "abcdefghijklmnopqrstuvwxyz0123456789\n"
+        i = i + 1
+    }
+    let tree = BTree.new().insert(0, text)
+    Test.assert(tree.units, text.size())
+    Test.assert(tree.text(), text)
+    Test.assert(tree.lineCount, 201)
+    Test.assert(tree.lineOf(0), 0)
+    Test.assert(tree.lineOf(37 * 10), 10)
+    Test.assert(tree.lineStart(1), 37)
+    Test.assert(tree.lineStart(100), 37 * 100)
+    Test.assert(tree.lineStart(200), 37 * 200)
+    Test.assert(tree.assertValid(), true)
+
+    let middle = tree.remove(1000, 5000)
+    let expected = text.byteSlice(0, 1000) + text.byteSlice(5000, text.size())
+    Test.assert(middle.text(), expected)
+    Test.assert(middle.assertValid(), true)
+
+    let empty = middle.remove(0, middle.units)
+    Test.assert(empty.units, 0)
+    Test.assert(empty.text(), "")
+    Test.assert(empty.assertValid(), true)
+})
+
+Test.case("delete each unit", || {
+    let source = "the quick brown fox jumps over the lazy dog\nagain and again\n"
+    let tree = BTree.new().insert(0, source)
+    let expected = source
+    let i = 0
+    while i < source.size() {
+        let at = if expected.size() == 0 { 0 } else { (i * 7 + 3) % expected.size() }
+        tree = tree.remove(at, at + 1)
+        expected = expected.byteSlice(0, at) + expected.byteSlice(at + 1, expected.size())
+        Test.assert(tree.text(), expected)
+        Test.assert(tree.assertValid(), true)
+        i = i + 1
+    }
+    Test.assert(tree.units, 0)
+})
+
+Test.case("styled pieces coalesce", || {
+    let tree = BTree.new().insertStyled(0, "aaa", 1)
+    Test.assert(tree.slice(0, tree.units).length, 1)
+    tree = tree.insertStyled(3, "bbb", 1)
+    Test.assert(tree.slice(0, tree.units).length, 1)
+    tree = tree.insertStyled(6, "c", 2)
+    let pieces = tree.slice(0, tree.units)
+    Test.assert(pieces.length, 2)
+    Test.assert(pieces[0].style, 1)
+    Test.assert(pieces[1].style, 2)
+    tree = tree.remove(3, 6)
+    Test.assert(tree.text(), "aaac")
+    Test.assert(tree.assertValid(), true)
+})
+
+Test.case("random styled edits keep invariants", || {
+    let tree = BTree.new()
+    let units = 0
+    let seed = 91
+    let i = 0
+    while i < 250 {
+        seed = (seed * 48271 + 11) % 2147483647
+        let op = seed % 4
+        if op == 0 and units > 0 {
+            let from = seed % units
+            seed = (seed * 48271 + 11) % 2147483647
+            let count = seed % (units - from + 1)
+            tree = tree.remove(from, from + count)
+            units = units - count
+        } else if op == 1 {
+            let text = if seed % 4 == 0 { "\n" } else { "ab" }
+            let pos = seed % (units + 1)
+            tree = tree.insertStyled(pos, text, seed % 3)
+            units = units + text.size()
+        } else if op == 2 {
+            let pos = seed % (units + 1)
+            tree = tree.insertEmbedStyled(pos, { id: i }, seed % 3)
+            units = units + 1
+        } else {
+            let text = "z"
+            let pos = seed % (units + 1)
+            tree = tree.insert(pos, text)
+            units = units + 1
+        }
+        Test.assert(tree.units, units)
+        Test.assert(tree.bytes, units - tree.embeds)
+        Test.assert(tree.assertValid(), true)
+        i = i + 1
+    }
+})
+
+Test.case("many random-ish edits keep invariants", || {
+    let tree = BTree.new()
+    let expected = ""
+    let seed = 17
+    let i = 0
+    while i < 300 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let pos = if expected.size() == 0 { 0 } else { seed % (expected.size() + 1) }
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        if seed % 3 == 0 and expected.size() > 0 {
+            let from = seed % expected.size()
+            let count = ((seed / 7).floor()) % (expected.size() - from + 1)
+            tree = tree.remove(from, from + count)
+            expected = expected.byteSlice(0, from) + expected.byteSlice(from + count, expected.size())
+        } else {
+            let text = if seed % 5 == 0 { "\n" } else { "x" }
+            tree = tree.insert(pos, text)
+            expected = expected.byteSlice(0, pos) + text + expected.byteSlice(pos, expected.size())
+        }
+        if i % 25 == 0 {
+            Test.assert(tree.assertValid(), true)
+        }
+        i = i + 1
+    }
+    Test.assert(tree.text(), expected)
+    Test.assert(tree.assertValid(), true)
+})

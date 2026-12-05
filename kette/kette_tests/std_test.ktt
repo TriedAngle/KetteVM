@@ -1,0 +1,27 @@
+// std.test helpers.
+use std.test { deepEqual }
+
+Test.case("deep equality", || {
+    Test.assert(deepEqual(1, 1), true)
+    Test.assert(deepEqual("a", "a"), true)
+    Test.assert(deepEqual([1, 2], [1, 2]), true)
+    Test.assert(deepEqual([1, 2], [2, 1]), false)
+    Test.assert(deepEqual({ a: 1, b: [2] }, { a: 1, b: [2] }), true)
+    Test.assert(deepEqual({ a: 1 }, { a: 2 }), false)
+    Test.assert(deepEqual({ a: 1 }, { a: 1, b: 2 }), false)
+})
+
+Test.case("assertion helpers", || {
+    Test.assertDeep([1, { a: 2 }], [1, { a: 2 }])
+    Test.assertNotEqual(1, 2)
+    Test.assertTrue(1 < 2)
+    Test.assertFalse(1 > 2)
+    Test.assertNull(null)
+    let error = Test.assertThrows(|| {
+        throw "boom"
+    })
+    Test.assert(error, "boom")
+    Test.assertThrows(|| {
+        throw "boom"
+    })
+})

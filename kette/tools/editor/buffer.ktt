@@ -1,0 +1,443 @@
+// Text buffers and buffer set. A buffer is the persistent rope plus the
+// cursor, selection, undo history and file identity.
+use std.sys.file { File }
+use tool.editor.structures.btree { BTree }
+
+let basename = |path| {
+    let start = 0
+    let i = 0
+    while i < path.size() {
+        let byte = path[i]
+        if byte == 47 or byte == 92 {
+            start = i + 1
+        }
+        i = i + 1
+    }
+    path.byteSlice(start, path.size())
+}
+
+let readFileText = |path| {
+    let text = null
+    try {
+        text = with(File.open(path, "rb"), |file| {
+            file.readText()
+        })
+    } catch (e) {
+        text = null
+    }
+    text
+}
+
+let BufferTraits = {
+    new: |name| {
+        let buffer = self.clone()
+        buffer.name = if name == null { "*scratch*" } else { name }
+        buffer.path = null
+        buffer.rope = BTree.new()
+        buffer.anchor = 0
+        buffer.cursor = 0
+        buffer.undoStack = []
+        buffer.redoStack = []
+        buffer.savedRoot = buffer.rope.root
+        buffer.savedText = null
+        buffer.lastKind = null
+        buffer.lastAfterRoot = null
+        buffer.lastAfterCursor = 0
+        buffer.version = 0
+        buffer
+    }
+
+    text>>: { self.rope.text() }
+    units>>: { self.rope.units }
+    lineCount>>: { self.rope.lineCount }
+    line>>: { self.rope.lineOf(self.cursor) + 1 }
+    column>>: { self.cursor - self.rope.lineStart(self.rope.lineOf(self.cursor)) + 1 }
+    selectionStart>>: { self.anchor.min(self.cursor) }
+    selectionEnd>>: { self.anchor.max(self.cursor) }
+    hasSelection>>: { self.anchor != self.cursor }
+    dirty>>: { self.rope.root != self.savedRoot }
+    canUndo>>: { self.undoStack.length > 0 }
+    canRedo>>: { self.redoStack.length > 0 }
+    diskChanged>>: {
+        if self.path == null or self.savedText == null {
+            false
+        } else {
+            let disk = readFileText(self.path)
+            disk != null and disk != self.savedText
+        }
+    }
+
+    snapshot: {
+        {
+            root: self.rope.root
+            anchor: self.anchor
+            cursor: self.cursor
+        }
+    }
+
+    restore: |state| {
+        self.rope = BTree.withRoot(state.root)
+        self.anchor = state.anchor
+        self.cursor = state.cursor
+        self.lastKind = null
+        self.lastAfterRoot = null
+        self.version = self.version + 1
+        self
+    }
+
+    breakCoalesce: {
+        self.lastKind = null
+        self.lastAfterRoot = null
+        self
+    }
+
+    beginEdit: |kind| {
+        let coalesce = self.lastKind == kind and self.lastAfterRoot == self.rope.root and
+            self.lastAfterCursor == self.cursor and self.anchor == self.cursor
+        if !coalesce {
+            self.undoStack.push(self.snapshot())
+            self.redoStack = []
+        }
+        self.lastKind = kind
+        self
+    }
+
+    finishEdit: {
+        self.lastAfterRoot = self.rope.root
+        self.lastAfterCursor = self.cursor
+        self.version = self.version + 1
+        self
+    }
+
+    syncSelection: |anchor, cursor| {
+        if self.anchor != anchor or self.cursor != cursor {
+            self.anchor = anchor
+            self.cursor = cursor
+            self.breakCoalesce()
+            self.version = self.version + 1
+        }
+        self
+    }
+
+    setSelection: |anchor, cursor| {
+        self.anchor = anchor
+        self.cursor = cursor
+        self.breakCoalesce()
+        self.version = self.version + 1
+        self
+    }
+
+    markSaved: {
+        self.savedRoot = self.rope.root
+        self.savedText = if self.path != null { self.rope.text() } else { null }
+        self.version = self.version + 1
+        self
+    }
+
+    selectAll: {
+        self.anchor = 0
+        self.cursor = self.rope.units
+        self.breakCoalesce()
+        self.version = self.version + 1
+        self
+    }
+
+    insertText: |text| {
+        self.insertStyledText(text, 0)
+    }
+
+    insertStyledText: |text, style| {
+        if text == null or text.size() == 0 {
+            return self
+        }
+        let start = self.selectionStart
+        let end = self.selectionEnd
+        self.beginEdit(if start < end { "replace" } else { "insert" })
+        self.rope = self.rope.remove(start, end).insertStyled(start, text, style)
+        self.anchor = start + text.size()
+        self.cursor = self.anchor
+        self.finishEdit()
+        self
+    }
+
+    insertEmbed: |embed| {
+        let start = self.selectionStart
+        let end = self.selectionEnd
+        self.beginEdit(if start < end { "replace" } else { "embed" })
+        self.rope = self.rope.remove(start, end).insertEmbed(start, embed)
+        self.anchor = start + 1
+        self.cursor = self.anchor
+        self.finishEdit()
+        self
+    }
+
+    deleteSelection: {
+        let start = self.selectionStart
+        let end = self.selectionEnd
+        if start < end {
+            self.beginEdit("delete")
+            self.rope = self.rope.remove(start, end)
+            self.anchor = start
+            self.cursor = start
+            self.finishEdit()
+        }
+        self
+    }
+
+    deleteBackward: {
+        if self.hasSelection {
+            return self.deleteSelection()
+        }
+        let previous = self.rope.prevBoundary(self.cursor)
+        if previous < self.cursor {
+            self.beginEdit("delete")
+            self.rope = self.rope.remove(previous, self.cursor)
+            self.anchor = previous
+            self.cursor = previous
+            self.finishEdit()
+        }
+        self
+    }
+
+    deleteForward: {
+        if self.hasSelection {
+            return self.deleteSelection()
+        }
+        let next = self.rope.nextBoundary(self.cursor)
+        if next > self.cursor {
+            self.beginEdit("delete")
+            self.rope = self.rope.remove(self.cursor, next)
+            self.anchor = self.cursor
+            self.finishEdit()
+        }
+        self
+    }
+
+    moveHorizontal: |delta, extend| {
+        if !extend and self.hasSelection {
+            self.cursor = if delta < 0 { self.selectionStart } else { self.selectionEnd }
+            self.anchor = self.cursor
+        } else {
+            self.cursor = if delta < 0 {
+                self.rope.prevBoundary(self.cursor)
+            } else {
+                self.rope.nextBoundary(self.cursor)
+            }
+            if !extend {
+                self.anchor = self.cursor
+            }
+        }
+        self.breakCoalesce()
+        self.version = self.version + 1
+        self
+    }
+
+    moveVertical: |delta, extend| {
+        let line = self.rope.lineOf(self.cursor)
+        let column = self.cursor - self.rope.lineStart(line)
+        let target = (line + delta).max(0).min(self.rope.lineCount - 1)
+        let start = self.rope.lineStart(target)
+        let end = self.rope.lineEnd(target)
+        let wanted = start + column
+        let at = if wanted > end { end } else { wanted }
+        self.cursor = if self.rope.isBoundary(at) { at } else { self.rope.prevBoundary(at) }
+        if !extend {
+            self.anchor = self.cursor
+        }
+        self.breakCoalesce()
+        self.version = self.version + 1
+        self
+    }
+
+    moveHome: |extend| {
+        self.cursor = self.rope.lineStart(self.rope.lineOf(self.cursor))
+        if !extend {
+            self.anchor = self.cursor
+        }
+        self.breakCoalesce()
+        self.version = self.version + 1
+        self
+    }
+
+    moveEnd: |extend| {
+        self.cursor = self.rope.lineEnd(self.rope.lineOf(self.cursor))
+        if !extend {
+            self.anchor = self.cursor
+        }
+        self.breakCoalesce()
+        self.version = self.version + 1
+        self
+    }
+
+    undo: {
+        if self.undoStack.length == 0 {
+            return self
+        }
+        self.redoStack.push(self.snapshot())
+        let state = self.undoStack.pop()
+        self.restore(state)
+    }
+
+    redo: {
+        if self.redoStack.length == 0 {
+            return self
+        }
+        self.undoStack.push(self.snapshot())
+        let state = self.redoStack.pop()
+        self.restore(state)
+    }
+
+    load: |path| {
+        let text = with(File.open(path, "rb"), |file| {
+            file.readText()
+        })
+        self.rope = BTree.new().insert(0, text)
+        self.path = path
+        self.name = basename(path)
+        self.anchor = 0
+        self.cursor = 0
+        self.savedRoot = self.rope.root
+        self.savedText = text
+        self.undoStack = []
+        self.redoStack = []
+        self.breakCoalesce()
+        self.version = self.version + 1
+        self
+    }
+
+    saveChecked: |path, force| {
+        let target = if path == null { self.path } else { path }
+        if target == null {
+            throw "buffer has no file path"
+        }
+        if self.rope.embeds > 0 {
+            throw "saving embeds is not implemented"
+        }
+        if !force and target == self.path and self.diskChanged {
+            throw "file changed on disk"
+        }
+        let text = self.rope.text()
+        with(File.open(target, "wb"), |file| {
+            file.writeText(text)
+        })
+        self.path = target
+        self.name = basename(target)
+        self.savedRoot = self.rope.root
+        self.savedText = text
+        self.version = self.version + 1
+        self
+    }
+
+    save: |path| {
+        self.saveChecked(path, false)
+    }
+
+    saveForce: |path| {
+        self.saveChecked(path, true)
+    }
+
+    saveAs: |path| {
+        self.saveChecked(path, false)
+    }
+}
+
+let Buffer = {
+    traits*: BufferTraits
+    name: "*scratch*"
+    path: null
+    rope: null
+    anchor: 0
+    cursor: 0
+    undoStack: null
+    redoStack: null
+    savedRoot: null
+    savedText: null
+    lastKind: null
+    lastAfterRoot: null
+    lastAfterCursor: 0
+    version: 0
+}
+
+let BufferSetTraits = {
+    new: {
+        let set = self.clone()
+        set.buffers = []
+        set.current = 0
+        set.newBuffer("*scratch*")
+        set
+    }
+
+    count>>: { self.buffers.length }
+    currentBuffer>>: { self.buffers[self.current] }
+
+    newBuffer: |name| {
+        let buffer = Buffer.new(name)
+        self.buffers.push(buffer)
+        self.current = self.buffers.length - 1
+        buffer
+    }
+
+    open: |path| {
+        let i = 0
+        while i < self.buffers.length {
+            if self.buffers[i].path == path {
+                self.current = i
+                return self.buffers[i]
+            }
+            i = i + 1
+        }
+        let buffer = Buffer.new(basename(path))
+        buffer.load(path)
+        self.buffers.push(buffer)
+        self.current = self.buffers.length - 1
+        buffer
+    }
+
+    switch: |index| {
+        if index >= 0 and index < self.buffers.length {
+            self.current = index
+        }
+        self.currentBuffer
+    }
+
+    next: {
+        self.current = (self.current + 1) % self.buffers.length
+        self.currentBuffer
+    }
+
+    previous: {
+        self.current = (self.current + self.buffers.length - 1) % self.buffers.length
+        self.currentBuffer
+    }
+
+    closeCurrent: {
+        let index = self.current
+        let next = []
+        let i = 0
+        while i < self.buffers.length {
+            if i != index {
+                next.push(self.buffers[i])
+            }
+            i = i + 1
+        }
+        self.buffers = next
+        if self.buffers.length == 0 {
+            self.newBuffer("*scratch*")
+        } else if self.current >= self.buffers.length {
+            self.current = self.buffers.length - 1
+        }
+        self.currentBuffer
+    }
+}
+
+let BufferSet = {
+    traits*: BufferSetTraits
+    buffers: null
+    current: 0
+}
+
+{
+    Buffer,
+    BufferSet,
+    basename,
+}

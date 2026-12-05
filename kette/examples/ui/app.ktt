@@ -1240,10 +1240,10 @@ let run = |options| {
                     :escape => {
                         window.setShouldClose(true)
                     }
-                    :r => {
+                    'R' => {
                         actions.reload()
                     }
-                    :n => {
+                    'N' => {
                         actions.addWindow("Third", 420, 320, 300, 180)
                     }
                     _ => {}

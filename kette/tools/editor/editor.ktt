@@ -1,213 +1,548 @@
-// Scrollable rich text editor surface.
+// Editable text editor with buffers and file IO.
 use std { ui }
-
-let buildText = || {
-    let text = ""
-    let i = 0
-    while i < 64 {
-        text = text + "The editor is a scrollable rich text surface with wrapped lines and inline embeds.\n"
-        i = i + 1
-    }
-    text
-}
+use tool.editor.buffer { BufferSet }
+use tool.editor.keymap { COMMAND, KeyMap, commandName, normalizeMods }
 
 let build = |font| {
+    let set = BufferSet.new()
+    let scratch = set.currentBuffer
+    scratch.insertText(
+        "Kette Editor\n\n" +
+        "Cmd/Ctrl+O open   Cmd/Ctrl+S save   Cmd/Ctrl+Shift+S save as\n" +
+        "Cmd/Ctrl+N new    Cmd/Ctrl+B next buffer   Cmd/Ctrl+W close\n" +
+        "Cmd/Ctrl+Z undo   Cmd/Ctrl+Shift+Z redo   Cmd/Ctrl+K keybindings\n\n" +
+        "Click the text and type.\n"
+    )
+    scratch.markSaved()
+
     let state = {
+        set: set
         rich: null
-        popup: null
-        popupText: null
-        popupHover: 0
-        activeLink: null
+        status: null
+        prompt: null
+        promptHeight: font.lineHeight.floor() + 16
+        promptMode: null
+        keyText: null
+        message: ""
+        overwritePath: null
+        keymap: KeyMap.load()
+        configWindow: null
+        configRows: []
+        configMessageNode: null
+        configMessage: ""
+        capturing: null
+        nextEmbed: 1
+        embedViews: []
     }
 
-    let hidePopup = || {
-        if state.popup != null {
-            state.popup.setVisible(0)
-        }
-    }
-
-    let hideIfIdle = || {
-        if state.activeLink == null and state.popupHover == 0 {
-            hidePopup()
-        }
-    }
-
-    let scheduleHide = || {
-        if state.rich != null and state.rich.space != null {
-            state.rich.space.defer(hideIfIdle)
-        }
-    }
-
-    let showPopup = |item, e, message| {
-        if state.popup == null and state.rich != null and state.rich.space != null {
-            let label = ui.Widgets.Text("", ui.rgb(58, 62, 74))
-            label.data.font = font
-            label.constraints.width = ui.Resizer.matchParent
-            let popup = ui.Widgets.Col(ui.Insets.all(8), 0, [label])
-            popup.name = "hover-popup"
-            popup.color = ui.rgb(250, 250, 250)
-            popup.radius = 8
-            popup.clip = 1
-            popup.setShadow(ui.Shadow.new(ui.rgb(0, 0, 0), 12, 4))
-            popup.constraints.width = ui.Resizer.exact(300)
-            popup.constraints.height = ui.Resizer.exact(96)
-            popup.visible = 0
-            popup.paintBoundary = 1
-            popup.boundary = 1
-            popup.on(ui.MouseEnterEvent, |e| {
-                state.popupHover = 1
-            })
-            popup.on(ui.MouseLeaveEvent, |e| {
-                state.popupHover = 0
-                scheduleHide()
-            })
-            state.rich.space.root.addChild(popup)
-            state.popup = popup
-            state.popupText = label
-        }
-        if state.popup != null {
-            let p = e.localPosition()
-            let pad = state.rich.constraints.padding
-            let rect = ui.FlowLayout.itemRect(state.rich.data, item)
-            let rootW = state.rich.space.root.w
-            let rootH = state.rich.space.root.h
-            let popupW = 300
-            let popupH = 96
-            state.popupText.data.text = message
-            state.popupText.markLayout()
-            let x = (state.rich.worldX + p.x).floor()
-            let y = (state.rich.worldY + pad.t + rect.y + rect.h + 4).floor()
-            if x + popupW > rootW - 8 {
-                x = (8).max(rootW - popupW - 8)
-            }
-            if y + popupH > rootH - 8 {
-                y = (8).max(state.rich.worldY + pad.t + rect.y - popupH - 4)
-            }
-            state.popup.constraints.position.x = x
-            state.popup.constraints.position.y = y
-            state.popup.x = x
-            state.popup.y = y
-            state.popup.setVisible(1)
-            state.popup.markLayout()
-            ui.Windows.raise(state.rich.space.root, state.popup)
-        }
-    }
-
-    let swatch = ui.Widgets.Box(28, 28, ui.rgb(210, 92, 88))
-    swatch.constraints.width = ui.Resizer.exact(28)
-    swatch.constraints.height = ui.Resizer.exact(28)
-
-    let hover = ui.Widgets.Box(86, 26, ui.rgb(70, 110, 150))
-    hover.constraints.width = ui.Resizer.exact(86)
-    hover.constraints.height = ui.Resizer.exact(26)
-    hover.cursor = "hand"
-    hover.on(ui.MouseEnterEvent, |e| {
-        hover.color = ui.rgb(110, 160, 210)
-        hover.markPaint()
-    })
-    hover.on(ui.MouseLeaveEvent, |e| {
-        hover.color = ui.rgb(70, 110, 150)
-        hover.markPaint()
-    })
-
-    let tall = ui.Widgets.Col(ui.Insets.all(4), 4, [
-        ui.Widgets.Box(0, 22, ui.rgb(90, 150, 100)),
-        ui.Widgets.Box(0, 22, ui.rgb(150, 190, 120))
-    ])
-    tall.constraints.width = ui.Resizer.exact(120)
-    tall.constraints.height = ui.Resizer.exact(56)
-    tall.children.forEach(|child| {
-        child.constraints.width = ui.Resizer.matchParent
-    })
-
-    let items = [
-        ui.Flow.text("Kette ", ui.rgb(122, 68, 180), font, 0),
-        ui.Flow.text("Editor ", ui.rgb(200, 104, 42), font, 0),
-        ui.Flow.text("is a ", ui.rgb(40, 48, 64), font, 0),
-        ui.Flow.text("scrollable ", ui.rgb(40, 132, 92), font, 0),
-        ui.Flow.text("rich text surface.\n\n", ui.rgb(40, 48, 64), font, 0),
-        ui.Flow.text(
-            "A single very long code-like line that is wider than the editor and should scroll horizontally: " +
-            "abcdefghij klmnopqrst uvwxyz 0123456789 abcdefghij klmnopqrst uvwxyz 0123456789 abcdefghij klmnopqrst uvwxyz 0123456789\n\n",
-            ui.rgb(60, 50, 40),
-            font,
-            0
-        ),
-        ui.Flow.link(
-            "hover this colored text",
-            ui.rgb(40, 90, 180),
-            ui.rgb(90, 150, 240),
-            font,
-            |item, e| {
-                state.activeLink = item
-                showPopup(item, e, "Hover popup for colored text")
-            },
-            |item, e| {
-                if state.activeLink == item {
-                    state.activeLink = null
-                }
-                scheduleHide()
-            }
-        ),
-        ui.Flow.text(" and ", ui.rgb(40, 48, 64), font, 0),
-        ui.Flow.link(
-            "this one too",
-            ui.rgb(156, 64, 132),
-            ui.rgb(214, 94, 184),
-            font,
-            |item, e| {
-                state.activeLink = item
-                showPopup(item, e, "Another hover range")
-            },
-            |item, e| {
-                if state.activeLink == item {
-                    state.activeLink = null
-                }
-                scheduleHide()
-            }
-        ),
-        ui.Flow.text(".\n\n", ui.rgb(40, 48, 64), font, 0),
-        ui.Flow.text(buildText(), ui.rgb(28, 32, 40), font, 0),
-        ui.Flow.text("\n\nInline embeds: ", ui.rgb(40, 48, 64), font, 0),
-        ui.Flow.embed(swatch),
-        ui.Flow.text("  hover: ", ui.rgb(40, 48, 64), font, 0),
-        ui.Flow.embed(hover),
-        ui.Flow.text("  taller block: ", ui.rgb(40, 48, 64), font, 0),
-        ui.Flow.embed(tall),
-        ui.Flow.text("\n\n你好世界。", ui.rgb(180, 90, 50), font, 0),
-        ui.Flow.text(
-            "滚动视图保留文本和嵌入的布局，只移动内容层。Scroll moves the retained layer instead of rebuilding every line.",
-            ui.rgb(40, 90, 80),
-            font,
-            0
-        )
-    ]
-    let rich = ui.RichText.new(items, 0)
-    state.rich = rich
+    let rich = ui.RichText.new([], 1)
+    rich.constraints.width = ui.Resizer.matchParent
     rich.constraints.padding = ui.Insets.all(16)
-    let scroll = ui.Scroll.new(rich, 1)
+    rich.data.showCaret = 1
+    rich.data.caretColor = ui.rgb(30, 34, 42)
+    rich.data.emptyLineHeight = font.lineHeight.floor()
+    state.rich = rich
+
+    let scroll = ui.Scroll.new(rich, 0)
     scroll.constraints.width = ui.Resizer.matchParent
     scroll.constraints.height = ui.Resizer.matchParent
     scroll.constraints.linear.weight = 1
-
-    let wrapping = { value: 0 }
-    let wrapButton = null
-    wrapButton = ui.Widgets.Button(font, "Wrap: off", 120, 30, || {
-        wrapping.value = 1 - wrapping.value
-        rich.data.wrap = wrapping.value
-        scroll.data.horizontal = if wrapping.value == 1 { 0 } else { 1 }
-        scroll.data.scrollX = 0
-        rich.markLayout()
-        scroll.markLayout()
-        if wrapButton.children.length > 0 {
-            wrapButton.children[0].data.text = if wrapping.value == 1 { "Wrap: on" } else { "Wrap: off" }
-            wrapButton.children[0].markLayout()
+    scroll.on(ui.MouseDownEvent, |e| {
+        if rich.space != null {
+            rich.space.keyboard.focus(rich)
         }
     })
 
-    let editor = ui.Widgets.Col(ui.Insets.all(6), 6, [wrapButton, scroll])
+    let status = ui.Widgets.Text("", ui.rgb(58, 62, 74))
+    status.data.font = font
+    status.constraints.width = ui.Resizer.matchParent
+    status.mouseEnabled = 0
+    state.status = status
+
+    let updateStatus = || {
+        let buffer = state.set.currentBuffer
+        let marker = if buffer.dirty { " [+]" } else { "" }
+        let text = buffer.name + marker + "  Ln " + buffer.line + ", Col " + buffer.column +
+            "   Cmd/Ctrl+O open   Cmd/Ctrl+S save   Cmd/Ctrl+K keys   Cmd/Ctrl+B buffer"
+        if state.message != "" {
+            text = text + "   " + state.message
+        }
+        state.status.data.text = text
+        state.status.markLayout()
+    }
+
+    let embedNode = |embed| {
+        let view = null
+        let i = 0
+        while i < state.embedViews.length {
+            if state.embedViews[i].id == embed.id {
+                view = state.embedViews[i]
+                break
+            }
+            i = i + 1
+        }
+        if view == null {
+            let node = ui.Widgets.Box(20, 20, ui.rgb(210, 60, 60))
+            node.name = "embed-red-circle"
+            node.radius = 10
+            node.constraints.width = ui.Resizer.exact(20)
+            node.constraints.height = ui.Resizer.exact(20)
+            node.mouseEnabled = 0
+            view = { id: embed.id, node: node }
+            state.embedViews.push(view)
+            state.rich.addChild(node)
+        }
+        view.node
+    }
+
+    let render = || {
+        if state.overwritePath != null {
+            state.overwritePath = null
+            state.message = ""
+        }
+        let buffer = state.set.currentBuffer
+        let items = []
+        let activeEmbeds = []
+        buffer.rope.forEach(0, buffer.rope.units, |piece| {
+            if piece.embed == null {
+                let color = if piece.style == 1 {
+                    ui.rgb(40, 90, 180)
+                } else if piece.style == 2 {
+                    ui.rgb(140, 60, 150)
+                } else {
+                    ui.rgb(28, 32, 40)
+                }
+                items.push(ui.Flow.text(piece.text.text(0, piece.bytes), color, font, 0))
+            } else {
+                let node = embedNode(piece.embed)
+                node.setVisible(1)
+                activeEmbeds.push(node)
+                items.push(ui.Flow.embed(node))
+            }
+        })
+        state.embedViews.forEach(|view| {
+            if !activeEmbeds.includes(view.node) {
+                view.node.setVisible(0)
+            }
+        })
+        state.rich.data.items = items
+        state.rich.data.selectionStart = buffer.anchor
+        state.rich.data.selectionEnd = buffer.cursor
+        state.rich.markLayout()
+        state.rich.markPaint()
+        updateStatus()
+    }
+
+    let relayoutPrompt = || {
+        if state.prompt.owner != null {
+            state.prompt.owner.markLayout()
+        }
+    }
+
+    let hidePrompt = || {
+        state.prompt.setVisible(0)
+        state.prompt.constraints.height = ui.Resizer.exact(0)
+        state.prompt.markLayout()
+        relayoutPrompt()
+        state.rich.markPaint()
+        if state.rich.space != null {
+            state.rich.space.keyboard.focus(state.rich)
+        }
+    }
+
+    let showPrompt = |mode, initial| {
+        state.promptMode = mode
+        state.prompt.data.setValue(initial)
+        state.prompt.setVisible(1)
+        state.prompt.constraints.height = ui.Resizer.exact(state.promptHeight)
+        state.prompt.markLayout()
+        relayoutPrompt()
+        state.rich.markPaint()
+        if state.rich.space != null {
+            state.rich.space.keyboard.focus(state.prompt)
+        }
+    }
+
+    let submitPrompt = |value| {
+        let mode = state.promptMode
+        let buffer = state.set.currentBuffer
+        state.message = ""
+        try {
+            if mode == :open {
+                state.set.open(value)
+            } else if mode == :saveAs {
+                buffer.saveAs(value)
+            }
+        } catch (e) {
+            state.message = "error: " + e
+        }
+        hidePrompt()
+        render()
+    }
+
+    let prompt = ui.Widgets.TextInput(font, "", 720, submitPrompt)
+    prompt.name = "path-prompt"
+    prompt.constraints.width = ui.Resizer.matchParent
+    prompt.constraints.height = ui.Resizer.exact(0)
+    prompt.setVisible(0)
+    prompt.on(ui.KeyDownEvent, |e| {
+        if e.key == :escape {
+            hidePrompt()
+            e.consume()
+        }
+    })
+    state.prompt = prompt
+
+    let refreshConfig = || {
+        state.configRows.forEach(|row| {
+            if row.button.children.length > 0 {
+                row.button.children[0].data.text = if state.capturing == row.binding {
+                    "Press keys..."
+                } else {
+                    state.keymap.format(row.binding)
+                }
+                row.button.children[0].markLayout()
+            }
+        })
+        if state.configMessageNode != null {
+            state.configMessageNode.data.text = state.configMessage
+            state.configMessageNode.markLayout()
+        }
+    }
+
+    let beginCapture = |binding| {
+        state.capturing = binding
+        state.configMessage = "Press " + commandName + " + key"
+        refreshConfig()
+    }
+
+    let configChildren = []
+    state.keymap.bindings.forEach(|binding| {
+        let label = ui.Widgets.Text(binding.label, ui.rgb(48, 52, 62))
+        label.data.font = font
+        label.constraints.width = ui.Resizer.exact(240)
+        let button = ui.Widgets.Button(font, state.keymap.format(binding), 220, 28, || {
+            beginCapture(binding)
+        })
+        state.configRows.push({ binding: binding, button: button })
+        configChildren.push(ui.Widgets.Row(ui.Insets.all(2), 10, [label, button]))
+    })
+
+    let fixedLabel = |text, keys| {
+        let label = ui.Widgets.Text(text, ui.rgb(90, 94, 104))
+        label.data.font = font
+        label.constraints.width = ui.Resizer.exact(240)
+        let keysText = ui.Widgets.Text(keys, ui.rgb(48, 52, 62))
+        keysText.data.font = font
+        ui.Widgets.Row(ui.Insets.all(2), 10, [label, keysText])
+    }
+    configChildren.push(fixedLabel("Copy / select all", commandName + "+C / " + commandName + "+A"))
+    configChildren.push(fixedLabel("Selection", "Shift + Arrows / Home / End"))
+    configChildren.push(fixedLabel("Caret / edit", "Arrows, Home, End, Backspace, Delete, Enter, Tab"))
+
+    let resetDefaults = ui.Widgets.Button(font, "Reset defaults", 180, 28, || {
+        state.keymap.resetDefaults()
+        state.capturing = null
+        state.configMessage = "Defaults restored"
+        refreshConfig()
+    })
+    configChildren.push(resetDefaults)
+
+    let configMessageNode = ui.Widgets.Text("", ui.rgb(90, 94, 104))
+    configMessageNode.data.font = font
+    configMessageNode.constraints.width = ui.Resizer.matchParent
+    state.configMessageNode = configMessageNode
+    configChildren.push(configMessageNode)
+
+    let configContent = ui.Widgets.Col(ui.Insets.all(10), 4, configChildren)
+    configContent.constraints.width = ui.Resizer.matchParent
+    let configScroll = ui.Scroll.new(configContent, 0)
+    configScroll.constraints.width = ui.Resizer.matchParent
+    configScroll.constraints.height = ui.Resizer.matchParent
+    let configWindow = ui.Widgets.Window(
+        "Keybindings",
+        120,
+        80,
+        600,
+        480,
+        configScroll
+    )
+    configWindow.color = 0
+    configWindow.radius = 14
+    configWindow.setBackdrop(ui.Glass.new(ui.rgb(230, 242, 255), 0.18, 24))
+    configWindow.children[0].children[0].roundTop = 14
+    configWindow.children[0].children[0].color = ui.rgb(38, 56, 88)
+    configWindow.setVisible(0)
+    state.configWindow = configWindow
+
+    let closeConfig = || {
+        state.configWindow.setVisible(0)
+        state.capturing = null
+        if state.rich.space != null {
+            state.rich.space.keyboard.focus(state.rich)
+            state.rich.markPaint()
+        }
+    }
+
+    let openConfig = || {
+        let space = state.rich.space
+        if space != null {
+            if state.configWindow.owner == null {
+                space.root.addChild(state.configWindow)
+            }
+            state.capturing = null
+            state.configMessage = "Click a shortcut, then press " + commandName + " + key. Esc closes."
+            refreshConfig()
+            state.configWindow.setVisible(1)
+            space.keyboard.focus(state.configWindow)
+            ui.Windows.raise(space.root, state.configWindow)
+        }
+    }
+
+    configWindow.on(ui.MouseDownEvent, |e| {
+        if state.rich.space != null {
+            state.rich.space.keyboard.focus(state.configWindow)
+        }
+    })
+    configWindow.on(ui.KeyDownEvent, |e| {
+        if state.capturing != null {
+            if e.key == :escape {
+                state.capturing = null
+                state.configMessage = "Rebind cancelled"
+                refreshConfig()
+                e.consume()
+            } else {
+                let mods = normalizeMods(e.modifiers)
+                if (mods &&& COMMAND) == 0 {
+                    state.configMessage = "Use " + commandName + " + key"
+                    refreshConfig()
+                } else if e.key == 'C' or e.key == 'A' {
+                    state.configMessage = commandName + "+C and " + commandName + "+A are fixed"
+                    refreshConfig()
+                } else {
+                    let conflict = state.keymap.rebind(
+                        state.capturing.action,
+                        e.key,
+                        e.modifiers
+                    )
+                    if conflict != null {
+                        state.configMessage = "Already used by " + conflict.label
+                    } else {
+                        state.configMessage = "Updated"
+                    }
+                    state.capturing = null
+                    refreshConfig()
+                }
+                e.consume()
+            }
+        } else if e.key == :escape {
+            closeConfig()
+            e.consume()
+        }
+    })
+
+    let saveCurrent = || {
+        let buffer = state.set.currentBuffer
+        if buffer.path == null {
+            let initial = std.sys.cwd + "/untitled.txt"
+            showPrompt(:saveAs, initial)
+        } else if state.overwritePath == buffer.path {
+            state.message = ""
+            try {
+                buffer.saveForce(null)
+            } catch (e) {
+                state.message = "error: " + e
+            }
+            state.overwritePath = null
+            updateStatus()
+        } else if buffer.diskChanged {
+            state.overwritePath = buffer.path
+            state.message = "file changed on disk; Cmd/Ctrl+S again to overwrite"
+            updateStatus()
+        } else {
+            state.message = ""
+            try {
+                buffer.save(null)
+            } catch (e) {
+                state.message = "error: " + e
+            }
+            updateStatus()
+        }
+    }
+
+    let saveAs = || {
+        let buffer = state.set.currentBuffer
+        let initial = if buffer.path != null { buffer.path } else { std.sys.cwd + "/untitled.txt" }
+        state.overwritePath = null
+        showPrompt(:saveAs, initial)
+    }
+
+    let closeBuffer = |force| {
+        let buffer = state.set.currentBuffer
+        if buffer.dirty and !force {
+            state.message = "buffer modified; save or undo first"
+            updateStatus()
+        } else {
+            state.set.closeCurrent()
+            state.message = ""
+            render()
+        }
+    }
+
+    let syncSelection = || {
+        state.set.currentBuffer.syncSelection(
+            state.rich.data.selectionStart,
+            state.rich.data.selectionEnd
+        )
+    }
+
+    let showSelection = || {
+        if state.overwritePath != null {
+            state.overwritePath = null
+            state.message = ""
+        }
+        let buffer = state.set.currentBuffer
+        state.rich.data.selectionStart = buffer.anchor
+        state.rich.data.selectionEnd = buffer.cursor
+        state.rich.markPaint()
+        updateStatus()
+    }
+
+    state.rich.data.onSelectionChanged = |anchor, cursor| {
+        state.set.currentBuffer.syncSelection(anchor, cursor)
+        updateStatus()
+    }
+
+    state.rich.on(ui.TextInputEvent, |e| {
+        let text = e.text
+        if text != null and text != "" and text != state.keyText {
+            syncSelection()
+            state.set.currentBuffer.insertText(text)
+            state.keyText = null
+            render()
+            e.consume()
+        } else {
+            state.keyText = null
+        }
+    })
+
+    state.rich.on(ui.KeyDownEvent, |e| {
+        syncSelection()
+        let buffer = state.set.currentBuffer
+        let command = (e.modifiers &&& 8) != 0 or (e.modifiers &&& 2) != 0
+        let shift = (e.modifiers &&& 1) != 0
+        let action = state.keymap.lookup(e.key, e.modifiers)
+        if action == :saveAs {
+            saveAs()
+            e.consume()
+        } else if action == :save {
+            saveCurrent()
+            e.consume()
+        } else if action == :open {
+            state.message = ""
+            showPrompt(:open, std.sys.cwd + "/")
+            e.consume()
+        } else if action == :newBuffer {
+            state.set.newBuffer("*scratch*")
+            state.message = ""
+            render()
+            e.consume()
+        } else if action == :nextBuffer {
+            state.set.next()
+            state.message = ""
+            render()
+            e.consume()
+        } else if action == :forceClose {
+            closeBuffer(true)
+            e.consume()
+        } else if action == :closeBuffer {
+            closeBuffer(false)
+            e.consume()
+        } else if action == :redo {
+            buffer.redo()
+            render()
+            e.consume()
+        } else if action == :undo {
+            buffer.undo()
+            render()
+            e.consume()
+        } else if action == :keybindings {
+            openConfig()
+            e.consume()
+        } else if action == :lineStart {
+            buffer.moveHome(shift)
+            showSelection()
+            e.consume()
+        } else if action == :lineEnd {
+            buffer.moveEnd(shift)
+            showSelection()
+            e.consume()
+        } else if e.key == :backspace {
+            buffer.deleteBackward()
+            render()
+            e.consume()
+        } else if e.key == :delete {
+            buffer.deleteForward()
+            render()
+            e.consume()
+        } else if e.key == :left {
+            buffer.moveHorizontal(-1, shift)
+            showSelection()
+            e.consume()
+        } else if e.key == :right {
+            buffer.moveHorizontal(1, shift)
+            showSelection()
+            e.consume()
+        } else if e.key == :up {
+            buffer.moveVertical(-1, shift)
+            showSelection()
+            e.consume()
+        } else if e.key == :down {
+            buffer.moveVertical(1, shift)
+            showSelection()
+            e.consume()
+        } else if e.key == :home {
+            buffer.moveHome(shift)
+            showSelection()
+            e.consume()
+        } else if e.key == :end {
+            buffer.moveEnd(shift)
+            showSelection()
+            e.consume()
+        } else if e.key == :enter {
+            buffer.insertText("\n")
+            render()
+            e.consume()
+        } else if e.key == :tab {
+            buffer.insertText("    ")
+            render()
+            e.consume()
+        } else if !command and e.text != null and e.text != "" and e.ime != true {
+            state.keyText = e.text
+            buffer.insertText(e.text)
+            render()
+            e.consume()
+        } else if command {
+            e.consume()
+        }
+    })
+
+    let addCircle = ui.Widgets.Button(font, "Add red circle", 150, 28, || {
+        let buffer = state.set.currentBuffer
+        buffer.insertEmbed({ id: state.nextEmbed, kind: :redCircle })
+        state.nextEmbed = state.nextEmbed + 1
+        render()
+        if state.rich.space != null {
+            state.rich.space.keyboard.focus(state.rich)
+        }
+    })
+    let toolbar = ui.Widgets.Row(ui.Insets.all(0), 6, [addCircle])
+
+    let editor = ui.Widgets.Col(ui.Insets.all(6), 4, [status, prompt, scroll, toolbar])
     editor.constraints.width = ui.Resizer.matchParent
     editor.constraints.height = ui.Resizer.matchParent
+
+    render()
     editor
 }
 

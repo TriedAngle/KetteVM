@@ -59,6 +59,11 @@ space.pulse()
 button.dispatchEvent(ClickEvent.create({}))
 Test.assert(clicks.value, 1)
 
+input.data.setValue("0123456789 0123456789 0123456789 0123456789 0123456789")
+space.pulse()
+space.pulse()
+Test.assert(input.data.viewport.data.scrollX > 0, true)
+
 let hidden = Widgets.Box(20, 20, rgb(1, 2, 3))
 space.root.addChild(hidden)
 space.pulse()

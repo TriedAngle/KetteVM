@@ -21,7 +21,7 @@ def check_asserts(root: Path, f: Path, runner: Path, std: list[Path]) -> tuple[b
     try:
         with os.fdopen(fd, "w") as h:
             h.write(source)
-        proc = run(root, [runner, *std, Path(tmp)])
+        proc = run(root, [*std, runner, Path(tmp)])
     finally:
         os.unlink(tmp)
     if proc.returncode != 0:

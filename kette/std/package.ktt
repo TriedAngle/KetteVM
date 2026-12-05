@@ -17,6 +17,7 @@
         { file: "collections/delay_scheduler.ktt", into: "std.collections.delay_scheduler" },
         { file: "collections/pool.ktt", into: "std.collections.pool" },
         { file: "main_thread.ktt", into: "std.main_thread" },
+        { file: "test.ktt", into: "std.test" },
         { file: "text/text.ktt", into: "std.text" },
     ]
 }

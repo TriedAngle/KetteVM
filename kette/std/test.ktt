@@ -1,0 +1,186 @@
+// Small test framework. The external runner appends `Test.summary()`, which
+// prints a `passed`/`failed` line followed by the assertion count.
+
+let* deepEqual = |a, b| {
+    if a == b {
+        return true
+    }
+    if Array.isArray(a) and Array.isArray(b) {
+        if a.length != b.length {
+            return false
+        }
+        let i = 0
+        while i < a.length {
+            if !deepEqual(a[i], b[i]) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+    if Object.isPlain(a) and Object.isPlain(b) {
+        let aNames = Object.getOwnPropertyNames(a)
+        let bNames = Object.getOwnPropertyNames(b)
+        if aNames.length != bNames.length {
+            return false
+        }
+        let i = 0
+        while i < aNames.length {
+            let name = aNames[i]
+            if !bNames.includes(name) {
+                return false
+            }
+            if !deepEqual(a[name], b[name]) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+    false
+}
+
+let Test = {
+    enabled: false
+    count: 0
+    failures: 0
+    cases: 0
+    failedCases: 0
+    caseName: null
+
+    reset: {
+        self.count = 0
+        self.failures = 0
+        self.cases = 0
+        self.failedCases = 0
+        self.caseName = null
+        self
+    }
+
+    fail: |message| {
+        self.count = self.count + 1
+        self.failures = self.failures + 1
+        print("FAIL: " + message)
+    }
+
+    assert: |actual, expected| {
+        self.count = self.count + 1
+        if !(actual == expected) {
+            self.failures = self.failures + 1
+            print("FAIL")
+            print(actual)
+            print(expected)
+        }
+        actual
+    }
+
+    assertNotEqual: |actual, unexpected| {
+        self.count = self.count + 1
+        if actual == unexpected {
+            self.failures = self.failures + 1
+            print("FAIL expected values to differ")
+            print(actual)
+        }
+        actual
+    }
+
+    assertTrue: |value| {
+        self.assert(value, true)
+    }
+
+    assertFalse: |value| {
+        self.assert(value, false)
+    }
+
+    assertNull: |value| {
+        self.assert(value, null)
+    }
+
+    assertDeep: |actual, expected| {
+        self.count = self.count + 1
+        if !deepEqual(actual, expected) {
+            self.failures = self.failures + 1
+            print("FAIL deep equality")
+            print(actual)
+            print(expected)
+        }
+        actual
+    }
+
+    assertThrows: |block| {
+        self.count = self.count + 1
+        let threw = false
+        let error = null
+        try {
+            block()
+        } catch (e) {
+            threw = true
+            error = e
+        }
+        if !threw {
+            self.failures = self.failures + 1
+            print("FAIL expected an exception")
+        }
+        error
+    }
+
+    case: |name, block| {
+        self.cases = self.cases + 1
+        let before = self.failures
+        self.caseName = name
+        let threw = false
+        try {
+            block()
+        } catch (e) {
+            threw = true
+            self.failures = self.failures + 1
+            print("FAIL " + name)
+            print(e)
+        }
+        if threw or self.failures > before {
+            self.failedCases = self.failedCases + 1
+            if !threw {
+                print("FAIL " + name)
+            }
+        }
+        self.caseName = null
+        self
+    }
+
+    run: |name, block| {
+        self.case(name, block)
+    }
+
+    // Top-level tests in library modules use this. It is a no-op unless the
+    // test runner enabled this process.
+    test: |name, block| {
+        if self.enabled {
+            self.case(name, block)
+        }
+        self
+    }
+
+    summary: {
+        if self.failures == 0 {
+            print("passed")
+        } else {
+            print("failed")
+            print(self.failures)
+        }
+        if self.cases > 0 {
+            print("cases " + self.cases + ", failed " + self.failedCases)
+        }
+        print(self.count)
+        self.failures == 0
+    }
+}
+
+let test = |name, block| {
+    Test.test(name, block)
+}
+
+{
+    Test,
+    test,
+    deepEqual,
+}

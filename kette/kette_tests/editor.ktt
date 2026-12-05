@@ -1,0 +1,180 @@
+// Editor integration: buffer rendering, typing, caret, prompts.
+globalThis.tool = {}
+std.packages.addRoot(tool, "kette/tools", "tool")
+std.packages.ensure("tool.editor")
+
+use std.ui {
+    ClickEvent, FlowLayout, Font, Insets, KeyDownEvent, KeyUpEvent, MouseDownEvent, OP_RECT, Paint,
+    Resizer, Space, TextInputEvent, rgb
+}
+
+globalThis.KETTE_EDITOR_KEYBINDS = "/tmp/kette_editor_test_no_keybinds.json"
+
+let font = Font.fromJson(
+    JSON.parse(std.sys.file.File.open("kette/kette_tests/assets/atlas.json").readText()),
+    20
+)
+
+let textOf = |rich| {
+    let text = ""
+    rich.data.items.forEach(|item| {
+        if item.kind == :text {
+            text = text + item.text
+        } else {
+            text = text + " "
+        }
+    })
+    text
+}
+
+let press = |space, key, modifiers| {
+    space.enqueueEvent(KeyDownEvent.create({ key: key, modifiers: modifiers }))
+    space.pulse()
+    space.enqueueEvent(KeyUpEvent.create({ key: key, modifiers: modifiers }))
+    space.pulse()
+}
+
+let caretCount = |space| {
+    let ops = Paint.flatten(space.list)
+    let carets = 0
+    let index = 0
+    while index < ops.length {
+        if ops[index] == OP_RECT {
+            if ops[index + 5] == rgb(30, 34, 42) {
+                carets = carets + 1
+            }
+            index = index + 6
+        } else {
+            index = index + 1
+        }
+    }
+    carets
+}
+
+let contains = |text, part| {
+    if part.size() > text.size() {
+        return false
+    }
+    let i = 0
+    let found = false
+    while i + part.size() <= text.size() {
+        if text.byteSlice(i, i + part.size()) == part {
+            found = true
+            break
+        }
+        i = i + 1
+    }
+    found
+}
+
+Test.case("editor builds and edits", || {
+    let editor = tool.editor.build(font)
+    let space = Space.new(600, 400)
+    space.root.addChild(editor)
+    space.pulse()
+
+    let status = editor.children[0]
+    let prompt = editor.children[1]
+    let scroll = editor.children[2]
+    let rich = scroll.data.content
+    Test.assert(rich.name, "richtext")
+    Test.assert(contains(status.data.text, "Ln "), true)
+    Test.assert(prompt.visible, 0)
+
+    rich.dispatchEvent(MouseDownEvent.create({ x: 30, y: 30 }))
+    space.enqueueEvent(TextInputEvent.create({ text: "X" }))
+    space.pulse()
+    Test.assert(contains(textOf(rich), "X"), true)
+
+    press(space, 87, 8)
+    Test.assert(contains(status.data.text, "modified"), true)
+
+    press(space, 90, 8)
+    Test.assert(contains(textOf(rich), "X"), false)
+
+    press(space, 90, 9)
+    Test.assert(contains(textOf(rich), "X"), true)
+
+    press(space, :backspace, 0)
+    Test.assert(contains(textOf(rich), "X"), false)
+})
+
+Test.case("embed red circle", || {
+    let editor = tool.editor.build(font)
+    let space = Space.new(600, 400)
+    space.root.addChild(editor)
+    space.pulse()
+    let scroll = editor.children[2]
+    let rich = scroll.data.content
+    let toolbar = editor.children[3]
+    let button = toolbar.children[0]
+
+    button.dispatchEvent(ClickEvent.create({}))
+    space.pulse()
+    let embeds = 0
+    rich.data.items.forEach(|item| {
+        if item.kind == :embed {
+            embeds = embeds + 1
+        }
+    })
+    Test.assert(embeds, 1)
+    Test.assert(rich.data.layout.embeds.length, 1)
+    Test.assert(rich.data.layout.embeds[0].w, 20)
+    Test.assert(rich.data.layout.embeds[0].h, 20)
+
+    press(space, :backspace, 0)
+    Test.assert(rich.data.layout.embeds.length, 0)
+    press(space, 90, 8)
+    Test.assert(rich.data.layout.embeds.length, 1)
+})
+
+Test.case("editor caret and save prompt", || {
+    let editor = tool.editor.build(font)
+    let space = Space.new(600, 400)
+    space.root.addChild(editor)
+    space.pulse()
+    let prompt = editor.children[1]
+    let scroll = editor.children[2]
+    let rich = scroll.data.content
+
+    rich.dispatchEvent(MouseDownEvent.create({ x: 30, y: 30 }))
+    rich.markPaint()
+    space.pulse()
+    Test.assert(caretCount(space) > 0, true)
+
+    let firstLine = rich.data.layout.lines[0]
+    let pad = rich.constraints.padding
+    space.enqueueEvent(MouseDownEvent.create({
+        x: rich.worldX + pad.l + firstLine.width + 100
+        y: rich.worldY + pad.t + firstLine.y + 4
+        button: 0
+    }))
+    space.pulse()
+    Test.assert(rich.data.selectionStart, rich.data.selectionEnd)
+    Test.assert(caretCount(space) > 0, true)
+    let lineEnd = FlowLayout.caretRect(rich.data, rich.data.selectionEnd)
+    Test.assert((lineEnd.x - firstLine.width).abs() < 0.01, true)
+    Test.assert(lineEnd.y, firstLine.y)
+
+    press(space, :enter, 0)
+    Test.assert(caretCount(space) > 0, true)
+    let nextLine = FlowLayout.caretRect(rich.data, rich.data.selectionEnd)
+    Test.assert(nextLine.y > firstLine.y, true)
+
+    press(space, 78, 8)
+    Test.assert(rich.data.layout.lines.length, 1)
+
+    press(space, 75, 8)
+    let config = space.root.children[space.root.children.length - 1]
+    Test.assert(config.name, "Keybindings")
+    Test.assert(config.visible, 1)
+    Test.assert(config.effects != null and config.effects.backdrop != null, true)
+    Test.assert(config.effects.backdrop.blur > 0, true)
+    press(space, :escape, 0)
+    Test.assert(config.visible, 0)
+
+    press(space, 83, 8)
+    Test.assert(prompt.visible, 1)
+    press(space, :escape, 0)
+    Test.assert(prompt.visible, 0)
+})

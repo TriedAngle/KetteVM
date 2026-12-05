@@ -17,9 +17,9 @@ let Key = ffi.enum({
     left: 263
     down: 264
     up: 265
+    home: 268
+    end: 269
     space: 32
-    r: 82
-    n: 78
 })
 let Action = ffi.enum({
     release: 0,
@@ -182,10 +182,11 @@ let PUNCT_SHIFT = {
 let key_text = |key, mods| {
     let shift = (mods &&& 1) != 0
     if key >= 65 and key <= 90 {
+        let index = key - 65
         if shift {
-            return LETTERS_UPPER[key - 65]
+            return LETTERS_UPPER.byteSlice(index, index + 1)
         }
-        return LETTERS[key - 65]
+        return LETTERS.byteSlice(index, index + 1)
     }
     if key >= 48 and key <= 57 {
         if shift {
@@ -203,7 +204,8 @@ let key_text = |key, mods| {
             }
             return shifted[key]
         }
-        return DIGITS[key - 48]
+        let index = key - 48
+        return DIGITS.byteSlice(index, index + 1)
     }
     if key == ' ' {
         return " "
@@ -580,5 +582,6 @@ let Window = {
     ClientApi,
     Key,
     Action,
+    keyText: key_text,
     raw,
 }

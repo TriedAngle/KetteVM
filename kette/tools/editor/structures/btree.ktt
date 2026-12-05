@@ -1,0 +1,1235 @@
+// Persistent B-tree rope. Leaves hold measured pieces: styled text or embeds.
+// All nodes share one shape; height 0 is a leaf. Pieces share one shape; an
+// embed is a piece with `embed != null` and `text == null`.
+use std.test { test, Test }
+
+let MAX_CHILDREN = 8
+let MIN_CHILDREN = 4
+
+// Leaf occupancy is weighted: every piece pays an object overhead. This keeps
+// style-heavy leaves bounded without a separate piece-count cap.
+let PIECE_WEIGHT = 8
+let MAX_LEAF_WEIGHT = 2048
+let MIN_LEAF_WEIGHT = 1024
+let MAX_INSERT_BYTES = (MAX_LEAF_WEIGHT / 2).floor()
+
+let Piece = {
+    text: null
+    embed: null
+    style: 0
+    units: 0
+    bytes: 0
+    scalars: 0
+    lines: 0
+}
+
+let Node = {
+    height: 0
+    children: null
+    childUnits: null
+    childBytes: null
+    childScalars: null
+    childLines: null
+    childEmbeds: null
+    pieces: null
+    units: 0
+    bytes: 0
+    scalars: 0
+    lines: 0
+    embeds: 0
+    weight: 0
+}
+
+let utf8Floor = |bytes, offset| {
+    let index = offset
+    while index > 0 and index < bytes.size and (bytes[index] &&& 192) == 128 {
+        index = index - 1
+    }
+    index
+}
+
+let utf8Ceil = |bytes, offset| {
+    let index = offset
+    while index < bytes.size and (bytes[index] &&& 192) == 128 {
+        index = index + 1
+    }
+    index
+}
+
+let pieceFromBytes = |bytes, style| {
+    if bytes == null or bytes.size == 0 {
+        return null
+    }
+    let piece = Piece.clone()
+    piece.text = bytes
+    piece.embed = null
+    piece.style = style
+    piece.units = bytes.size
+    piece.bytes = bytes.size
+    let scalars = 0
+    let lines = 0
+    let i = 0
+    while i < bytes.size {
+        let byte = bytes[i]
+        if (byte &&& 192) != 128 {
+            scalars = scalars + 1
+        }
+        if byte == 10 {
+            lines = lines + 1
+        }
+        i = i + 1
+    }
+    piece.scalars = scalars
+    piece.lines = lines
+    piece
+}
+
+let pieceFromEmbed = |embed, style| {
+    let piece = Piece.clone()
+    piece.text = null
+    piece.embed = embed
+    piece.style = style
+    piece.units = 1
+    piece.bytes = 0
+    piece.scalars = 0
+    piece.lines = 0
+    piece
+}
+
+let pieceConcat = |a, b| {
+    let bytes = ByteArray.new(a.bytes + b.bytes)
+    bytes.copyFrom(0, a.text, 0, a.bytes)
+    bytes.copyFrom(a.bytes, b.text, 0, b.bytes)
+    pieceFromBytes(bytes, a.style)
+}
+
+let splitPiece = |piece, offset| {
+    if piece == null or offset <= 0 {
+        return [null, piece]
+    }
+    if offset >= piece.units {
+        return [piece, null]
+    }
+    if piece.embed != null {
+        return [null, piece]
+    }
+    let at = utf8Floor(piece.text, offset)
+    if at <= 0 {
+        return [null, piece]
+    }
+    if at >= piece.units {
+        return [piece, null]
+    }
+    [
+        pieceFromBytes(piece.text.slice(0, at), piece.style),
+        pieceFromBytes(piece.text.slice(at, piece.bytes), piece.style),
+    ]
+}
+
+let pieceSlice = |piece, start, end| {
+    if piece == null or start >= end {
+        return null
+    }
+    if piece.embed != null {
+        if start <= 0 and end >= 1 {
+            return piece
+        }
+        return null
+    }
+    let from = start
+    let to = end
+    if from < 0 {
+        from = 0
+    }
+    if to > piece.units {
+        to = piece.units
+    }
+    from = utf8Floor(piece.text, from)
+    to = utf8Floor(piece.text, to)
+    if from >= to {
+        return null
+    }
+    pieceFromBytes(piece.text.slice(from, to), piece.style)
+}
+
+let coalescePieces = |pieces| {
+    let out = []
+    let i = 0
+    while i < pieces.length {
+        let piece = pieces[i]
+        if piece != null and piece.units > 0 {
+            let last = if out.length > 0 { out[out.length - 1] } else { null }
+            if last != null and last.embed == null and piece.embed == null and
+                last.style == piece.style {
+                out[out.length - 1] = pieceConcat(last, piece)
+            } else {
+                out.push(piece)
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+let makeLeaf = |pieces| {
+    let clean = coalescePieces(pieces)
+    if clean.length == 0 {
+        return null
+    }
+    let node = Node.clone()
+    node.height = 0
+    node.children = null
+    node.childUnits = null
+    node.childBytes = null
+    node.childScalars = null
+    node.childLines = null
+    node.childEmbeds = null
+    node.pieces = clean
+    let units = 0
+    let bytes = 0
+    let scalars = 0
+    let lines = 0
+    let embeds = 0
+    let weight = 0
+    let i = 0
+    while i < clean.length {
+        let piece = clean[i]
+        units = units + piece.units
+        bytes = bytes + piece.bytes
+        scalars = scalars + piece.scalars
+        lines = lines + piece.lines
+        if piece.embed != null {
+            embeds = embeds + 1
+        }
+        weight = weight + piece.units + PIECE_WEIGHT
+        i = i + 1
+    }
+    node.units = units
+    node.bytes = bytes
+    node.scalars = scalars
+    node.lines = lines
+    node.embeds = embeds
+    node.weight = weight
+    node
+}
+
+let makeInternal = |children| {
+    let clean = []
+    let i = 0
+    while i < children.length {
+        if children[i] != null {
+            clean.push(children[i])
+        }
+        i = i + 1
+    }
+    if clean.length == 0 {
+        return null
+    }
+    let node = Node.clone()
+    node.height = clean[0].height + 1
+    node.children = clean
+    node.childUnits = []
+    node.childBytes = []
+    node.childScalars = []
+    node.childLines = []
+    node.childEmbeds = []
+    node.pieces = null
+    let units = 0
+    let bytes = 0
+    let scalars = 0
+    let lines = 0
+    let embeds = 0
+    let weight = 0
+    i = 0
+    while i < clean.length {
+        let child = clean[i]
+        node.childUnits.push(child.units)
+        node.childBytes.push(child.bytes)
+        node.childScalars.push(child.scalars)
+        node.childLines.push(child.lines)
+        node.childEmbeds.push(child.embeds)
+        units = units + child.units
+        bytes = bytes + child.bytes
+        scalars = scalars + child.scalars
+        lines = lines + child.lines
+        embeds = embeds + child.embeds
+        weight = weight + child.weight
+        i = i + 1
+    }
+    node.units = units
+    node.bytes = bytes
+    node.scalars = scalars
+    node.lines = lines
+    node.embeds = embeds
+    node.weight = weight
+    node
+}
+
+let nodeUnderfull = |node| {
+    if node.height == 0 {
+        return node.weight < MIN_LEAF_WEIGHT
+    }
+    node.children.length < MIN_CHILDREN
+}
+
+let nodeOverfull = |node| {
+    if node.height == 0 {
+        return node.weight > MAX_LEAF_WEIGHT
+    }
+    node.children.length > MAX_CHILDREN
+}
+
+let concatArrays = |a, b| {
+    let out = []
+    let i = 0
+    while i < a.length {
+        out.push(a[i])
+        i = i + 1
+    }
+    i = 0
+    while i < b.length {
+        out.push(b[i])
+        i = i + 1
+    }
+    out
+}
+
+let insertIntoPieces = |pieces, pos, insert| {
+    let out = []
+    let acc = 0
+    let inserted = false
+    let i = 0
+    while i < pieces.length {
+        let piece = pieces[i]
+        let end = acc + piece.units
+        if !inserted and pos <= acc {
+            out.push(insert)
+            inserted = true
+        }
+        if !inserted and pos < end {
+            let parts = splitPiece(piece, pos - acc)
+            if parts[0] != null {
+                out.push(parts[0])
+            }
+            out.push(insert)
+            if parts[1] != null {
+                out.push(parts[1])
+            }
+            inserted = true
+        } else {
+            out.push(piece)
+        }
+        acc = end
+        i = i + 1
+    }
+    if !inserted {
+        out.push(insert)
+    }
+    coalescePieces(out)
+}
+
+let removeFromPieces = |pieces, start, end| {
+    let out = []
+    let acc = 0
+    let i = 0
+    while i < pieces.length {
+        let piece = pieces[i]
+        let pieceStart = acc
+        let pieceEnd = acc + piece.units
+        if pieceEnd <= start or pieceStart >= end {
+            out.push(piece)
+        } else {
+            let from = 0
+            let to = piece.units
+            if start > pieceStart {
+                from = start - pieceStart
+            }
+            if end < pieceEnd {
+                to = end - pieceStart
+            }
+            if from > 0 {
+                let left = splitPiece(piece, from)
+                if left[0] != null {
+                    out.push(left[0])
+                }
+            }
+            if to < piece.units {
+                let right = splitPiece(piece, to)
+                if right[1] != null {
+                    out.push(right[1])
+                }
+            }
+        }
+        acc = pieceEnd
+        i = i + 1
+    }
+    coalescePieces(out)
+}
+
+let splitPiecesAtWeight = |pieces, target| {
+    let left = []
+    let right = []
+    let acc = 0
+    let crossed = false
+    let i = 0
+    while i < pieces.length {
+        let piece = pieces[i]
+        let weight = piece.units + PIECE_WEIGHT
+        if crossed {
+            right.push(piece)
+        } else if acc + weight <= target {
+            left.push(piece)
+            acc = acc + weight
+        } else if acc >= target {
+            crossed = true
+            right.push(piece)
+        } else {
+            let room = target - acc
+            if piece.embed != null {
+                left.push(piece)
+                acc = acc + weight
+            } else {
+                let at = utf8Floor(piece.text, room)
+                if at <= 0 {
+                    crossed = true
+                    right.push(piece)
+                } else if at >= piece.units {
+                    left.push(piece)
+                    acc = acc + weight
+                } else {
+                    let parts = splitPiece(piece, at)
+                    if parts[0] != null {
+                        left.push(parts[0])
+                    }
+                    if parts[1] != null {
+                        right.push(parts[1])
+                    }
+                    crossed = true
+                }
+            }
+        }
+        i = i + 1
+    }
+    if left.length == 0 and right.length > 0 {
+        left.push(right[0])
+        right = right.slice(1, right.length)
+    }
+    if right.length == 0 and left.length > 0 {
+        right.push(left[left.length - 1])
+        left = left.slice(0, left.length - 1)
+    }
+    [left, right]
+}
+
+let splitLeaf = |leaf| {
+    let parts = splitPiecesAtWeight(leaf.pieces, (leaf.weight / 2).floor())
+    let left = makeLeaf(parts[0])
+    let right = makeLeaf(parts[1])
+    if left == null or right == null {
+        throw "btree leaf cannot be split"
+    }
+    [left, right]
+}
+
+let mergeNodes = |a, b| {
+    if a.height != b.height {
+        throw "btree merge height mismatch"
+    }
+    if a.height == 0 {
+        let merged = makeLeaf(concatArrays(a.pieces, b.pieces))
+        if merged == null {
+            return [null]
+        }
+        if merged.weight <= MAX_LEAF_WEIGHT {
+            return [merged]
+        }
+        let parts = splitPiecesAtWeight(merged.pieces, (merged.weight / 2).floor())
+        let left = makeLeaf(parts[0])
+        let right = makeLeaf(parts[1])
+        if left == null or right == null {
+            throw "btree merged leaf cannot be split"
+        }
+        return [left, right]
+    }
+    let merged = concatArrays(a.children, b.children)
+    if merged.length <= MAX_CHILDREN {
+        return [makeInternal(merged)]
+    }
+    let middle = (merged.length / 2).floor()
+    [
+        makeInternal(merged.slice(0, middle)),
+        makeInternal(merged.slice(middle, merged.length)),
+    ]
+}
+
+let* insertNode = |node, pos, insert| {
+    if node == null {
+        return [makeLeaf([insert]), null]
+    }
+    if node.height == 0 {
+        let leaf = makeLeaf(insertIntoPieces(node.pieces, pos, insert))
+        if nodeOverfull(leaf) {
+            let parts = splitLeaf(leaf)
+            return [parts[0], parts[1]]
+        }
+        return [leaf, null]
+    }
+
+    let index = 0
+    let acc = 0
+    while index < node.children.length - 1 {
+        let end = acc + node.childUnits[index]
+        if pos < end {
+            break
+        }
+        acc = end
+        index = index + 1
+    }
+    let result = insertNode(node.children[index], pos - acc, insert)
+    let children = []
+    let i = 0
+    while i < node.children.length {
+        if i == index {
+            children.push(result[0])
+            if result[1] != null {
+                children.push(result[1])
+            }
+        } else {
+            children.push(node.children[i])
+        }
+        i = i + 1
+    }
+    if children.length > MAX_CHILDREN {
+        let middle = (children.length / 2).floor()
+        return [
+            makeInternal(children.slice(0, middle)),
+            makeInternal(children.slice(middle, children.length)),
+        ]
+    }
+    [makeInternal(children), null]
+}
+
+let repairChildren = |children| {
+    let list = children
+    let changed = true
+    while changed {
+        changed = false
+        let i = 0
+        while i < list.length {
+            if list.length > 1 and nodeUnderfull(list[i]) {
+                let leftIndex = if i > 0 { i - 1 } else { i }
+                let rightIndex = leftIndex + 1
+                let parts = mergeNodes(list[leftIndex], list[rightIndex])
+                let next = []
+                let j = 0
+                while j < list.length {
+                    if j == leftIndex {
+                        let k = 0
+                        while k < parts.length {
+                            if parts[k] != null {
+                                next.push(parts[k])
+                            }
+                            k = k + 1
+                        }
+                        j = rightIndex + 1
+                    } else {
+                        next.push(list[j])
+                        j = j + 1
+                    }
+                }
+                list = next
+                changed = true
+                break
+            }
+            i = i + 1
+        }
+    }
+    list
+}
+
+let* removeNode = |node, start, end| {
+    if node == null {
+        return [null, false]
+    }
+    if node.height == 0 {
+        let pieces = removeFromPieces(node.pieces, start, end)
+        if pieces.length == 0 {
+            return [null, false]
+        }
+        let leaf = makeLeaf(pieces)
+        return [leaf, nodeUnderfull(leaf)]
+    }
+
+    let children = []
+    let acc = 0
+    let i = 0
+    while i < node.children.length {
+        let child = node.children[i]
+        let childUnits = node.childUnits[i]
+        let childEnd = acc + childUnits
+        if childEnd <= start or acc >= end {
+            children.push(child)
+        } else {
+            let from = 0
+            let to = childUnits
+            if start > acc {
+                from = start - acc
+            }
+            if end < childEnd {
+                to = end - acc
+            }
+            let result = removeNode(child, from, to)
+            if result[0] != null {
+                children.push(result[0])
+            }
+        }
+        acc = childEnd
+        i = i + 1
+    }
+    if children.length == 0 {
+        return [null, false]
+    }
+    children = repairChildren(children)
+    let repaired = makeInternal(children)
+    [repaired, children.length < MIN_CHILDREN]
+}
+
+let pullUpRoot = |root| {
+    let current = root
+    while current != null and current.height > 0 and current.children.length == 1 {
+        current = current.children[0]
+    }
+    if current != null and current.height > 0 and current.children.length == 0 {
+        return null
+    }
+    current
+}
+
+let countLines = |bytes, start, end| {
+    let lines = 0
+    let i = start
+    while i < end {
+        if bytes[i] == 10 {
+            lines = lines + 1
+        }
+        i = i + 1
+    }
+    lines
+}
+
+let* forEachNode = |node, start, end, sink| {
+    if node == null or start >= end {
+        return 0
+    }
+    if node.height == 0 {
+        let acc = 0
+        let i = 0
+        while i < node.pieces.length {
+            let piece = node.pieces[i]
+            let pieceStart = acc
+            let pieceEnd = acc + piece.units
+            if pieceEnd > start and pieceStart < end {
+                let from = 0
+                let to = piece.units
+                if start > pieceStart {
+                    from = start - pieceStart
+                }
+                if end < pieceEnd {
+                    to = end - pieceStart
+                }
+                let sliced = pieceSlice(piece, from, to)
+                if sliced != null {
+                    sink(sliced)
+                }
+            }
+            acc = pieceEnd
+            i = i + 1
+        }
+    } else {
+        let acc = 0
+        let i = 0
+        while i < node.children.length {
+            let child = node.children[i]
+            let childEnd = acc + node.childUnits[i]
+            if childEnd > start and acc < end {
+                let from = 0
+                let to = child.units
+                if start > acc {
+                    from = start - acc
+                }
+                if end < childEnd {
+                    to = end - acc
+                }
+                forEachNode(child, from, to, sink)
+            }
+            acc = childEnd
+            i = i + 1
+        }
+    }
+    0
+}
+
+let* lineOfNode = |node, pos| {
+    if node == null or pos <= 0 {
+        return 0
+    }
+    if node.height == 0 {
+        let remaining = pos
+        let lines = 0
+        let i = 0
+        while i < node.pieces.length and remaining > 0 {
+            let piece = node.pieces[i]
+            if remaining >= piece.units {
+                lines = lines + piece.lines
+                remaining = remaining - piece.units
+            } else {
+                if piece.embed == null {
+                    lines = lines + countLines(piece.text, 0, remaining)
+                }
+                remaining = 0
+            }
+            i = i + 1
+        }
+        return lines
+    }
+    let remaining = pos
+    let lines = 0
+    let result = -1
+    let i = 0
+    while i < node.children.length {
+        let childUnits = node.childUnits[i]
+        if remaining <= childUnits {
+            result = lines + lineOfNode(node.children[i], remaining)
+            break
+        }
+        lines = lines + node.childLines[i]
+        remaining = remaining - childUnits
+        i = i + 1
+    }
+    if result < 0 {
+        result = lines
+    }
+    result
+}
+
+let afterNthNewline = |bytes, n| {
+    let count = 0
+    let result = -1
+    let i = 0
+    while i < bytes.size {
+        if bytes[i] == 10 {
+            count = count + 1
+            if count == n {
+                result = i + 1
+                break
+            }
+        }
+        i = i + 1
+    }
+    result
+}
+
+let* lineStartNode = |node, line| {
+    if node == null or line <= 0 {
+        return 0
+    }
+    if node.height == 0 {
+        let remaining = line
+        let acc = 0
+        let result = -1
+        let i = 0
+        while i < node.pieces.length {
+            let piece = node.pieces[i]
+            if remaining <= 0 {
+                result = acc
+                break
+            }
+            if piece.lines >= remaining and piece.embed == null {
+                let at = afterNthNewline(piece.text, remaining)
+                if at >= 0 {
+                    result = acc + at
+                    break
+                }
+            }
+            remaining = remaining - piece.lines
+            acc = acc + piece.units
+            i = i + 1
+        }
+        if result < 0 {
+            result = acc
+        }
+        return result
+    }
+    let remaining = line
+    let acc = 0
+    let result = -1
+    let i = 0
+    while i < node.children.length {
+        let childLines = node.childLines[i]
+        if remaining <= childLines {
+            result = acc + lineStartNode(node.children[i], remaining)
+            break
+        }
+        remaining = remaining - childLines
+        acc = acc + node.childUnits[i]
+        i = i + 1
+    }
+    if result < 0 {
+        result = acc
+    }
+    result
+}
+
+let* isBoundaryNode = |node, pos| {
+    if node == null {
+        return pos == 0
+    }
+    if pos <= 0 or pos >= node.units {
+        return true
+    }
+    if node.height == 0 {
+        let acc = 0
+        let result = true
+        let i = 0
+        while i < node.pieces.length {
+            let piece = node.pieces[i]
+            let end = acc + piece.units
+            if pos <= end {
+                if pos == acc or pos == end {
+                    result = true
+                } else if piece.embed != null {
+                    result = true
+                } else {
+                    let index = pos - acc
+                    result = (piece.text[index] &&& 192) != 128
+                }
+                break
+            }
+            acc = end
+            i = i + 1
+        }
+        return result
+    }
+    let acc = 0
+    let result = true
+    let i = 0
+    while i < node.children.length {
+        let childUnits = node.childUnits[i]
+        if pos < acc + childUnits {
+            result = isBoundaryNode(node.children[i], pos - acc)
+            break
+        }
+        if pos == acc + childUnits {
+            result = true
+            break
+        }
+        acc = acc + childUnits
+        i = i + 1
+    }
+    result
+}
+
+let* byteAtNode = |node, pos| {
+    if node == null or pos < 0 or pos >= node.units {
+        return -1
+    }
+    if node.height == 0 {
+        let acc = 0
+        let result = -1
+        let i = 0
+        while i < node.pieces.length {
+            let piece = node.pieces[i]
+            let end = acc + piece.units
+            if pos < end {
+                if piece.embed == null {
+                    result = piece.text[pos - acc]
+                }
+                break
+            }
+            acc = end
+            i = i + 1
+        }
+        return result
+    }
+    let acc = 0
+    let result = -1
+    let i = 0
+    while i < node.children.length {
+        let childUnits = node.childUnits[i]
+        if pos < acc + childUnits {
+            result = byteAtNode(node.children[i], pos - acc)
+            break
+        }
+        acc = acc + childUnits
+        i = i + 1
+    }
+    result
+}
+
+let* checkNode = |node, isRoot| {
+    if node == null {
+        return -1
+    }
+    if node.height == 0 {
+        if node.children != null or node.pieces == null or node.pieces.length == 0 {
+            throw "btree leaf shape is invalid"
+        }
+        let units = 0
+        let bytes = 0
+        let scalars = 0
+        let lines = 0
+        let embeds = 0
+        let weight = 0
+        let i = 0
+        while i < node.pieces.length {
+            let piece = node.pieces[i]
+            if piece == null or piece.units <= 0 {
+                throw "btree leaf has an empty piece"
+            }
+            if piece.embed != null {
+                if piece.text != null or piece.units != 1 or piece.bytes != 0 {
+                    throw "btree embed piece is invalid"
+                }
+                embeds = embeds + 1
+            } else {
+                if piece.text == null or piece.text.size != piece.bytes or
+                    piece.bytes != piece.units {
+                    throw "btree text piece is invalid"
+                }
+            }
+            units = units + piece.units
+            bytes = bytes + piece.bytes
+            scalars = scalars + piece.scalars
+            lines = lines + piece.lines
+            weight = weight + piece.units + PIECE_WEIGHT
+            i = i + 1
+        }
+        if node.units != units or node.bytes != bytes or node.scalars != scalars or
+            node.lines != lines or node.embeds != embeds or node.weight != weight {
+            throw "btree leaf summary is stale"
+        }
+        if weight > MAX_LEAF_WEIGHT {
+            throw "btree leaf is overfull"
+        }
+        if !isRoot and weight < MIN_LEAF_WEIGHT {
+            throw "btree leaf is underfull"
+        }
+        return 0
+    }
+
+    if node.pieces != null or node.children == null {
+        throw "btree internal shape is invalid"
+    }
+    let count = node.children.length
+    if count == 0 {
+        throw "btree internal node is empty"
+    }
+    if isRoot and count < 2 {
+        throw "btree root has fewer than two children"
+    }
+    if !isRoot and count < MIN_CHILDREN {
+        throw "btree internal node is underfull"
+    }
+    if count > MAX_CHILDREN {
+        throw "btree internal node is overfull"
+    }
+    if node.childUnits.length != count or node.childBytes.length != count or
+        node.childScalars.length != count or node.childLines.length != count or
+        node.childEmbeds.length != count {
+        throw "btree child summary arrays are misaligned"
+    }
+    let units = 0
+    let bytes = 0
+    let scalars = 0
+    let lines = 0
+    let embeds = 0
+    let weight = 0
+    let i = 0
+    while i < count {
+        let child = node.children[i]
+        if child == null or child.height != node.height - 1 {
+            throw "btree child height mismatch"
+        }
+        let height = checkNode(child, false)
+        if height != node.height - 1 {
+            throw "btree subtree height mismatch"
+        }
+        if node.childUnits[i] != child.units or node.childBytes[i] != child.bytes or
+            node.childScalars[i] != child.scalars or node.childLines[i] != child.lines or
+            node.childEmbeds[i] != child.embeds {
+            throw "btree parent summary is stale"
+        }
+        units = units + child.units
+        bytes = bytes + child.bytes
+        scalars = scalars + child.scalars
+        lines = lines + child.lines
+        embeds = embeds + child.embeds
+        weight = weight + child.weight
+        i = i + 1
+    }
+    if node.units != units or node.bytes != bytes or node.scalars != scalars or
+        node.lines != lines or node.embeds != embeds or node.weight != weight {
+        throw "btree internal summary is stale"
+    }
+    node.height
+}
+
+let BTreeTraits = {
+    new: {
+        let tree = self.clone()
+        tree.root = null
+        tree
+    }
+
+    withRoot: |root| {
+        let tree = self.clone()
+        tree.root = root
+        tree
+    }
+
+    units>>: {
+        if self.root == null { 0 } else { self.root.units }
+    }
+
+    bytes>>: {
+        if self.root == null { 0 } else { self.root.bytes }
+    }
+
+    scalars>>: {
+        if self.root == null { 0 } else { self.root.scalars }
+    }
+
+    lineBreaks>>: {
+        if self.root == null { 0 } else { self.root.lines }
+    }
+
+    lineCount>>: {
+        if self.root == null { 1 } else { self.root.lines + 1 }
+    }
+
+    embeds>>: {
+        if self.root == null { 0 } else { self.root.embeds }
+    }
+
+    insert: |pos, text| {
+        self.insertStyled(pos, text, 0)
+    }
+
+    insertStyled: |pos, text, style| {
+        if pos < 0 or pos > self.units or !self.isBoundary(pos) {
+            throw "btree insert position out of range"
+        }
+        if text == null or text.size() == 0 {
+            return self
+        }
+        let bytes = ByteArray.fromText(text)
+        let root = self.root
+        let at = pos
+        let offset = 0
+        while offset < bytes.size {
+            let take = bytes.size - offset
+            if take > MAX_INSERT_BYTES {
+                take = utf8Floor(bytes, offset + MAX_INSERT_BYTES) - offset
+            }
+            if take <= 0 {
+                take = utf8Ceil(bytes, offset + 1) - offset
+            }
+            let piece = pieceFromBytes(bytes.slice(offset, offset + take), style)
+            let result = insertNode(root, at, piece)
+            root = result[0]
+            if result[1] != null {
+                root = makeInternal([root, result[1]])
+            }
+            offset = offset + take
+            at = at + take
+        }
+        self.withRoot(root)
+    }
+
+    insertEmbed: |pos, embed| {
+        self.insertEmbedStyled(pos, embed, 0)
+    }
+
+    insertEmbedStyled: |pos, embed, style| {
+        if pos < 0 or pos > self.units or !self.isBoundary(pos) {
+            throw "btree insert position out of range"
+        }
+        if embed == null {
+            throw "btree embed is null"
+        }
+        let result = insertNode(self.root, pos, pieceFromEmbed(embed, style))
+        let root = result[0]
+        if result[1] != null {
+            root = makeInternal([root, result[1]])
+        }
+        self.withRoot(root)
+    }
+
+    remove: |start, end| {
+        if start < 0 or end < start or end > self.units or
+            !self.isBoundary(start) or !self.isBoundary(end) {
+            throw "btree remove range out of range"
+        }
+        if start == end or self.root == null {
+            return self
+        }
+        if start == 0 and end == self.units {
+            return self.withRoot(null)
+        }
+        let result = removeNode(self.root, start, end)
+        self.withRoot(pullUpRoot(result[0]))
+    }
+
+    replace: |start, end, text| {
+        self.replaceStyled(start, end, text, 0)
+    }
+
+    replaceStyled: |start, end, text, style| {
+        self.remove(start, end).insertStyled(start, text, style)
+    }
+
+    forEach: |start, end, sink| {
+        if start < 0 or end < start or end > self.units {
+            throw "btree range out of range"
+        }
+        forEachNode(self.root, start, end, sink)
+        self
+    }
+
+    slice: |start, end| {
+        let pieces = []
+        self.forEach(start, end, |piece| {
+            pieces.push(piece)
+        })
+        pieces
+    }
+
+    textRange: |start, end| {
+        let parts = []
+        self.forEach(start, end, |piece| {
+            if piece.embed == null {
+                parts.push(piece.text.text(0, piece.bytes))
+            } else {
+                parts.push(" ")
+            }
+        })
+        parts.join("")
+    }
+
+    text: {
+        self.textRange(0, self.units)
+    }
+
+    lineOf: |pos| {
+        if pos < 0 or pos > self.units {
+            throw "btree position out of range"
+        }
+        lineOfNode(self.root, pos)
+    }
+
+    lineStart: |line| {
+        if line < 0 {
+            throw "btree line out of range"
+        }
+        if self.root == null {
+            return 0
+        }
+        if line > self.root.lines {
+            return self.root.units
+        }
+        lineStartNode(self.root, line)
+    }
+
+    lineEnd: |line| {
+        if line < 0 {
+            throw "btree line out of range"
+        }
+        if self.root == null {
+            return 0
+        }
+        if line >= self.root.lines {
+            return self.root.units
+        }
+        let next = lineStartNode(self.root, line + 1)
+        if next > 0 and byteAtNode(self.root, next - 1) == 10 {
+            return next - 1
+        }
+        next
+    }
+
+    isBoundary: |pos| {
+        if pos < 0 or pos > self.units {
+            return false
+        }
+        isBoundaryNode(self.root, pos)
+    }
+
+    nextBoundary: |pos| {
+        if pos < 0 or pos >= self.units {
+            return self.units
+        }
+        let next = pos + 1
+        while next < self.units and !isBoundaryNode(self.root, next) {
+            next = next + 1
+        }
+        next
+    }
+
+    prevBoundary: |pos| {
+        if pos <= 0 {
+            return 0
+        }
+        if pos > self.units {
+            pos = self.units
+        }
+        let previous = pos - 1
+        while previous > 0 and !isBoundaryNode(self.root, previous) {
+            previous = previous - 1
+        }
+        previous
+    }
+
+    assertValid: {
+        if self.root != null {
+            checkNode(self.root, true)
+        }
+        true
+    }
+}
+
+let BTree = {
+    traits*: BTreeTraits
+    root: null
+}
+
+test("btree: text round trip", || {
+    let tree = BTree.new().insert(0, "hello world")
+    tree = tree.insert(5, ",")
+    Test.assert(tree.text(), "hello, world")
+    tree = tree.remove(0, 7)
+    Test.assert(tree.text(), "world")
+    Test.assert(tree.assertValid(), true)
+})
+
+test("btree: embed round trip", || {
+    let tree = BTree.new().insert(0, "ab")
+    tree = tree.insertEmbed(1, { id: 1 })
+    Test.assert(tree.units, 3)
+    Test.assert(tree.embeds, 1)
+    Test.assert(tree.text(), "a b")
+    tree = tree.remove(1, 2)
+    Test.assert(tree.embeds, 0)
+    Test.assert(tree.text(), "ab")
+    Test.assert(tree.assertValid(), true)
+})
+
+{
+    BTree,
+    Piece,
+    Node,
+    MAX_CHILDREN,
+    MIN_CHILDREN,
+    PIECE_WEIGHT,
+    MAX_LEAF_WEIGHT,
+    MIN_LEAF_WEIGHT,
+}

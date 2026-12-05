@@ -1,6 +1,9 @@
 {
-    requires: ["std", "std.ui"]
+    requires: ["std", "std.ui", "std.sys"]
     units: [
+        { file: "structures/btree.ktt", into: "tool.editor.structures.btree" },
+        { file: "keymap.ktt", into: "tool.editor.keymap" },
+        { file: "buffer.ktt", into: "tool.editor.buffer" },
         { file: "editor.ktt", into: "tool.editor" },
     ]
 }
