@@ -412,7 +412,7 @@ let SpaceTraits = {
             y1: h
             version: 0
         }]
-        s.layoutDirty = []
+        s.elementsNeedingLayout = []
         s.paintDirty = []
         s.damages = []
         s.damageQueued = []
@@ -441,14 +441,14 @@ let SpaceTraits = {
         s.filter(SpaceResizeEvent, |e| {
             s.root.w = e.width
             s.root.h = e.height
-            s.root.markLayout()
+            s.root.requestLayout()
             s.invalidatePaint()
             s.markAllGroups()
         })
         root.space = s
         root.layoutQueued = 1
         root.paintQueued = 1
-        s.layoutDirty.push(root)
+        s.elementsNeedingLayout.push(root)
         s.paintDirty.push(root)
         s.queueGroup(root)
         s
@@ -540,7 +540,7 @@ let SpaceTraits = {
             !self.tasks.isEmpty() or
             !self.events.isEmpty() or
             self.animations.length > 0 or
-            self.layoutDirty.length > 0 or
+            self.elementsNeedingLayout.length > 0 or
             self.paintDirty.length > 0
     }
 
@@ -686,7 +686,21 @@ let SpaceTraits = {
                     let h = r.h
                     if r.constraints.width.kind == :exact { w = r.constraints.width.value }
                     if r.constraints.height.kind == :exact { h = r.constraints.height.value }
-                    let m = r.measure(Spec.exact(w), Spec.exact(h))
+                    let wSpec = if r == self.root {
+                        Spec.exact(w)
+                    } else if r.previousWSpec != null {
+                        r.previousWSpec
+                    } else {
+                        Spec.exact(w)
+                    }
+                    let hSpec = if r == self.root {
+                        Spec.exact(h)
+                    } else if r.previousHSpec != null {
+                        r.previousHSpec
+                    } else {
+                        Spec.exact(h)
+                    }
+                    let m = r.measure(wSpec, hSpec)
                     if r == self.root {
                         r.arrange(0, 0, m.w, m.h)
                     } else {
@@ -698,9 +712,9 @@ let SpaceTraits = {
             }
         }
         let* passes = |pass| {
-            if self.layoutDirty.length > 0 and pass < 100 {
-                let queue = self.layoutDirty
-                self.layoutDirty = []
+            if self.elementsNeedingLayout.length > 0 and pass < 100 {
+                let queue = self.elementsNeedingLayout
+                self.elementsNeedingLayout = []
                 let roots = self.extractRoots(queue)
                 runRoots(roots, 0)
                 if pass + 1 == 50 { print("ui: 50 layout passes") }
@@ -716,7 +730,7 @@ let SpaceTraits = {
         self.root.invalidatePaintTree()
         self.paintDirty = []
         self.root.paintQueued = 0
-        self.root.markPaint()
+        self.root.invalidate()
         self.renderVersion = self.renderVersion + 1
         self
     }
@@ -1185,7 +1199,7 @@ let SpaceTraits = {
             failure = e
         }
 
-        if !self.tasks.isEmpty() or !self.events.isEmpty() or self.layoutDirty.length > 0 or self.paintDirty.length > 0 {
+        if !self.tasks.isEmpty() or !self.events.isEmpty() or self.elementsNeedingLayout.length > 0 or self.paintDirty.length > 0 {
             self.requestPulse()
         }
 
@@ -1222,7 +1236,7 @@ let Space = {
     frameId: 0
     settleLock: null
     settleWaiters: null
-    layoutDirty: null
+    elementsNeedingLayout: null
     paintDirty: null
     paintVersion: 0
     cursor: "arrow"

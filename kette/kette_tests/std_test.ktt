@@ -11,6 +11,37 @@ Test.case("deep equality", || {
     Test.assert(deepEqual({ a: 1 }, { a: 1, b: 2 }), false)
 })
 
+Test.case("cloneWith", || {
+    let Base = {
+        a: 1
+        b: 2
+    }
+    let copy = Base.cloneWith({ b: 3 })
+    Test.assert(copy.a, 1)
+    Test.assert(copy.b, 3)
+    Test.assert(Base.b, 2)
+
+    let cleared = Base.cloneWith({ b: null })
+    Test.assert(cleared.b, null)
+    Test.assert(Base.b, 2)
+
+    let Traits = {
+        hello: { "hello" }
+    }
+    let Template = {
+        traits*: Traits
+        a: 1
+    }
+    let derived = Template.cloneWith({ a: 2 })
+    Test.assert(derived.a, 2)
+    Test.assert(derived.hello(), "hello")
+    Test.assert(Traits.cloneWith({}) != null, true)
+
+    Test.assertThrows(|| {
+        Base.cloneWith({ missing: 4 })
+    })
+})
+
 Test.case("assertion helpers", || {
     Test.assertDeep([1, { a: 2 }], [1, { a: 2 }])
     Test.assertNotEqual(1, 2)

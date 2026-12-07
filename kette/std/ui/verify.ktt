@@ -153,6 +153,36 @@ let LayoutCheck = {
             out.push(path + " overflow " + (used + gaps) + " > " + innerMain)
         }
     }
+    flow: |data| {
+        let layout = data.layout
+        if layout == null {
+            return true
+        }
+        if data.itemOffsets.length != data.items.length {
+            throw "flow item offsets are misaligned"
+        }
+        let last = -1
+        layout.lines.forEach(|line| {
+            if line.startOffset < last or line.endOffset < line.startOffset {
+                throw "flow line offsets are invalid"
+            }
+            if line.height <= 0 {
+                throw "flow line height is invalid"
+            }
+            line.entries.forEach(|entry| {
+                if entry.kind == :run {
+                    if entry.start > entry.end {
+                        throw "flow run range is invalid"
+                    }
+                } else if entry.w < 0 or entry.h < 0 {
+                    throw "flow embed size is invalid"
+                }
+            })
+            last = line.endOffset
+        })
+        true
+    }
+
 }
 
 let PaintCheck = {
@@ -229,9 +259,8 @@ let PaintCheck = {
         if depth != 0 { out.push("clip-unbalanced " + depth) }
         out
     }
+
 }
-
-
 
 {
     Expect,

@@ -1,0 +1,114 @@
+use tool.editor.structures.rope {
+    MAX_CHILDREN, MIN_CHILDREN, MAX_PIECES, MIN_PIECES, MAX_PIECE_UNITS
+}
+
+let countLines = |bytes| {
+    let lines = 0
+    let i = 0
+    while i < bytes.size {
+        if bytes[i] == '\n' {
+            lines = lines + 1
+        }
+        i = i + 1
+    }
+    lines
+}
+
+let* checkNode = |node, isRoot| {
+    if node == null {
+        return -1
+    }
+    if node.height == 0 {
+        if node.children != null or node.pieces == null or node.pieces.length == 0 {
+            throw "btree leaf shape is invalid"
+        }
+        if node.pieces.length > MAX_PIECES {
+            throw "btree leaf has too many pieces"
+        }
+        if !isRoot and node.pieces.length < MIN_PIECES {
+            throw "btree leaf is underfull"
+        }
+        let units = 0
+        let lines = 0
+        let embeds = 0
+        let previous = null
+        let i = 0
+        while i < node.pieces.length {
+            let piece = node.pieces[i]
+            if piece == null or piece.units <= 0 or piece.units > MAX_PIECE_UNITS {
+                throw "btree piece is invalid"
+            }
+            if piece.embed != null {
+                if piece.text != null or piece.units != 1 or piece.lines != 0 {
+                    throw "btree embed piece is invalid"
+                }
+                embeds = embeds + 1
+            } else {
+                if piece.text == null or piece.text.size != piece.units or
+                    piece.lines != countLines(piece.text) {
+                    throw "btree text piece is invalid"
+                }
+                if previous != null and previous.embed == null and
+                    previous.style == piece.style and
+                    previous.units + piece.units <= MAX_PIECE_UNITS {
+                    throw "btree leaf has mergeable pieces"
+                }
+            }
+            units = units + piece.units
+            lines = lines + piece.lines
+            previous = piece
+            i = i + 1
+        }
+        if node.units != units or node.lines != lines or node.embeds != embeds {
+            throw "btree leaf summary is stale"
+        }
+        return 0
+    }
+
+    if node.pieces != null or node.children == null or node.children.length == 0 {
+        throw "btree internal shape is invalid"
+    }
+    let count = node.children.length
+    if isRoot and count < 2 {
+        throw "btree root has fewer than two children"
+    }
+    if !isRoot and count < MIN_CHILDREN {
+        throw "btree internal node is underfull"
+    }
+    if count > MAX_CHILDREN {
+        throw "btree internal node is overfull"
+    }
+    let units = 0
+    let lines = 0
+    let embeds = 0
+    let i = 0
+    while i < count {
+        let child = node.children[i]
+        if child == null or child.height != node.height - 1 {
+            throw "btree child height mismatch"
+        }
+        if checkNode(child, false) != node.height - 1 {
+            throw "btree subtree height mismatch"
+        }
+        units = units + child.units
+        lines = lines + child.lines
+        embeds = embeds + child.embeds
+        i = i + 1
+    }
+    if node.units != units or node.lines != lines or node.embeds != embeds {
+        throw "btree internal summary is stale"
+    }
+    node.height
+}
+
+let assertValid = |tree| {
+    if tree.root != null {
+        checkNode(tree.root, true)
+    }
+    true
+}
+
+{
+    assertValid,
+    checkNode,
+}

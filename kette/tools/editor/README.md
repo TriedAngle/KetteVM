@@ -42,5 +42,5 @@ The bottom toolbar has **Add red circle**, which inserts an inline embed at the
 caret. It is useful for checking embed layout, deletion, and undo/redo.
 
 The document model lives in `buffer.ktt`; the rope lives in
-`structures/btree.ktt`. The editor view converts rope pieces into
+`structures/rope.ktt`. The editor view converts rope pieces into
 `RichText` flow items and routes input through `Buffer`.

@@ -16,7 +16,7 @@ let entered = { value: 0 }
 hover.on(std.ui.MouseEnterEvent, |e| {
     entered.value = 1
     hover.color = rgb(200, 50, 50)
-    hover.markPaint()
+    hover.invalidate()
 })
 
 let text = ""
@@ -130,7 +130,8 @@ resizeWin.constraints.position.x = 90
 resizeWin.constraints.position.y = 70
 resizeWin.constraints.width = Resizer.exact(300)
 resizeWin.constraints.height = Resizer.exact(220)
-resizeWin.markLayout()
+resizeWin.requestLayout()
+resizeWin.invalidate()
 resizeSpace.pulse()
 let resizeGroup = resizeSpace.groups[resizeWin.pGroup]
 Test.assert(resizeGroup.x, 90)
@@ -142,7 +143,8 @@ let wideRevision = resizeRich.pInstanceRevision
 let wideWidth = resizeRich.data.layoutWidth
 resizeWin.w = 380
 resizeWin.constraints.width = Resizer.exact(380)
-resizeWin.markLayout()
+resizeWin.requestLayout()
+resizeWin.invalidate()
 resizeSpace.pulse()
 Test.assert(resizeRich.data.layoutWidth > wideWidth, true)
 Test.assert(resizeRich.pInstanceRevision > wideRevision, true)
@@ -165,7 +167,7 @@ Test.assert(
     Flow.selectedText(selectRich.data, selectRich.data.selectionStart, selectRich.data.selectionEnd),
     "hello worl"
 )
-selectRich.markPaint()
+selectRich.invalidate()
 selectSpace.pulse()
 let selectOps = Paint.flatten(selectSpace.list)
 let selectionRects = 0
@@ -207,7 +209,7 @@ hoverSpace.pulse()
 hoverRich.dispatchEvent(MouseMoveEvent.create({ x: 12, y: 12, modifiers: 0 }))
 Test.assert(enters.value, 1)
 Test.assert(link.hover, 1)
-hoverRich.markPaint()
+hoverRich.invalidate()
 hoverSpace.pulse()
 let hoverOps = Paint.flatten(hoverSpace.list)
 let hoverGlyphs = 0
@@ -265,7 +267,7 @@ cacheSpace.root.addChild(cacheRich)
 cacheSpace.pulse()
 let firstRuns = cacheRich.data.layout.runs.length
 cacheItem.text = "short text with a much longer tail that has to wrap on another line and change the layout"
-cacheRich.markLayout()
+cacheRich.setItems(cacheRich.data.items)
 cacheSpace.pulse()
 Test.assert(cacheRich.data.layout.runs.length > firstRuns, true)
 Test.assert(cacheRich.data.layout.lineCount > 1, true)
@@ -280,7 +282,7 @@ reuseSpace.root.addChild(reuseRich)
 reuseSpace.pulse()
 let reuseGlyphs = reuseText.glyphData
 reuseText.text = "tiny text!"
-reuseRich.markLayout()
+reuseRich.setItems(reuseRich.data.items)
 reuseSpace.pulse()
 Test.assert(reuseText.glyphData == reuseGlyphs, true)
 

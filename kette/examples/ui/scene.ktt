@@ -42,8 +42,9 @@ let build = |width, height, font| {
     text_body.data = {
         onResize: |ww, hh| {
             let width = (60).max(ww - 2 - 12 - 10 - 110)
-            text.constraints.width = ui.Resizer.exact(width)
-            text.markLayout()
+            text.constraintsDo(|c| {
+                c.width = ui.Resizer.exact(width)
+            })
         }
     }
     text_body.data.onResize(420, 220)
@@ -56,13 +57,11 @@ let build = |width, height, font| {
     let status = ui.Widgets.Text("status: ready", ui.rgb(70, 70, 80))
     status.data.font = font
     let controls_input = ui.Widgets.TextInput(font, "Hello Kette", 240, |value| {
-        status.data.text = "submitted: " + value
-        status.markLayout()
+        status.setText("submitted: " + value)
     })
     let controls_button = ui.Widgets.Button(font, "Say hello", 120, 32, || {
         controls_input.data.setValue("Hello, Kette!")
-        status.data.text = "button clicked"
-        status.markLayout()
+        status.setText("button clicked")
     })
     let controls_body = ui.Widgets.Col(
         ui.Insets.all(10),

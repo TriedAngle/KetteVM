@@ -67,8 +67,7 @@ let build = |font| {
         if state.message != "" {
             text = text + "   " + state.message
         }
-        state.status.data.text = text
-        state.status.markLayout()
+        state.status.setText(text)
     }
 
     let embedNode = |embed| {
@@ -112,7 +111,7 @@ let build = |font| {
                 } else {
                     ui.rgb(28, 32, 40)
                 }
-                items.push(ui.Flow.text(piece.text.text(0, piece.bytes), color, font, 0))
+                items.push(ui.Flow.text(piece.text.text(0, piece.units), color, font, 0))
             } else {
                 let node = embedNode(piece.embed)
                 node.setVisible(1)
@@ -125,26 +124,19 @@ let build = |font| {
                 view.node.setVisible(0)
             }
         })
-        state.rich.data.items = items
+        state.rich.setItems(items)
         state.rich.data.selectionStart = buffer.anchor
         state.rich.data.selectionEnd = buffer.cursor
-        state.rich.markLayout()
-        state.rich.markPaint()
+        state.rich.invalidate()
         updateStatus()
-    }
-
-    let relayoutPrompt = || {
-        if state.prompt.owner != null {
-            state.prompt.owner.markLayout()
-        }
     }
 
     let hidePrompt = || {
         state.prompt.setVisible(0)
-        state.prompt.constraints.height = ui.Resizer.exact(0)
-        state.prompt.markLayout()
-        relayoutPrompt()
-        state.rich.markPaint()
+        state.prompt.constraintsDo(|c| {
+            c.height = ui.Resizer.exact(0)
+        })
+        state.rich.invalidate()
         if state.rich.space != null {
             state.rich.space.keyboard.focus(state.rich)
         }
@@ -154,10 +146,10 @@ let build = |font| {
         state.promptMode = mode
         state.prompt.data.setValue(initial)
         state.prompt.setVisible(1)
-        state.prompt.constraints.height = ui.Resizer.exact(state.promptHeight)
-        state.prompt.markLayout()
-        relayoutPrompt()
-        state.rich.markPaint()
+        state.prompt.constraintsDo(|c| {
+            c.height = ui.Resizer.exact(state.promptHeight)
+        })
+        state.rich.invalidate()
         if state.rich.space != null {
             state.rich.space.keyboard.focus(state.prompt)
         }
@@ -196,17 +188,15 @@ let build = |font| {
     let refreshConfig = || {
         state.configRows.forEach(|row| {
             if row.button.children.length > 0 {
-                row.button.children[0].data.text = if state.capturing == row.binding {
+                row.button.children[0].setText(if state.capturing == row.binding {
                     "Press keys..."
                 } else {
                     state.keymap.format(row.binding)
-                }
-                row.button.children[0].markLayout()
+                })
             }
         })
         if state.configMessageNode != null {
-            state.configMessageNode.data.text = state.configMessage
-            state.configMessageNode.markLayout()
+            state.configMessageNode.setText(state.configMessage)
         }
     }
 
@@ -280,7 +270,7 @@ let build = |font| {
         state.capturing = null
         if state.rich.space != null {
             state.rich.space.keyboard.focus(state.rich)
-            state.rich.markPaint()
+            state.rich.invalidate()
         }
     }
 
@@ -404,7 +394,7 @@ let build = |font| {
         let buffer = state.set.currentBuffer
         state.rich.data.selectionStart = buffer.anchor
         state.rich.data.selectionEnd = buffer.cursor
-        state.rich.markPaint()
+        state.rich.invalidate()
         updateStatus()
     }
 

@@ -1,7 +1,7 @@
 // Text buffers and buffer set. A buffer is the persistent rope plus the
 // cursor, selection, undo history and file identity.
 use std.sys.file { File }
-use tool.editor.structures.btree { BTree }
+use tool.editor.structures.rope { BTree }
 
 let basename = |path| {
     let start = 0

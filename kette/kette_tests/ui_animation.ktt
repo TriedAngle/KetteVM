@@ -11,7 +11,7 @@ let values = []
 let animation = Animation.new(100, |t| {
     values.push(t)
     box.color = rgb(10, 20, 30)
-    box.markPaint()
+    box.invalidate()
 })
 space.animate(animation)
 Test.assert(space.hasWork(), true)

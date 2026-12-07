@@ -4,8 +4,8 @@ std.packages.addRoot(tool, "kette/tools", "tool")
 std.packages.ensure("tool.editor")
 
 use std.ui {
-    ClickEvent, FlowLayout, Font, Insets, KeyDownEvent, KeyUpEvent, MouseDownEvent, OP_RECT, Paint,
-    Resizer, Space, TextInputEvent, rgb
+    ClickEvent, FlowLayout, Font, Insets, KeyDownEvent, KeyUpEvent, LayoutCheck, MouseDownEvent,
+    OP_RECT, Paint, Resizer, Space, TextInputEvent, rgb
 }
 
 globalThis.KETTE_EDITOR_KEYBINDS = "/tmp/kette_editor_test_no_keybinds.json"
@@ -78,6 +78,7 @@ Test.case("editor builds and edits", || {
     let scroll = editor.children[2]
     let rich = scroll.data.content
     Test.assert(rich.name, "richtext")
+    Test.assert(LayoutCheck.flow(rich.data), true)
     Test.assert(contains(status.data.text, "Ln "), true)
     Test.assert(prompt.visible, 0)
 
@@ -121,11 +122,13 @@ Test.case("embed red circle", || {
     Test.assert(rich.data.layout.embeds.length, 1)
     Test.assert(rich.data.layout.embeds[0].w, 20)
     Test.assert(rich.data.layout.embeds[0].h, 20)
+    Test.assert(LayoutCheck.flow(rich.data), true)
 
     press(space, :backspace, 0)
     Test.assert(rich.data.layout.embeds.length, 0)
     press(space, 90, 8)
     Test.assert(rich.data.layout.embeds.length, 1)
+    Test.assert(LayoutCheck.flow(rich.data), true)
 })
 
 Test.case("editor caret and save prompt", || {
@@ -138,7 +141,7 @@ Test.case("editor caret and save prompt", || {
     let rich = scroll.data.content
 
     rich.dispatchEvent(MouseDownEvent.create({ x: 30, y: 30 }))
-    rich.markPaint()
+    rich.invalidate()
     space.pulse()
     Test.assert(caretCount(space) > 0, true)
 
@@ -158,6 +161,7 @@ Test.case("editor caret and save prompt", || {
 
     press(space, :enter, 0)
     Test.assert(caretCount(space) > 0, true)
+    Test.assert(LayoutCheck.flow(rich.data), true)
     let nextLine = FlowLayout.caretRect(rich.data, rich.data.selectionEnd)
     Test.assert(nextLine.y > firstLine.y, true)
 

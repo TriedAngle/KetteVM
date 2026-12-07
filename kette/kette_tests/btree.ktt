@@ -2,25 +2,25 @@
 globalThis.tool = {}
 std.packages.addRoot(tool, "kette/tools", "tool")
 std.packages.ensure("tool.editor")
+let BTreeCheck = KetteTools.evalFile("kette/kette_tests/assets/btree_check.ktt")
 
-use tool.editor.structures.btree { BTree }
+use tool.editor.structures.rope { BTree }
 
 Test.case("empty tree", || {
     let tree = BTree.new()
     Test.assert(tree.units, 0)
     Test.assert(tree.bytes, 0)
-    Test.assert(tree.scalars, 0)
     Test.assert(tree.lineCount, 1)
     Test.assert(tree.embeds, 0)
     Test.assert(tree.text(), "")
-    Test.assert(tree.assertValid(), true)
+    Test.assert(BTreeCheck.assertValid(tree), true)
 })
 
 Test.case("insert and read text", || {
     let tree = BTree.new().insert(0, "hello")
     Test.assert(tree.units, 5)
     Test.assert(tree.text(), "hello")
-    Test.assert(tree.assertValid(), true)
+    Test.assert(BTreeCheck.assertValid(tree), true)
 
     tree = tree.insert(5, " world")
     Test.assert(tree.text(), "hello world")
@@ -30,14 +30,13 @@ Test.case("insert and read text", || {
 
     tree = tree.insert(3, "there ")
     Test.assert(tree.text(), ">> there hello world")
-    Test.assert(tree.assertValid(), true)
+    Test.assert(BTreeCheck.assertValid(tree), true)
 })
 
 Test.case("utf8 and lines", || {
     let tree = BTree.new().insert(0, "a😀你e\u0301\nsecond\nthird")
     Test.assert(tree.text(), "a😀你e\u0301\nsecond\nthird")
     Test.assert(tree.bytes, tree.units)
-    Test.assert(tree.scalars, 18)
     Test.assert(tree.lineCount, 3)
     Test.assert(tree.lineOf(0), 0)
     Test.assert(tree.lineOf(tree.units), 2)
@@ -51,7 +50,7 @@ Test.case("utf8 and lines", || {
     Test.assert(tree.isBoundary(2), false)
     Test.assert(tree.nextBoundary(1), 5)
     Test.assert(tree.prevBoundary(5), 1)
-    Test.assert(tree.assertValid(), true)
+    Test.assert(BTreeCheck.assertValid(tree), true)
 })
 
 Test.case("scalar boundaries are enforced", || {
@@ -67,7 +66,7 @@ Test.case("scalar boundaries are enforced", || {
         tree.remove(1, 2)
     })
     Test.assert(tree.text(), "😀")
-    Test.assert(tree.assertValid(), true)
+    Test.assert(BTreeCheck.assertValid(tree), true)
 })
 
 Test.case("remove ranges", || {
@@ -80,7 +79,7 @@ Test.case("remove ranges", || {
     Test.assert(tree.text(), "79")
     tree = tree.remove(0, 2)
     Test.assert(tree.text(), "")
-    Test.assert(tree.assertValid(), true)
+    Test.assert(BTreeCheck.assertValid(tree), true)
 })
 
 Test.case("large edits split and merge", || {
@@ -93,15 +92,15 @@ Test.case("large edits split and merge", || {
     let tree = BTree.new().insert(0, text)
     Test.assert(tree.text(), text)
     Test.assert(tree.lineCount, 201)
-    Test.assert(tree.assertValid(), true)
+    Test.assert(BTreeCheck.assertValid(tree), true)
 
     tree = tree.remove(0, 500)
-    Test.assert(tree.assertValid(), true)
+    Test.assert(BTreeCheck.assertValid(tree), true)
     Test.assert(tree.lineCount > 1, true)
 
     tree = tree.insert(0, "prefix\n")
     Test.assert(tree.textRange(0, 7), "prefix\n")
-    Test.assert(tree.assertValid(), true)
+    Test.assert(BTreeCheck.assertValid(tree), true)
 })
 
 Test.case("embeds and styles", || {
@@ -116,12 +115,38 @@ Test.case("embeds and styles", || {
     Test.assert(pieces[1].embed, "EMBED")
     Test.assert(pieces[1].units, 1)
     Test.assert(pieces[3].style, 7)
-    Test.assert(tree.assertValid(), true)
+    Test.assert(BTreeCheck.assertValid(tree), true)
 
     tree = tree.remove(1, 2)
     Test.assert(tree.embeds, 0)
     Test.assert(tree.text(), "abcd")
-    Test.assert(tree.assertValid(), true)
+    Test.assert(BTreeCheck.assertValid(tree), true)
+})
+
+Test.case("styled leaf split keeps occupancy", || {
+    let a = ""
+    let b = ""
+    let c = ""
+    let i = 0
+    while i < 992 {
+        a = a + "a"
+        i = i + 1
+    }
+    i = 0
+    while i < 28 {
+        b = b + "b"
+        i = i + 1
+    }
+    i = 0
+    while i < 1012 {
+        c = c + "c"
+        i = i + 1
+    }
+    let tree = BTree.new().insertStyled(0, a, 1)
+    tree = tree.insertStyled(tree.units, b, 2)
+    tree = tree.insertStyled(tree.units, c, 3)
+    Test.assert(tree.units, 2032)
+    Test.assert(BTreeCheck.assertValid(tree), true)
 })
 
 Test.case("insert at every boundary", || {
@@ -132,13 +157,13 @@ Test.case("insert at every boundary", || {
         i = i + 1
     }
     let base = BTree.new().insert(0, source)
-    Test.assert(base.assertValid(), true)
+    Test.assert(BTreeCheck.assertValid(base), true)
     let pos = 0
     while pos <= base.units {
         let tree = base.insert(pos, "|")
         let expected = source.byteSlice(0, pos) + "|" + source.byteSlice(pos, source.size())
         Test.assert(tree.text(), expected)
-        Test.assert(tree.assertValid(), true)
+        Test.assert(BTreeCheck.assertValid(tree), true)
         pos = pos + 17
     }
 })
@@ -159,17 +184,17 @@ Test.case("large paste and large delete", || {
     Test.assert(tree.lineStart(1), 37)
     Test.assert(tree.lineStart(100), 37 * 100)
     Test.assert(tree.lineStart(200), 37 * 200)
-    Test.assert(tree.assertValid(), true)
+    Test.assert(BTreeCheck.assertValid(tree), true)
 
     let middle = tree.remove(1000, 5000)
     let expected = text.byteSlice(0, 1000) + text.byteSlice(5000, text.size())
     Test.assert(middle.text(), expected)
-    Test.assert(middle.assertValid(), true)
+    Test.assert(BTreeCheck.assertValid(middle), true)
 
     let empty = middle.remove(0, middle.units)
     Test.assert(empty.units, 0)
     Test.assert(empty.text(), "")
-    Test.assert(empty.assertValid(), true)
+    Test.assert(BTreeCheck.assertValid(empty), true)
 })
 
 Test.case("delete each unit", || {
@@ -182,7 +207,7 @@ Test.case("delete each unit", || {
         tree = tree.remove(at, at + 1)
         expected = expected.byteSlice(0, at) + expected.byteSlice(at + 1, expected.size())
         Test.assert(tree.text(), expected)
-        Test.assert(tree.assertValid(), true)
+        Test.assert(BTreeCheck.assertValid(tree), true)
         i = i + 1
     }
     Test.assert(tree.units, 0)
@@ -200,7 +225,7 @@ Test.case("styled pieces coalesce", || {
     Test.assert(pieces[1].style, 2)
     tree = tree.remove(3, 6)
     Test.assert(tree.text(), "aaac")
-    Test.assert(tree.assertValid(), true)
+    Test.assert(BTreeCheck.assertValid(tree), true)
 })
 
 Test.case("random styled edits keep invariants", || {
@@ -234,7 +259,7 @@ Test.case("random styled edits keep invariants", || {
         }
         Test.assert(tree.units, units)
         Test.assert(tree.bytes, units - tree.embeds)
-        Test.assert(tree.assertValid(), true)
+        Test.assert(BTreeCheck.assertValid(tree), true)
         i = i + 1
     }
 })
@@ -259,10 +284,10 @@ Test.case("many random-ish edits keep invariants", || {
             expected = expected.byteSlice(0, pos) + text + expected.byteSlice(pos, expected.size())
         }
         if i % 25 == 0 {
-            Test.assert(tree.assertValid(), true)
+            Test.assert(BTreeCheck.assertValid(tree), true)
         }
         i = i + 1
     }
     Test.assert(tree.text(), expected)
-    Test.assert(tree.assertValid(), true)
+    Test.assert(BTreeCheck.assertValid(tree), true)
 })

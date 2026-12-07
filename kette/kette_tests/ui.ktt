@@ -121,7 +121,7 @@ Test.assert(found.y, 40)
 
 // Content changes rebuild the boundary and bump the paint version.
 content.color = rgb(2, 3, 4)
-content.markPaint()
+content.invalidate()
 groupSpace.pulse()
 Test.assert(groupSpace.paintVersion > version, true)
 Test.assert(win.pList != cached, true)

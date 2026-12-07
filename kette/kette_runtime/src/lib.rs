@@ -52,6 +52,7 @@ impl Runtime for KetteRuntime {
         state.declare_globals = vm.register_native(declare_globals);
         state.install_accessor = vm.register_native(install_accessor);
         state.clone = vm.register_native(object_clone);
+        let clone_with = vm.register_native(object_clone_with);
         state.add_parent_uncached = vm.register_native(object_add_parent_uncached);
         state.delete_property = vm.register_native(object_delete_property);
         state.define_in_place = vm.register_native(object_define_in_place);
@@ -602,6 +603,16 @@ impl Runtime for KetteRuntime {
                 "clone",
                 clone,
                 0,
+                Some(callable_map),
+            );
+            Object::add_method_with_map(
+                thread_vm,
+                heap,
+                &scope,
+                object_prototype,
+                "cloneWith",
+                clone_with,
+                1,
                 Some(callable_map),
             );
 
@@ -1708,6 +1719,78 @@ fn object_clone<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged
         let Some(clone) = Object::clone_shallow(heap, &scope, receiver) else {
             raise!(vm, heap, state, VmError::InvalidOperandType);
         };
+        clone.as_tagged(heap).erase()
+    })
+}
+
+/// `cloneWith ( fields )`
+/// Shallow-clones an object and overlays validated own slots.
+fn object_clone_with<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
+    state.handle_scope(|scope| {
+        let receiver = scope.handle(call.receiver.as_tagged(heap).erase());
+        let fields = args.get_handle(heap, 0);
+        let Some(clone) = Object::clone_shallow(heap, &scope, receiver) else {
+            raise!(vm, heap, state, VmError::InvalidOperandType);
+        };
+        if fields.as_tagged(heap).is_nullish(heap) {
+            return clone.as_tagged(heap).erase();
+        }
+        if fields.as_tagged(heap).as_heap_object().is_none() {
+            raise!(vm, heap, state, VmError::InvalidOperandType);
+        }
+        let keys = rt_try!(
+            heap,
+            Object::own_property_keys(vm, heap, state, &scope, fields)
+        );
+        for key in keys {
+            let key = scope.handle(key.as_tagged(heap).erase());
+            if rt_try!(
+                heap,
+                Object::get_own_property(vm, heap, state, &scope, receiver.erase(), key.erase())
+            )
+            .is_none()
+            {
+                return Errors::raise_with(
+                    vm,
+                    heap,
+                    state,
+                    VmError::InvalidOperandType,
+                    "cloneWith: unknown slot",
+                );
+            }
+            let value = rt_try!(
+                heap,
+                Object::get_property(vm, heap, state, fields, fields, key.erase(), false,)
+            );
+            let value = scope.handle(value);
+            let applied = rt_try!(
+                heap,
+                Object::set_property(
+                    vm,
+                    heap,
+                    state,
+                    clone.erase(),
+                    clone.erase(),
+                    key.erase(),
+                    value.erase(),
+                    StoreSemantics::Shadow,
+                    false,
+                    LanguageMode::Strict,
+                )
+            );
+            if let vm_core::SetApplied::Rejected = applied {
+                return Errors::raise_with(
+                    vm,
+                    heap,
+                    state,
+                    VmError::InvalidOperandType,
+                    "cloneWith: slot is not writable",
+                );
+            }
+        }
         clone.as_tagged(heap).erase()
     })
 }

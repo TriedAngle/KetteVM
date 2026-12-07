@@ -1209,8 +1209,7 @@ let run = |options| {
             if elapsed >= 0.5 {
                 let value = ((fps.frames / elapsed) * 10).round() / 10
                 let active = fps.frames >= 4
-                fps.text.data.text = if active { "FPS " + value } else { "FPS idle" }
-                fps.text.markLayout()
+                fps.text.setText(if active { "FPS " + value } else { "FPS idle" })
                 fps.frames = 0
                 fps.start = now
             }

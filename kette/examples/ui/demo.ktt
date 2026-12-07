@@ -58,7 +58,7 @@ let clean2 = space.pulse()
 print("reused list: " + (clean1 == clean2))
 
 toolbar.children[1].color = ui.rgb(80, 200, 120)
-toolbar.children[1].markPaint()
+toolbar.children[1].invalidate()
 let repainted = space.pulse()
 print("repainted: " + (repainted != ops))
 
