@@ -1,6 +1,6 @@
 use crate::{
-    EdgeVisitable, FIRST_HANDLE_BLOCK_SIZE, GcSlot, HANDLE_BLOCK_SIZE, Heap, HeapObject, Register,
-    Tagged, Value, Visitor, stack::Args, stack::Stack, stack::StackStamp,
+    EdgeVisitable, FIRST_HANDLE_BLOCK_SIZE, GcSlot, HANDLE_BLOCK_SIZE, Heap, HeapObject, Object,
+    Register, Tagged, Value, Visitor, stack::Args, stack::Stack, stack::StackStamp,
 };
 use core::{cell::Cell, cell::UnsafeCell, marker::PhantomData, ptr::NonNull};
 
@@ -32,6 +32,20 @@ impl<'s, T> core::fmt::Debug for Handle<'s, T> {
         f.debug_struct("Handle").field("value", &value).finish()
     }
 }
+
+// Sending a handle moves the location pointer only; the slot and its
+// pointee stay with the owning task's HandleData. Sound while that task
+// is parked: the GC and scope teardown rewrite slots in place, so
+// reading a handle from another thread while the owner can run is a
+// data race. Deliberately not Sync.
+unsafe impl<'s, T> Send for Handle<'s, T> {}
+
+const _: () = {
+    const fn is_send<T: Send>() -> bool {
+        true
+    }
+    assert!(is_send::<Handle<'static, Object>>());
+};
 
 impl<'s, T> Handle<'s, T> {
     /// # Safety
