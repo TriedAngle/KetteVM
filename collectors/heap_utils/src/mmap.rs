@@ -70,13 +70,16 @@ impl Drop for MMapBuffer {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(miri)))]
 fn map_noreserve() -> libc::c_int {
     libc::MAP_NORESERVE
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), miri))]
 fn map_noreserve() -> libc::c_int {
+    // Miri's mmap shim accepts exactly MAP_PRIVATE|MAP_ANONYMOUS; the
+    // noreserve hint is only an overcommit hint, so dropping it under
+    // Miri changes no semantics.
     0
 }
 
