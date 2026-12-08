@@ -80,11 +80,25 @@ impl RawCell {
 
 pub trait Visitor {
     fn visit(&mut self, cell: &RawCell);
+
+    /// A slot that mutators may read ATOMICALLY while not parked
+    /// (e.g. an `AtomicHandle` root): implementations that rewrite the
+    /// cell must do so with atomic stores, and loads should pair
+    /// accordingly.  The default is the plain (non-atomic) path, which
+    /// is exact for every slot whose readers are quiesced during the
+    /// stop-the-world window.
+    fn visit_atomic(&mut self, cell: &RawCell) {
+        self.visit(cell)
+    }
 }
 
 impl<V: Visitor + ?Sized> Visitor for &mut V {
     fn visit(&mut self, cell: &RawCell) {
         (**self).visit(cell)
+    }
+
+    fn visit_atomic(&mut self, cell: &RawCell) {
+        (**self).visit_atomic(cell)
     }
 }
 

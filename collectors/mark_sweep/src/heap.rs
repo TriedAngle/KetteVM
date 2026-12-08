@@ -953,6 +953,28 @@ impl Visitor for MinorScanner<'_, '_> {
             }
         }
     }
+
+    /// Atomic roots (`AtomicHandle` slots): the evacuation rewrite must
+    /// be an atomic store, because an unattached reader may load the
+    /// word concurrently (mutators that touch the heap are parked by
+    /// the stop-the-world, but a `Sync` handle may be read from a
+    /// thread the safepoint does not know about).
+    fn visit_atomic(&mut self, cell: &RawCell) {
+        let word = cell.load_atomic(Ordering::Acquire);
+        let tag = word & TAG_MASK;
+        if tag == STRONG_PTR {
+            let addr = (word & !TAG_MASK) as usize;
+            if self.job.is_young(addr) {
+                let addr = self.job.state.reservation.object(addr);
+                cell.store_atomic(
+                    self.job.evacuate(addr).addr() as Word | STRONG_PTR,
+                    Ordering::Release,
+                );
+            }
+        }
+        // Weak words never live in atomic-root slots (they are strong
+        // by construction); nothing to defer.
+    }
 }
 
 /// Per-thread local heap.
