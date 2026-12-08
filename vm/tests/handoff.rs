@@ -12,7 +12,7 @@
 use mark_sweep::{MarkSweep, MarkSweepConfig};
 use std::sync::mpsc;
 use std::sync::Arc;
-use vm::{DefaultInterpreter, Thread, VM, VmCore};
+use vm::{DefaultInterpreter, Runtime, Thread, VM, VmCore};
 
 fn new_vm() -> Arc<VM> {
     Arc::new(
@@ -137,4 +137,102 @@ fn value_passes_between_threads_under_no_gc_window() {
 
     sender.join().unwrap();
     receiver.join().unwrap();
+}
+
+/// Jonas's exact shape, end to end with the language front end:
+///
+///   T1 { exec(some ts code returning a reference); pass to T2 }
+///   T2 { myobj.x = received }
+///
+/// T1 and T2 are Rust threads, `exec` is `Thread::eval::<JavascriptCompiler>`
+/// (the same construction `kettevm`'s main uses).  The handoff is the
+/// no-GC-window protocol: after T1's eval returns, T1 performs no
+/// GC-triggering work until T2 has re-rooted; every blocking wait of an
+/// attached thread runs inside `Heap::enter_syscall`.
+#[test]
+fn ts_object_crosses_threads_into_a_property_store() {
+    use vm::{JSRuntime, JavascriptCompiler};
+
+    let vm = Arc::new(
+        VM::new::<MarkSweep, DefaultInterpreter>(MarkSweepConfig::default())
+            .unwrap()
+            .add::<VmCore>()
+            .unwrap()
+            .add::<JSRuntime>()
+            .unwrap(),
+    );
+
+    let (word_tx, word_rx) = mpsc::channel::<vm::Value>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+
+    // ── T1: exec ts code returning a reference; pass it on ──
+    let t1_vm = vm.clone();
+    let t1 = std::thread::spawn(move || {
+        let mut t1 = t1_vm.attach();
+        let value: vm::Value = t1
+            .eval::<JavascriptCompiler>("(function () { return { y: 41 }; })()")
+            .expect("ts code ran");
+        assert!(!value.is_smi(), "the ts code returned a reference");
+        // FLIGHT: no allocation, no collection on this thread from here
+        // until T2 signals; the raw word rides the channel.
+        t1.heap().enter_syscall(|| {
+            word_tx.send(value).unwrap();
+            release_rx.recv().unwrap(); // host wait: blocked-marked
+        });
+    });
+
+    // ── T2: myobj.x = received ──
+    let t2_vm = vm.clone();
+    let t2 = std::thread::spawn(move || {
+        let mut t2 = t2_vm.attach();
+        let word: vm::Value = t2.heap().enter_syscall(|| word_rx.recv().unwrap());
+
+        let got = t2.handle_scope(|t2, scope| {
+            // re-root the received word FIRST (T2 is executing; no GC
+            // can run between the recv and this root)
+            let received: vm::Handle<vm::Value> =
+                scope.handle(unsafe { vm::Tagged::from_value_unchecked(word) });
+
+            // myobj — T2's own object
+            let myobj: vm::Value = t2
+                .eval::<JavascriptCompiler>("(function () { return { x: 0 }; })()")
+                .expect("myobj built");
+            let myobj: vm::Handle<vm::Value> =
+                scope.handle(unsafe { vm::Tagged::from_value_unchecked(myobj) });
+
+            // the store: a ts function applied to both — the language
+            // path for `myobj.x = received`, returning o.x.y for the check
+            let store: vm::Value = t2
+                .eval::<JavascriptCompiler>(
+                    "(function () { return function (o, v) { o.x = v; return o.x.y; }; })()",
+                )
+                .expect("store compiled");
+            assert!(!store.is_smi(), "the store must be the function object");
+            let store: vm::Handle<vm::Object> = scope.handle(
+                unsafe { vm::Tagged::<vm::Object>::from_value_unchecked(store) },
+            );
+
+            // the args window is [this, params...] — the JS call
+            // convention; a sloppy-mode bare call passes undefined,
+            // which the callee coerces to globalThis.
+            let this_ = {
+                let heap = &mut *t2.heap();
+                heap.known().undefined.get(heap).raw()
+            };
+            let args = [
+                this_,
+                myobj.as_tagged(&*t2.heap()).raw(),
+                received.as_tagged(&*t2.heap()).raw(),
+            ];
+            let result = t2
+                .execute(store, &args, JSRuntime::ID)
+                .expect("myobj.x = received ran");
+            vm::Smi::decode(result).map(|s| s.value())
+        });
+        assert_eq!(got, Some(41), "myobj.x.y must read through to T1's object");
+        release_tx.send(()).unwrap();
+    });
+
+    t1.join().unwrap();
+    t2.join().unwrap();
 }
