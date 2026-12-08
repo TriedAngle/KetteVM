@@ -33,6 +33,12 @@ impl<'s, T> core::fmt::Debug for Handle<'s, T> {
     }
 }
 
+// Sound only while the owning task is parked: the GC rewrites the slot
+// in place (MinorScanner::visit) and scope teardown frees its block, so
+// dereferencing from another thread while the owner runs is a data race.
+// Deliberately not Sync.
+unsafe impl<'s, T: Send> Send for Handle<'s, T> {}
+
 impl<'s, T> Handle<'s, T> {
     /// # Safety
     /// `location` must point at a live GC-visited slot that holds a strong value
