@@ -10,19 +10,20 @@
 //!   list that is a **permanent root** of the VM, so the handle keeps the
 //!   object alive for exactly as long as the handle exists — no scope,
 //!   no `ThreadState`, no thread;
-//! - the word is accessed with atomics on both sides (the collector
-//!   rewrites it through [`Visitor::visit_atomic`]), so concurrent
-//!   readers never race the evacuation;
+//! - the word is read atomically; the collector rewrites it through the
+//!   ordinary `visit` path, which is race-free because every reader is
+//!   attached (below) and attached mutators are parked during the
+//!   stop-the-world;
 //! - dropping the handle unlinks the node (O(1)) and releases the root:
 //!   the object becomes collectable.
 //!
-//! Access discipline is the engine's usual one: a read is a snapshot of
-//! a live root slot; turning it into a [`Tagged`] needs a `&Heap` anchor
-//! (as with `Handle::as_tagged`), and touching heap memory requires
-//! being attached — an unattached thread may hold and atomically *load*
-//! the handle, but must attach before dereferencing.
-//!
-//! [`Visitor::visit_atomic`]: heap_api::Visitor::visit_atomic
+//! Access discipline: EVERY word read takes a `&Heap` (the anchor that
+//! proves the reader is attached — the engine's pervasive invariant).
+//! An unattached thread may hold the handle, but cannot read it until
+//! it attaches: attached readers are parked while the collector
+//! rewrites the slot, so the (non-atomic) rewrite never races a read.
+//! That is the same discipline every other root lives under, and it is
+//! what keeps this out of the collector's hot path.
 
 use core::marker::PhantomData;
 use core::ptr::NonNull;
@@ -71,7 +72,10 @@ impl AtomicHandleList {
         }
     }
 
-    /// Visit every live slot: the collector's atomic rewrite path.
+    /// Visit every live slot.  Plain `visit` is exact here: every
+    /// reader of an atomic-handle slot holds a `&Heap` (see
+    /// `AtomicHandle`'s docs) and is therefore attached, and attached
+    /// mutators are parked while the collector rewrites roots.
     pub fn visit(&self, visitor: &mut dyn Visitor) {
         let guard = self.list.lock().unwrap();
         let mut cursor = *guard;
@@ -79,7 +83,7 @@ impl AtomicHandleList {
             // Safety: nodes are unlinked and freed only under this lock,
             // which the collector holds for the whole visit.
             let node = unsafe { node.as_ref() };
-            visitor.visit_atomic(&node.cell);
+            visitor.visit(&node.cell);
             cursor = node.next;
         }
     }
@@ -163,8 +167,11 @@ impl<T> AtomicHandle<T> {
     }
 
     /// The current word: an atomic load of a live root slot — always a
-    /// valid strong pointer for as long as `self` lives.
-    pub fn raw(&self) -> Value {
+    /// valid strong pointer for as long as `self` lives.  The `&Heap`
+    /// anchors the read on an attached thread (the engine's pervasive
+    /// discipline), so the collector's rewrite of this slot never runs
+    /// concurrently with it.
+    pub fn raw(&self, _heap: &crate::Heap) -> Value {
         // Safety: the node is linked for the whole borrow of `self`.
         let cell = unsafe { &self.node.as_ref().cell };
         Value::from_bits(cell.load_atomic(Ordering::Acquire))
@@ -172,11 +179,11 @@ impl<T> AtomicHandle<T> {
 
     /// The anchored view: the `&'a Heap` borrow is the usual no-GC
     /// window during which the promoted word cannot go stale.
-    pub fn as_tagged<'a>(&self, _heap: &'a crate::Heap) -> Tagged<'a, T> {
+    pub fn as_tagged<'a>(&self, heap: &'a crate::Heap) -> Tagged<'a, T> {
         // Safety: handle slots only ever hold strong values, and this
         // slot is permanently rooted, so the word is maintained across
         // every collection; the anchor borrow covers the Tagged's life.
-        unsafe { Tagged::from_value_unchecked(self.raw()) }
+        unsafe { Tagged::from_value_unchecked(self.raw(heap)) }
     }
 
     /// Drop the type parameter.
@@ -209,9 +216,10 @@ impl<T> Drop for AtomicHandle<T> {
 
 impl<T> core::fmt::Debug for AtomicHandle<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        // The word itself: an atomic load, safe off any safepoint.
+        // The node identity only: reading the WORD requires the &Heap
+        // anchor (an attached reader), which Debug cannot present.
         f.debug_struct("AtomicHandle")
-            .field("word", &self.raw().to_bits())
+            .field("node", &self.node.as_ptr())
             .finish()
     }
 }

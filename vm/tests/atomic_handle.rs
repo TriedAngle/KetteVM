@@ -114,7 +114,8 @@ fn atomic_handle_drop_releases_the_root() {
     );
 }
 
-/// Sync: two threads read the same handle concurrently.
+/// Sync: two attached threads read the same handle concurrently and
+/// see the same live object.
 #[test]
 fn atomic_handle_is_sync() {
     let vm = new_vm();
@@ -122,13 +123,22 @@ fn atomic_handle_is_sync() {
         let s = t.intern(&scope, "synced");
         AtomicHandle::new(&vm, s.as_tagged(&*t.heap())).erase()
     });
+    let vm2 = vm.clone();
     std::thread::scope(|s| {
         for _ in 0..2 {
             let h = &h;
+            let vm = &vm2;
             s.spawn(move || {
-                let word = h.raw();
-                assert!(!word.is_smi());
-                assert_eq!(word.to_bits(), h.raw().to_bits());
+                let mut t = vm.attach();
+                t.handle_scope(|t, _scope| {
+                    let heap = &*t.heap();
+                    let word = h.raw(heap);
+                    assert!(!word.is_smi());
+                    assert_eq!(word.to_bits(), h.raw(heap).to_bits());
+                    let view = vm::StringRef::try_from(heap, h.as_tagged(heap).erase())
+                        .expect("still a string");
+                    assert_eq!(view.to_rust_string(heap), "synced");
+                });
             });
         }
     });
