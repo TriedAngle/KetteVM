@@ -4,7 +4,6 @@ use crate::{
     large::LargeSpace,
 };
 use core::alloc::Layout;
-use core::sync::atomic::Ordering;
 use heap_api::{
     AllocError, CLEARED, CellRef, GcHost, HeapBackend, HeapPtr, HeapStats, LocalHeap, ObjectAddr,
     RawCell, STRONG_PTR, SharedHeap, TAG_MASK, Tlab, TlabKind, Visitor, WEAK_PTR, Word,
@@ -12,7 +11,7 @@ use heap_api::{
 use heap_utils::{LocalNode, Safepoint};
 use std::{
     sync::Arc, sync::Condvar, sync::Mutex, sync::Weak, sync::atomic::AtomicBool,
-    sync::atomic::AtomicUsize, thread::JoinHandle,
+    sync::atomic::AtomicUsize, sync::atomic::Ordering, thread::JoinHandle,
 };
 
 #[derive(Debug, Clone, Copy)]

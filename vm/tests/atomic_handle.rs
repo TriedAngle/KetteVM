@@ -30,16 +30,15 @@ fn atomic_handle_crosses_threads_and_survives_gcs() {
     std::thread::scope(|s| {
         s.spawn(move || {
             let mut t: Thread = sender_vm.attach();
-            t.handle_scope(|t, scope| {
+            // an AtomicHandle escapes the handle_scope closure — a plain
+            // Handle<'s, _> could not: the scope's lifetime dies with the
+            // closure, the handle does not.
+            let h: AtomicHandle<vm::Value> = t.handle_scope(|t, scope| {
                 let s = t.intern(&scope, "atomic-payload");
-                let h: AtomicHandle<vm::Value> =
-                    AtomicHandle::new(&sender_vm, s.as_tagged(&*t.heap())).erase();
-                // the handle is now the ONLY root we keep; the scope and
-                // this thread end here.
-                drop((scope, t));
-                let _ = &h;
-                tx.send(h).unwrap();
+                AtomicHandle::new(&sender_vm, s.as_tagged(&*t.heap())).erase()
             });
+            // the scope is closed; the handle is the only root now.
+            tx.send(h).unwrap();
         });
         // T1's thread and scope are gone; the object lives on the
         // registry root alone.  GCs run while the handle is in flight:

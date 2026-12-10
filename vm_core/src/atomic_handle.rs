@@ -120,14 +120,14 @@ impl AtomicHandleList {
     }
 }
 
-/// A rooted, scope-free, atomic slot: `Send` and `Sync`.
+/// A rooted, scope-free slot: `Send` and `Sync`.
 ///
 /// Ownership is unique — the handle owns its slot, and borrows are
 /// bounded by the borrow checker, so a node is never freed while
-/// referenced.  `Send`: the node pointer and the registry `Arc` are
-/// plain shared state, and the word is atomic on both sides.  `Sync`:
-/// concurrent `raw()` loads are atomic loads of a word the collector
-/// rewrites atomically.
+/// referenced.  `Send`/`Sync` need no bounds: the phantom `T` carries
+/// no data, and every word access presents a `&Heap` (an attached
+/// reader — see the module docs), so nothing crosses threads except
+/// the handle's own uniquely-owned node.
 ///
 /// The phantom `T` carries no data — a handle drops a pointer plus a
 /// marker.

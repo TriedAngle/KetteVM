@@ -52,7 +52,7 @@ pub use access::{OwnProperty, OwnPropertyLocation, ShouldThrow, StoreSemantics};
 pub use api::{
     EntryFn, ErasedRuntimeState, Interpreter, RUNTIME_SLOTS, ResumeFn, Runtime, RuntimeId,
 };
-pub use atomic_handle::{AtomicHandle, AtomicHandleList};
+pub use atomic_handle::AtomicHandle;
 pub use bootstrap::{
     WellKnown, WellKnownStrings, bootstrap_basics, bootstrap_well_known, intern_well_known_strings,
     smi_slot,
@@ -216,7 +216,7 @@ pub struct SharedVM {
     weak_slots: Mutex<Vec<RawCell>>,
     /// Permanently-rooted atomic-handle slots (issue #94): a shared
     /// list scanned as a root; handles keep it alive via their own Arc.
-    atomic_handles: Arc<AtomicHandleList>,
+    atomic_handles: Arc<atomic_handle::AtomicHandleList>,
     /// Source information policy for newly compiled units.
     source_info: AtomicU8,
     /// Compiled units kept for source queries.
@@ -1225,7 +1225,7 @@ impl VM {
             installed: [false; RUNTIME_SLOTS],
             eval_languages: Vec::new(),
             weak_slots: Mutex::new(Vec::new()),
-            atomic_handles: Arc::new(AtomicHandleList::new()),
+            atomic_handles: Arc::new(atomic_handle::AtomicHandleList::new()),
             source_info: AtomicU8::new(bytecode::SourceInfo::Lazy.as_u8()),
             units: Mutex::new(Vec::new()),
             next_unit: AtomicU32::new(1),
