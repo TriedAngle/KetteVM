@@ -10,20 +10,26 @@
 //!   list that is a **permanent root** of the VM, so the handle keeps the
 //!   object alive for exactly as long as the handle exists — no scope,
 //!   no `ThreadState`, no thread;
-//! - the word is read atomically; the collector rewrites it through the
-//!   ordinary `visit` path, which is race-free because every reader is
-//!   attached (below) and attached mutators are parked during the
-//!   stop-the-world;
+//! - the word is accessed with atomics on BOTH sides — the mutator's
+//!   loads/stores and the collector's rewrite (through
+//!   [`Visitor::visit_atomic`]) — so an atomic load never data-races
+//!   the evacuation store, even from a thread the safepoint does not
+//!   know about;
 //! - dropping the handle unlinks the node (O(1)) and releases the root:
 //!   the object becomes collectable.
 //!
-//! Access discipline: EVERY word read takes a `&Heap` (the anchor that
-//! proves the reader is attached — the engine's pervasive invariant).
-//! An unattached thread may hold the handle, but cannot read it until
-//! it attaches: attached readers are parked while the collector
-//! rewrites the slot, so the (non-atomic) rewrite never races a read.
-//! That is the same discipline every other root lives under, and it is
-//! what keeps this out of the collector's hot path.
+//! Two different properties, deliberately split:
+//!
+//! - **race-freedom** comes from atomic-on-both-sides (above);
+//! - **dereference-staleness** is what the `&Heap` anchor buys: a load
+//!   racing a rewrite can still return the OLD word — race-free, but
+//!   the pre-evacuation address is dangling once the collection
+//!   finishes. `as_tagged` therefore takes the anchor (an attached
+//!   reader is parked during the stop-the-world, so it never observes
+//!   the transitional word); `raw(heap)` likewise returns a word
+//!   anchored to the current epoch.
+//!
+//! [`Visitor::visit_atomic`]: heap_api::Visitor::visit_atomic
 
 use core::marker::PhantomData;
 use core::ptr::NonNull;
@@ -72,10 +78,7 @@ impl AtomicHandleList {
         }
     }
 
-    /// Visit every live slot.  Plain `visit` is exact here: every
-    /// reader of an atomic-handle slot holds a `&Heap` (see
-    /// `AtomicHandle`'s docs) and is therefore attached, and attached
-    /// mutators are parked while the collector rewrites roots.
+    /// Visit every live slot: the collector's atomic rewrite path.
     pub fn visit(&self, visitor: &mut dyn Visitor) {
         let guard = self.list.lock().unwrap();
         let mut cursor = *guard;
@@ -83,7 +86,7 @@ impl AtomicHandleList {
             // Safety: nodes are unlinked and freed only under this lock,
             // which the collector holds for the whole visit.
             let node = unsafe { node.as_ref() };
-            visitor.visit(&node.cell);
+            visitor.visit_atomic(&node.cell);
             cursor = node.next;
         }
     }
@@ -166,11 +169,11 @@ impl<T> AtomicHandle<T> {
         }
     }
 
-    /// The current word: an atomic load of a live root slot — always a
-    /// valid strong pointer for as long as `self` lives.  The `&Heap`
-    /// anchors the read on an attached thread (the engine's pervasive
-    /// discipline), so the collector's rewrite of this slot never runs
-    /// concurrently with it.
+    /// The current word: an atomic load of a live root slot — a valid
+    /// strong pointer of the CURRENT epoch (the `&Heap` anchors the
+    /// read on an attached thread, which the stop-the-world parks, so
+    /// the transitional word of an in-flight rewrite is never
+    /// observed).
     pub fn raw(&self, _heap: &crate::Heap) -> Value {
         // Safety: the node is linked for the whole borrow of `self`.
         let cell = unsafe { &self.node.as_ref().cell };
@@ -216,10 +219,12 @@ impl<T> Drop for AtomicHandle<T> {
 
 impl<T> core::fmt::Debug for AtomicHandle<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        // The node identity only: reading the WORD requires the &Heap
-        // anchor (an attached reader), which Debug cannot present.
+        // A word-level peek: atomic on both sides, so never a data
+        // race; an epoch snapshot (may be one rewrite behind) — inert
+        // data, never dereferenced here.
+        let cell = unsafe { &self.node.as_ref().cell };
         f.debug_struct("AtomicHandle")
-            .field("node", &self.node.as_ptr())
+            .field("word", &cell.load_atomic(Ordering::Acquire))
             .finish()
     }
 }

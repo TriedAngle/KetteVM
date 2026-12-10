@@ -4,6 +4,7 @@ use crate::{
     large::LargeSpace,
 };
 use core::alloc::Layout;
+use core::sync::atomic::Ordering;
 use heap_api::{
     AllocError, CLEARED, CellRef, GcHost, HeapBackend, HeapPtr, HeapStats, LocalHeap, ObjectAddr,
     RawCell, STRONG_PTR, SharedHeap, TAG_MASK, Tlab, TlabKind, Visitor, WEAK_PTR, Word,
@@ -11,7 +12,7 @@ use heap_api::{
 use heap_utils::{LocalNode, Safepoint};
 use std::{
     sync::Arc, sync::Condvar, sync::Mutex, sync::Weak, sync::atomic::AtomicBool,
-    sync::atomic::AtomicUsize, sync::atomic::Ordering, thread::JoinHandle,
+    sync::atomic::AtomicUsize, thread::JoinHandle,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -952,6 +953,26 @@ impl Visitor for MinorScanner<'_, '_> {
                 self.job.deferred_weak.push(CellRef::from_ref(cell));
             }
         }
+    }
+
+    /// Atomic roots (`AtomicHandle` slots): atomic-on-both-sides — the
+    /// reader's atomic load and this atomic store never data-race, even
+    /// when the reader is a thread the safepoint does not know about.
+    fn visit_atomic(&mut self, cell: &RawCell) {
+        let word = cell.load_atomic(Ordering::Acquire);
+        let tag = word & TAG_MASK;
+        if tag == STRONG_PTR {
+            let addr = (word & !TAG_MASK) as usize;
+            if self.job.is_young(addr) {
+                let addr = self.job.state.reservation.object(addr);
+                cell.store_atomic(
+                    self.job.evacuate(addr).addr() as Word | STRONG_PTR,
+                    Ordering::Release,
+                );
+            }
+        }
+        // Weak words never live in atomic-root slots (strong by
+        // construction); nothing to defer.
     }
 }
 
