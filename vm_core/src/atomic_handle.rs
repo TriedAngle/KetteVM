@@ -11,10 +11,11 @@
 //!   object alive for exactly as long as the handle exists — no scope,
 //!   no `ThreadState`, no thread;
 //! - the word is accessed with atomics on BOTH sides — the mutator's
-//!   loads/stores and the collector's rewrite (through
-//!   [`Visitor::visit_atomic`]) — so an atomic load never data-races
-//!   the evacuation store, even from a thread the safepoint does not
-//!   know about;
+//!   loads/stores, and the registry's visit, which snapshots the slot
+//!   atomically, lets the collector rewrite a private scratch cell,
+//!   and writes the result back with one atomic store — so an atomic
+//!   load never data-races the rewrite, even from a thread the
+//!   safepoint does not know about;
 //! - dropping the handle unlinks the node (O(1)) and releases the root:
 //!   the object becomes collectable.
 //!
@@ -29,7 +30,8 @@
 //!   the transitional word); `raw(heap)` likewise returns a word
 //!   anchored to the current epoch.
 //!
-//! [`Visitor::visit_atomic`]: heap_api::Visitor::visit_atomic
+//! (the collector's plain `visit` path is untouched — no protocol
+//! change, no per-visitor variants).
 
 use core::marker::PhantomData;
 use core::ptr::NonNull;
@@ -78,7 +80,14 @@ impl AtomicHandleList {
         }
     }
 
-    /// Visit every live slot: the collector's atomic rewrite path.
+    /// Visit every live slot, with the atomicity living HERE — the
+    /// collector is untouched: the word is snapshotted with an atomic
+    /// load, the visitor rewrites a private stack cell (a plain visit
+    /// on our own memory), and the result goes back with ONE atomic
+    /// store.  A concurrent reader therefore only ever observes the
+    /// old or the new word — never a torn or mid-rewrite value, and
+    /// never a mixed-atomicity access: both sides of the shared cell
+    /// are atomic.
     pub fn visit(&self, visitor: &mut dyn Visitor) {
         let guard = self.list.lock().unwrap();
         let mut cursor = *guard;
@@ -86,7 +95,14 @@ impl AtomicHandleList {
             // Safety: nodes are unlinked and freed only under this lock,
             // which the collector holds for the whole visit.
             let node = unsafe { node.as_ref() };
-            visitor.visit_atomic(&node.cell);
+            let word = node.cell.load_atomic(Ordering::Acquire);
+            // Safety: the snapshot is a strong, GC-valid root value.
+            let scratch: RawCell = unsafe { RawCell::from_word(word) };
+            visitor.visit(&scratch);
+            let visited = scratch.load();
+            if visited != word {
+                node.cell.store_atomic(visited, Ordering::Release);
+            }
             cursor = node.next;
         }
     }
