@@ -559,13 +559,6 @@ impl ThreadRegistry {
             .insert(std::thread::current().id(), Arc::clone(state));
     }
 
-    pub fn forget_attached(&self) {
-        self.attached
-            .lock()
-            .unwrap()
-            .remove(&std::thread::current().id());
-    }
-
     pub fn push_wake(&self, heap: &Heap, thread: Tagged<'_, ThreadObject>) {
         let slot = unsafe { AtomicOptionGcSlot::from_value(heap.known().the_hole.raw()) };
         slot.store(thread);

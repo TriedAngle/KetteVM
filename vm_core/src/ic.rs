@@ -1447,28 +1447,6 @@ impl InlineCache {
         }
     }
 
-    /// Element load that reports a guarded miss as [`ElementHit::NotFound`].
-    pub fn try_load_element_or_hole<'a>(
-        heap: &'a Heap,
-        vector: Option<Tagged<'a, FeedbackVector>>,
-        slot: usize,
-        receiver: Tagged<'a, Value>,
-        index: usize,
-    ) -> Option<ElementHit<'a>> {
-        if receiver
-            .as_heap_object()
-            .is_some_and(|o| o.map(heap).kind().is_arguments())
-        {
-            return None;
-        }
-        let (obj, map, kind, payload) = probe_element_smi(heap, vector, slot, receiver)?;
-        match kind {
-            KIND_ELEMENT => apply_element_load(heap, obj, map, index, payload, true),
-            KIND_INDEXED_STRING => apply_indexed_string(heap, receiver, index, payload, true),
-            _ => None,
-        }
-    }
-
     #[inline]
     pub fn try_load_index_method<'a>(
         heap: &'a Heap,
@@ -2241,19 +2219,6 @@ fn decode_descriptor(desc: i64) -> (usize, usize, FunctionKind) {
         ((desc >> 16) & 0xffff) as usize,
         FunctionKind::decode(((desc >> 32) & 0xf) as i64),
     )
-}
-
-/// The callee cached at a call site, if the site is still monomorphic.
-pub fn call_site_callee<'a>(
-    heap: &'a Heap,
-    vector: Tagged<'a, FeedbackVector>,
-    slot: usize,
-) -> Option<Tagged<'a, Value>> {
-    let site = vector.read_pair(heap, slot);
-    if !site.state.is_weak_ptr() {
-        return None;
-    }
-    site.state.as_strong()
 }
 
 /// The method/value reached by a monomorphic named load site.

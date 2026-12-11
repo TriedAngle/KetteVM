@@ -308,15 +308,6 @@ pub fn read_global_declarations<'s>(
     Some((vars, funcs, infos))
 }
 
-pub fn global_property_flags(
-    heap: &Heap,
-    scope: &HandleScope<'_>,
-    name: Handle<'_, Value>,
-) -> Option<SlotFlags> {
-    let global = heap.known().global_object.get_handle(heap, scope).erase();
-    global_property_flags_in(heap, scope, global, name)
-}
-
 pub fn global_property_flags_in(
     heap: &Heap,
     scope: &HandleScope<'_>,

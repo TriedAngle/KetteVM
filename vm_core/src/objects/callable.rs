@@ -1,10 +1,10 @@
+#[cfg(feature = "jit")]
+use crate::JitEntry;
 use crate::{
     Code, DenseString, EdgeVisitable, FeedbackVector, FixedArray, GcSlot, Handle, HandlerTable,
     Header, Heap, HeapObject, LanguageMode, NativeIndex, ObjectKind, OptionGcSlot, SlotName, Smi,
     Tagged, Value, Visitor,
 };
-#[cfg(feature = "jit")]
-use crate::{JitCode, JitEntry};
 use core::alloc::Layout;
 use core::cell::Cell;
 #[cfg(feature = "jit")]
@@ -58,15 +58,6 @@ impl CallableFlags {
     }
 
     #[inline]
-    pub fn with_register_count(self, register_count: usize) -> Self {
-        debug_assert!(register_count <= u16::MAX as usize);
-        Self(
-            (self.0 & !Self::REGISTER_COUNT_MASK)
-                | (register_count as u64 & Self::REGISTER_COUNT_MASK),
-        )
-    }
-
-    #[inline]
     pub fn with_formal_min(self, formal_min: usize) -> Self {
         debug_assert!((1..=u16::MAX as usize).contains(&formal_min));
         Self(
@@ -79,21 +70,6 @@ impl CallableFlags {
     pub fn with_kind(self, kind: FunctionKind) -> Self {
         debug_assert!((kind as u64) <= 0xf);
         Self((self.0 & !Self::KIND_MASK) | ((kind as u64 & 0xf) << Self::KIND_SHIFT))
-    }
-
-    #[inline]
-    pub fn with_mode(self, mode: u8) -> Self {
-        debug_assert!(mode <= 0x3);
-        Self((self.0 & !Self::MODE_MASK) | ((mode as u64 & 0x3) << Self::MODE_SHIFT))
-    }
-
-    #[inline]
-    pub fn with_tail_callable(self, tail_callable: bool) -> Self {
-        if tail_callable {
-            Self(self.0 | Self::TAIL_CALLABLE)
-        } else {
-            Self(self.0 & !Self::TAIL_CALLABLE)
-        }
     }
 
     #[inline(always)]
@@ -433,13 +409,6 @@ impl CallableInfoObject {
     #[cfg(feature = "jit")]
     pub fn attach_jit_entry(&self, entry: NonNull<JitEntry>) {
         self.jit_entry.store(entry.as_ptr(), Ordering::Release);
-    }
-
-    #[cfg(feature = "jit")]
-    #[inline(always)]
-    pub fn compiled_entry(&self) -> Option<NonNull<JitCode>> {
-        // Safety: a non-null JitEntry is VM-owned and outlives the callable.
-        unsafe { self.jit_entry()?.as_ref() }.code()
     }
 
     /// The packed frame facts for a frame push.

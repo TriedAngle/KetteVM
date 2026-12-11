@@ -358,11 +358,6 @@ impl ThreadState {
         self.id
     }
 
-    pub fn mark_finished(&self) {
-        *self.sync.finished.lock().unwrap() = true;
-        self.sync.finished_event.notify_all();
-    }
-
     pub fn wait_finished(&self, heap: &mut Heap) {
         let mut finished = self.sync.finished.lock().unwrap();
         while !*finished {
@@ -633,22 +628,6 @@ impl ThreadState {
         woke
     }
 
-    pub fn is_park_blocked(&self) -> bool {
-        self.sync.park_state.lock().unwrap().blocked
-    }
-
-    pub fn add_waiter(&self, heap: &Heap, waiter: Tagged<'_, ThreadObject>) {
-        // The queue lives off-heap and is scanned from `visit_edges` every
-        // collection, so its slots need no generational barrier.
-        let slot = unsafe { AtomicOptionGcSlot::from_value(heap.known().the_hole.raw()) };
-        slot.store(waiter);
-        self.sync.waiters.lock().unwrap().push(slot);
-    }
-
-    pub fn take_waiter_slots(&self) -> Vec<AtomicOptionGcSlot<ThreadObject>> {
-        core::mem::take(&mut *self.sync.waiters.lock().unwrap())
-    }
-
     /// Mark finished and hand off the joiners atomically with respect to
     /// `try_add_waiter`, so a joiner never misses the notification.
     pub fn finish(&self) -> Vec<AtomicOptionGcSlot<ThreadObject>> {
@@ -667,19 +646,6 @@ impl ThreadState {
         slot.store(waiter);
         self.sync.waiters.lock().unwrap().push(slot);
         true
-    }
-
-    pub fn remove_waiter(&self, heap: &Heap, waiter: Tagged<'_, ThreadObject>) {
-        let raw = waiter.raw().to_bits();
-        let mut waiters = self.sync.waiters.lock().unwrap();
-        let mut i = 0;
-        while i < waiters.len() {
-            if waiters[i].load_word(heap) == raw {
-                waiters.swap_remove(i);
-            } else {
-                i += 1;
-            }
-        }
     }
 
     #[inline(always)]
@@ -1275,13 +1241,6 @@ impl VM {
         &self.shared.heap
     }
 
-    /// Enable JIT bookkeeping. Callables materialized afterwards receive a
-    /// stable `JitEntry`; earlier functions stay interpreted.
-    #[cfg(feature = "jit")]
-    pub fn enable_jit(&self) {
-        self.shared.jit.enable();
-    }
-
     #[cfg(feature = "jit")]
     pub fn disable_jit(&self) {
         self.shared.jit.disable();
@@ -1298,12 +1257,6 @@ impl VM {
     #[cfg(feature = "jit")]
     pub fn register_jit(&self) -> bool {
         self.shared.jit.register()
-    }
-
-    #[cfg(feature = "jit")]
-    #[inline(always)]
-    pub fn jit_enabled(&self) -> bool {
-        self.shared.jit.is_enabled()
     }
 
     pub fn is_shutdown(&self) -> bool {
@@ -1604,12 +1557,6 @@ impl VM {
     #[inline]
     pub fn runtime_by_id(&self, id: RuntimeId) -> &dyn ErasedRuntimeState {
         &*self.shared.runtimes[id.0 as usize]
-    }
-
-    /// The realm of `id`, when that runtime owns one.
-    #[inline]
-    pub fn realm_by_id(&self, id: RuntimeId) -> Option<&Realm> {
-        self.runtime_by_id(id).realm()
     }
 
     /// The state a runtime stored during [`VM::add`].

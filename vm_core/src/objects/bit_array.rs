@@ -63,11 +63,6 @@ impl BitArray {
         self.origin.get(heap).get_as::<BitArray>(heap)
     }
 
-    #[inline(always)]
-    pub fn is_view(&self, heap: &Heap) -> bool {
-        self.origin(heap).is_some()
-    }
-
     /// The inline root this value selects bits from.
     pub fn root<'a>(&self, heap: &'a Heap) -> Tagged<'a, BitArray> {
         let mut current = self.tagged(heap);

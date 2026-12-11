@@ -19,15 +19,6 @@ impl LanguageMode {
     }
 
     #[inline(always)]
-    pub const fn from_strict(strict: bool) -> LanguageMode {
-        if strict {
-            LanguageMode::Strict
-        } else {
-            LanguageMode::Sloppy
-        }
-    }
-
-    #[inline(always)]
     pub const fn is_strict(self) -> bool {
         matches!(self, LanguageMode::Strict)
     }

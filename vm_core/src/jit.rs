@@ -127,11 +127,6 @@ impl JitEntry {
     }
 
     #[inline(always)]
-    pub fn is_compiled(&self) -> bool {
-        !self.code.load(Ordering::Acquire).is_null()
-    }
-
-    #[inline(always)]
     pub fn code(&self) -> Option<NonNull<JitCode>> {
         NonNull::new(self.code.load(Ordering::Acquire))
     }
@@ -310,11 +305,6 @@ impl JitState {
         true
     }
 
-    #[inline(always)]
-    pub fn is_registered(&self) -> bool {
-        self.registered.load(Ordering::Acquire)
-    }
-
     /// Allocate a stable entry owned by the VM.
     pub fn new_entry(&self) -> Option<NonNull<JitEntry>> {
         if !self.is_enabled() {
@@ -387,10 +377,6 @@ impl JitState {
         request.info.store(info);
         self.requests.lock().unwrap().push_back(request);
         self.wakeup.notify_all();
-    }
-
-    pub fn pending_len(&self) -> usize {
-        self.requests.lock().unwrap().len()
     }
 
     /// Move up to `max` requests to the compiling set.
@@ -631,16 +617,6 @@ impl JitState {
             .unwrap()
             .retain(|(failed, _)| *failed != token);
         true
-    }
-
-    pub fn failure_message(&self, token: u32) -> Option<String> {
-        self.failures
-            .lock()
-            .unwrap()
-            .iter()
-            .rev()
-            .find(|(failed, _)| *failed == token)
-            .map(|(_, message)| message.clone())
     }
 
     pub fn stats(&self) -> JitStats {

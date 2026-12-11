@@ -113,11 +113,6 @@ impl Map {
             .contains(MapKind::CALLABLE_PARENT)
     }
 
-    /// Mark this map as having a callable ancestor. Monotonic: never cleared.
-    pub fn mark_callable_parent(&self, heap: &Heap) {
-        self.mark_flags(MapKind::CALLABLE_PARENT, heap);
-    }
-
     /// Set inherited flags from the parent-pair list.
     pub fn sync_parent_flags(&self, heap: &Heap) {
         if !self.is_multi_parent() {
@@ -752,10 +747,6 @@ impl SlotFlags {
 
     pub const fn is_writable(self) -> bool {
         self.0 & Self::WRITABLE.0 != 0
-    }
-
-    pub const fn without_writable(self) -> Self {
-        Self(self.0 & !Self::WRITABLE.0)
     }
 
     pub const fn is_configurable(self) -> bool {

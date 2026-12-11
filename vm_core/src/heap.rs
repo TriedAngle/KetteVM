@@ -1345,31 +1345,6 @@ impl Heap {
         Some(unsafe { Tagged::from_raw_ptr(ptr) })
     }
 
-    /// [`Heap::try_new_array_literal`] with an explicit instance map.
-    #[inline(always)]
-    pub fn try_new_array_literal_with_map<'a>(
-        &'a mut self,
-        map: Tagged<'_, Map>,
-    ) -> Option<Tagged<'a, Object>> {
-        if self.tlab.kind() != TlabKind::Young {
-            return None;
-        }
-        // With GC stress every allocation must collect first: decline the
-        // fast path so the caller falls back to the general path.
-        #[cfg(feature = "stress-minor-gc")]
-        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
-        }
-        let size = Object::layout_for().size().next_multiple_of(Tlab::ALIGN);
-        let raw = self.tlab.try_alloc(size)?.as_non_null();
-        let empty = self.known().empty_fixed_array.get(self);
-        let mut ptr = raw.cast::<Object>();
-        // Safety: raw memory just reserved; no GC can run here.
-        unsafe { ptr.as_mut() }.init_raw_young(map, empty, empty, 0);
-        // Safety: fresh strong pointer, anchored at this borrow.
-        Some(unsafe { Tagged::from_raw_ptr(ptr) })
-    }
-
     /// [`Heap::try_new_array_literal`] using the executing realm's array map.
     #[inline(always)]
     pub fn try_new_array_literal_with_realm<'a>(
@@ -1414,29 +1389,6 @@ impl Heap {
         let empty = self.known().empty_fixed_array.get(self);
         let mut ptr = raw.cast::<Object>();
         unsafe { ptr.as_mut() }.init_raw_young(map, empty, empty, 0);
-        Some(unsafe { Tagged::from_raw_ptr(ptr) })
-    }
-
-    /// [`Heap::try_new_empty_object`] with an explicit instance map.
-    #[inline(always)]
-    pub fn try_new_empty_object_with_map<'a>(
-        &'a mut self,
-        map: Tagged<'_, Map>,
-    ) -> Option<Tagged<'a, Object>> {
-        if self.tlab.kind() != TlabKind::Young {
-            return None;
-        }
-        #[cfg(feature = "stress-minor-gc")]
-        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
-        }
-        let size = Object::layout_for().size().next_multiple_of(Tlab::ALIGN);
-        let raw = self.tlab.try_alloc(size)?.as_non_null();
-        let empty = self.known().empty_fixed_array.get(self);
-        let mut ptr = raw.cast::<Object>();
-        // Safety: raw memory just reserved; no GC can run here.
-        unsafe { ptr.as_mut() }.init_raw_young(map, empty, empty, 0);
-        // Safety: fresh strong pointer, anchored at this borrow.
         Some(unsafe { Tagged::from_raw_ptr(ptr) })
     }
 
@@ -1538,42 +1490,6 @@ impl Heap {
         let mut ptr = obj_raw.cast::<Object>();
         unsafe { ptr.as_mut() }.init_raw_young(
             self.known().js_array_map.get(self),
-            self.known().empty_fixed_array.get(self),
-            elements,
-            0,
-        );
-        Some(unsafe { Tagged::from_raw_ptr(ptr) })
-    }
-
-    /// [`Heap::try_new_array_with_capacity`] with an explicit instance map.
-    #[inline(always)]
-    pub fn try_new_array_with_capacity_and_map<'a>(
-        &'a mut self,
-        capacity: usize,
-        map: Tagged<'_, Map>,
-    ) -> Option<Tagged<'a, Object>> {
-        if self.tlab.kind() != TlabKind::Young {
-            return None;
-        }
-        #[cfg(feature = "stress-minor-gc")]
-        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
-        }
-        let elems_size = FixedArray::<Value>::layout_for(capacity)
-            .size()
-            .next_multiple_of(Tlab::ALIGN);
-        let obj_size = Object::layout_for().size().next_multiple_of(Tlab::ALIGN);
-        let elems_raw = self.tlab.try_alloc(elems_size)?.as_non_null();
-        let Some(obj_raw) = self.tlab.try_alloc(obj_size).map(|p| p.as_non_null()) else {
-            // The elements reservation is orphaned until the next minor
-            // GC; the caller takes the general path.
-            return None;
-        };
-        let elements = self.init_hole_array_raw(elems_raw, capacity);
-        let mut ptr = obj_raw.cast::<Object>();
-        // Safety: raw memory just reserved; no GC can run here.
-        unsafe { ptr.as_mut() }.init_raw_young(
-            map,
             self.known().empty_fixed_array.get(self),
             elements,
             0,
