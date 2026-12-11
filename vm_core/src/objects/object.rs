@@ -354,6 +354,26 @@ impl Object {
         out
     }
 
+    /// Fast array element read: `None` when `self` is not an array, the index
+    /// is past the end, or the slot is a hole. Smaller than
+    /// [`Self::element_value_dense`], which must guard every receiver layout.
+    #[inline]
+    pub fn element_value_array<'a>(&self, heap: &'a Heap, i: usize) -> Option<Tagged<'a, Value>> {
+        let kind = self.map(heap).kind();
+        if !kind.is_array() || i >= self.length() {
+            return None;
+        }
+        let elements = self.elements.get(heap).get_as::<FixedArray>(heap)?;
+        if i >= elements.len() {
+            return None;
+        }
+        let v = elements.at(heap, i);
+        if kind.is_holey() && v == heap.known().the_hole.get(heap) {
+            return None;
+        }
+        Some(v)
+    }
+
     #[inline(always)]
     pub fn element_value_dense<'a>(&self, heap: &'a Heap, i: usize) -> Option<Tagged<'a, Value>> {
         let kind = self.map(heap).kind();

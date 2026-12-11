@@ -12,6 +12,7 @@ test262.log
 perf-results.md
 # Local benchmark results (regenerated per run)
 benchmarks/BENCHMARKS.md
+benchmarks/results/
 .vscode
 .DS_Store
 no/

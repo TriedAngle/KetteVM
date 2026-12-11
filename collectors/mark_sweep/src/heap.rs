@@ -30,7 +30,7 @@ impl Default for MarkSweepConfig {
 const FORWARD_TAG: Word = 0b10;
 
 const MIN_YOUNG_CHUNKS: usize = 8;
-const MAX_YOUNG_CHUNKS: usize = 32;
+const MAX_YOUNG_CHUNKS: usize = 64;
 
 pub struct MarkSweepState {
     reservation: Reservation,
@@ -268,12 +268,20 @@ impl MarkSweepState {
         self.heap.young_chunk_count() >= self.young_limit.load(Ordering::Relaxed)
     }
 
-    fn update_young_limit(&self, survivors: usize, chunk_size: usize) {
-        let want = survivors
-            .saturating_mul(2)
-            .div_ceil(chunk_size)
-            .clamp(MIN_YOUNG_CHUNKS, MAX_YOUNG_CHUNKS);
-        self.young_limit.store(want, Ordering::Relaxed);
+    fn update_young_limit(&self, survivors: usize, chunk_size: usize, collected: usize) {
+        let survivor_chunks = survivors.saturating_mul(2).div_ceil(chunk_size);
+        // A low-survival evacuation is mostly garbage: grow the nursery so
+        // the next evacuation amortizes its fixed stop-the-world/root-scan
+        // cost. A high-survival one stays sized to the survivors.
+        let want = if survivors.saturating_mul(4) < collected.saturating_mul(chunk_size) {
+            survivor_chunks.max(collected.saturating_mul(2))
+        } else {
+            survivor_chunks
+        };
+        self.young_limit.store(
+            want.clamp(MIN_YOUNG_CHUNKS, MAX_YOUNG_CHUNKS),
+            Ordering::Relaxed,
+        );
     }
 
     fn full_collect_stw(&self, host: &GcHost) -> Option<usize> {
@@ -386,7 +394,7 @@ impl MarkSweepState {
         self.heap.clear_remembered_sets();
         self.large.clear_remembered();
         let survivors = job.survivors;
-        self.update_young_limit(survivors, self.heap.chunk_size());
+        self.update_young_limit(survivors, self.heap.chunk_size(), young.len());
         self.minor_cycles.fetch_add(1, Ordering::Relaxed);
         false
     }
@@ -572,17 +580,26 @@ impl MarkSweepState {
         heap.clear_marks();
         self.large.clear_marks();
         let job = Arc::new(MarkJob::new(heap, *host, self.large.snapshot()));
+        let parallel = heap.active_chunks() >= PARALLEL_MARK_CHUNKS;
         *self.mark_job.lock().unwrap() = Some(Arc::clone(&job));
         self.safepoint.publish_work();
         {
-            let mut scanner = RootScanner { job: &job };
+            let mut scanner = RootScanner {
+                job: &job,
+                local: Vec::new(),
+            };
             (host.visit_roots)(host.ctx, &mut scanner);
+            scanner.flush();
         }
         job.roots_scanned.store(true, Ordering::Release);
-        self.sweep_signal.begin_mark();
-        self.safepoint.publish_work();
+        if parallel {
+            self.sweep_signal.begin_mark();
+            self.safepoint.publish_work();
+        }
         join_marking(&job, true);
-        self.sweep_signal.end_mark();
+        if parallel {
+            self.sweep_signal.end_mark();
+        }
         job.settle_weaks();
         let arrays = std::mem::take(&mut *job.transition_arrays.lock().unwrap());
         (host.compact_transitions)(host.ctx, &arrays);
@@ -670,6 +687,12 @@ impl Drop for MarkSweepState {
 
 /// Fixed assistant pool; all join marking and sweep when idle.
 const ASSIST_THREADS: usize = 4;
+
+/// Below this many live (old) chunks, waking the assistant pool and
+/// contending on the shared worklist costs more than parallel marking
+/// saves. Small-live-set workloads full-collect often, so keep them on the
+/// requesting thread.
+const PARALLEL_MARK_CHUNKS: usize = 64;
 
 const MARK_BATCH: usize = 32;
 const MARK_SPILL: usize = 512;
@@ -786,14 +809,24 @@ impl MarkJob {
 
 struct RootScanner<'a> {
     job: &'a MarkJob,
+    local: Vec<ObjectAddr>,
 }
 
 impl RootScanner<'_> {
+    fn flush(&mut self) {
+        if !self.local.is_empty() {
+            self.job.spill(&mut self.local);
+        }
+    }
+
     fn visit_word(&mut self, word: Word, cell: &RawCell, atomic: bool) {
         let tag = word & TAG_MASK;
         if tag == STRONG_PTR {
             if let Some(addr) = self.job.claim_word(word) {
-                self.job.worklist.lock().unwrap().push(addr);
+                self.local.push(addr);
+                if self.local.len() >= MARK_SPILL {
+                    self.job.spill(&mut self.local);
+                }
             }
         } else if tag == WEAK_PTR && word != CLEARED {
             self.job

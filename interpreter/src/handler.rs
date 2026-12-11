@@ -438,8 +438,7 @@ pub fn op_load_keyed_property(frame: Frame) {
         && idx >= 0
     {
         if let Some(obj) = recv.as_heap_object()
-            && !obj.as_ref().map(heap).kind().is_arguments()
-            && let Some(v) = obj.as_ref().element_value_dense(heap, idx as usize)
+            && let Some(v) = obj.as_ref().element_value_array(heap, idx as usize)
         {
             frame.set_acc(v);
             next!()
@@ -541,8 +540,7 @@ pub fn op_load_indexed(frame: Frame) {
         {
             element_index = Some(idx as usize);
             if let Some(obj) = recv.as_heap_object()
-                && !obj.as_ref().map(heap).kind().is_arguments()
-                && let Some(v) = obj.as_ref().element_value_dense(heap, idx as usize)
+                && let Some(v) = obj.as_ref().element_value_array(heap, idx as usize)
             {
                 frame.set_acc(v);
                 next!()
@@ -643,8 +641,7 @@ pub fn op_load_keyed_property_reg(frame: Frame) {
         && idx >= 0
     {
         if let Some(obj) = recv.as_heap_object()
-            && !obj.as_ref().map(heap).kind().is_arguments()
-            && let Some(v) = obj.as_ref().element_value_dense(heap, idx as usize)
+            && let Some(v) = obj.as_ref().element_value_array(heap, idx as usize)
         {
             frame.set_acc(v);
             next!()
@@ -670,8 +667,7 @@ pub fn op_load_element_imm(frame: Frame) {
     let idx = frame.unsigned::<1>();
     let fb = frame.unsigned::<2>();
     if let Some(obj) = recv.as_heap_object()
-        && !obj.as_ref().map(heap).kind().is_arguments()
-        && let Some(v) = obj.as_ref().element_value_dense(heap, idx)
+        && let Some(v) = obj.as_ref().element_value_array(heap, idx)
     {
         frame.set_acc(v);
         next!()
@@ -1722,31 +1718,6 @@ pub fn op_compare_jump(frame: Frame) {
             dispatch!(frame.ip().wrapping_offset(off as isize))
         }
         next!()
-    }
-    // `===` is allocation-free for every value kind.
-    if cmp == 1 {
-        let taken = Compare::strict_equal(heap, frame.acc(), other);
-        frame.set_acc(Convert::boolean(heap, taken));
-        if taken != falsy_jump {
-            dispatch!(frame.ip().wrapping_offset(off as isize))
-        }
-        next!()
-    }
-    // `x == null` / `x != null` never coerces the non-nullish side.
-    if cmp == 0 {
-        let lhs = frame.acc();
-        let null = heap.known().null.get(heap).erase();
-        let undefined = heap.known().undefined.get(heap).erase();
-        let lhs_null = lhs.ptr_eq(null) || lhs.ptr_eq(undefined);
-        let other_null = other.ptr_eq(null) || other.ptr_eq(undefined);
-        if lhs_null || other_null {
-            let taken = lhs_null && other_null;
-            frame.set_acc(Convert::boolean(heap, taken));
-            if taken != falsy_jump {
-                dispatch!(frame.ip().wrapping_offset(off as isize))
-            }
-            next!()
-        }
     }
     tail!(slow_compare_jump)
 }

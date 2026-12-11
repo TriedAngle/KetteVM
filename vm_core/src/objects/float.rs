@@ -37,6 +37,7 @@ impl HeapObjectRaw for Float {
         Layout::new::<Self>()
     }
 
+    #[inline]
     fn init_raw_fields(&mut self, heap: &Heap, value: &Self::RawInit<'_>) {
         self.header.map.init(heap.known().float_map.get(heap));
         self.value.set(*value);

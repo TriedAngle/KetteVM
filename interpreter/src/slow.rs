@@ -648,33 +648,51 @@ pub fn slow_compare_jump(frame: Frame) {
         let heap = frame.ctx().heap();
         let lhs = frame.acc();
         let other = frame.regs().get(r, heap);
-        match (lhs.as_number(heap), other.as_number(heap)) {
-            (Some(a), Some(b)) => match cmp {
-                0 | 1 => a == b,
-                2 => a < b,
-                3 => a <= b,
-                4 => a > b,
-                _ => a >= b,
-            },
-            _ => {
-                let vm = frame.ctx().vm();
-                let state = frame.ctx().state();
-                let v = state.handle_scope(|scope| {
-                    let lhs = scope.handle(frame.acc());
-                    let rhs = scope.handle(frame.regs().get(r, frame.ctx().heap()));
-                    compare_body(vm, frame.ctx().heap_mut(), state, roots, cmp, lhs, rhs)
-                });
-                // erase the heap borrow into the acc slot before the
-                // sentinel read through the shared heap
-                frame.set_acc(v);
-                let result = frame.acc();
-                let heap = frame.ctx().heap();
-                if result.raw().to_bits() == roots.exception.get(heap).erase().raw().to_bits() {
-                    // `reenter!` routes the sentinel into
-                    // `throw_dispatch` at the faulting instruction
-                    reenter!(pc)
+        // These two comparisons are common enough to keep out of the
+        // generic coercion path, but they belong here (cold) rather than
+        // in the interpreted Smi fast path.
+        let special = if cmp == 1 {
+            Some(Compare::strict_equal(heap, lhs, other))
+        } else if cmp == 0 {
+            let null = heap.known().null.get(heap).erase();
+            let undefined = heap.known().undefined.get(heap).erase();
+            let lhs_null = lhs.ptr_eq(null) || lhs.ptr_eq(undefined);
+            let other_null = other.ptr_eq(null) || other.ptr_eq(undefined);
+            (lhs_null || other_null).then_some(lhs_null && other_null)
+        } else {
+            None
+        };
+        if let Some(b) = special {
+            b
+        } else {
+            match (lhs.as_number(heap), other.as_number(heap)) {
+                (Some(a), Some(b)) => match cmp {
+                    0 | 1 => a == b,
+                    2 => a < b,
+                    3 => a <= b,
+                    4 => a > b,
+                    _ => a >= b,
+                },
+                _ => {
+                    let vm = frame.ctx().vm();
+                    let state = frame.ctx().state();
+                    let v = state.handle_scope(|scope| {
+                        let lhs = scope.handle(frame.acc());
+                        let rhs = scope.handle(frame.regs().get(r, frame.ctx().heap()));
+                        compare_body(vm, frame.ctx().heap_mut(), state, roots, cmp, lhs, rhs)
+                    });
+                    // erase the heap borrow into the acc slot before the
+                    // sentinel read through the shared heap
+                    frame.set_acc(v);
+                    let result = frame.acc();
+                    let heap = frame.ctx().heap();
+                    if result.raw().to_bits() == roots.exception.get(heap).erase().raw().to_bits() {
+                        // `reenter!` routes the sentinel into
+                        // `throw_dispatch` at the faulting instruction
+                        reenter!(pc)
+                    }
+                    result.is_truthy(heap)
                 }
-                result.is_truthy(heap)
             }
         }
     };
