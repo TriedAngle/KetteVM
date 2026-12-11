@@ -302,14 +302,6 @@ impl NativeRegistry {
     pub fn entry(&self, index: NativeIndex) -> Option<(NativeFn, bool)> {
         self.entries.get(index.0).map(|entry| entry.decode())
     }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
 }
 
 impl Default for NativeRegistry {

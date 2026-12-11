@@ -53,10 +53,6 @@ impl Map {
         self.descriptor_count.to_smi_unchecked().value() as usize
     }
 
-    pub fn pred<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, Map>> {
-        self.pred.get(heap)
-    }
-
     #[inline(always)]
     pub fn kind(&self) -> MapKind {
         MapKind::new(self.flags.load_smi_relaxed().value() as u64)

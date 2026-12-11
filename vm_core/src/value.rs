@@ -223,19 +223,6 @@ impl<'a, T> Tagged<'a, T> {
         }
     }
 
-    // TODO: this can be removed I believe
-    #[inline(always)]
-    pub fn try_smi(value: Value) -> Option<Tagged<'static, Value>> {
-        if value.is_smi() {
-            Some(Tagged {
-                raw: value,
-                _phantom: PhantomData,
-            })
-        } else {
-            None
-        }
-    }
-
     #[inline(always)]
     pub fn raw(self) -> Value {
         self.raw
@@ -410,18 +397,6 @@ impl<'a> Tagged<'a, Smi> {
     pub fn from_smi(smi: Smi) -> Self {
         unsafe { Self::from_value_unchecked(smi.encode()) }
     }
-
-    pub fn smi(v: i64) -> Option<Self> {
-        if Smi::in_range(v) {
-            Some(Self::from_smi(Smi::new(v)))
-        } else {
-            None
-        }
-    }
-
-    pub fn to_smi(self) -> Option<Smi> {
-        Smi::decode(self.raw)
-    }
 }
 
 impl<'a, T: HeapObject> Tagged<'a, T> {
@@ -442,13 +417,6 @@ impl<'a, T: HeapObject> Tagged<'a, T> {
         // Safety: `ptr` is a strong heap pointer re-anchored at a live
         // borrow of the heap — no GC can have run since it was obtained.
         unsafe { Self::from_raw_ptr(ptr) }
-    }
-
-    /// The typed word for a reference observed under a heap borrow: the
-    /// shared borrow keeps the collector away for its whole lifetime, so
-    /// the address is stable until the borrow ends.
-    pub fn anchored(heap: &'a Heap, r: &T) -> Self {
-        Self::from_ptr(heap, NonNull::from(r))
     }
 
     #[allow(clippy::should_implement_trait)]
@@ -508,16 +476,6 @@ impl<'a, T> Tagged<'a, MaybeWeak<T>> {
     pub unsafe fn from_maybe_weak_unchecked(value: Value) -> Self {
         Tagged {
             raw: value,
-            _phantom: PhantomData,
-        }
-    }
-
-    /// Erase the phantom type to the erased maybe-weak form, keeping the
-    /// word (and its weak tag) exactly as stored. The counterpart of
-    /// [`Tagged::erase`] for weak words.
-    pub fn erase_weak(self) -> Tagged<'a, MaybeWeak<Value>> {
-        Tagged {
-            raw: self.raw,
             _phantom: PhantomData,
         }
     }

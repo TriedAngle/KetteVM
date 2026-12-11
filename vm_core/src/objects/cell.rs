@@ -29,10 +29,6 @@ impl Cell {
         self.maybe_value
             .store_word(Value::CLEARED.to_bits(), Ordering::Relaxed);
     }
-
-    pub fn payload<'a>(&self, heap: &'a Heap) -> Tagged<'a, MaybeWeak<Value>> {
-        self.maybe_value.get(heap)
-    }
 }
 
 impl HeapObject for Cell {

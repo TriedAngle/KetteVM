@@ -123,11 +123,7 @@ impl Reg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConstIdx(u32);
 
-impl ConstIdx {
-    pub fn index(self) -> u32 {
-        self.0
-    }
-}
+impl ConstIdx {}
 
 /// Feedback-slot handle: the base of one `[state, handler]` inline-cache pair
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -346,11 +342,6 @@ pub struct TempScope {
 }
 
 impl TempScope {
-    /// Depth at which this scope was opened.
-    pub fn mark(&self) -> u32 {
-        self.mark
-    }
-
     fn depth(&self) -> &Cell<u32> {
         // SAFETY: the guard drops before the builder (see `TempScope`).
         unsafe { &*self.depth }
@@ -511,11 +502,6 @@ impl FnBuilder {
         self.constants.get(index.0 as usize)
     }
 
-    /// Number of pool entries interned so far.
-    pub fn constants_len(&self) -> usize {
-        self.constants.len()
-    }
-
     /// Current bytecode position, for a source entry recorded after emission.
     pub fn source_position(&self) -> usize {
         self.code.len()
@@ -548,10 +534,6 @@ impl FnBuilder {
         let t = temps.temp();
         self.store(t);
         t
-    }
-
-    pub fn temp_depth(&self) -> u32 {
-        self.temp_depth.get()
     }
 
     /// Whether the fall-through path is still reachable: false after
@@ -649,12 +631,6 @@ impl FnBuilder {
         }
         self.emit_tracked(Opcode::LoadConstant, &[idx.0]);
         self.acc = Acc::Const(idx.0);
-    }
-
-    /// Intern `name` and load it (shorthand for `load_constant(self.name(name))`).
-    pub fn load_name(&mut self, name: &[u8]) {
-        let idx = self.name(name);
-        self.load_constant(idx);
     }
 
     singleton_load!(load_zero, LoadZero, Zero);
@@ -859,11 +835,6 @@ impl FnBuilder {
         self.emit_tracked(Opcode::Call, &[callee.operand(), base, count, fb.0]);
     }
 
-    pub fn call_no_feedback(&mut self, callee: Reg, args: RegList) {
-        let [base, count] = args.operands();
-        self.emit_tracked(Opcode::CallNoFeedback, &[callee.operand(), base, count]);
-    }
-
     pub fn tail_guard(&mut self, callee: Reg) {
         self.emit_tracked(Opcode::TailGuard, &[callee.operand()]);
     }
@@ -954,10 +925,6 @@ impl FnBuilder {
     /// [`FnBuilder::load_constant`] two calls never alias.
     pub fn create_closure(&mut self, template: ConstIdx) {
         self.emit_tracked(Opcode::CreateClosure, &[template.0]);
-    }
-
-    pub fn add(&mut self, r: Reg) {
-        self.emit_tracked(Opcode::Add, &[r.operand()]);
     }
 
     acc_reg_op!(sub, Sub);

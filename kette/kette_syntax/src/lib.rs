@@ -273,44 +273,8 @@ impl<'a> SyntaxNode<'a> {
         (parent != NO_NODE).then(|| Self::new(self.tree, parent))
     }
 
-    pub fn index_in_parent(self) -> Option<usize> {
-        let parent = self.parent()?;
-        parent
-            .tree
-            .children(parent.id)
-            .iter()
-            .position(|child| matches!(child, Child::Node(id) if *id == self.id))
-    }
-
-    pub fn prev_sibling(self) -> Option<Self> {
-        let parent = self.parent()?;
-        let index = self.index_in_parent()?;
-        parent.tree.children(parent.id)[..index]
-            .iter()
-            .rev()
-            .find_map(|child| match child {
-                Child::Node(id) => Some(Self::new(self.tree, *id)),
-                Child::Token(_) => None,
-            })
-    }
-
-    pub fn next_sibling(self) -> Option<Self> {
-        let parent = self.parent()?;
-        let index = self.index_in_parent()?;
-        parent.tree.children(parent.id)[index + 1..]
-            .iter()
-            .find_map(|child| match child {
-                Child::Node(id) => Some(Self::new(self.tree, *id)),
-                Child::Token(_) => None,
-            })
-    }
-
     pub fn ancestors(self) -> impl Iterator<Item = Self> + 'a {
         std::iter::successors(self.parent(), |node| node.parent())
-    }
-
-    pub fn descendants(self) -> Descendants<'a> {
-        Descendants { stack: vec![self] }
     }
 
     pub fn children_with_tokens(self) -> impl Iterator<Item = SyntaxElement<'a>> + 'a {
@@ -335,10 +299,6 @@ impl<'a> SyntaxNode<'a> {
             SyntaxElement::Node(_) => None,
             SyntaxElement::Token(token) => Some(token),
         })
-    }
-
-    pub fn child_of_kind(self, kind: SyntaxKind) -> Option<Self> {
-        self.child_nodes().find(|node| node.kind() == kind)
     }
 
     pub fn child_token_of_kind(self, kind: SyntaxKind) -> Option<SyntaxToken<'a>> {
@@ -397,23 +357,6 @@ impl Hash for SyntaxNode<'_> {
     }
 }
 
-/// Pre-order node traversal.
-pub struct Descendants<'a> {
-    stack: Vec<SyntaxNode<'a>>,
-}
-
-impl<'a> Iterator for Descendants<'a> {
-    type Item = SyntaxNode<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let node = self.stack.pop()?;
-        let mut children: Vec<_> = node.child_nodes().collect();
-        children.reverse();
-        self.stack.extend(children);
-        Some(node)
-    }
-}
-
 /// A token cursor. Tokens are leaves; trivia is a token kind.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -450,15 +393,6 @@ impl<'a> SyntaxToken<'a> {
     pub fn parent(self) -> Option<SyntaxNode<'a>> {
         let parent = self.tree.token(self.id).parent;
         (parent != NO_NODE).then(|| SyntaxNode::new(self.tree, parent))
-    }
-
-    pub fn index_in_parent(self) -> Option<usize> {
-        let parent = self.parent()?;
-        parent
-            .tree
-            .children(parent.id)
-            .iter()
-            .position(|child| matches!(child, Child::Token(id) if *id == self.id))
     }
 }
 
@@ -510,20 +444,6 @@ impl<'a> SyntaxElement<'a> {
         match self {
             Self::Node(node) => node.parent(),
             Self::Token(token) => token.parent(),
-        }
-    }
-
-    pub fn as_node(self) -> Option<SyntaxNode<'a>> {
-        match self {
-            Self::Node(node) => Some(node),
-            Self::Token(_) => None,
-        }
-    }
-
-    pub fn as_token(self) -> Option<SyntaxToken<'a>> {
-        match self {
-            Self::Node(_) => None,
-            Self::Token(token) => Some(token),
         }
     }
 }
@@ -719,10 +639,6 @@ impl Builder {
         id
     }
 
-    pub fn start_node_here(&mut self, kind: SyntaxKind) -> NodeId {
-        self.start_node(kind, self.pos)
-    }
-
     /// Wraps the children parsed since `checkpoint`.
     pub fn start_node_at(&mut self, checkpoint: Checkpoint, kind: SyntaxKind) -> NodeId {
         let frame_index = self
@@ -779,10 +695,6 @@ impl Builder {
         frame.id
     }
 
-    pub fn finish_node_here(&mut self) -> NodeId {
-        self.finish_node(self.pos)
-    }
-
     pub fn token(&mut self, kind: SyntaxKind, range: TextRange) -> TokenId {
         self.token_named(kind, range, None)
     }
@@ -808,10 +720,6 @@ impl Builder {
 
     pub fn missing_token(&mut self, kind: SyntaxKind, at: u32) -> TokenId {
         self.token(kind, TextRange::empty(at))
-    }
-
-    pub fn error_token(&mut self, range: TextRange) -> TokenId {
-        self.token(SyntaxKind::Error, range)
     }
 
     pub fn finish(mut self) -> Tree {

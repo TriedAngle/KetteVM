@@ -61,7 +61,7 @@ pub use bootstrap::{
 pub use compare::Compare;
 pub use convert::{Convert, Hint};
 pub use errors::{ErrorKind, Errors, VmError};
-pub use handle::{EscapableHandleScope, Handle, HandleData, HandleScope, HandleSlice};
+pub use handle::{Handle, HandleData, HandleScope, HandleSlice, WeakHandle};
 
 /// Marker error for VM operations that throw guest code exceptions.
 ///
@@ -217,9 +217,8 @@ pub struct SharedVM {
     jit: JitState,
     /// Source languages available to `KetteTools.eval`.
     eval_languages: Vec<EvalLanguage>,
-    /// Weak slots the GC clears when their targets die; used for tests and
-    /// the seed of a weak-registry feature.
-    weak_slots: Mutex<Vec<RawCell>>,
+    /// VM-owned weak handles for embedders, visited as weak roots by the GC.
+    weak_handles: handle::WeakHandles,
     /// Source information policy for newly compiled units.
     source_info: AtomicU8,
     /// Compiled units kept for source queries.
@@ -805,10 +804,6 @@ impl ThreadState {
         }
     }
 
-    pub fn has_pending_exception(&self) -> bool {
-        self.has_pending_exception.get()
-    }
-
     /// A callback threw during this thread's FFI call.
     #[inline(always)]
     pub fn callback_threw(&self) -> bool {
@@ -900,9 +895,7 @@ impl SharedVM {
         self.interner.visit_edges(visitor);
         self.known.visit_edges(visitor);
         self.heap.iterate_roots(visitor);
-        for slot in self.weak_slots.lock().unwrap().iter() {
-            visitor.visit(slot);
-        }
+        self.weak_handles.visit_weak_roots(visitor);
         for unit in self.units.lock().unwrap().iter() {
             if let Some(callables) = &unit.callables {
                 visitor.visit(callables);
@@ -992,20 +985,8 @@ impl Thread {
         (&self.vm, &mut self.heap, &self.state)
     }
 
-    pub fn state(&self) -> &ThreadState {
-        &self.state
-    }
-
-    pub fn intern<'s>(&mut self, scope: &'s HandleScope<'_>, s: &str) -> Handle<'s, DenseString> {
-        self.vm.interner().intern_str(&mut self.heap, scope, s)
-    }
-
     pub fn take_pending_exception(&self) -> Option<Value> {
         self.state.take_pending_exception()
-    }
-
-    pub fn has_pending_exception(&self) -> bool {
-        self.state.has_pending_exception()
     }
 
     #[inline(always)]
@@ -1214,7 +1195,7 @@ impl VM {
             #[cfg(feature = "jit")]
             jit: JitState::default(),
             eval_languages: Vec::new(),
-            weak_slots: Mutex::new(Vec::new()),
+            weak_handles: handle::WeakHandles::default(),
             source_info: AtomicU8::new(bytecode::SourceInfo::Lazy.as_u8()),
             units: Mutex::new(Vec::new()),
             next_unit: AtomicU32::new(1),
@@ -1348,16 +1329,8 @@ impl VM {
         shared.upgrade().map(|shared| VM { shared })
     }
 
-    pub fn threads(&self) -> &ThreadRegistry {
-        &self.shared.threads
-    }
-
     pub fn interner(&self) -> &StringInterner {
         &self.shared.interner
-    }
-
-    pub fn natives(&self) -> &NativeRegistry {
-        &self.shared.natives
     }
 
     /// `[[Call]]`/`[[Construct]]` of an object callable without the
@@ -1414,24 +1387,26 @@ impl VM {
             .insert_leaf(f)
     }
 
-    pub fn visit_roots(&self, visitor: &mut dyn Visitor) {
-        self.shared.visit_roots(visitor)
+    /// Create a VM-owned weak handle for an embedding caller.
+    ///
+    /// The handle is a weak root: it keeps no target alive, is updated when
+    /// the target moves, and clears once the target dies.
+    pub fn create_weak_handle<T: HeapObject>(&self, value: Tagged<'_, T>) -> WeakHandle {
+        self.shared.weak_handles.create(value)
     }
 
-    /// Register a weak slot for `value` (must be an anchored strong heap
-    /// pointer); returns its index. The GC clears the slot once the target
-    /// dies.
-    pub fn track_weak<'x, T: 'x>(&self, value: Tagged<'x, T>) -> usize {
-        let weak = value.erase().as_weak().raw();
-        let mut slots = self.shared.weak_slots.lock().unwrap();
-        slots.push(unsafe { RawCell::from_word(weak.to_bits()) });
-        slots.len() - 1
+    /// The current strong target of a weak handle, or `None` after it dies.
+    pub fn weak_handle_value<'a>(
+        &self,
+        handle: WeakHandle,
+        heap: &'a Heap,
+    ) -> Option<Tagged<'a, Value>> {
+        self.shared.weak_handles.get(handle, heap)
     }
 
-    /// Current contents of a tracked weak slot: the weak-tagged target, or
-    /// the cleared sentinel once the target died.
-    pub fn weak_value(&self, index: usize) -> Value {
-        Value::from_bits(self.shared.weak_slots.lock().unwrap()[index].load())
+    /// Release a weak handle. The slot may be reused by a later handle.
+    pub fn remove_weak_handle(&self, handle: WeakHandle) {
+        self.shared.weak_handles.remove(handle);
     }
 
     pub fn attach(&self) -> Thread {
@@ -1544,13 +1519,6 @@ impl VM {
     #[inline]
     pub fn has_runtime<R: Runtime>(&self) -> bool {
         self.shared.installed[R::ID.0 as usize]
-    }
-
-    /// The slot of an installed runtime.
-    #[inline]
-    pub fn runtime_id<R: Runtime>(&self) -> RuntimeId {
-        debug_assert!(self.has_runtime::<R>(), "runtime not added to this VM");
-        R::ID
     }
 
     /// The state of the runtime in `id`'s slot.

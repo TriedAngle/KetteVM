@@ -404,10 +404,6 @@ pub struct Program {
 }
 
 impl Program {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn with_capacity(functions: usize) -> Self {
         Self {
             functions: Vec::with_capacity(functions),
@@ -447,10 +443,6 @@ impl Program {
 
     pub fn constants<'a>(&self, function: &'a Function) -> &'a [Constant] {
         &function.constants
-    }
-
-    pub fn constant<'a>(&self, function: &'a Function, index: u32) -> &'a Constant {
-        &function.constants[index as usize]
     }
 
     pub fn handlers<'a>(&self, function: &'a Function) -> &'a [HandlerEntry] {

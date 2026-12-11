@@ -61,10 +61,6 @@ impl StringData<'_> {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     /// The payload encoding.
     pub fn encoding(&self) -> Encoding {
         match *self {
@@ -84,16 +80,6 @@ impl StringData<'_> {
         match *self {
             StringData::Latin1(_) => true,
             StringData::Utf16(u) => u.iter().any(|&c| c > 0xFF),
-        }
-    }
-
-    pub fn matches_ascii(&self, bytes: &[u8]) -> bool {
-        if self.len() != bytes.len() {
-            return false;
-        }
-        match *self {
-            StringData::Latin1(b) => b == bytes,
-            StringData::Utf16(u) => u.iter().zip(bytes).all(|(c, b)| *c == *b as u16),
         }
     }
 
@@ -179,10 +165,6 @@ impl StringData<'_> {
             StringData::Latin1(b) => b.iter().map(|&l| l as char).collect(),
             StringData::Utf16(u) => String::from_utf16_lossy(u),
         }
-    }
-
-    pub fn hash(&self) -> i64 {
-        string_content_hash(*self)
     }
 }
 
@@ -305,18 +287,6 @@ impl<'a> StringRef<'a> {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    pub fn encoding(&self, heap: &'a Heap) -> Encoding {
-        match *self {
-            Self::Flat(s) => s.encoding(heap),
-            Self::Utf8(_) => Encoding::Utf8,
-            Self::External(s) => s.encoding(heap),
-        }
-    }
-
-    pub fn is_flat(&self) -> bool {
-        matches!(self, Self::Flat(_))
     }
 
     pub fn flat(&self) -> Option<Tagged<'a, DenseString>> {
@@ -524,21 +494,6 @@ impl DenseString {
             Encoding::Utf16 => {
                 StringData::Utf16(unsafe { core::slice::from_raw_parts(ptr.cast::<u16>(), len) })
             }
-            Encoding::Utf8 => unreachable!("dense strings never hold UTF-8"),
-        }
-    }
-
-    /// Payload including the trailing NUL, as `len + 1` code units.
-    pub fn terminated_data<'s>(&'s self, heap: &Heap) -> StringData<'s> {
-        let ptr = self.data_ptr();
-        let len = self.len();
-        match self.encoding(heap) {
-            Encoding::Latin1 => {
-                StringData::Latin1(unsafe { core::slice::from_raw_parts(ptr, len + 1) })
-            }
-            Encoding::Utf16 => StringData::Utf16(unsafe {
-                core::slice::from_raw_parts(ptr.cast::<u16>(), len + 1)
-            }),
             Encoding::Utf8 => unreachable!("dense strings never hold UTF-8"),
         }
     }
@@ -767,11 +722,6 @@ impl Utf8String {
         unsafe { core::slice::from_raw_parts(self.data_ptr(), len) }
     }
 
-    /// The payload including the trailing NUL.
-    pub fn terminated_bytes<'s>(&'s self, _heap: &Heap) -> &'s [u8] {
-        unsafe { core::slice::from_raw_parts(self.data_ptr(), self.byte_len() + 1) }
-    }
-
     pub fn code_unit(&self, heap: &Heap, i: usize) -> u16 {
         debug_assert!(i < self.unit_len());
         let text = core::str::from_utf8(self.bytes(heap)).expect("Utf8String holds valid UTF-8");
@@ -917,10 +867,6 @@ impl ExternalString {
 
     pub fn address(&self, _heap: &Heap) -> usize {
         self.address.load() as usize
-    }
-
-    pub fn owner<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, Value>> {
-        self.owner.get(heap)
     }
 
     pub fn encoding(&self, heap: &Heap) -> Encoding {
@@ -1104,24 +1050,4 @@ pub fn decode_wtf8(bytes: &[u8]) -> Option<Vec<u16>> {
     Some(units)
 }
 
-impl StringData<'_> {
-    /// Canonical array-index form: decimal digits, no leading zero, no
-    /// overflow past `u32::MAX`-worthy lengths.
-    pub fn canonical_index(&self) -> Option<usize> {
-        if self.is_empty() || self.len() > 10 {
-            return None;
-        }
-        if self.code_unit(0) == b'0' as u16 {
-            return (self.len() == 1).then_some(0);
-        }
-        let mut n: usize = 0;
-        for i in 0..self.len() {
-            let c = self.code_unit(i);
-            if !(b'0' as u16..=b'9' as u16).contains(&c) {
-                return None;
-            }
-            n = n.checked_mul(10)?.checked_add((c - b'0' as u16) as usize)?;
-        }
-        Some(n)
-    }
-}
+impl StringData<'_> {}

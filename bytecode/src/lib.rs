@@ -224,59 +224,6 @@ pub fn emit(code: &mut Vec<u8>, op: Opcode, operands: &[u32]) {
     }
 }
 
-/// Decode the instruction at `pc` into a lazy operand cursor. The stream
-/// is trusted — programs are validated at materialization (`validate`) —
-/// so release builds read unchecked; debug builds re-verify via
-/// [`try_decode`]. The returned view is anchored to `code`'s borrow and
-/// valid only until the next safepoint (see [`Operands`]).
-pub fn decode<'c>(code: &'c [u8], pc: usize) -> (Opcode, Operands<'c>, usize) {
-    debug_assert!(
-        try_decode(code, pc).is_some(),
-        "invalid or truncated instruction at pc {pc}"
-    );
-    // Safety: validated stream (see above).
-    let byte = unsafe { *code.get_unchecked(pc) };
-    let (op, base, wide) = if byte == Opcode::Wide as u8 {
-        (
-            // Safety: validated stream.
-            unsafe { Opcode::from_byte_unchecked(*code.get_unchecked(pc + 1)) },
-            pc + 2,
-            true,
-        )
-    } else {
-        // Safety: validated stream.
-        (unsafe { Opcode::from_byte_unchecked(byte) }, pc + 1, false)
-    };
-    let idx = op as usize;
-    // Safety: opcode discriminants are dense over the decode tables
-    let row: &'static [u8; 5] = unsafe {
-        (if wide {
-            opcodes::OPERAND_ROWS_WIDE
-        } else {
-            opcodes::OPERAND_ROWS_NARROW
-        })
-        .get_unchecked(idx)
-    };
-    // Safety: dense discriminant, see above
-    let size = unsafe {
-        *(if wide {
-            opcodes::OPERAND_SIZES_WIDE
-        } else {
-            opcodes::OPERAND_SIZES_NARROW
-        })
-        .get_unchecked(idx)
-    } as usize;
-    (
-        op,
-        Operands {
-            code,
-            base: base as u32,
-            row,
-        },
-        base + size,
-    )
-}
-
 /// Fallible [`decode`]: `None` on an unknown opcode byte or a stream that
 /// ends inside an instruction. The validator's checked twin.
 pub fn try_decode<'c>(code: &'c [u8], mut pc: usize) -> Option<(Opcode, Operands<'c>, usize)> {

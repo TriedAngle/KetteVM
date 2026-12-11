@@ -7,9 +7,11 @@ where
 {
     let vm = heap_tests::vm::<B>(B::Config::default());
     let mut first = vm.attach();
-    let second = vm.attach();
+    let mut second = vm.attach();
 
-    assert!(std::ptr::eq(first.state(), second.state()));
+    let (_, _, first_state) = first.split();
+    let (_, _, second_state) = second.split();
+    assert!(std::ptr::eq(first_state, second_state));
 
     let (_, heap, state) = first.split();
     // The install-time main thread object is reused by later attaches.

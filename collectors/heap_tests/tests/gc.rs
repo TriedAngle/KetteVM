@@ -34,13 +34,16 @@ where
     ];
     for value in values {
         assert!(value.is_strong_ptr());
-        assert!(vm.heap().contains(value.to_bits() & !vm::TAG_MASK));
+        assert!(heap_tests::contains(
+            vm.heap(),
+            value.to_bits() & !vm::TAG_MASK
+        ));
     }
 
     // the interner's strong entries keep well-known strings unique
     thread.handle_scope(|t, scope| {
-        let again = t.intern(&scope, "length");
-        let heap = t.heap();
+        let (thread_vm, heap, _) = t.split();
+        let again = thread_vm.interner().intern_str(heap, &scope, "length");
         assert_eq!(
             // Interned names compare by word identity.
             again.as_tagged(heap).raw().to_bits(),
@@ -76,8 +79,10 @@ where
                 let heap = t.heap();
                 let string = string.as_tagged(heap).raw();
                 let array = array.as_tagged(heap).raw();
-                assert!(string.is_strong_ptr() && vm.heap().contains(string.raw_addr()));
-                assert!(array.is_strong_ptr() && vm.heap().contains(array.raw_addr()));
+                assert!(
+                    string.is_strong_ptr() && heap_tests::contains(vm.heap(), string.raw_addr())
+                );
+                assert!(array.is_strong_ptr() && heap_tests::contains(vm.heap(), array.raw_addr()));
             }
             {
                 let heap = t.heap();
@@ -85,7 +90,7 @@ where
                 assert_eq!(Smi::decode(array.at(heap, 0).raw()).unwrap().value(), 42);
                 assert_eq!(array.at(heap, 1).raw(), string.as_tagged(heap).raw());
                 let string = string.as_tagged(heap);
-                assert!(string.data(heap).matches_ascii(b"survivor"));
+                assert!(heap_tests::matches_ascii(string.data(heap), b"survivor"));
             };
         }
     });
@@ -105,7 +110,7 @@ where
         let bytes = [1u8, 2, 3, 4, 5];
         let code = t.heap().allocate_handle::<vm::Code>(
             vm::CodeInit {
-                runtime: vm.runtime_id::<vm::VmCore>(),
+                runtime: heap_tests::runtime_id::<vm::VmCore>(&vm),
                 bytes: &bytes,
             },
             &scope,
@@ -139,11 +144,11 @@ where
     }
 
     // no local attached: the global entry may run cycles from this thread
-    let before = vm.heap().stats().used;
+    let before = heap_tests::stats(vm.heap()).used;
     for _ in 0..5 {
-        vm.heap().collect();
+        heap_tests::collect(vm.heap());
     }
-    let after = vm.heap().stats().used;
+    let after = heap_tests::stats(vm.heap()).used;
     assert!(
         after <= before,
         "used grew during no-op cycles: {before} -> {after}"
@@ -175,7 +180,7 @@ where
     }
 
     for _ in 0..25 {
-        vm.heap().collect();
+        heap_tests::collect(vm.heap());
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
 

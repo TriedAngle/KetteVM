@@ -211,28 +211,6 @@ pub extern "C" fn kette_kind_count() -> u32 {
     SyntaxKind::ALL.len() as u32
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn kette_kind_at(index: u32) -> u16 {
-    SyntaxKind::ALL
-        .get(index as usize)
-        .map_or(u16::MAX, |kind| *kind as u16)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn kette_kind_name_ptr(kind: u16) -> *const u8 {
-    SyntaxKind::from_u16(kind).map_or(ptr::null(), |kind| kind.name().as_ptr())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn kette_kind_name_len(kind: u16) -> usize {
-    SyntaxKind::from_u16(kind).map_or(0, |kind| kind.name().len())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn kette_kind_is_trivia(kind: u16) -> u8 {
-    SyntaxKind::from_u16(kind).is_some_and(SyntaxKind::is_trivia) as u8
-}
-
 /// A resolved symbol table for one parsed tree.
 pub struct KetteResolved {
     resolved: kette_syntax::resolve::Resolved,

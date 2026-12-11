@@ -79,10 +79,6 @@ impl<'a> Decoder<'a> {
         Some(decoder)
     }
 
-    pub fn remaining(&self) -> u32 {
-        self.remaining
-    }
-
     pub fn next(&mut self) -> Option<Segment> {
         if self.remaining == 0 {
             return None;

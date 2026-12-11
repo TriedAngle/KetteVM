@@ -257,10 +257,6 @@ impl AssignOp {
             Self::BitXor => "^^^=",
         }
     }
-
-    pub fn is_compound(self) -> bool {
-        self != Self::Assign
-    }
 }
 
 impl fmt::Display for AssignOp {

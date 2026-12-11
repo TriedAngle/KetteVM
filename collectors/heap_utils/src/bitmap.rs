@@ -35,26 +35,12 @@ impl Bitmap {
         self.size
     }
 
-    pub fn granularity(&self) -> usize {
-        1 << self.shift
-    }
-
     /// Sets the bit at `addr`. Returns `true` if this call set it, `false`
     /// if it was already set.
     pub fn set(&self, addr: usize) -> bool {
         let (word, bit) = self.index(addr);
         let mask = 1u64 << bit;
         self.words[word].fetch_or(mask, Ordering::AcqRel) & mask == 0
-    }
-
-    pub fn clear(&self, addr: usize) {
-        let (word, bit) = self.index(addr);
-        self.words[word].fetch_and(!(1u64 << bit), Ordering::AcqRel);
-    }
-
-    pub fn is_set(&self, addr: usize) -> bool {
-        let (word, bit) = self.index(addr);
-        self.words[word].load(Ordering::Acquire) & (1u64 << bit) != 0
     }
 
     pub fn clear_all(&self) {

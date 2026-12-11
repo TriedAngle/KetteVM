@@ -280,12 +280,6 @@ impl Default for JitState {
 }
 
 impl JitState {
-    /// Enable JIT bookkeeping. Callables materialized after this point get an
-    /// entry; already materialized functions stay interpreted.
-    pub fn enable(&self) {
-        self.enabled.store(true, Ordering::Release);
-    }
-
     pub fn disable(&self) {
         self.enabled.store(false, Ordering::Release);
     }

@@ -77,8 +77,7 @@ pub use thread::{ThreadKind, ThreadObject, ThreadObjectInit, ThreadStatus};
 pub use transition_array::TransitionArray;
 
 use crate::{
-    AtomicGcSlot, EdgeVisitable, Heap, ObjectAddr, STRONG_PTR, Tagged, Value, Visitor, WEAK_PTR,
-    Word,
+    AtomicGcSlot, EdgeVisitable, Heap, ObjectAddr, STRONG_PTR, Tagged, Value, Visitor, Word,
 };
 use core::{alloc::Layout, ptr::NonNull};
 use std::sync::atomic::Ordering;
@@ -125,14 +124,6 @@ pub trait HeapObject: 'static {
         Self: Sized,
     {
         Tagged::from_ptr(heap, NonNull::from(self)).erase()
-    }
-
-    fn erase_weak(&self) -> Value
-    where
-        Self: Sized,
-    {
-        let addr = self as *const Self as *const Word as Word;
-        Value::from_bits(addr | WEAK_PTR)
     }
 }
 

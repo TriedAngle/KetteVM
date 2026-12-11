@@ -1,16 +1,13 @@
 use crate::{
-    EdgeVisitable, FIRST_HANDLE_BLOCK_SIZE, GcSlot, HANDLE_BLOCK_SIZE, Heap, HeapObject, Register,
-    Tagged, Value, Visitor, stack::Args, stack::Stack, stack::StackStamp,
+    EdgeVisitable, FIRST_HANDLE_BLOCK_SIZE, GcSlot, HANDLE_BLOCK_SIZE, Heap, HeapObject, MaybeWeak,
+    RawCell, Register, Tagged, Value, Visitor, stack::Args, stack::Stack, stack::StackStamp,
 };
-use core::{cell::Cell, cell::UnsafeCell, marker::PhantomData, ptr::NonNull};
+use core::{cell::UnsafeCell, marker::PhantomData, ptr::NonNull, sync::atomic::Ordering};
+use std::sync::Mutex;
 
 /// A rooted reference to a `T` that survives relocation by the GC.
 /// Weak references cannot be rooted: they live in `MaybeWeakGcSlot`s as
 /// `Tagged<MaybeWeak<T>>` words.
-///
-/// The handle itself is only a location; reading it back as a
-/// [`Tagged`] requires a live borrow of the heap
-/// ([`Handle::as_tagged`]) so the snapshot cannot outlive the next GC.
 pub struct Handle<'scope, T> {
     location: NonNull<Value>,
     #[cfg(debug_assertions)]
@@ -334,66 +331,11 @@ impl<'d> HandleScope<'d> {
     ) -> Option<Handle<'_, T>> {
         Some(self.handle(value.get_as::<T>(heap)?))
     }
-
-    #[inline(always)]
-    pub fn escapable_scope<'a>(&'a mut self) -> EscapableHandleScope<'a, 'd> {
-        let data = unsafe { &*self.data.as_ptr() };
-        let escape_slot = data.inner().allocate_slot();
-        let inner = data.inner();
-        EscapableHandleScope {
-            parent: self,
-            escape_slot,
-            prev_next: inner.next,
-            prev_limit: inner.limit,
-            prev_block_count: inner.blocks.len(),
-            escaped: Cell::new(false),
-        }
-    }
 }
 
 impl Drop for HandleScope<'_> {
     fn drop(&mut self) {
         let inner = unsafe { &*self.data.as_ptr() }.inner();
-        inner.next = self.prev_next;
-        inner.limit = self.prev_limit;
-        inner.blocks.truncate(self.prev_block_count);
-    }
-}
-
-/// An inner `HandleScope` that can move one handle into its parent scope.
-pub struct EscapableHandleScope<'i, 'o> {
-    parent: &'i mut HandleScope<'o>,
-    escape_slot: *mut Value,
-    prev_next: *mut Value,
-    prev_limit: *mut Value,
-    prev_block_count: usize,
-    escaped: Cell<bool>,
-}
-impl<'d> core::ops::Deref for EscapableHandleScope<'_, 'd> {
-    type Target = HandleScope<'d>;
-
-    fn deref(&self) -> &Self::Target {
-        self.parent
-    }
-}
-
-impl<'i, 'o> EscapableHandleScope<'i, 'o> {
-    fn data(&self) -> &HandleData {
-        unsafe { &*self.parent.data.as_ptr() }
-    }
-
-    pub fn escape<T>(&self, handle: Handle<'i, T>) -> Handle<'o, T> {
-        debug_assert!(!self.escaped.get(), "only one handle can escape a scope");
-        self.escaped.set(true);
-        // Safety: moving one rooted word into another rooted slot.
-        unsafe { *self.escape_slot = handle.raw() };
-        unsafe { Handle::from_location(NonNull::new_unchecked(self.escape_slot)) }
-    }
-}
-
-impl Drop for EscapableHandleScope<'_, '_> {
-    fn drop(&mut self) {
-        let inner = self.data().inner();
         inner.next = self.prev_next;
         inner.limit = self.prev_limit;
         inner.blocks.truncate(self.prev_block_count);
@@ -511,18 +453,107 @@ impl<'a> HandleSlice<'a> {
             .map(move |word| unsafe { Handle::from_location_stamped(NonNull::from(word), stamp) })
     }
 
-    /// Raw words, for storage copies into fresh objects (no GC can run
-    /// mid-`init`).
-    pub fn raw(&self) -> &'a [Value] {
-        self.check();
-        self.raw
-    }
-
     pub fn len(&self) -> usize {
         self.raw.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.raw.is_empty()
+    }
+}
+
+/// A VM-owned weak handle
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WeakHandle {
+    slot: u32,
+    generation: u32,
+}
+
+struct WeakSlot {
+    cell: RawCell,
+    generation: u32,
+}
+
+#[derive(Default)]
+struct WeakTable {
+    slots: Vec<WeakSlot>,
+    free: Vec<u32>,
+}
+
+/// The weak roots owned by one VM.
+#[derive(Default)]
+pub struct WeakHandles {
+    table: Mutex<WeakTable>,
+}
+
+impl WeakHandles {
+    pub fn create<T: HeapObject>(&self, value: Tagged<'_, T>) -> WeakHandle {
+        let weak = value.erase().as_weak().raw().to_bits();
+        let mut table = self.table.lock().unwrap();
+        if let Some(slot) = table.free.pop() {
+            let entry = &mut table.slots[slot as usize];
+            entry.cell.store_atomic(weak, Ordering::Release);
+            WeakHandle {
+                slot,
+                generation: entry.generation,
+            }
+        } else {
+            let slot = table.slots.len() as u32;
+            table.slots.push(WeakSlot {
+                generation: 1,
+                // Safety: weak slots are only read as tagged words by the GC.
+                cell: unsafe { RawCell::from_word(weak) },
+            });
+            WeakHandle {
+                slot,
+                generation: 1,
+            }
+        }
+    }
+
+    /// Read the target with acquire ordering.
+    pub fn get<'a>(&self, handle: WeakHandle, heap: &'a Heap) -> Option<Tagged<'a, Value>> {
+        self.load(handle, heap, Ordering::Acquire)
+    }
+
+    fn load<'a>(
+        &self,
+        handle: WeakHandle,
+        _heap: &'a Heap,
+        order: Ordering,
+    ) -> Option<Tagged<'a, Value>> {
+        let table = self.table.lock().unwrap();
+        let slot = table.slots.get(handle.slot as usize)?;
+        if slot.generation != handle.generation {
+            return None;
+        }
+        // Safety: gc managed.
+        let weak = unsafe {
+            Tagged::<MaybeWeak<Value>>::from_maybe_weak_unchecked(Value::from_bits(
+                slot.cell.load_atomic(order),
+            ))
+        };
+        weak.as_strong()
+    }
+
+    pub fn remove(&self, handle: WeakHandle) {
+        let mut table = self.table.lock().unwrap();
+        let Some(slot) = table.slots.get_mut(handle.slot as usize) else {
+            return;
+        };
+        if slot.generation != handle.generation {
+            return;
+        }
+        slot.cell
+            .store_atomic(Value::CLEARED.to_bits(), Ordering::Release);
+        slot.generation = slot.generation.wrapping_add(1).max(1);
+        table.free.push(handle.slot);
+    }
+
+    pub fn visit_weak_roots(&self, visitor: &mut dyn Visitor) {
+        let table = self.table.lock().unwrap();
+        for slot in &table.slots {
+            visitor.visit_atomic(&slot.cell);
+        }
     }
 }

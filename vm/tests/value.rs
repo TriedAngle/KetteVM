@@ -102,27 +102,21 @@ mod tagged {
     use super::*;
 
     #[test]
-    fn smi_constructor_checks_range() {
-        assert!(Tagged::<Smi>::smi(Smi::MAX).is_some());
-        assert!(Tagged::<Smi>::smi(Smi::MAX + 1).is_none());
-    }
-
-    #[test]
     fn from_smi_roundtrip() {
         let smi = Smi::new(-3);
         let tagged = Tagged::<Smi>::from_smi(smi);
 
         assert!(tagged.is_smi());
         assert!(!tagged.is_ptr());
-        assert_eq!(tagged.to_smi(), Some(smi));
+        assert_eq!(Smi::decode(tagged.raw()), Some(smi));
     }
 
     #[test]
     fn heap_object_classification() {
         let mut thread = test_vm();
         thread.handle_scope(|thread, scope| {
-            let interned = thread.intern(&scope, "x");
-            let heap = thread.heap();
+            let (vm, heap, _) = thread.split();
+            let interned = vm.interner().intern_str(heap, &scope, "x");
             let tagged = interned.as_tagged(heap);
 
             assert!(tagged.is_ptr());
@@ -137,8 +131,8 @@ mod tagged {
     fn maybe_weak_roundtrip() {
         let mut thread = test_vm();
         thread.handle_scope(|thread, scope| {
-            let interned = thread.intern(&scope, "x");
-            let heap = thread.heap();
+            let (vm, heap, _) = thread.split();
+            let interned = vm.interner().intern_str(heap, &scope, "x");
             let strong = interned.as_tagged(heap);
 
             let weak = strong.as_weak();
@@ -156,19 +150,19 @@ mod tagged {
 
     #[test]
     fn erase_and_into_preserve_bits() {
-        let tagged = Tagged::<Smi>::smi(7).unwrap();
+        let smi = Smi::new(7);
+        let tagged = Tagged::<Smi>::from_smi(smi);
 
         let erased: Value = tagged.raw();
-        let re_tagged = Tagged::<Value>::try_smi(erased).unwrap();
-        assert_eq!(re_tagged.raw().to_bits(), tagged.raw().to_bits());
-        assert!(re_tagged.is_smi());
+        assert_eq!(erased, smi.encode());
+        assert!(erased.is_smi());
     }
 
     #[test]
     fn ptr_eq_compares_bits() {
-        let a = Tagged::<Smi>::smi(1).unwrap();
-        let b = Tagged::<Smi>::smi(1).unwrap();
-        let c = Tagged::<Smi>::smi(2).unwrap();
+        let a = Tagged::<Smi>::from_smi(Smi::new(1));
+        let b = Tagged::<Smi>::from_smi(Smi::new(1));
+        let c = Tagged::<Smi>::from_smi(Smi::new(2));
 
         assert!(a.ptr_eq(b));
         assert!(!a.ptr_eq(c));
@@ -176,7 +170,7 @@ mod tagged {
 
     #[test]
     fn debug_formats_type_and_value() {
-        let tagged = Tagged::<Smi>::smi(3).unwrap();
+        let tagged = Tagged::<Smi>::from_smi(Smi::new(3));
         let s = format!("{:?}", tagged);
 
         assert!(s.starts_with("Tagged("));

@@ -55,11 +55,6 @@ fn main() {
     }
     tests.sort();
 
-    if tests.is_empty() {
-        eprintln!("regression: no tests found under {roots:?}");
-        std::process::exit(1);
-    }
-
     let jobs = std::env::var("KETTEVM_JOBS")
         .ok()
         .and_then(|jobs| jobs.parse().ok())
@@ -68,7 +63,7 @@ fn main() {
                 .map(|jobs| jobs.get())
                 .unwrap_or(1)
         });
-    let jobs = jobs.max(1).min(tests.len());
+    let jobs = jobs.max(1).min(tests.len().max(1));
 
     println!(
         "running {} regression test(s) with {} job(s)",

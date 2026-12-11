@@ -96,9 +96,4 @@ impl FfiState {
             .set_library(heap, library.as_tagged(heap));
         Ok(value)
     }
-
-    /// The path a library was opened from; `""` for the current process.
-    pub fn library_path(&self, heap: &Heap, library: &Handle<ForeignLibrary>) -> Option<String> {
-        Some(library.as_tagged(heap).path(heap).to_rust_string(heap))
-    }
 }

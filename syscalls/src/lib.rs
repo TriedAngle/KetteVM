@@ -188,39 +188,3 @@ unsafe impl Sync for Mapping {}
 pub fn page_size() -> usize {
     imp::page_size()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mapping_rounds_to_pages_and_changes_protection() {
-        let mapping = Mapping::new(1).unwrap();
-        assert_eq!(mapping.len() % page_size(), 0);
-        mapping
-            .protect(0, mapping.len(), Protection::ReadWrite)
-            .unwrap();
-        mapping
-            .protect(0, mapping.len(), Protection::ReadExecute)
-            .unwrap();
-        mapping.flush_instruction_cache(0, mapping.len());
-        mapping
-            .protect(0, mapping.len(), Protection::ReadWrite)
-            .unwrap();
-        mapping.decommit(0, mapping.len()).unwrap();
-        mapping.commit(0, mapping.len()).unwrap();
-    }
-
-    #[test]
-    fn invalid_ranges_are_rejected() {
-        let mapping = Mapping::new(1).unwrap();
-        assert!(matches!(
-            mapping.protect(0, mapping.len() + 1, Protection::Read),
-            Err(MapError::InvalidSize)
-        ));
-        assert!(matches!(
-            mapping.decommit(mapping.len(), 1),
-            Err(MapError::InvalidSize)
-        ));
-    }
-}

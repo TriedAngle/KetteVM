@@ -1075,21 +1075,6 @@ impl Proxy {
         get_own_property_h(vm, heap, state, scope, &obj, &key)
     }
 
-    /// [[IsExtensible]] through proxies, *without* the trap-must-match
-    /// invariant (that check belongs to the `Object.isExtensible` entry
-    /// point; other internal methods only read the value).
-    pub fn is_extensible(
-        vm: &VM,
-        heap: &mut Heap,
-        state: &ThreadState,
-        obj: Tagged<'_, Value>,
-    ) -> Result<bool> {
-        state.handle_scope(|scope| {
-            let obj = scope.handle(obj);
-            is_extensible_h(vm, heap, state, &scope, &obj)
-        })
-    }
-
     /// `[[GetPrototypeOf]]` dispatch: proxies run their `getPrototypeOf`
     /// trap (with full spec validation), ordinary objects read the map's
     /// prototype.

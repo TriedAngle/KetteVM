@@ -115,31 +115,6 @@ impl TypeKind {
         }
     }
 
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Void => "void",
-            Self::Bool => "bool",
-            Self::I8 => "i8",
-            Self::U8 => "u8",
-            Self::I16 => "i16",
-            Self::U16 => "u16",
-            Self::I32 => "i32",
-            Self::U32 => "u32",
-            Self::I64 => "i64",
-            Self::U64 => "u64",
-            Self::F32 => "f32",
-            Self::F64 => "f64",
-            Self::Char => "char",
-            Self::Char16 => "char16",
-            Self::Pointer => "pointer",
-            Self::Struct => "struct",
-            Self::Union => "union",
-            Self::Array => "array",
-            Self::Function => "function",
-            Self::Enum => "enum",
-        }
-    }
-
     /// Size and alignment of a built-in type.
     pub const fn builtin_layout(self) -> (usize, usize) {
         match self {
@@ -243,10 +218,6 @@ impl TypeRegistry {
             .expect("ffi type registry poisoned")
             .types
             .len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     pub fn get<'a>(&self, heap: &'a Heap, id: TypeId) -> Option<Tagged<'a, TypeInfo>> {
@@ -459,17 +430,6 @@ impl TypeRegistry {
         fields: &[(Option<&str>, Handle<TypeInfo>)],
     ) -> FfiResult<Handle<'s, TypeInfo>> {
         self.define_composite(vm, heap, scope, name, fields, false)
-    }
-
-    pub fn define_union<'s>(
-        &self,
-        vm: &VM,
-        heap: &mut Heap,
-        scope: &'s HandleScope<'_>,
-        name: Option<&str>,
-        fields: &[(Option<&str>, Handle<TypeInfo>)],
-    ) -> FfiResult<Handle<'s, TypeInfo>> {
-        self.define_composite(vm, heap, scope, name, fields, true)
     }
 
     pub fn define_enum<'s>(

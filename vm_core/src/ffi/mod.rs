@@ -189,19 +189,6 @@ impl FfiState {
         Ok(ty)
     }
 
-    pub fn define_union<'s>(
-        &self,
-        vm: &VM,
-        heap: &mut Heap,
-        scope: &'s HandleScope<'_>,
-        name: Option<&str>,
-        fields: &[(Option<&str>, Handle<TypeInfo>)],
-    ) -> FfiResult<Handle<'s, TypeInfo>> {
-        let ty = self.types.define_union(vm, heap, scope, name, fields)?;
-        self.ensure_value_map(heap, scope, &ty);
-        Ok(ty)
-    }
-
     /// Build the per-type map with one native accessor per named field.
     fn ensure_value_map(&self, heap: &mut Heap, scope: &HandleScope<'_>, ty: &Handle<TypeInfo>) {
         let (kind, fields, already) = {

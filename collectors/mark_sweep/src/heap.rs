@@ -226,22 +226,6 @@ impl MarkSweepState {
         }
     }
 
-    pub fn cycles(&self) -> usize {
-        self.cycles.load(Ordering::Relaxed)
-    }
-
-    pub fn mark_assists(&self) -> usize {
-        self.mark_assists.load(Ordering::Relaxed)
-    }
-
-    pub fn active_chunks(&self) -> usize {
-        self.heap.active_chunks()
-    }
-
-    pub fn pending_chunks(&self) -> usize {
-        self.heap.pending_chunks()
-    }
-
     pub fn contains(&self, addr: usize) -> bool {
         self.heap.in_heap(addr) || self.large.contains(addr)
     }
@@ -258,10 +242,6 @@ impl MarkSweepState {
 
     pub fn collect_now(&self) {
         self.collect_internal(None);
-    }
-
-    pub fn minor_cycles(&self) -> usize {
-        self.minor_cycles.load(Ordering::Relaxed)
     }
 
     pub fn should_minor_gc(&self) -> bool {
@@ -343,7 +323,7 @@ impl MarkSweepState {
             host: *host,
             promote: Vec::new(),
             worklist: Vec::new(),
-            deferred_weak: Vec::new(),
+            weak_references: Vec::new(),
             survivors: 0,
         };
         {
@@ -360,7 +340,7 @@ impl MarkSweepState {
         job.drain();
 
         // Weak young targets settle after the strong closure.
-        for (cell, atomic) in job.deferred_weak {
+        for WeakReference { cell, atomic } in job.weak_references {
             // Safety: deferred weak cells are root slots owned by the heap.
             let cell = unsafe { cell.as_ref() };
             let word = if atomic {
@@ -600,7 +580,7 @@ impl MarkSweepState {
         if parallel {
             self.sweep_signal.end_mark();
         }
-        job.settle_weaks();
+        job.process_weak_references();
         let arrays = std::mem::take(&mut *job.transition_arrays.lock().unwrap());
         (host.compact_transitions)(host.ctx, &arrays);
         *self.mark_job.lock().unwrap() = None;
@@ -698,13 +678,38 @@ const MARK_BATCH: usize = 32;
 const MARK_SPILL: usize = 512;
 const ASSIST_SPINS: usize = 256;
 
+struct WeakReference {
+    cell: CellRef,
+    atomic: bool,
+}
+
+/// Weak edges discovered while marking. This worklist lives only for one
+/// collection; language-level weak objects add their own worklists here.
+#[derive(Default)]
+struct WeakObjects {
+    weak_references: Mutex<Vec<WeakReference>>,
+}
+
+impl WeakObjects {
+    fn record(&self, cell: &RawCell, atomic: bool) {
+        self.weak_references.lock().unwrap().push(WeakReference {
+            cell: CellRef::from_ref(cell),
+            atomic,
+        });
+    }
+
+    fn drain(&self) -> Vec<WeakReference> {
+        self.weak_references.lock().unwrap().drain(..).collect()
+    }
+}
+
 struct MarkJob {
     reservation: Reservation,
     large: Arc<Vec<Arc<LargePage>>>,
     host: GcHost,
     worklist: Mutex<Vec<ObjectAddr>>,
-    /// Weak cells settled after the closure.
-    deferred_weak: Mutex<Vec<(CellRef, bool)>>,
+    /// Weak edges settled after the strong closure.
+    weak_objects: WeakObjects,
     /// Transition tables to compact.
     transition_arrays: Mutex<Vec<usize>>,
     roots_scanned: AtomicBool,
@@ -719,7 +724,7 @@ impl MarkJob {
             large,
             host,
             worklist: Mutex::new(Vec::new()),
-            deferred_weak: Mutex::new(Vec::new()),
+            weak_objects: WeakObjects::default(),
             transition_arrays: Mutex::new(Vec::new()),
             roots_scanned: AtomicBool::new(false),
             active: AtomicUsize::new(0),
@@ -772,14 +777,8 @@ impl MarkJob {
         worklist.append(&mut local.split_off(split));
     }
 
-    fn settle_weaks(&self) {
-        let cells = self
-            .deferred_weak
-            .lock()
-            .unwrap()
-            .drain(..)
-            .collect::<Vec<_>>();
-        for (cell, atomic) in cells {
+    fn process_weak_references(&self) {
+        for WeakReference { cell, atomic } in self.weak_objects.drain() {
             // Safety: deferred weak cells are root slots owned by the heap.
             let cell = unsafe { cell.as_ref() };
             let word = if atomic {
@@ -829,11 +828,7 @@ impl RootScanner<'_> {
                 }
             }
         } else if tag == WEAK_PTR && word != CLEARED {
-            self.job
-                .deferred_weak
-                .lock()
-                .unwrap()
-                .push((CellRef::from_ref(cell), atomic));
+            self.job.weak_objects.record(cell, atomic);
         }
     }
 }
@@ -866,11 +861,7 @@ impl Marker<'_> {
                 }
             }
         } else if tag == WEAK_PTR && word != CLEARED {
-            self.job
-                .deferred_weak
-                .lock()
-                .unwrap()
-                .push((CellRef::from_ref(cell), atomic));
+            self.job.weak_objects.record(cell, atomic);
         }
     }
 }
@@ -940,7 +931,7 @@ struct MinorJob<'a> {
     host: GcHost,
     promote: Vec<(Arc<Chunk>, usize)>,
     worklist: Vec<ObjectAddr>,
-    deferred_weak: Vec<(CellRef, bool)>,
+    weak_references: Vec<WeakReference>,
     survivors: usize,
 }
 
@@ -1044,9 +1035,10 @@ impl MinorScanner<'_, '_> {
         } else if tag == WEAK_PTR && word != CLEARED {
             let addr = (word & !TAG_MASK) as usize;
             if self.job.is_young(addr) {
-                self.job
-                    .deferred_weak
-                    .push((CellRef::from_ref(cell), atomic));
+                self.job.weak_references.push(WeakReference {
+                    cell: CellRef::from_ref(cell),
+                    atomic,
+                });
             }
         }
     }
@@ -1087,10 +1079,6 @@ impl MarkSweepLocal {
         });
         local.state.safepoint.attach(&local.node);
         local
-    }
-
-    pub fn state(&self) -> &MarkSweepState {
-        &self.state
     }
 
     pub fn collect(&self) {

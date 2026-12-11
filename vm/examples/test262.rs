@@ -145,8 +145,8 @@ fn run_test(
 /// uncaught exceptions in the stats.
 fn exception_name(thread: &mut vm::Thread) -> String {
     thread.handle_scope(|thread, scope| {
-        let name_key = thread.intern(&scope, "name");
-        let (_vm, heap, state) = thread.split();
+        let (thread_vm, heap, state) = thread.split();
+        let name_key = thread_vm.interner().intern_str(heap, &scope, "name");
         let Some(ex) = state.take_pending_exception_tagged(heap) else {
             return "exception".into();
         };

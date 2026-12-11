@@ -1290,20 +1290,6 @@ impl InlineCache {
         None
     }
 
-    pub fn try_load<'a>(
-        heap: &'a Heap,
-        vector: Option<Tagged<'a, FeedbackVector>>,
-        slot: usize,
-        receiver: Tagged<'a, Value>,
-    ) -> Option<LoadHit<'a>> {
-        let vector = vector?;
-        let site = read_site_snapshot(vector, heap, slot);
-        let obj = ic_receiver(receiver, heap)?;
-        let map = obj.map(heap);
-        let handler = probe(heap, site, map)?;
-        apply_load_handler(heap, obj, handler)
-    }
-
     pub fn try_stub_load<'a>(
         heap: &'a Heap,
         receiver: Tagged<'a, Value>,

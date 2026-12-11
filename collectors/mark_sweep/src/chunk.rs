@@ -466,18 +466,6 @@ impl ChunkedHeap {
         addr >= base && addr < base + table.carved * self.chunk_size
     }
 
-    pub fn chunk_of(&self, addr: usize) -> Arc<Chunk> {
-        let table = self.table.lock().unwrap();
-        let base = self.buffer.start().addr();
-        let index = (addr - base) / self.chunk_size;
-        debug_assert!(index < table.slots.len(), "address outside reservation");
-        Arc::clone(
-            table.slots[index]
-                .as_ref()
-                .expect("pointer into pooled or uncarved chunk"),
-        )
-    }
-
     /// Allocate any size from a ready chunk, then a fresh one.
     /// `nursery` restricts reuse and pending claims to young chunks.
     pub fn allocate(

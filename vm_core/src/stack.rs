@@ -271,12 +271,6 @@ impl FrameHeader {
         self.context.get(heap)
     }
 
-    /// The active `[[Construct]]` new.target.
-    #[inline(always)]
-    pub fn new_target<'h>(&self, heap: &'h Heap) -> Tagged<'h, Value> {
-        self.new_target.get(heap)
-    }
-
     /// The actual argument count, receiver included.
     #[inline(always)]
     pub fn argc(&self) -> usize {
@@ -564,11 +558,6 @@ impl Stack {
     /// The frame's current context, re-read under a heap borrow.
     pub fn context<'a>(&self, heap: &'a Heap, base: usize) -> Tagged<'a, Value> {
         self.frame_header(base).context(heap)
-    }
-
-    /// The frame's `new.target`, re-read under a heap borrow.
-    pub fn new_target<'a>(&self, heap: &'a Heap, base: usize) -> Tagged<'a, Value> {
-        self.frame_header(base).new_target(heap)
     }
 
     /// The frame's actual argument count, receiver included.

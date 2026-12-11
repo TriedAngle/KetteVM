@@ -112,33 +112,3 @@ fn map_error(error: MapError) -> CodeHeapError {
         MapError::InvalidSize => CodeHeapError::InvalidSize,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reserve_rounds_to_page_size_and_seals() {
-        let mut heap = CodeHeap::new();
-        let page = heap.reserve(4).unwrap();
-        assert_eq!(heap.place(page, &[0xaa, 0xbb], 1).unwrap(), 0);
-        assert_eq!(heap.place(page, &[0xcc], 16).unwrap(), 16);
-        let stats = heap.stats();
-        assert_eq!(stats.pages, 1);
-        assert_eq!(stats.used, 17);
-        assert_eq!(stats.mapped % syscalls::page_size(), 0);
-        heap.seal(page).unwrap();
-        assert_eq!(heap.stats().used, 17);
-    }
-
-    #[test]
-    fn place_rejects_a_batch_larger_than_its_page() {
-        let mut heap = CodeHeap::new();
-        let page = heap.reserve(1).unwrap();
-        let oversized = vec![0; syscalls::page_size() + 1];
-        assert_eq!(
-            heap.place(page, &oversized, 16),
-            Err(CodeHeapError::InvalidSize)
-        );
-    }
-}

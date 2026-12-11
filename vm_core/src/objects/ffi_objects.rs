@@ -558,12 +558,6 @@ impl CValue {
         }
         Ok(())
     }
-
-    pub fn read_bytes(&self, heap: &Heap, out: &mut [u8]) -> FfiResult<()> {
-        self.check_live(heap)?;
-        copy_out(self.address(), out);
-        Ok(())
-    }
 }
 
 macro_rules! scalar_accessors {

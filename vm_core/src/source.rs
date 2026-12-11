@@ -56,10 +56,6 @@ impl SourceUnit {
             callables: None,
         }
     }
-
-    pub fn function(&self, id: u32) -> Option<&SourceFunction> {
-        self.functions.get(id as usize)
-    }
 }
 
 /// FNV-1a over the source bytes.

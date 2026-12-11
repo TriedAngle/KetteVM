@@ -145,11 +145,6 @@ impl CallableMetadata {
     pub fn source_unit(self) -> u32 {
         (self.0 >> Self::SOURCE_UNIT_SHIFT) as u32
     }
-
-    #[inline(always)]
-    pub fn raw(self) -> u64 {
-        self.0
-    }
 }
 
 /// `source_start (32) | source_end (32)`.
@@ -171,11 +166,6 @@ impl CallableSourceSpan {
     #[inline(always)]
     pub fn end(self) -> u32 {
         (self.0 >> 32) as u32
-    }
-
-    #[inline(always)]
-    pub fn raw(self) -> u64 {
-        self.0
     }
 }
 

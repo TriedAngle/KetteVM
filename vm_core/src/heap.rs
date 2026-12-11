@@ -1,7 +1,7 @@
 use crate::stub_cache::StubCache;
 use crate::{
     AllocError, FeedbackVector, FixedArray, Float, GcHost, Handle, HandleScope, HandleSlice,
-    HeapBackend, HeapObject, HeapObjectRaw, HeapStats, HoleArrayInit, LocalHeap, Map, MaybeWeak,
+    HeapBackend, HeapObject, HeapObjectRaw, HoleArrayInit, LocalHeap, Map, MaybeWeak,
     MaybeWeakStore, Object, ObjectInit, ObjectRawInit, ObjectSlotsInit, PrototypeRegistry, RawCell,
     Realm, STRONG_PTR, SharedHeap, Smi, Tagged, ThreadState, Tlab, TlabKind, Value, Visitor,
     WEAK_PTR, WeakFixedArray, Word, bootstrap::WellKnown,
@@ -247,10 +247,6 @@ impl<T> GcSlot<T> {
         let v = value.raw();
         debug_assert!(!v.is_weak_ptr(), "weak value stored into a strong slot");
         self.cell.store_raw(v.to_bits());
-    }
-
-    pub const fn raw_get(this: *const Self) -> *mut T {
-        this as *const T as *mut T
     }
 }
 
@@ -1028,10 +1024,6 @@ impl Heap {
         self.local().cancel_executions(protocol)
     }
 
-    pub fn gc_in_progress(&self) -> bool {
-        self.local().gc_in_progress()
-    }
-
     #[inline]
     pub fn safepoint_poll(&mut self) -> bool {
         if self.collection_requested() {
@@ -1321,30 +1313,6 @@ impl Heap {
         self.try_allocate_raw::<Float>(f).map(|value| value.erase())
     }
 
-    /// Bump-only `[]` literal: reserves and initializes a fresh array
-    /// object (`js_array_map`, empty slots and elements, `length` 0 —
-    /// all well-known words) from the current TLAB. Never parks,
-    /// collects or refills — `None` when the window is exhausted,
-    /// leaving the caller free to take the general allocation path
-    /// (which may collect) after snapshotting its code-relative pc.
-    #[inline(always)]
-    pub fn try_new_array_literal<'a>(&'a mut self) -> Option<Tagged<'a, Object>> {
-        if self.tlab.kind() != TlabKind::Young {
-            return None;
-        }
-        #[cfg(feature = "stress-minor-gc")]
-        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
-        }
-        let size = Object::layout_for().size().next_multiple_of(Tlab::ALIGN);
-        let raw = self.tlab.try_alloc(size)?.as_non_null();
-        let map = self.known().js_array_map.get(self);
-        let empty = self.known().empty_fixed_array.get(self);
-        let mut ptr = raw.cast::<Object>();
-        unsafe { ptr.as_mut() }.init_raw_young(map, empty, empty, 0);
-        Some(unsafe { Tagged::from_raw_ptr(ptr) })
-    }
-
     /// [`Heap::try_new_array_literal`] using the executing realm's array map.
     #[inline(always)]
     pub fn try_new_array_literal_with_realm<'a>(
@@ -1364,28 +1332,6 @@ impl Heap {
             Some(realm) => realm.array_map.get(self),
             None => self.known().js_array_map.get(self),
         };
-        let empty = self.known().empty_fixed_array.get(self);
-        let mut ptr = raw.cast::<Object>();
-        unsafe { ptr.as_mut() }.init_raw_young(map, empty, empty, 0);
-        Some(unsafe { Tagged::from_raw_ptr(ptr) })
-    }
-
-    /// Bump-only `{}` literal: `object_initial_map`, empty slots and
-    /// elements, `length` 0. Never parks, collects or refills — `None`
-    /// when the window is exhausted, leaving the caller free to take the
-    /// general allocation path after snapshotting its pc.
-    #[inline(always)]
-    pub fn try_new_empty_object<'a>(&'a mut self) -> Option<Tagged<'a, Object>> {
-        if self.tlab.kind() != TlabKind::Young {
-            return None;
-        }
-        #[cfg(feature = "stress-minor-gc")]
-        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
-        }
-        let size = Object::layout_for().size().next_multiple_of(Tlab::ALIGN);
-        let raw = self.tlab.try_alloc(size)?.as_non_null();
-        let map = self.known().object_initial_map.get(self);
         let empty = self.known().empty_fixed_array.get(self);
         let mut ptr = raw.cast::<Object>();
         unsafe { ptr.as_mut() }.init_raw_young(map, empty, empty, 0);
@@ -1460,40 +1406,6 @@ impl Heap {
         let empty = self.known().empty_fixed_array.get(self);
         let mut ptr = raw.cast::<Object>();
         unsafe { ptr.as_mut() }.init_raw_young(map, empty, empty, 0);
-        Some(unsafe { Tagged::from_raw_ptr(ptr) })
-    }
-
-    /// Bump-only sized array literal: a hole-filled elements store of
-    /// `capacity` plus the array object, both from the current TLAB.
-    /// Never parks, collects or refills.
-    #[inline(always)]
-    pub fn try_new_array_with_capacity<'a>(
-        &'a mut self,
-        capacity: usize,
-    ) -> Option<Tagged<'a, Object>> {
-        if self.tlab.kind() != TlabKind::Young {
-            return None;
-        }
-        #[cfg(feature = "stress-minor-gc")]
-        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
-        }
-        let elems_size = FixedArray::<Value>::layout_for(capacity)
-            .size()
-            .next_multiple_of(Tlab::ALIGN);
-        let obj_size = Object::layout_for().size().next_multiple_of(Tlab::ALIGN);
-        let elems_raw = self.tlab.try_alloc(elems_size)?.as_non_null();
-        let Some(obj_raw) = self.tlab.try_alloc(obj_size).map(|p| p.as_non_null()) else {
-            return None;
-        };
-        let elements = self.init_hole_array_raw(elems_raw, capacity);
-        let mut ptr = obj_raw.cast::<Object>();
-        unsafe { ptr.as_mut() }.init_raw_young(
-            self.known().js_array_map.get(self),
-            self.known().empty_fixed_array.get(self),
-            elements,
-            0,
-        );
         Some(unsafe { Tagged::from_raw_ptr(ptr) })
     }
 
@@ -1809,22 +1721,8 @@ impl GlobalHeap {
         self.shared.set_host(host)
     }
 
-    pub fn should_collect(&self) -> bool {
-        self.shared.should_collect()
-    }
-
-    pub fn gc_in_progress(&self) -> bool {
-        self.shared.gc_in_progress()
-    }
-
-    /// Run one full collection cycle synchronously. Must not be called from
-    /// a thread that owns a local heap.
-    pub fn collect(&self) {
-        self.shared.force_collect()
-    }
-
-    pub fn contains(&self, addr: Word) -> bool {
-        self.shared.contains(addr)
+    pub fn shared(&self) -> &dyn SharedHeap {
+        &*self.shared
     }
 
     pub fn is_young(&self, value: Value) -> bool {
@@ -1833,10 +1731,6 @@ impl GlobalHeap {
 
     pub fn clear_stub_cache(&self) {
         self.stub_cache.lock().unwrap().clear();
-    }
-
-    pub fn stats(&self) -> HeapStats {
-        self.shared.stats()
     }
 }
 
