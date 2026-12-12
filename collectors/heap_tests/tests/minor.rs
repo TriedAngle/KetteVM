@@ -8,7 +8,7 @@ use std::{
     sync::Arc, sync::atomic::AtomicBool, sync::atomic::AtomicUsize, sync::atomic::Ordering,
     time::Duration,
 };
-use vm::{DenseString, FixedArray, Handle, HandleScope, Smi, Thread, VM};
+use vm::{AtomicHandle, DenseString, FixedArray, Handle, HandleScope, Smi, Thread, VM, WeakHandle};
 
 fn test_vm() -> VM {
     vm::<MarkSweep>(MarkSweepConfig::default())
@@ -31,7 +31,7 @@ fn minor_moves_rooted_survivors_and_follows_weak_refs() {
         let value = string(thread, &scope, "survivor");
         let before = value.as_tagged(thread.heap()).raw();
         assert!(vm.heap().is_young(before), "the survivor starts young");
-        let weak = vm.create_weak_handle(value.as_tagged(thread.heap()));
+        let weak = WeakHandle::new(&vm, value.as_tagged(thread.heap()));
 
         thread.heap().collect_minor();
 
@@ -41,7 +41,7 @@ fn minor_moves_rooted_survivors_and_follows_weak_refs() {
         assert!(after.is_strong_ptr());
         assert!(heap_tests::contains(vm.heap(), after.raw_addr()));
         assert_eq!(
-            vm.weak_handle_value(weak, heap).unwrap().raw_addr(),
+            weak.as_tagged(heap).unwrap().raw_addr(),
             after.raw_addr(),
             "the weak cell follows the evacuated object"
         );
@@ -69,7 +69,7 @@ fn write_barrier_keeps_old_to_young_target_alive() {
         // the young target is reachable only through the old holder's slot
         let weak = thread.handle_scope(|thread, inner| {
             let young = string(thread, &inner, "young-target");
-            let weak = vm.create_weak_handle(young.as_tagged(thread.heap()));
+            let weak = WeakHandle::new(&vm, young.as_tagged(thread.heap()));
             {
                 let heap = thread.heap();
                 holder
@@ -82,7 +82,7 @@ fn write_barrier_keeps_old_to_young_target_alive() {
         thread.heap().collect_minor();
 
         assert!(
-            vm.weak_handle_value(weak, thread.heap()).is_some(),
+            weak.as_tagged(thread.heap()).is_some(),
             "the write barrier must retain the young target"
         );
         let heap = thread.heap();
@@ -102,17 +102,39 @@ fn weak_young_refs_settle_after_minor() {
 
     thread.handle_scope(|thread, scope| {
         let live = string(thread, &scope, "live");
-        let weak_live = vm.create_weak_handle(live.as_tagged(thread.heap()));
+        let weak_live = WeakHandle::new(&vm, live.as_tagged(thread.heap()));
         let weak_dead = thread.handle_scope(|thread, inner| {
             let dead = string(thread, &inner, "dead");
-            vm.create_weak_handle(dead.as_tagged(thread.heap()))
+            WeakHandle::new(&vm, dead.as_tagged(thread.heap()))
         });
 
         thread.heap().collect_minor();
 
-        assert!(vm.weak_handle_value(weak_live, thread.heap()).is_some());
-        assert!(vm.weak_handle_value(weak_dead, thread.heap()).is_none());
+        assert!(weak_live.as_tagged(thread.heap()).is_some());
+        assert!(weak_dead.as_tagged(thread.heap()).is_none());
     });
+}
+
+#[test]
+fn atomic_handle_follows_minor_relocation() {
+    let vm = test_vm();
+    let mut thread = vm.attach();
+    let handle = thread.handle_scope(|thread, scope| {
+        let value = string(thread, &scope, "atomic-survivor");
+        assert!(vm.heap().is_young(value.as_tagged(thread.heap()).raw()));
+        AtomicHandle::new(&vm, value.as_tagged(thread.heap()))
+    });
+
+    thread.heap().collect_minor();
+
+    let heap = thread.heap();
+    let value = handle.as_tagged(heap);
+    assert!(value.raw().is_strong_ptr());
+    assert!(heap_tests::contains(vm.heap(), value.raw_addr()));
+    assert!(heap_tests::matches_ascii(
+        value.data(heap),
+        b"atomic-survivor"
+    ));
 }
 
 #[test]

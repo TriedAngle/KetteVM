@@ -1,9 +1,10 @@
 use crate::{
-    EdgeVisitable, FIRST_HANDLE_BLOCK_SIZE, GcSlot, HANDLE_BLOCK_SIZE, Heap, HeapObject, MaybeWeak,
-    RawCell, Register, Tagged, Value, Visitor, stack::Args, stack::Stack, stack::StackStamp,
+    AtomicMaybeWeakGcSlot, EdgeVisitable, FIRST_HANDLE_BLOCK_SIZE, GcSlot, HANDLE_BLOCK_SIZE, Heap,
+    HeapObject, MaybeWeak, Register, Tagged, VM, Value, Visitor, Word, stack::Args, stack::Stack,
+    stack::StackStamp,
 };
 use core::{cell::UnsafeCell, marker::PhantomData, ptr::NonNull, sync::atomic::Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// A rooted reference to a `T` that survives relocation by the GC.
 /// Weak references cannot be rooted: they live in `MaybeWeakGcSlot`s as
@@ -462,98 +463,125 @@ impl<'a> HandleSlice<'a> {
     }
 }
 
-/// A VM-owned weak handle
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct WeakHandle {
-    slot: u32,
-    generation: u32,
-}
-
-struct WeakSlot {
-    cell: RawCell,
-    generation: u32,
-}
-
+/// Strong and weak roots of one VM.
 #[derive(Default)]
-struct WeakTable {
-    slots: Vec<WeakSlot>,
-    free: Vec<u32>,
+pub struct RootRegistry {
+    cells: Mutex<Vec<Arc<AtomicMaybeWeakGcSlot<Value>>>>,
 }
 
-/// The weak roots owned by one VM.
-#[derive(Default)]
-pub struct WeakHandles {
-    table: Mutex<WeakTable>,
-}
-
-impl WeakHandles {
-    pub fn create<T: HeapObject>(&self, value: Tagged<'_, T>) -> WeakHandle {
-        let weak = value.erase().as_weak().raw().to_bits();
-        let mut table = self.table.lock().unwrap();
-        if let Some(slot) = table.free.pop() {
-            let entry = &mut table.slots[slot as usize];
-            entry.cell.store_atomic(weak, Ordering::Release);
-            WeakHandle {
-                slot,
-                generation: entry.generation,
-            }
-        } else {
-            let slot = table.slots.len() as u32;
-            table.slots.push(WeakSlot {
-                generation: 1,
-                // Safety: weak slots are only read as tagged words by the GC.
-                cell: unsafe { RawCell::from_word(weak) },
-            });
-            WeakHandle {
-                slot,
-                generation: 1,
-            }
-        }
+impl RootRegistry {
+    fn insert(&self, word: Word) -> Arc<AtomicMaybeWeakGcSlot<Value>> {
+        // Safety: the cell is initialized before it is published.
+        let cell = unsafe { AtomicMaybeWeakGcSlot::<Value>::uninit() };
+        cell.store_word(word, Ordering::Release);
+        let cell = Arc::new(cell);
+        self.cells.lock().unwrap().push(Arc::clone(&cell));
+        cell
     }
 
-    /// Read the target with acquire ordering.
-    pub fn get<'a>(&self, handle: WeakHandle, heap: &'a Heap) -> Option<Tagged<'a, Value>> {
-        self.load(handle, heap, Ordering::Acquire)
-    }
-
-    fn load<'a>(
-        &self,
-        handle: WeakHandle,
-        _heap: &'a Heap,
-        order: Ordering,
-    ) -> Option<Tagged<'a, Value>> {
-        let table = self.table.lock().unwrap();
-        let slot = table.slots.get(handle.slot as usize)?;
-        if slot.generation != handle.generation {
-            return None;
+    pub fn visit_roots(&self, visitor: &mut dyn Visitor) {
+        let mut cells = self.cells.lock().unwrap();
+        // Drop cells whose only reference is the registry.
+        cells.retain(|cell| Arc::strong_count(cell) > 1);
+        for cell in cells.iter() {
+            visitor.visit_atomic(cell.as_raw());
         }
-        // Safety: gc managed.
-        let weak = unsafe {
-            Tagged::<MaybeWeak<Value>>::from_maybe_weak_unchecked(Value::from_bits(
-                slot.cell.load_atomic(order),
-            ))
-        };
+    }
+}
+
+/// A VM-owned weak handle.
+pub struct WeakHandle<T = Value> {
+    cell: Arc<AtomicMaybeWeakGcSlot<Value>>,
+    _phantom: PhantomData<fn() -> T>,
+}
+
+impl<T> Clone for WeakHandle<T> {
+    fn clone(&self) -> Self {
+        Self {
+            cell: Arc::clone(&self.cell),
+            _phantom: PhantomData,
+        }
+    }
+}
+
+impl<T: HeapObject> WeakHandle<T> {
+    pub fn new(vm: &VM, value: Tagged<'_, T>) -> Self {
+        let word = value.erase().as_weak().raw().to_bits();
+        Self {
+            cell: vm.shared.roots.insert(word),
+            _phantom: PhantomData,
+        }
+    }
+}
+
+impl<T> WeakHandle<T> {
+    /// The live target, or `None` after it dies.
+    pub fn as_tagged<'a>(&self, _heap: &'a Heap) -> Option<Tagged<'a, T>> {
+        let word = Value::from_bits(self.cell.load_word(Ordering::Acquire));
+        // Safety: weak slots hold tagged words.
+        let weak = unsafe { Tagged::<MaybeWeak<T>>::from_maybe_weak_unchecked(word) };
         weak.as_strong()
     }
 
-    pub fn remove(&self, handle: WeakHandle) {
-        let mut table = self.table.lock().unwrap();
-        let Some(slot) = table.slots.get_mut(handle.slot as usize) else {
-            return;
-        };
-        if slot.generation != handle.generation {
-            return;
+    pub fn erase(self) -> WeakHandle<Value> {
+        WeakHandle {
+            cell: self.cell,
+            _phantom: PhantomData,
         }
-        slot.cell
-            .store_atomic(Value::CLEARED.to_bits(), Ordering::Release);
-        slot.generation = slot.generation.wrapping_add(1).max(1);
-        table.free.push(handle.slot);
+    }
+}
+
+/// A VM-owned strong handle.
+pub struct AtomicHandle<T = Value> {
+    cell: Arc<AtomicMaybeWeakGcSlot<Value>>,
+    _phantom: PhantomData<fn() -> T>,
+}
+
+impl<T> Clone for AtomicHandle<T> {
+    fn clone(&self) -> Self {
+        Self {
+            cell: Arc::clone(&self.cell),
+            _phantom: PhantomData,
+        }
+    }
+}
+
+impl<T> AtomicHandle<T> {
+    /// Roots `value` until the last clone is dropped.
+    pub fn new(vm: &VM, value: Tagged<'_, T>) -> Self {
+        assert!(
+            !value.raw().is_weak_ptr(),
+            "weak value stored in an atomic handle"
+        );
+        Self {
+            cell: vm.shared.roots.insert(value.raw().to_bits()),
+            _phantom: PhantomData,
+        }
     }
 
-    pub fn visit_weak_roots(&self, visitor: &mut dyn Visitor) {
-        let table = self.table.lock().unwrap();
-        for slot in &table.slots {
-            visitor.visit_atomic(&slot.cell);
+    pub fn raw(&self, _heap: &Heap) -> Value {
+        Value::from_bits(self.cell.load_word(Ordering::Acquire))
+    }
+
+    pub fn as_tagged<'a>(&self, heap: &'a Heap) -> Tagged<'a, T> {
+        // Safety: creation and `set` reject weak words.
+        unsafe { Tagged::from_value_unchecked(self.raw(heap)) }
+    }
+
+    /// Retarget every clone.
+    pub fn set(&self, value: Tagged<'_, T>) {
+        assert!(
+            !value.raw().is_weak_ptr(),
+            "weak value stored in an atomic handle"
+        );
+        self.cell
+            .store_word(value.raw().to_bits(), Ordering::Release);
+    }
+
+    pub fn erase(self) -> AtomicHandle<Value> {
+        AtomicHandle {
+            cell: self.cell,
+            _phantom: PhantomData,
         }
     }
 }

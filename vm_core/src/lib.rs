@@ -1,5 +1,6 @@
 use crate::threading::ThreadRegistry;
 use core::{cell::Cell as StdCell, ptr::NonNull};
+use handle::RootRegistry;
 use std::time::{Duration, Instant};
 use std::{
     sync::Arc, sync::Condvar, sync::Mutex, sync::Weak, sync::atomic::AtomicBool,
@@ -61,7 +62,7 @@ pub use bootstrap::{
 pub use compare::Compare;
 pub use convert::{Convert, Hint};
 pub use errors::{ErrorKind, Errors, VmError};
-pub use handle::{Handle, HandleData, HandleScope, HandleSlice, WeakHandle};
+pub use handle::{AtomicHandle, Handle, HandleData, HandleScope, HandleSlice, WeakHandle};
 
 /// Marker error for VM operations that throw guest code exceptions.
 ///
@@ -217,8 +218,8 @@ pub struct SharedVM {
     jit: JitState,
     /// Source languages available to `KetteTools.eval`.
     eval_languages: Vec<EvalLanguage>,
-    /// VM-owned weak handles for embedders, visited as weak roots by the GC.
-    weak_handles: handle::WeakHandles,
+    /// Strong and weak handles owned by the VM.
+    roots: RootRegistry,
     /// Source information policy for newly compiled units.
     source_info: AtomicU8,
     /// Compiled units kept for source queries.
@@ -895,7 +896,7 @@ impl SharedVM {
         self.interner.visit_edges(visitor);
         self.known.visit_edges(visitor);
         self.heap.iterate_roots(visitor);
-        self.weak_handles.visit_weak_roots(visitor);
+        self.roots.visit_roots(visitor);
         for unit in self.units.lock().unwrap().iter() {
             if let Some(callables) = &unit.callables {
                 visitor.visit(callables);
@@ -1195,7 +1196,7 @@ impl VM {
             #[cfg(feature = "jit")]
             jit: JitState::default(),
             eval_languages: Vec::new(),
-            weak_handles: handle::WeakHandles::default(),
+            roots: RootRegistry::default(),
             source_info: AtomicU8::new(bytecode::SourceInfo::Lazy.as_u8()),
             units: Mutex::new(Vec::new()),
             next_unit: AtomicU32::new(1),
@@ -1387,26 +1388,14 @@ impl VM {
             .insert_leaf(f)
     }
 
-    /// Create a VM-owned weak handle for an embedding caller.
-    ///
-    /// The handle is a weak root: it keeps no target alive, is updated when
-    /// the target moves, and clears once the target dies.
-    pub fn create_weak_handle<T: HeapObject>(&self, value: Tagged<'_, T>) -> WeakHandle {
-        self.shared.weak_handles.create(value)
+    /// Creates a strong root.
+    pub fn create_atomic_handle<T>(&self, value: Tagged<'_, T>) -> AtomicHandle<T> {
+        AtomicHandle::new(self, value)
     }
 
-    /// The current strong target of a weak handle, or `None` after it dies.
-    pub fn weak_handle_value<'a>(
-        &self,
-        handle: WeakHandle,
-        heap: &'a Heap,
-    ) -> Option<Tagged<'a, Value>> {
-        self.shared.weak_handles.get(handle, heap)
-    }
-
-    /// Release a weak handle. The slot may be reused by a later handle.
-    pub fn remove_weak_handle(&self, handle: WeakHandle) {
-        self.shared.weak_handles.remove(handle);
+    /// Creates a weak root.
+    pub fn create_weak_handle<T: HeapObject>(&self, value: Tagged<'_, T>) -> WeakHandle<T> {
+        WeakHandle::new(self, value)
     }
 
     pub fn attach(&self) -> Thread {
