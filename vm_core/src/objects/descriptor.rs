@@ -1,9 +1,246 @@
-//! ES `ToPropertyDescriptor`: JS descriptor object -> partial descriptor.
+//! ES property descriptors (`PropertyDescriptor`, `PartialDescriptor`, and
+//! `ToPropertyDescriptor` / `FromPropertyDescriptor`).
 
 use crate::{
-    Convert, Handle, HandleScope, HandleSlice, Heap, Object, PartialDescriptor, PropertyDescriptor,
-    Result, SlotName, ThreadState, VM, Value, VmError, bail,
+    Convert, Handle, HandleScope, HandleSlice, Heap, Object, Result, SlotFlags, SlotName,
+    ThreadState, VM, Value, VmError, bail,
 };
+
+#[derive(Debug, Copy, Clone)]
+pub enum PropertyDescriptor<'s> {
+    Data {
+        value: Handle<'s, Value>,
+        writable: bool,
+        enumerable: bool,
+        configurable: bool,
+    },
+    Accessor {
+        get: Handle<'s, Value>,
+        set: Handle<'s, Value>,
+        enumerable: bool,
+        configurable: bool,
+    },
+}
+
+impl<'s> PropertyDescriptor<'s> {
+    pub const fn data(value: Handle<'s, Value>) -> Self {
+        Self::Data {
+            value,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+        }
+    }
+
+    pub const fn method(value: Handle<'s, Value>) -> Self {
+        Self::Data {
+            value,
+            writable: true,
+            enumerable: false,
+            configurable: true,
+        }
+    }
+
+    pub const fn non_enumerable(value: Handle<'s, Value>) -> Self {
+        Self::Data {
+            value,
+            writable: false,
+            enumerable: false,
+            configurable: true,
+        }
+    }
+
+    pub const fn from_flags(value: Handle<'s, Value>, flags: SlotFlags) -> Self {
+        Self::Data {
+            value,
+            writable: flags.is_writable(),
+            enumerable: flags.is_enumerable(),
+            configurable: flags.is_configurable(),
+        }
+    }
+
+    pub const fn is_data_descriptor(&self) -> bool {
+        matches!(self, Self::Data { .. })
+    }
+
+    pub const fn is_accessor_descriptor(&self) -> bool {
+        matches!(self, Self::Accessor { .. })
+    }
+
+    pub const fn is_configurable(&self) -> bool {
+        match self {
+            Self::Data { configurable, .. } | Self::Accessor { configurable, .. } => *configurable,
+        }
+    }
+
+    pub const fn is_enumerable(&self) -> bool {
+        match self {
+            Self::Data { enumerable, .. } | Self::Accessor { enumerable, .. } => *enumerable,
+        }
+    }
+
+    pub const fn is_writable(&self) -> bool {
+        matches!(self, Self::Data { writable: true, .. })
+    }
+
+    pub const fn flags(self) -> SlotFlags {
+        match self {
+            Self::Data {
+                writable,
+                enumerable,
+                configurable,
+                ..
+            } => {
+                let mut flags = SlotFlags::VALUE;
+                if writable {
+                    flags = flags.union(SlotFlags::WRITABLE);
+                }
+                if enumerable {
+                    flags = flags.union(SlotFlags::ENUMERABLE);
+                }
+                if configurable {
+                    flags = flags.union(SlotFlags::CONFIGURABLE);
+                }
+                flags
+            }
+            Self::Accessor {
+                enumerable,
+                configurable,
+                ..
+            } => {
+                let mut flags = SlotFlags::ACCESSOR;
+                if enumerable {
+                    flags = flags.union(SlotFlags::ENUMERABLE);
+                }
+                if configurable {
+                    flags = flags.union(SlotFlags::CONFIGURABLE);
+                }
+                flags
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PartialDescriptor<'s> {
+    pub value: Option<Handle<'s, Value>>,
+    pub get: Option<Handle<'s, Value>>,
+    pub set: Option<Handle<'s, Value>>,
+    pub writable: Option<bool>,
+    pub enumerable: Option<bool>,
+    pub configurable: Option<bool>,
+}
+
+impl<'s> PartialDescriptor<'s> {
+    pub fn value(value: Handle<'s, Value>) -> Self {
+        Self {
+            value: Some(value),
+            ..Self::default()
+        }
+    }
+
+    pub fn data(value: Handle<'s, Value>) -> Self {
+        Self {
+            value: Some(value),
+            writable: Some(true),
+            enumerable: Some(true),
+            configurable: Some(true),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_data_descriptor(&self) -> bool {
+        self.value.is_some() || self.writable.is_some()
+    }
+
+    pub fn is_accessor_descriptor(&self) -> bool {
+        self.get.is_some() || self.set.is_some()
+    }
+
+    pub fn is_generic_descriptor(&self) -> bool {
+        !self.is_data_descriptor() && !self.is_accessor_descriptor()
+    }
+
+    pub fn complete_against(
+        &self,
+        undefined: Handle<'s, Value>,
+        current: Option<&PropertyDescriptor<'s>>,
+    ) -> PropertyDescriptor<'s> {
+        let accessor = self.is_accessor_descriptor()
+            || !self.is_data_descriptor()
+                && current.is_some_and(|c| matches!(c, PropertyDescriptor::Accessor { .. }));
+        if accessor {
+            let cur = match current {
+                Some(PropertyDescriptor::Accessor { get, set, .. }) => (Some(*get), Some(*set)),
+                _ => (None, None),
+            };
+            PropertyDescriptor::Accessor {
+                get: self.get.or(cur.0).unwrap_or(undefined),
+                set: self.set.or(cur.1).unwrap_or(undefined),
+                enumerable: self
+                    .enumerable
+                    .or(current.map(PropertyDescriptor::is_enumerable))
+                    .unwrap_or(false),
+                configurable: self
+                    .configurable
+                    .or(current.map(PropertyDescriptor::is_configurable))
+                    .unwrap_or(false),
+            }
+        } else {
+            let (cur_value, cur_writable) = match current {
+                Some(PropertyDescriptor::Data {
+                    value, writable, ..
+                }) => (Some(*value), Some(*writable)),
+                _ => (None, None),
+            };
+            PropertyDescriptor::Data {
+                value: self.value.or(cur_value).unwrap_or(undefined),
+                writable: self.writable.or(cur_writable).unwrap_or(false),
+                enumerable: self
+                    .enumerable
+                    .or(current.map(PropertyDescriptor::is_enumerable))
+                    .unwrap_or(false),
+                configurable: self
+                    .configurable
+                    .or(current.map(PropertyDescriptor::is_configurable))
+                    .unwrap_or(false),
+            }
+        }
+    }
+}
+
+impl<'s> From<&PropertyDescriptor<'s>> for PartialDescriptor<'s> {
+    fn from(d: &PropertyDescriptor<'s>) -> Self {
+        match *d {
+            PropertyDescriptor::Data {
+                value,
+                writable,
+                enumerable,
+                configurable,
+            } => Self {
+                value: Some(value),
+                get: None,
+                set: None,
+                writable: Some(writable),
+                enumerable: Some(enumerable),
+                configurable: Some(configurable),
+            },
+            PropertyDescriptor::Accessor {
+                get,
+                set,
+                enumerable,
+                configurable,
+            } => Self {
+                value: None,
+                get: Some(get),
+                set: Some(set),
+                writable: None,
+                enumerable: Some(enumerable),
+                configurable: Some(configurable),
+            },
+        }
+    }
+}
 
 impl Object {
     pub fn to_property_descriptor<'s>(
@@ -14,7 +251,7 @@ impl Object {
         attrs: Handle<'_, Value>,
     ) -> Result<PartialDescriptor<'s>> {
         if attrs.as_tagged(heap).is_primitive(heap) {
-            bail!(vm, heap, state, VmError::PropertyDescriptorNotObject);
+            bail!(heap, state, VmError::PropertyDescriptorNotObject);
         }
         let attrs = scope.handle(attrs.as_tagged(heap));
         let strings = &heap.known().strings;
@@ -41,11 +278,11 @@ impl Object {
                 && !h.as_tagged(heap).ptr_eq(undefined)
                 && !h.as_tagged(heap).is_callable(heap)
             {
-                bail!(vm, heap, state, VmError::AccessorNotCallable);
+                bail!(heap, state, VmError::AccessorNotCallable);
             }
         }
         if (get.is_some() || set.is_some()) && (value.is_some() || writable.is_some()) {
-            bail!(vm, heap, state, VmError::InvalidPropertyDescriptor);
+            bail!(heap, state, VmError::InvalidPropertyDescriptor);
         }
         Ok(PartialDescriptor {
             value,
@@ -70,14 +307,17 @@ fn descriptor_field<'s>(
         return Ok(None);
     }
     let value = scope.handle(Object::get_property(
-        vm, heap, state, attrs, attrs, name, false,
+        vm,
+        heap,
+        state,
+        crate::GetRequest::new(attrs, name),
     )?);
     Ok(Some(value))
 }
 
 impl Object {
     /// FromPropertyDescriptor (ES 6.2.6.4): descriptor object with present fields.
-    pub fn descriptor_object<'s>(
+    pub fn from_property_descriptor<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
         partial: &PartialDescriptor<'_>,
@@ -121,8 +361,7 @@ impl Object {
                 obj,
                 name,
                 PropertyDescriptor::data(value),
-            )
-            .expect("fresh descriptor object accepts data fields");
+            );
         }
         Ok(obj.erase())
     }

@@ -342,9 +342,9 @@ impl<'a> Tagged<'a, Value> {
         // strong-pointer witness; every heap object is header-prefixed,
         // so the map slot is readable under the anchor
         let obj = self.as_heap_object()?;
-        let kind = obj.map(heap).kind();
-        // exact-kind fast path: one mask + compare, no decode match
-        if kind.bits() & MapKind::KIND_MASK == T::KIND as u64 || T::matches_kind(kind.kind()) {
+        let raw_kind = obj.map(heap).kind().bits() & MapKind::KIND_MASK;
+        if raw_kind == T::KIND as u64 || (raw_kind < 64 && (T::KIND_MASK & (1u64 << raw_kind)) != 0)
+        {
             // Safety: the map-kind check above is the type witness.
             return Some(unsafe { obj.cast::<T>() });
         }
@@ -463,7 +463,7 @@ impl<'a, T> Tagged<'a, T> {
     }
 }
 
-impl<'a> Tagged<'a, MaybeWeak<Value>> {
+impl<'a, T: 'a> Tagged<'a, MaybeWeak<T>> {
     /// The cleared weak sentinel: a valid maybe-weak word that names no object.
     pub const CLEARED: Self = Tagged {
         raw: Value::CLEARED,

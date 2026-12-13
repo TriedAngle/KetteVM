@@ -15,6 +15,7 @@ pub mod bootstrap;
 pub mod compare;
 pub mod convert;
 pub mod errors;
+pub mod exotic;
 pub mod ffi;
 pub mod handle;
 pub mod heap;
@@ -32,6 +33,7 @@ pub mod native;
 pub mod objects;
 pub mod poller;
 pub mod prototype;
+pub mod proxy;
 pub mod realm;
 pub mod source;
 pub mod stack;
@@ -41,17 +43,20 @@ pub mod tools;
 pub mod transition;
 pub mod value;
 
+pub use objects::descriptor::{PartialDescriptor, PropertyDescriptor};
 pub use objects::object::SetApplied;
-pub use objects::proxy;
 pub use objects::script_context::{
-    eval_global_context, global_lexical_get, global_lexical_get_in, global_lexical_set,
-    global_lexical_set_in,
+    GlobalLexicalProbe, eval_global_context, global_lexical_get, global_lexical_get_in,
+    global_lexical_set, global_lexical_set_in, probe_global_lexical, record_global_lexical,
+    store_global_lexical,
 };
 pub use objects::string;
 
 pub use ffi::FfiState;
 
-pub use access::{OwnProperty, OwnPropertyLocation, ShouldThrow, StoreSemantics};
+pub use access::{
+    AddOwnOutcome, DefineRequest, GetRequest, MissMode, ParentMode, SetRequest, StoreSemantics,
+};
 pub use api::{
     EntryFn, ErasedRuntimeState, Interpreter, RUNTIME_SLOTS, ResumeFn, Runtime, RuntimeId,
 };
@@ -92,24 +97,28 @@ pub use interpreter::{Acc, Ctx, Ops, Regs, Unwind};
 pub use jit::{JIT_CALL_THRESHOLD, JIT_LOOP_THRESHOLD, JitCode, JitEntry, JitEntryState, JitState};
 pub use language::{LanguageMode, MODE_SLOPPY, MODE_STRICT, mode_from_strict};
 
+pub use ic::{InlineCache, LoadProbe, LoadRecord, Site, StoreKind, StoreOp, StoreProbe};
 pub use intrinsics::VmCore;
-pub use native::{
-    CallInfo, HostCtx, NativeFn, NativeIndex, NativeRegistry, frame_context_value, raise_runtime,
+pub use lookup::{
+    Hit, LoadFeedback, Lookup, LookupMode, PropertyHit, PropertyKind, PropertyLocation,
+    StoreFeedback, StoreOutcome,
 };
+pub use native::{CallInfo, HostCtx, NativeFn, NativeIndex, NativeRegistry, frame_context_value};
 pub use objects::{
     AccessorInfo, AccessorInfoInit, AccessorPair, ArgumentsCreate, Atom, AtomicI64Object,
     AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit, BitArray, BitArrayInit, CValue,
-    CValueFlags, CValueInit, CallTarget, CallableInfoInit, CallableInfoObject, Cell, CellInit,
-    Code, CodeInit, ContextInit, ContextObject, DETAILS_ACCESSOR, DETAILS_CONFIGURABLE,
-    DETAILS_DATA, DETAILS_ENUMERABLE, DETAILS_WRITABLE, DataHandler, DataHandlerInit, DenseString,
-    ElementsKind, Encoding, ExternalString, ExternalStringInit, FeedbackVector, FeedbackVectorInit,
-    FixedArray, FixedByteArray, Float, ForeignLibrary, ForeignLibraryInit, FunctionKind,
-    GlobalLexicalBinding, HandlerEntry, HandlerEntryInit, HandlerTable, HandlerTableInit, Header,
-    HeapObject, HeapObjectRaw, HoleArrayInit, INFO_GLOBAL, INFO_MODE_MASK, Key, MODE_CLASS,
-    MODE_CONST, MODE_LET, MODE_VAR, Map, MapInit, MapKind, NameDictionary, NameDictionaryInit,
-    NameToIndexHashTable, NameToIndexHashTableInit, NumberDictionary, NumberDictionaryInit, Object,
-    ObjectInit, ObjectKind, ObjectRawInit, ObjectSlotsInit, PrototypeInfo, ProxyInit, ProxyObject,
-    Range, RangeInit, SCOPE_DECLARATION, SCOPE_REPL, SCOPE_SCRIPT, ScopeInfo, ScopeInfoInit,
+    CValueFlags, CValueInit, CallHit, CallProbe, CallRecord, CallTarget, CallableInfoInit,
+    CallableInfoObject, Cell, CellInit, Code, CodeInit, ContextInit, ContextObject,
+    DETAILS_ACCESSOR, DETAILS_CONFIGURABLE, DETAILS_DATA, DETAILS_ENUMERABLE, DETAILS_WRITABLE,
+    DataHandler, DataHandlerInit, DenseString, ElementsKind, Encoding, ExternalString,
+    ExternalStringInit, FeedbackVector, FeedbackVectorInit, FixedArray, FixedByteArray, Float,
+    ForeignLibrary, ForeignLibraryInit, FunctionKind, GlobalLexicalBinding, HandlerEntry,
+    HandlerEntryInit, HandlerTable, HandlerTableInit, Header, HeapObject, HeapObjectRaw,
+    HoleArrayInit, INFO_GLOBAL, INFO_MODE_MASK, Key, MODE_CLASS, MODE_CONST, MODE_LET, MODE_VAR,
+    Map, MapInit, MapKind, NameDictionary, NameDictionaryInit, NameToIndexHashTable,
+    NameToIndexHashTableInit, NumberDictionary, NumberDictionaryInit, Object, ObjectInit,
+    ObjectKind, ObjectRawInit, ObjectSlotsInit, PrototypeInfo, ProxyInit, ProxyObject, Range,
+    RangeInit, SCOPE_DECLARATION, SCOPE_REPL, SCOPE_SCRIPT, ScopeInfo, ScopeInfoInit,
     ScriptContextTable, ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags, SlotName,
     StringData, StringOwn, StringRef, Symbol, ThreadKind, ThreadObject, ThreadObjectInit,
     ThreadStatus, TransitionArray, TypeInfo, TypeInfoInit, Utf8String, WeakFixedArray,
@@ -117,12 +126,13 @@ pub use objects::{
     info_mode, key_hash, object_kind, object_layout, string_content_hash,
     string_content_hash_units, visit_object,
 };
-pub use prototype::{Prototype, PrototypeRegistry, ShapeChange};
+pub use prototype::{ChainGuard, Prototype};
+pub use proxy::Proxy;
 pub use realm::{PrimitiveKind, Realm};
 pub use source::{SourceFunction, SourceUnit, hash_source};
 pub use stack::{Args, Callee, FrameMeta, MAX_STACK_SLOTS, RUST_STACK_BUDGET, Stack};
 pub use tools::{KetteTools, Termination, request_shutdown};
-pub use transition::{Change, PartialDescriptor, PropertyDescriptor, SiblingChange, Transition};
+pub use transition::{Edit, Resolved, Row, Slots, Transition};
 pub use value::{
     MaybeWeak, MaybeWeakStore, PTR_BIT, STRONG_PTR, Smi, TAG_MASK, TAG_SMI, Tagged, Value,
     WEAK_BIT, WEAK_PTR, Word,
@@ -209,7 +219,6 @@ pub struct SharedVM {
     /// Live thread states, id allocation, and the per-OS-thread attach cache.
     threads: ThreadRegistry,
     interner: StringInterner,
-    prototype_registry: PrototypeRegistry,
     natives: NativeRegistry,
     /// Installed runtimes in `add` order; a [`RuntimeId`] indexes this.
     runtimes: [Box<dyn ErasedRuntimeState>; RUNTIME_SLOTS],
@@ -990,14 +999,15 @@ impl Thread {
         self.state.take_pending_exception()
     }
 
+    /// Open a handle scope with the thread split into `(&VM, &mut Heap, &ThreadState)`.
     #[inline(always)]
     pub fn handle_scope<R>(
         &mut self,
-        f: impl for<'s> FnOnce(&mut Self, HandleScope<'s>) -> R,
+        f: impl for<'s> FnOnce(&VM, &mut Heap, &ThreadState, HandleScope<'s>) -> R,
     ) -> R {
         let state = Arc::clone(&self.state);
         let scope = state.scope();
-        f(self, scope)
+        f(&self.vm, &mut self.heap, &state, scope)
     }
 
     pub fn execute(
@@ -1044,25 +1054,21 @@ impl Thread {
                 .as_tagged(&self.heap)
                 .set_state(ThreadStatus::Running);
             state.set_thread_object(object.as_tagged(&self.heap));
-            let outcome: Result<Value, Thrown> = {
-                let vm = &self.vm;
-                let heap = &mut self.heap;
-                let runtime_ref = vm.runtime_by_id(runtime);
-                state
-                    .handle_scope(|scope| {
-                        let callable = scope.handle(callable.as_tagged(heap));
-                        let args = scope.stage(
-                            &args
-                                .iter()
-                                .map(|value| unsafe {
-                                    Tagged::<Value>::from_value_unchecked(*value)
-                                })
-                                .collect::<Vec<_>>(),
-                        );
-                        vm.execute(runtime_ref, heap, &state, callable, args, None)
-                    })
-                    .map(|value| value.raw())
-            };
+            let vm = &self.vm;
+            let heap = &mut self.heap;
+            let runtime_ref = vm.runtime_by_id(runtime);
+            let outcome: Result<Value, Thrown> = state
+                .handle_scope(|scope| {
+                    let callable = scope.handle(callable.as_tagged(heap));
+                    let args = scope.stage(
+                        &args
+                            .iter()
+                            .map(|value| unsafe { Tagged::<Value>::from_value_unchecked(*value) })
+                            .collect::<Vec<_>>(),
+                    );
+                    vm.execute(runtime_ref, heap, &state, callable, args, None)
+                })
+                .map(|value| value.raw());
             let keep_exception = outcome.is_err();
             self.finish_task(object.as_tagged(&self.heap), &state, !keep_exception);
             self.state = Arc::clone(&main_state);
@@ -1098,12 +1104,25 @@ impl Thread {
         program: bytecode::Program,
         runtime: RuntimeId,
     ) -> Result<Value, ScriptError> {
-        self.handle_scope(|thread, scope| {
-            let closure = materialize::Materialize::script(thread, &scope, &program, runtime);
-            thread
-                .execute(closure, &[], runtime)
-                .map_err(ScriptError::Vm)
-        })
+        let state = Arc::clone(&self.state);
+        let scope = state.scope();
+        let empty = self
+            .heap
+            .known()
+            .empty_context
+            .get_handle(&self.heap, &scope);
+        let closure = materialize::Materialize::closure_vm(
+            &self.vm,
+            &mut self.heap,
+            &state,
+            &scope,
+            &program,
+            runtime,
+            empty,
+            None,
+        )
+        .0;
+        self.execute(closure, &[], runtime).map_err(ScriptError::Vm)
     }
 
     pub fn eval<C: Compiler>(&mut self, src: &str) -> Result<Value, ScriptError> {
@@ -1187,7 +1206,6 @@ impl VM {
             known: WellKnown::uninit(),
             threads: ThreadRegistry::default(),
             interner,
-            prototype_registry: PrototypeRegistry::new(),
             natives: NativeRegistry::new(),
             runtimes: std::array::from_fn(|_| {
                 Box::new(UninstalledRuntime) as Box<dyn ErasedRuntimeState>
@@ -1208,9 +1226,7 @@ impl VM {
             resume: I::RESUME,
         });
         shared.heap.set_host(shared.gc_host());
-        let mut local = shared
-            .heap
-            .new_local(&shared.known, &shared.prototype_registry);
+        let mut local = shared.heap.new_local(&shared.known);
         bootstrap_basics(&mut local);
         intern_well_known_strings(&mut local, &shared.interner);
         bootstrap_well_known(&mut local);
@@ -1399,10 +1415,7 @@ impl VM {
     }
 
     pub fn attach(&self) -> Thread {
-        let heap = self
-            .shared
-            .heap
-            .new_local(&self.shared.known, &self.shared.prototype_registry);
+        let heap = self.shared.heap.new_local(&self.shared.known);
         let state = match self.shared.threads.attached_state() {
             Some(state) => state,
             None => {
@@ -1421,10 +1434,7 @@ impl VM {
     }
 
     pub fn attach_with_state(&self, state: Arc<ThreadState>) -> Thread {
-        let heap = self
-            .shared
-            .heap
-            .new_local(&self.shared.known, &self.shared.prototype_registry);
+        let heap = self.shared.heap.new_local(&self.shared.known);
         Thread {
             vm: self.clone(),
             heap,

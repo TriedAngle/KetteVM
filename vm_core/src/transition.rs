@@ -1,727 +1,444 @@
+//! Map transitions and receiver shape updates.
+//!
+//! `Transition::lookup` is lock-free and handle-free (`&Heap`).
+//! `Transition::install` derives once and appends in place via `AppendState`,
+//! or CAS-publishes a replacement table when full. `Transition::apply_edit`,
+//! `Transition::apply`, and `Resolved::try_apply` own all receiver slot/map updates.
+
+use crate::prototype::Prototype;
 use crate::{
-    AccessorInfo, AccessorPair, Compare, DETAILS_ACCESSOR, DETAILS_CONFIGURABLE,
-    DETAILS_ENUMERABLE, DETAILS_WRITABLE, ElementsKind, FixedArray, Handle, HandleScope, Heap, Key,
-    Map, MapInit, MapKind, NameDictionary, NameDictionaryInit, Object, ObjectKind, Prototype,
-    Result, ShapeChange, SlotFlags, SlotName, Smi, Symbol, Tagged, ThreadState, TransitionArray,
-    VM, Value, VmError, bail,
+    AccessorPair, Compare, ElementsKind, FixedArray, Handle, HandleScope, Heap, Map, MapInit,
+    MapKind, Object, PartialDescriptor, SlotDescriptor, SlotFlags, SlotName, Smi, Tagged,
+    TransitionArray, Value, WeakFixedArray,
 };
+use core::{hint, sync::atomic::Ordering};
 
-/// Above this many named descriptors, ordinary objects use a name dictionary.
-const MAX_FAST_PROPERTIES: usize = 1024;
-
-fn transition_slack(count: usize) -> usize {
-    if count < 4 { 1 } else { count / 4 }
+#[repr(i64)]
+#[derive(Clone, Copy)]
+enum SpecialKey {
+    Prototype = -1,
+    Elements = -2,
+    PreventExtensions = -3,
 }
 
-fn desired_capacity(count: usize) -> usize {
-    count + 1 + transition_slack(count)
+/// Map-visible descriptor payload. Data values live on receivers, not maps.
+#[derive(Clone, Copy)]
+pub enum Row<V> {
+    Data,
+    Accessor { get: V, set: V },
+    Native(V),
 }
 
-enum Install<'s> {
-    Installed,
-    Existing(Handle<'s, Map>),
+#[derive(Clone, Copy)]
+pub enum Edit<N, V> {
+    Add {
+        name: N,
+        flags: SlotFlags,
+        row: Row<V>,
+    },
+    Replace {
+        index: usize,
+        flags: SlotFlags,
+        row: Row<V>,
+    },
+    Remove {
+        index: usize,
+    },
+    Prototype(V),
+    Elements(ElementsKind),
+    PreventExtensions,
 }
 
-/// Append `target` to `parent`'s transition table. `find` rechecks under
-/// the lock; growth allocates outside it.
-fn install_transition<'s>(
-    heap: &mut Heap,
-    scope: &'s HandleScope<'_>,
-    parent: Handle<'_, Map>,
-    key: Handle<'_, Value>,
-    target: Handle<'_, Map>,
-    find: impl Fn(&Heap) -> Option<Handle<'s, Map>>,
-) -> Install<'s> {
-    loop {
-        let new_capacity = {
-            let _guard = heap.transition_lock().lock().unwrap();
-            let parent_ref = parent.as_tagged(heap);
-            if let Some(existing) = find(heap) {
-                return Install::Existing(existing);
+impl<N, V> Edit<N, V> {
+    #[inline(always)]
+    fn plan_slots(&self, source: Tagged<'_, Map>) -> Slots {
+        let old_slot = match self {
+            Self::Replace { index, .. } | Self::Remove { index } => {
+                let row = source.descriptor(*index);
+                (!row.flags().is_accessor()).then(|| row.offset())
             }
-            let word = parent_ref.transitions.load_word(heap);
-            let array = parent_ref.transition_array_from_word(heap, word);
-            let count = array.map_or(0, |array| array.count(heap));
-            let capacity = array.map_or(0, |array| array.capacity());
-            let desired = desired_capacity(count);
-            if let Some(array) = array {
-                if count < capacity && capacity <= desired + desired / 2 + 8 {
-                    let child = target.as_tagged(heap);
-                    child.pred.set(heap, child.erase(), parent_ref);
-                    array.push(heap, key.as_tagged(heap), child);
-                    return Install::Installed;
-                }
-            }
-            desired_capacity(count)
+            _ => None,
         };
-
-        let fresh =
-            scope.handle(heap.allocate_hole_weak_array(TransitionArray::HEADER + 2 * new_capacity));
-
-        let _guard = heap.transition_lock().lock().unwrap();
-        let parent_ref = parent.as_tagged(heap);
-        if let Some(existing) = find(heap) {
-            return Install::Existing(existing);
-        }
-        let word = parent_ref.transitions.load_word(heap);
-        let old = parent_ref.transition_array_from_word(heap, word);
-        let count = old.map_or(0, |array| array.count(heap));
-        if count + 1 > new_capacity {
-            continue;
-        }
-        let fresh = TransitionArray::new(fresh.as_tagged(heap));
-        if let Some(old) = old {
-            for i in 0..old.count(heap) {
-                let Some(target) = old.target(heap, i) else {
-                    continue;
-                };
-                let Some(key) = old.key_strong(heap, i) else {
-                    continue;
-                };
-                fresh.push(heap, key, target);
-            }
-        }
-        let child = target.as_tagged(heap);
-        child.pred.set(heap, child.erase(), parent_ref);
-        fresh.push(heap, key.as_tagged(heap), child);
-        match parent_ref
-            .transitions
-            .publish(heap, parent_ref.erase(), word, fresh.array())
-        {
-            Ok(()) => return Install::Installed,
-            Err(_) => continue,
-        }
-    }
-}
-
-fn is_index_name(heap: &Heap, name: Handle<'_, SlotName>) -> bool {
-    let name = name.as_tagged(heap).erase();
-    name.ptr_eq(heap.known().strings.index_get.get(heap).erase())
-        || name.ptr_eq(heap.known().strings.index_set.get(heap).erase())
-}
-
-fn maybe_mark_indexable(
-    heap: &mut Heap,
-    scope: &HandleScope<'_>,
-    receiver: Handle<Object>,
-    name: Handle<SlotName>,
-) {
-    if !is_index_name(heap, name) {
-        return;
-    }
-    let old_map = scope.handle(receiver.as_tagged(heap).map(heap));
-    receiver
-        .as_tagged(heap)
-        .map(heap)
-        .mark_flags(MapKind::INDEXABLE, heap);
-    Prototype::shape_changed(
-        heap,
-        old_map.as_tagged(heap),
-        ShapeChange {
-            propagate: MapKind::INDEXABLE,
-        },
-    );
-}
-
-fn slow_details(flags: SlotFlags) -> i64 {
-    let mut details = 0;
-    if flags.is_accessor() {
-        details |= DETAILS_ACCESSOR;
-    } else if flags.is_writable() {
-        details |= DETAILS_WRITABLE;
-    }
-    if flags.is_enumerable() {
-        details |= DETAILS_ENUMERABLE;
-    }
-    if flags.is_configurable() {
-        details |= DETAILS_CONFIGURABLE;
-    }
-    details
-}
-
-fn supports_slow_properties(kind: MapKind) -> bool {
-    kind.kind() == ObjectKind::Object
-        && !kind.contains(MapKind::CALLABLE)
-        && !kind.contains(MapKind::CLASS_CONSTRUCTOR)
-        && !kind.contains(MapKind::BOUND)
-        && !kind.contains(MapKind::ARGUMENTS)
-        && !kind.contains(MapKind::PRIMITIVE_WRAPPER)
-        && !kind.contains(MapKind::DATE)
-        && !kind.contains(MapKind::ERROR)
-}
-
-pub enum SiblingChange<'s> {
-    Prototype(Handle<'s, Value>),
-    Holey,
-    Dictionary,
-}
-
-impl<'s> SiblingChange<'s> {
-    fn kind(&self, heap: &Heap, kind: MapKind) -> MapKind {
         match self {
-            // Prototype transitions start with fresh parent metadata.
-            Self::Prototype(proto) => {
-                let kind = kind.without(MapKind::CALLABLE_PARENT);
-                if proto.as_tagged(heap).get_as::<FixedArray>(heap).is_some() {
-                    kind.union(MapKind::MULTI_PARENT)
-                } else {
-                    kind.without(MapKind::MULTI_PARENT)
+            Self::Add { row: Row::Data, .. } | Self::Replace { row: Row::Data, .. } => {
+                Slots::Store {
+                    offset: old_slot.unwrap_or(source.value_slot_count()),
                 }
             }
-            Self::Holey => kind.with_elements(ElementsKind::Holey),
-            Self::Dictionary => kind.with_elements(ElementsKind::Dictionary),
+            _ => old_slot.map_or(Slots::Unchanged, |offset| Slots::Remove { offset }),
         }
     }
+}
 
-    fn prototype(
-        &self,
+impl<'h> Row<Tagged<'h, Value>> {
+    #[inline(always)]
+    fn matches(self, heap: &Heap, flags: SlotFlags, row: &SlotDescriptor) -> bool {
+        if row.flags() != flags {
+            return false;
+        }
+        match self {
+            Self::Data => true,
+            Self::Native(info) => row.value.get(heap).ptr_eq(info),
+            Self::Accessor { get, set } => row
+                .value
+                .get(heap)
+                .get_as::<AccessorPair>(heap)
+                .is_some_and(|p| p.get.get(heap).ptr_eq(get) && p.set.get(heap).ptr_eq(set)),
+        }
+    }
+}
+
+impl<'s> Edit<Handle<'s, SlotName>, Handle<'s, Value>> {
+    #[inline]
+    fn as_tagged<'h>(self, heap: &'h Heap) -> Edit<Tagged<'h, SlotName>, Tagged<'h, Value>> {
+        let map_row = |row: Row<Handle<'s, Value>>| match row {
+            Row::Data => Row::Data,
+            Row::Accessor { get, set } => Row::Accessor {
+                get: get.as_tagged(heap),
+                set: set.as_tagged(heap),
+            },
+            Row::Native(info) => Row::Native(info.as_tagged(heap)),
+        };
+        match self {
+            Self::Add { name, flags, row } => Edit::Add {
+                name: name.as_tagged(heap),
+                flags,
+                row: map_row(row),
+            },
+            Self::Replace { index, flags, row } => Edit::Replace {
+                index,
+                flags,
+                row: map_row(row),
+            },
+            Self::Remove { index } => Edit::Remove { index },
+            Self::Prototype(proto) => Edit::Prototype(proto.as_tagged(heap)),
+            Self::Elements(kind) => Edit::Elements(kind),
+            Self::PreventExtensions => Edit::PreventExtensions,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slots {
+    Unchanged,
+    Store { offset: usize },
+    Remove { offset: usize },
+}
+
+#[derive(Clone, Copy)]
+pub struct Resolved<M> {
+    pub target: M,
+    pub slots: Slots,
+}
+
+impl Resolved<Tagged<'_, Map>> {
+    /// Apply a transition without allocating. Returns `false` only when
+    /// `Slots::Store` needs more slot capacity.
+    #[inline]
+    pub fn try_apply(
+        self,
         heap: &Heap,
-        scope: &'s HandleScope<'_>,
-        parent: Tagged<'_, Map>,
-    ) -> Handle<'s, Value> {
-        match self {
-            Self::Prototype(proto) => *proto,
-            Self::Holey | Self::Dictionary => scope.handle(parent.prototype.get(heap)),
+        receiver: Tagged<'_, Object>,
+        value: Option<Tagged<'_, Value>>,
+        propagate: MapKind,
+    ) -> bool {
+        let old_map = receiver.map(heap);
+        let host = receiver.erase();
+        match self.slots {
+            Slots::Unchanged => {}
+            Slots::Store { offset } => {
+                let array = receiver.slots(heap);
+                if offset >= array.len() {
+                    return false;
+                }
+                array.set(heap, offset, value.expect("store transition needs a value"));
+            }
+            Slots::Remove { offset } => {
+                let used = old_map.value_slot_count();
+                let array = receiver.slots(heap);
+                for i in offset..used - 1 {
+                    array.set(heap, i, array.at(heap, i + 1));
+                }
+                array.set(heap, used - 1, heap.known().the_hole.get(heap).erase());
+            }
         }
-    }
-
-    fn find<'a>(&self, heap: &'a Heap, parent: Tagged<'a, Map>) -> Option<Tagged<'a, Map>> {
-        match self {
-            Self::Prototype(proto) => parent.find_prototype_transition(heap, proto.as_tagged(heap)),
-            Self::Holey => parent.find_holey_transition(heap),
-            Self::Dictionary => parent.find_dictionary_transition(heap),
-        }
-    }
-
-    fn sentinel<'a>(&self, heap: &'a Heap) -> Tagged<'a, Symbol> {
-        match self {
-            Self::Prototype(_) => heap.known().prototype_transition_symbol.get(heap),
-            Self::Holey => heap.known().holey_transition_symbol.get(heap),
-            Self::Dictionary => heap.known().dictionary_transition_symbol.get(heap),
-        }
+        Prototype::invalidate(heap, old_map, propagate);
+        receiver.header.set_map(heap, host, self.target);
+        true
     }
 }
 
 pub struct Transition;
 
-/// The descriptor value a transition target should carry for its replaced
-/// or appended row.
-enum DescriptorValue<'s> {
-    /// Data row: a slot offset chosen by the transition.
-    Data,
-    /// Accessor row: a freshly allocated getter/setter pair.
-    Accessor(Handle<'s, Value>, Handle<'s, Value>),
-    /// Native accessor row: keep the existing accessor-info value.
-    Native(Handle<'s, Value>),
-}
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum Change {
-    /// Append a new last descriptor.
-    Append,
-    /// Replace the descriptor at `index`, keeping its position.
-    Replace { index: usize },
-}
-
 impl Transition {
-    fn target<'s>(
+    #[inline(always)]
+    pub fn lookup<'h>(
+        heap: &'h Heap,
+        source: Tagged<'h, Map>,
+        edit: Edit<Tagged<'h, SlotName>, Tagged<'h, Value>>,
+    ) -> Option<Resolved<Tagged<'h, Map>>> {
+        let table = source.transition_array(heap)?;
+        let count = AppendState::load(table).count();
+        let target = find_in_table(heap, source, table, count, edit)?;
+        Some(Resolved {
+            target,
+            slots: edit.plan_slots(source),
+        })
+    }
+
+    /// Derive a private target map without publishing a transition edge.
+    pub fn derive<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
-        parent: impl for<'a> Fn(&'a Heap) -> Tagged<'a, Map>,
-        name: Handle<SlotName>,
-        flags: SlotFlags,
-        row: DescriptorValue<'s>,
-        change: Change,
-    ) -> Handle<'s, Map> {
-        debug_assert_eq!(flags.is_accessor(), !matches!(row, DescriptorValue::Data));
-        loop {
-            let pair_values = match &row {
-                DescriptorValue::Accessor(get, set) => {
-                    Some((get.as_tagged(heap), set.as_tagged(heap)))
-                }
-                _ => None,
-            };
-            if let Some(target) =
-                parent(heap).find_transition(heap, name.as_tagged(heap), flags, pair_values)
-            {
-                return target.as_handle(scope);
-            }
-
-            let parent_handle = scope.handle(parent(heap));
-            let parent_ref = parent_handle.as_tagged(heap);
-            let old_row = match change {
-                Change::Append => None,
-                Change::Replace { index } => {
-                    let d = &parent_ref.descriptors()[index];
-                    let offset = (!d.flags().is_accessor())
-                        .then(|| d.value.try_smi().expect("data row offset"));
-                    Some((d.flags(), offset))
-                }
-            };
-            let kind = parent_ref.kind();
-            let value_slot_count = parent_ref.value_slot_count();
-            let prototype = scope.handle(parent_ref.prototype.get(heap));
-            let grow = !flags.is_accessor()
-                && match change {
-                    Change::Append => true,
-                    Change::Replace { .. } => old_row.expect("replace row").0.is_accessor(),
-                };
-            let row_offset = match change {
-                Change::Replace { .. } if !grow && !flags.is_accessor() => {
-                    old_row.expect("replace row").1.expect("data row offset") as usize
-                }
-                _ => value_slot_count,
-            };
-
-            let mut descriptors: Vec<(Handle<'_, SlotName>, SlotFlags, Handle<'_, Value>)> =
-                parent_ref
-                    .descriptors()
-                    .iter()
-                    .map(|d| {
-                        (
-                            scope.handle(d.name(heap)),
-                            d.flags(),
-                            scope.handle(d.value.get(heap)),
-                        )
-                    })
-                    .collect();
-
-            let row_value = match &row {
-                DescriptorValue::Accessor(get, set) => {
-                    let pair = heap.allocate_handle::<AccessorPair>((*get, *set), scope);
-                    scope.handle(pair.as_tagged(heap).erase())
-                }
-                DescriptorValue::Native(value) => scope.handle(value.as_tagged(heap)),
-                DescriptorValue::Data => scope.handle(Smi::new(row_offset as i64)),
-            };
-            let name_handle = scope.handle(name.as_tagged(heap));
-            match change {
-                Change::Append => descriptors.push((name_handle, flags, row_value)),
-                Change::Replace { index } => descriptors[index] = (name_handle, flags, row_value),
-            }
-
-            let child = heap.allocate_handle::<Map>(
-                MapInit {
-                    kind,
-                    value_slot_count: value_slot_count + usize::from(grow),
-                    descriptors: &descriptors,
-                    prototype,
-                },
-                scope,
-            );
-
-            let key_handle = scope.handle(name.as_tagged(heap).erase());
-            let find = |heap: &Heap| {
-                let pair_values = match &row {
-                    DescriptorValue::Accessor(get, set) => {
-                        Some((get.as_tagged(heap), set.as_tagged(heap)))
+        source: Handle<'s, Map>,
+        edit: Edit<Handle<'s, SlotName>, Handle<'s, Value>>,
+    ) -> Resolved<Handle<'s, Map>> {
+        let slots = edit.plan_slots(source.as_tagged(heap));
+        let property_row = match edit {
+            Edit::Add { flags, row, .. } | Edit::Replace { flags, row, .. } => {
+                let value = match row {
+                    Row::Data => {
+                        let Slots::Store { offset } = slots else {
+                            unreachable!()
+                        };
+                        scope.handle(Smi::new(offset as i64))
                     }
-                    _ => None,
+                    Row::Accessor { get, set } => heap
+                        .allocate_handle::<AccessorPair>((get, set), scope)
+                        .erase(),
+                    Row::Native(info) => info,
                 };
-                parent_handle
-                    .as_tagged(heap)
-                    .find_transition(heap, name.as_tagged(heap), flags, pair_values)
-                    .map(|target| target.as_handle(scope))
-            };
-            match install_transition(heap, scope, parent_handle, key_handle, child, find) {
-                Install::Installed => return child,
-                Install::Existing(existing) => return existing,
+                Some((flags, value))
             }
+            _ => None,
+        };
+
+        let source_ref = source.as_tagged(heap);
+        let mut kind = source_ref.kind();
+        let mut prototype = scope.handle(source_ref.prototype.get(heap));
+        let mut rows = Vec::with_capacity(
+            source_ref.descriptor_count() + usize::from(matches!(edit, Edit::Add { .. })),
+        );
+        for (index, row) in source_ref.descriptors().iter().enumerate() {
+            if matches!(edit, Edit::Remove { index: removed } if removed == index) {
+                continue;
+            }
+            let (flags, value) = match edit {
+                Edit::Replace {
+                    index: replaced, ..
+                } if replaced == index => property_row.unwrap(),
+                _ => {
+                    let value = if let Slots::Remove { offset } = slots
+                        && !row.flags().is_accessor()
+                        && row.offset() > offset
+                    {
+                        scope.handle(Smi::new((row.offset() - 1) as i64))
+                    } else {
+                        scope.handle(row.value.get(heap))
+                    };
+                    (row.flags(), value)
+                }
+            };
+            rows.push((scope.handle(row.name(heap)), flags, value));
+        }
+        match edit {
+            Edit::Add { name, .. } => {
+                let (flags, value) = property_row.unwrap();
+                rows.push((name, flags, value));
+            }
+            Edit::Prototype(proto) => {
+                prototype = proto;
+                kind = kind.without(MapKind::CALLABLE_PARENT.union(MapKind::MULTI_PARENT));
+                if proto.as_tagged(heap).get_as::<FixedArray>(heap).is_some() {
+                    kind = kind.union(MapKind::MULTI_PARENT);
+                }
+            }
+            Edit::Elements(elements) => kind = kind.with_elements(elements),
+            Edit::PreventExtensions => kind = kind.without(MapKind::EXTENDABLE),
+            Edit::Replace { .. } | Edit::Remove { .. } => {}
+        }
+        let used = source_ref.value_slot_count();
+        let value_slot_count = match slots {
+            Slots::Store { offset } if offset == used => used + 1,
+            Slots::Remove { .. } => used - 1,
+            _ => used,
+        };
+        let target = heap.allocate_handle::<Map>(
+            MapInit {
+                kind,
+                prototype,
+                value_slot_count,
+                descriptors: &rows,
+            },
+            scope,
+        );
+        if matches!(edit, Edit::Prototype(_)) {
+            target.as_tagged(heap).sync_parent_flags(heap);
+        }
+        Resolved { target, slots }
+    }
+
+    /// Lookup or install `edit` on `source`. Builds at most once; concurrent
+    /// writers for the same edit converge on one target map.
+    pub fn install<'s>(
+        heap: &mut Heap,
+        scope: &'s HandleScope<'_>,
+        source: Handle<'s, Map>,
+        edit: Edit<Handle<'s, SlotName>, Handle<'s, Value>>,
+    ) -> Resolved<Handle<'s, Map>> {
+        if let Some(hit) = Self::lookup(heap, source.as_tagged(heap), edit.as_tagged(heap)) {
+            return Resolved {
+                target: scope.handle(hit.target),
+                slots: hit.slots,
+            };
+        }
+        let candidate = Self::derive(heap, scope, source, edit);
+        let child = candidate.target.as_tagged(heap);
+        child.pred.set(heap, child.erase(), source.as_tagged(heap));
+        let mut spare: Option<Handle<'_, WeakFixedArray>> = None;
+        loop {
+            let source_ref = source.as_tagged(heap);
+            let tagged_edit = edit.as_tagged(heap);
+            let expected = source_ref.transitions.load_word(heap);
+            let current = source_ref.transition_array_from_word(heap, expected);
+            let key = edge_key(heap, source_ref, tagged_edit);
+            let child = candidate.target.as_tagged(heap);
+            let mut count = 0;
+            if let Some(table) = current {
+                let state = AppendState::load(table);
+                if state.0 < 0 {
+                    hint::spin_loop();
+                    continue;
+                }
+                count = state.count();
+                if let Some(winner) = find_in_table(heap, source_ref, table, count, tagged_edit) {
+                    return Resolved {
+                        target: scope.handle(winner),
+                        slots: candidate.slots,
+                    };
+                }
+                if count < table.capacity() {
+                    if state.claim(table) {
+                        write_entry(heap, table, count, key, child);
+                        AppendState::publish(table, count + 1);
+                        return candidate;
+                    }
+                    continue;
+                }
+            }
+
+            let fresh = spare.map(|h| TransitionArray::new(h.as_tagged(heap)));
+            let Some(fresh) = fresh.filter(|t| t.capacity() > count) else {
+                let capacity = count + 1 + (count / 4).max(1);
+                spare =
+                    Some(scope.handle(
+                        heap.allocate_hole_weak_array(TransitionArray::HEADER + 2 * capacity),
+                    ));
+                continue;
+            };
+            let mut live = 0;
+            if let Some(old) = current {
+                for i in 0..count {
+                    let Some(target) = old.target(heap, i) else {
+                        continue;
+                    };
+                    let stored = old.key(heap, i);
+                    let stored_key = match stored.to_i64() {
+                        Some(n) => Smi::new(n).into_tagged(),
+                        None => stored.as_strong().expect("live edge has a strong key"),
+                    };
+                    write_entry(heap, fresh, live, stored_key, target);
+                    live += 1;
+                }
+            }
+            write_entry(heap, fresh, live, key, child);
+            AppendState::publish(fresh, live + 1);
+            if source_ref
+                .transitions
+                .publish(heap, source_ref.erase(), expected, fresh.array())
+                .is_ok()
+            {
+                return candidate;
+            }
+            spare = None;
         }
     }
 
-    /// Replace a native-accessor row's flags while keeping its accessor-info
-    /// value (array `length` writability).
-    pub fn replace_native_accessor_flags(
+    /// Apply a resolved transition, growing `receiver.slots` with slack if needed.
+    pub fn apply(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
         receiver: Handle<'_, Object>,
-        name: Handle<'_, SlotName>,
-        index: usize,
-        flags: SlotFlags,
+        resolved: Resolved<Handle<'_, Map>>,
+        value: Option<Handle<'_, Value>>,
+        propagate: MapKind,
     ) {
-        let map = receiver.as_tagged(heap).map(heap);
-        let value = scope.handle(map.descriptors()[index].value.get(heap));
-        let target = Self::target(
-            heap,
-            scope,
-            |heap| receiver.as_tagged(heap).map(heap),
-            name,
-            flags,
-            DescriptorValue::Native(value),
-            Change::Replace { index },
-        );
-        let host = receiver.as_tagged(heap).erase();
-        Prototype::shape_changed(
-            heap,
-            receiver.as_tagged(heap).map(heap),
-            ShapeChange::INVALIDATE_ONLY,
-        );
-        receiver
-            .as_tagged(heap)
-            .header
-            .map
-            .set(heap, host, target.as_tagged(heap));
-    }
-
-    pub fn sibling_target<'s>(
-        heap: &mut Heap,
-        scope: &'s HandleScope<'_>,
-        parent: impl for<'a> Fn(&'a Heap) -> Tagged<'a, Map>,
-        change: SiblingChange<'s>,
-    ) -> Handle<'s, Map> {
-        loop {
-            if let Some(target) = change.find(heap, parent(heap)) {
-                return target.as_handle(scope);
-            }
-
-            let parent_handle = scope.handle(parent(heap));
-            let parent_ref = parent_handle.as_tagged(heap);
-            let kind = change.kind(heap, parent_ref.kind());
-            let value_slot_count = parent_ref.value_slot_count();
-            let prototype = change.prototype(heap, scope, parent_ref);
-
-            let descriptors: Vec<(Handle<'_, SlotName>, SlotFlags, Handle<'_, Value>)> = parent_ref
-                .descriptors()
-                .iter()
-                .map(|d| {
-                    (
-                        scope.handle(d.name(heap)),
-                        d.flags(),
-                        scope.handle(d.value.get(heap)),
-                    )
-                })
-                .collect();
-            let sentinel = scope.handle(change.sentinel(heap).erase());
-
-            let child = heap.allocate_handle::<Map>(
-                MapInit {
-                    kind,
-                    value_slot_count,
-                    descriptors: &descriptors,
-                    prototype,
-                },
-                scope,
-            );
-
-            let find = |heap: &Heap| {
-                change
-                    .find(heap, parent_handle.as_tagged(heap))
-                    .map(|target| target.as_handle(scope))
-            };
-            match install_transition(heap, scope, parent_handle, sentinel, child, find) {
-                Install::Installed => return child,
-                Install::Existing(existing) => return existing,
-            }
-        }
-    }
-
-    fn fresh_prototype_target<'s>(
-        heap: &mut Heap,
-        scope: &'s HandleScope<'_>,
-        parent: impl for<'a> Fn(&'a Heap) -> Tagged<'a, Map>,
-        change: SiblingChange<'s>,
-    ) -> Handle<'s, Map> {
-        let parent_ref = parent(heap);
-        let kind = change.kind(heap, parent_ref.kind());
-        let value_slot_count = parent_ref.value_slot_count();
-        let prototype = change.prototype(heap, scope, parent_ref);
-        let descriptors: Vec<(Handle<'_, SlotName>, SlotFlags, Handle<'_, Value>)> = parent_ref
-            .descriptors()
-            .iter()
-            .map(|d| {
-                (
-                    scope.handle(d.name(heap)),
-                    d.flags(),
-                    scope.handle(d.value.get(heap)),
-                )
-            })
-            .collect();
-        heap.allocate_handle::<Map>(
-            MapInit {
-                kind,
-                value_slot_count,
-                descriptors: &descriptors,
-                prototype,
-            },
-            scope,
-        )
-    }
-
-    fn grow_slots_and_swap(
-        heap: &mut Heap,
-        scope: &HandleScope<'_>,
-        receiver: Handle<Object>,
-        name: Handle<SlotName>,
-        flags: SlotFlags,
-        value: Handle<Value>,
-    ) {
-        // The append's target row and offset, plus the parent's used count
-        // and the array's current reservation: a preallocated array can
-        // absorb the write in place.
-        let (offset, parent_count, old_len) = {
-            let receiver_ref = receiver.as_tagged(heap);
-            let parent = receiver_ref.map(heap);
-            let target = parent
-                .find_transition(heap, name.as_tagged(heap), flags, None)
-                .expect("transition recorded above");
-            let index = target
-                .descriptors()
-                .iter()
-                .position(|d| d.name(heap).ptr_eq(name.as_tagged(heap)) && d.flags() == flags)
-                .expect("transition target row");
-            (
-                target.descriptor(index).offset(),
-                parent.value_slot_count(),
-                receiver_ref.slots(heap).as_slice().len(),
-            )
+        let fast = Resolved {
+            target: resolved.target.as_tagged(heap),
+            slots: resolved.slots,
         };
-
-        if offset < old_len {
-            let receiver_ref = receiver.as_tagged(heap);
-            let target = receiver_ref
-                .map(heap)
-                .find_transition(heap, name.as_tagged(heap), flags, None)
-                .expect("transition recorded above");
-            let host = receiver_ref.erase();
-            receiver_ref
-                .slot(heap, offset)
-                .set(heap, host, value.as_tagged(heap));
-            Prototype::shape_changed(heap, receiver_ref.map(heap), ShapeChange::INVALIDATE_ONLY);
-            receiver_ref.header.set_map(heap, host, target);
+        if fast.try_apply(
+            heap,
+            receiver.as_tagged(heap),
+            value.map(|v| v.as_tagged(heap)),
+            propagate,
+        ) {
             return;
         }
-
-        // Reservation exhausted: grow with fresh headroom so the next
-        // appends land in place.
-        debug_assert_eq!(offset, old_len, "append out of order");
-        debug_assert_eq!(offset, parent_count, "slot count desynced from map");
-        let capacity = parent_count + 1 + Map::SLACK_MARGIN;
-        let slots = heap.allocate_hole_array(capacity).as_handle(scope);
-        let receiver_ref = receiver.as_tagged(heap);
-        let target = receiver_ref
-            .map(heap)
-            .find_transition(heap, name.as_tagged(heap), flags, None)
-            .expect("transition recorded above");
-        {
-            let old = receiver_ref.slots(heap);
-            let new = slots.as_tagged(heap);
-            for k in 0..old_len {
-                new.set(heap, k, old.at(heap, k));
-            }
-            new.set(heap, offset, value.as_tagged(heap));
-        }
-        let host = receiver_ref.erase();
-        receiver_ref.slots.set(heap, host, slots.as_tagged(heap));
-        Prototype::shape_changed(heap, receiver_ref.map(heap), ShapeChange::INVALIDATE_ONLY);
-        receiver_ref.header.set_map(heap, host, target);
-    }
-
-    fn swap_map(
-        heap: &mut Heap,
-        receiver: Handle<Object>,
-        name: Handle<SlotName>,
-        flags: SlotFlags,
-        pair: Option<(Handle<'_, Value>, Handle<'_, Value>)>,
-    ) {
-        let receiver_ref = receiver.as_tagged(heap);
-        let pair_values = pair.map(|(get, set)| (get.as_tagged(heap), set.as_tagged(heap)));
-        let target = receiver_ref
-            .map(heap)
-            .find_transition(heap, name.as_tagged(heap), flags, pair_values)
-            .expect("transition recorded above");
-        Prototype::shape_changed(heap, receiver_ref.map(heap), ShapeChange::INVALIDATE_ONLY);
-        receiver_ref
-            .header
-            .map
-            .set(heap, receiver.as_tagged(heap).erase(), target);
-    }
-
-    pub fn write_slot(
-        heap: &mut Heap,
-        receiver: Handle<Object>,
-        index: usize,
-        value: Handle<'_, Value>,
-    ) {
-        let offset = receiver.as_tagged(heap).map(heap).descriptors()[index].offset();
-        receiver.as_tagged(heap).slot(heap, offset).set(
-            heap,
-            receiver.as_tagged(heap).erase(),
-            value.as_tagged(heap),
-        );
-    }
-
-    pub fn remove_property(
-        heap: &mut Heap,
-        scope: &HandleScope<'_>,
-        receiver: Handle<Object>,
-        name: Handle<SlotName>,
-    ) {
-        let (kind, prototype, surviving, values) = {
-            let name_word = name.as_tagged(heap);
-            let obj = receiver.as_tagged(heap);
-            let parent = obj.map(heap);
-            let descriptors = parent.descriptors();
-            let index = descriptors
-                .iter()
-                .position(|d| d.name(heap).ptr_eq(name_word))
-                .expect("caller verified the descriptor exists");
-            // the structural region is everything below the first
-            // descriptor-owned slot (function info/context; empty for
-            // ordinary objects)
-            let base = descriptors
-                .iter()
-                .filter(|d| !d.flags().is_accessor())
-                .map(|d| d.offset())
-                .min()
-                .unwrap_or(parent.value_slot_count());
-            // names are rooted here and re-anchored after allocating below:
-            // a Tagged cannot escape this non-allocating region
-            let mut surviving: Vec<(Handle<'_, SlotName>, SlotFlags, Handle<'_, Value>)> =
-                Vec::with_capacity(descriptors.len() - 1);
-            let mut values: Vec<Handle<'_, Value>> = obj.slots(heap).as_slice()[..base]
-                .iter()
-                .map(|slot| scope.handle(slot.get(heap)))
-                .collect();
-            for (i, d) in descriptors.iter().enumerate() {
-                if i == index {
-                    continue;
-                }
-                if d.flags().is_accessor() {
-                    // accessors embed their pair in the descriptor row
-                    surviving.push((
-                        scope.handle(d.name(heap)),
-                        d.flags(),
-                        scope.handle(d.value.get(heap)),
-                    ));
-                } else {
-                    // data rows re-dense their offsets; the value rides
-                    // along in slot order
-                    values.push(scope.handle(obj.slot(heap, d.offset()).get(heap)));
-                    surviving.push((
-                        scope.handle(d.name(heap)),
-                        d.flags(),
-                        scope.handle(Smi::new(values.len() as i64 - 1)),
-                    ));
-                }
-            }
-            (
-                parent.kind(),
-                scope.handle(parent.prototype.get(heap)),
-                surviving,
-                values,
-            )
+        let Slots::Store { offset } = resolved.slots else {
+            unreachable!("only Store transitions can exceed slot capacity");
         };
-
-        // the parent map is immutable except its transitions slot, so the
-        // descriptor/value snapshot stays valid across every retry below
-        loop {
-            // shared child map: reuse it instead of growing the tree (the
-            // initial check, and the loser's convergence point after a
-            // lost publication race)
-            let existing = receiver
-                .as_tagged(heap)
-                .map(heap)
-                .find_remove_transition(heap, name.as_tagged(heap))
-                .map(|m| m.as_handle(scope));
-            if let Some(existing) = existing {
-                // only this receiver's slots need compacting
-                let slots = heap.allocate_handle::<FixedArray>(scope.stage_handles(&values), scope);
-                let obj = receiver.as_tagged(heap);
-                let host = receiver.as_tagged(heap).erase();
-                obj.slots.set(heap, host, slots.as_tagged(heap));
-                Prototype::shape_changed(heap, obj.map(heap), ShapeChange::INVALIDATE_ONLY);
-                obj.header.set_map(heap, host, existing.as_tagged(heap));
-                return;
-            }
-
-            let parent_handle = scope.handle(receiver.as_tagged(heap).map(heap));
-
-            let child = heap.allocate_handle::<Map>(
-                MapInit {
-                    kind,
-                    value_slot_count: values.len(),
-                    descriptors: &surviving,
-                    prototype,
-                },
-                scope,
-            );
-            let slots = heap.allocate_handle::<FixedArray>(scope.stage_handles(&values), scope);
-            let key_handle = scope.handle(name.as_tagged(heap).erase());
-            let find = |heap: &Heap| {
-                parent_handle
-                    .as_tagged(heap)
-                    .find_remove_transition(heap, name.as_tagged(heap))
-                    .map(|target| target.as_handle(scope))
-            };
-            match install_transition(heap, scope, parent_handle, key_handle, child, find) {
-                Install::Installed => {
-                    let obj = receiver.as_tagged(heap);
-                    let host = receiver.as_tagged(heap).erase();
-                    obj.slots.set(heap, host, slots.as_tagged(heap));
-                    Prototype::shape_changed(heap, obj.map(heap), ShapeChange::INVALIDATE_ONLY);
-                    obj.header.set_map(heap, host, child.as_tagged(heap));
-                    return;
-                }
-                Install::Existing(_) => continue,
-            }
-            // lost a race: retry — the find above converges on the
-            // winner's shared child map, or re-extends the longer array
+        let grown = heap
+            .allocate_hole_array(offset + 1 + Map::SLACK_MARGIN)
+            .as_handle(scope);
+        let receiver = receiver.as_tagged(heap);
+        let old_map = receiver.map(heap);
+        let old = receiver.slots(heap);
+        let new = grown.as_tagged(heap);
+        for i in 0..old.len() {
+            new.set(heap, i, old.at(heap, i));
         }
+        new.set(
+            heap,
+            offset,
+            value
+                .expect("store transition needs a value")
+                .as_tagged(heap),
+        );
+        let host = receiver.erase();
+        receiver.slots.set(heap, host, new);
+        Prototype::invalidate(heap, old_map, propagate);
+        receiver
+            .header
+            .set_map(heap, host, resolved.target.as_tagged(heap));
     }
 
-    pub fn define(
+    /// Lookup + apply in place on `&Heap`, falling back to `install` + `apply`.
+    pub fn apply_edit<'s>(
         heap: &mut Heap,
-        scope: &HandleScope<'_>,
-        receiver: Handle<Object>,
-        name: Handle<SlotName>,
-        desc: PropertyDescriptor<'_>,
-        change: Change,
-    ) {
-        let flags = desc.flags();
-        match desc {
-            PropertyDescriptor::Data { value, .. } => {
-                let grow = match change {
-                    Change::Append => true,
-                    Change::Replace { index } => receiver.as_tagged(heap).map(heap).descriptors()
-                        [index]
-                        .flags()
-                        .is_accessor(),
-                };
-                Self::target(
-                    heap,
-                    scope,
-                    |heap| receiver.as_tagged(heap).map(heap),
-                    name,
-                    flags,
-                    DescriptorValue::Data,
-                    change,
-                );
-                if grow {
-                    Self::grow_slots_and_swap(heap, scope, receiver, name, flags, value);
-                } else {
-                    let Change::Replace { index } = change else {
-                        unreachable!("appends always grow")
-                    };
-                    Self::write_slot(heap, receiver, index, value);
-                    Self::swap_map(heap, receiver, name, flags, None);
-                }
-            }
-            PropertyDescriptor::Accessor { get, set, .. } => {
-                Self::target(
-                    heap,
-                    scope,
-                    |heap| receiver.as_tagged(heap).map(heap),
-                    name,
-                    flags,
-                    DescriptorValue::Accessor(get, set),
-                    change,
-                );
-                Self::swap_map(heap, receiver, name, flags, Some((get, set)));
-            }
+        scope: &'s HandleScope<'_>,
+        receiver: Handle<'_, Object>,
+        edit: Edit<Handle<'s, SlotName>, Handle<'s, Value>>,
+        value: Option<Handle<'_, Value>>,
+        propagate: MapKind,
+    ) -> Resolved<Handle<'s, Map>> {
+        let obj = receiver.as_tagged(heap);
+        if let Some(hit) = Self::lookup(heap, obj.map(heap), edit.as_tagged(heap))
+            && hit.try_apply(heap, obj, value.map(|v| v.as_tagged(heap)), propagate)
+        {
+            return Resolved {
+                target: scope.handle(hit.target),
+                slots: hit.slots,
+            };
         }
+        let source = scope.handle(receiver.as_tagged(heap).map(heap));
+        let resolved = Self::install(heap, scope, source, edit);
+        Self::apply(heap, scope, receiver, resolved, value, propagate);
+        resolved
     }
 
+    /// `IsCompatiblePropertyDescriptor ( Extensible, Desc, Current )`
+    /// [ES 10.1.6.2](https://tc39.es/ecma262/#sec-iscompatiblepropertydescriptor)
     pub fn is_compatible_property_descriptor(
         heap: &Heap,
         extensible: bool,
@@ -731,7 +448,6 @@ impl Transition {
         let Some(current) = current else {
             return extensible;
         };
-
         if current.configurable != Some(false) {
             return true;
         }
@@ -743,7 +459,6 @@ impl Transition {
         {
             return false;
         }
-        // a non-configurable property cannot change kind
         let cur_is_data = current.is_data_descriptor();
         if !desc.is_generic_descriptor() && desc.is_data_descriptor() != cur_is_data {
             return false;
@@ -788,724 +503,125 @@ impl Transition {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
-pub enum PropertyDescriptor<'s> {
-    Data {
-        value: Handle<'s, Value>,
-        writable: bool,
-        enumerable: bool,
-        configurable: bool,
-    },
-    Accessor {
-        get: Handle<'s, Value>,
-        set: Handle<'s, Value>,
-        enumerable: bool,
-        configurable: bool,
-    },
-}
-
-impl<'s> PropertyDescriptor<'s> {
-    pub const fn data(value: Handle<'s, Value>) -> Self {
-        Self::Data {
-            value,
-            writable: true,
-            enumerable: true,
-            configurable: true,
+#[inline(always)]
+fn edge_key<'h>(
+    heap: &'h Heap,
+    source: Tagged<'h, Map>,
+    edit: Edit<Tagged<'h, SlotName>, Tagged<'h, Value>>,
+) -> Tagged<'h, Value> {
+    match edit {
+        Edit::Add { name, .. } => name.erase(),
+        Edit::Replace { index, .. } | Edit::Remove { index } => {
+            source.descriptor(index).name(heap).erase()
         }
-    }
-
-    pub const fn method(value: Handle<'s, Value>) -> Self {
-        Self::Data {
-            value,
-            writable: true,
-            enumerable: false,
-            configurable: true,
-        }
-    }
-
-    pub const fn non_enumerable(value: Handle<'s, Value>) -> Self {
-        Self::Data {
-            value,
-            writable: false,
-            enumerable: false,
-            configurable: true,
-        }
-    }
-
-    pub const fn is_data_descriptor(&self) -> bool {
-        matches!(self, Self::Data { .. })
-    }
-
-    pub const fn is_accessor_descriptor(&self) -> bool {
-        matches!(self, Self::Accessor { .. })
-    }
-
-    pub const fn is_configurable(&self) -> bool {
-        match self {
-            Self::Data { configurable, .. } | Self::Accessor { configurable, .. } => *configurable,
-        }
-    }
-
-    pub const fn is_enumerable(&self) -> bool {
-        match self {
-            Self::Data { enumerable, .. } | Self::Accessor { enumerable, .. } => *enumerable,
-        }
-    }
-
-    pub const fn is_writable(&self) -> bool {
-        matches!(self, Self::Data { writable: true, .. })
-    }
-
-    pub const fn flags(self) -> SlotFlags {
-        match self {
-            Self::Data {
-                writable,
-                enumerable,
-                configurable,
-                ..
-            } => {
-                let mut flags = SlotFlags::VALUE;
-                if writable {
-                    flags = flags.union(SlotFlags::WRITABLE);
-                }
-                if enumerable {
-                    flags = flags.union(SlotFlags::ENUMERABLE);
-                }
-                if configurable {
-                    flags = flags.union(SlotFlags::CONFIGURABLE);
-                }
-                flags
-            }
-            Self::Accessor {
-                enumerable,
-                configurable,
-                ..
-            } => {
-                let mut flags = SlotFlags::ACCESSOR;
-                if enumerable {
-                    flags = flags.union(SlotFlags::ENUMERABLE);
-                }
-                if configurable {
-                    flags = flags.union(SlotFlags::CONFIGURABLE);
-                }
-                flags
-            }
-        }
+        Edit::Prototype(_) => Smi::new(SpecialKey::Prototype as i64).into_tagged(),
+        Edit::Elements(_) => Smi::new(SpecialKey::Elements as i64).into_tagged(),
+        Edit::PreventExtensions => Smi::new(SpecialKey::PreventExtensions as i64).into_tagged(),
     }
 }
 
-impl Object {
-    fn can_migrate_to_slow(heap: &Heap, receiver: Tagged<'_, Object>) -> bool {
-        let map = receiver.map(heap);
-        if !supports_slow_properties(map.kind()) {
-            return false;
+#[inline(always)]
+fn find_in_table<'h>(
+    heap: &'h Heap,
+    source: Tagged<'h, Map>,
+    table: TransitionArray<'h>,
+    count: usize,
+    edit: Edit<Tagged<'h, SlotName>, Tagged<'h, Value>>,
+) -> Option<Tagged<'h, Map>> {
+    let key_word = edge_key(heap, source, edit).raw().raw_address_word();
+    let rows = source.descriptor_count();
+    let array = table.array();
+    for i in 0..count {
+        let slot = TransitionArray::HEADER + 2 * i;
+        if array.element_slot(slot).raw().raw_address_word() != key_word {
+            continue;
         }
-        map.descriptors().iter().all(|d| {
-            !(d.flags().is_accessor() && d.value.get(heap).get_as::<AccessorInfo>(heap).is_some())
-        })
-    }
-
-    fn migrate_to_slow(heap: &mut Heap, scope: &HandleScope<'_>, receiver: Handle<Object>) {
-        let (old_map, kind, prototype, rows) = {
-            let obj = receiver.as_tagged(heap);
-            let map = obj.map(heap);
-            let rows: Vec<(Handle<'_, SlotName>, SlotFlags, Handle<'_, Value>)> = map
-                .descriptors()
-                .iter()
-                .map(|d| {
-                    let value = if d.flags().is_accessor() {
-                        d.value.get(heap)
-                    } else {
-                        obj.slot(heap, d.offset()).get(heap)
-                    };
-                    (scope.handle(d.name(heap)), d.flags(), scope.handle(value))
-                })
-                .collect();
-            (
-                scope.handle(map),
-                map.kind(),
-                scope.handle(map.prototype.get(heap)),
-                rows,
-            )
+        let Some(target) = array
+            .element_slot(slot + 1)
+            .get_strong(heap)
+            .and_then(|v| v.get_as::<Map>(heap))
+        else {
+            continue;
         };
-        let new_kind = kind.union(MapKind::PROPERTIES_DICTIONARY);
-        let map = heap.allocate_handle::<Map>(
-            MapInit {
-                kind: new_kind,
-                value_slot_count: 0,
-                descriptors: &[],
-                prototype,
-            },
-            scope,
-        );
-        let mut dict = heap.allocate_handle::<NameDictionary>(
-            NameDictionaryInit {
-                capacity: NameDictionary::compute_capacity(rows.len()),
-            },
-            scope,
-        );
-        for (name, flags, value) in &rows {
-            dict = NameDictionary::insert(heap, scope, &dict, *name, *value, slow_details(*flags));
-        }
-        let slots = heap.allocate_hole_array(1).as_handle(scope);
-        slots
-            .as_tagged(heap)
-            .set(heap, 0, dict.as_tagged(heap).erase());
-        let obj = receiver.as_tagged(heap);
-        let host = obj.erase();
-        obj.slots.set(heap, host, slots.as_tagged(heap));
-        Prototype::shape_changed(heap, old_map.as_tagged(heap), ShapeChange::INVALIDATE_ONLY);
-        obj.header.set_map(heap, host, map.as_tagged(heap));
-    }
-
-    fn slow_add(
-        heap: &mut Heap,
-        scope: &HandleScope<'_>,
-        receiver: Handle<Object>,
-        name: Handle<SlotName>,
-        desc: PropertyDescriptor<'_>,
-    ) {
-        let dict = scope.handle(
-            receiver
-                .as_tagged(heap)
-                .property_dictionary(heap)
-                .expect("slow receiver has a property dictionary"),
-        );
-        let (value, details) = match desc {
-            PropertyDescriptor::Data {
-                value,
-                writable,
-                enumerable,
-                configurable,
-            } => {
-                let mut flags = SlotFlags::VALUE;
-                if writable {
-                    flags = flags.union(SlotFlags::WRITABLE);
-                }
-                if enumerable {
-                    flags = flags.union(SlotFlags::ENUMERABLE);
-                }
-                if configurable {
-                    flags = flags.union(SlotFlags::CONFIGURABLE);
-                }
-                (value, slow_details(flags))
+        let matches = match edit {
+            Edit::Add { flags, row, .. } => {
+                target.descriptor_count() == rows + 1
+                    && row.matches(heap, flags, target.descriptor(rows))
             }
-            PropertyDescriptor::Accessor {
-                get,
-                set,
-                enumerable,
-                configurable,
-            } => {
-                let pair = heap.allocate_handle::<AccessorPair>((get, set), scope);
-                let mut flags = SlotFlags::ACCESSOR;
-                if enumerable {
-                    flags = flags.union(SlotFlags::ENUMERABLE);
-                }
-                if configurable {
-                    flags = flags.union(SlotFlags::CONFIGURABLE);
-                }
-                (pair.erase(), slow_details(flags))
+            Edit::Replace { index, flags, row } => {
+                target.descriptor_count() == rows
+                    && row.matches(heap, flags, target.descriptor(index))
             }
+            Edit::Remove { .. } => target.descriptor_count() == rows - 1,
+            Edit::Prototype(proto) => target.prototype.get(heap).ptr_eq(proto),
+            Edit::Elements(kind) => target.kind().elements() == kind,
+            Edit::PreventExtensions => !target.kind().is_extendable(),
         };
-        let table = NameDictionary::insert(heap, scope, &dict, name, value, details);
-        if table.as_tagged(heap) != dict.as_tagged(heap) {
-            receiver
-                .as_tagged(heap)
-                .slots(heap)
-                .set(heap, 0, table.as_tagged(heap).erase());
+        if matches {
+            return Some(target);
         }
-        Prototype::shape_changed(
-            heap,
-            receiver.as_tagged(heap).map(heap),
-            ShapeChange::INVALIDATE_ONLY,
-        );
+    }
+    None
+}
+
+// Idle is the nonnegative Smi count expected by STW compaction.
+// Bitwise complement (!count) claims slot `count` while preserving `count()`.
+struct AppendState(i64);
+
+impl AppendState {
+    const INDEX: usize = TransitionArray::HEADER - 1;
+
+    #[inline(always)]
+    fn load(table: TransitionArray<'_>) -> Self {
+        let word = table
+            .array()
+            .element_slot(Self::INDEX)
+            .load_word(Ordering::Acquire);
+        debug_assert!(Value::from_bits(word).is_smi());
+        Self((word as i64) >> 1)
     }
 
-    pub fn add_own_property(
-        heap: &mut Heap,
-        scope: &HandleScope<'_>,
-        receiver: Handle<Object>,
-        name: Handle<SlotName>,
-        desc: PropertyDescriptor<'_>,
-    ) -> bool {
-        // elements are the only home of canonical indices
-        if let Some(Key::Element(i)) = name.as_tagged(heap).erase().classify_key(heap) {
-            if Self::element_own_descriptor(heap, scope, receiver.as_tagged(heap), i).is_none()
-                && !can_add_element(heap, receiver.as_tagged(heap), i)
-            {
-                return false;
-            }
-            return Self::define_element(heap, scope, receiver, i, desc, None);
-        }
-        if receiver.as_tagged(heap).is_slow_properties(heap) {
-            if !receiver.as_tagged(heap).is_extendable(heap) {
-                return false;
-            }
-            maybe_mark_indexable(heap, scope, receiver, name);
-            Self::slow_add(heap, scope, receiver, name, desc);
-            return true;
-        }
-        debug_assert!(
-            !receiver
-                .as_tagged(heap)
-                .map(heap)
-                .descriptors()
-                .iter()
-                .any(|d| d.name(heap).ptr_eq(name.as_tagged(heap))),
-            "add_own_property requires the name to be absent from the receiver's own map"
-        );
-        if !receiver.as_tagged(heap).is_extendable(heap) {
-            return false;
-        }
-        let receiver_ref = receiver.as_tagged(heap);
-        if receiver_ref.map(heap).descriptor_count() >= MAX_FAST_PROPERTIES
-            && Self::can_migrate_to_slow(heap, receiver_ref)
-        {
-            maybe_mark_indexable(heap, scope, receiver, name);
-            Self::migrate_to_slow(heap, scope, receiver);
-            Self::slow_add(heap, scope, receiver, name, desc);
-            return true;
-        }
-        maybe_mark_indexable(heap, scope, receiver, name);
-        Transition::define(heap, scope, receiver, name, desc, Change::Append);
-        true
-    }
-
-    /// Parent pairs are name-only: canonical indices have exactly one
-    /// home, the elements store.
-    pub fn add_parent(
-        vm: &VM,
-        heap: &mut Heap,
-        state: &ThreadState,
-        scope: &HandleScope<'_>,
-        receiver: Handle<Object>,
-        name: Handle<SlotName>,
-        value: Handle<'_, Value>,
-    ) -> Result<()> {
-        // Callables keep their implicit traits prototype as a fallback.
-        let preserve_existing = receiver.as_tagged(heap).map(heap).kind().is_callable();
-        Self::add_parent_inner(
-            vm,
-            heap,
-            state,
-            scope,
-            receiver,
-            name,
-            value,
-            preserve_existing,
-            true,
-        )
-    }
-
-    /// Like [`Object::add_parent`], but keeps the existing single prototype.
-    pub fn add_parent_preserving(
-        vm: &VM,
-        heap: &mut Heap,
-        state: &ThreadState,
-        scope: &HandleScope<'_>,
-        receiver: Handle<Object>,
-        name: Handle<SlotName>,
-        value: Handle<'_, Value>,
-    ) -> Result<()> {
-        Self::add_parent_inner(vm, heap, state, scope, receiver, name, value, true, true)
-    }
-
-    /// Like [`Object::add_parent_preserving`], without a prototype transition.
-    pub fn add_parent_preserving_uncached(
-        vm: &VM,
-        heap: &mut Heap,
-        state: &ThreadState,
-        scope: &HandleScope<'_>,
-        receiver: Handle<Object>,
-        name: Handle<SlotName>,
-        value: Handle<'_, Value>,
-    ) -> Result<()> {
-        Self::add_parent_inner(vm, heap, state, scope, receiver, name, value, true, false)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn add_parent_inner(
-        vm: &VM,
-        heap: &mut Heap,
-        state: &ThreadState,
-        scope: &HandleScope<'_>,
-        receiver: Handle<Object>,
-        name: Handle<SlotName>,
-        value: Handle<'_, Value>,
-        preserve_existing: bool,
-        cache_transition: bool,
-    ) -> Result<()> {
-        if !receiver.as_tagged(heap).is_extendable(heap) {
-            bail!(vm, heap, state, VmError::NotExtensible);
-        }
-        if let Some(Key::Element(i)) = name.as_tagged(heap).erase().classify_key(heap) {
-            Self::define_element(
-                heap,
-                scope,
-                receiver,
-                i,
-                PropertyDescriptor::data(value),
-                None,
-            );
-            return Ok(());
-        }
-        let mut pairs: Vec<Handle<'_, Value>> = Vec::new();
-        let next_name = name.as_tagged(heap).erase();
-        let mut replaced = false;
-        let base = scope.handle(receiver.as_tagged(heap).prototype(heap));
-        if let Some(existing) = base.as_tagged(heap).get_as::<FixedArray>(heap) {
-            let mut i = 0;
-            while i < existing.len() {
-                let existing_name = existing.at(heap, i);
-                if !replaced && existing_name.ptr_eq(next_name) {
-                    pairs.push(name.erase());
-                    pairs.push(value);
-                    replaced = true;
-                } else {
-                    pairs.push(scope.handle(existing_name));
-                    pairs.push(scope.handle(existing.at(heap, i + 1)));
-                }
-                i += 2;
-            }
-        } else if preserve_existing && base.as_tagged(heap).as_heap_object().is_some() {
-            // Converting a single-prototype object to multi-parent:
-            // keep the existing prototype as the last parent.
-            let label = vm.interner().intern_str(heap, scope, "[[Prototype]]");
-            pairs.push(label.erase());
-            pairs.push(base);
-        }
-        if !replaced {
-            if preserve_existing {
-                let mut prefixed = Vec::with_capacity(pairs.len() + 2);
-                prefixed.push(name.erase());
-                prefixed.push(value);
-                prefixed.extend(pairs);
-                pairs = prefixed;
-            } else {
-                pairs.push(name.erase());
-                pairs.push(value);
-            }
-        }
-        let pairs = heap.allocate_handle::<FixedArray>(scope.stage_handles(&pairs), scope);
-        if cache_transition {
-            Self::set_prototype(vm, heap, state, scope, receiver, pairs.erase())
+    #[inline(always)]
+    fn count(&self) -> usize {
+        if self.0 < 0 {
+            !self.0 as usize
         } else {
-            Self::set_prototype_uncached(vm, heap, state, scope, receiver, pairs.erase())
+            self.0 as usize
         }
     }
-}
 
-/// ES 10.4.2.1 steps 2-3 and 10.1.6.1 step 2: a new element needs an
-/// extensible receiver and, for arrays, a writable `length`.
-pub fn can_add_element(heap: &Heap, receiver: Tagged<'_, Object>, index: usize) -> bool {
-    if receiver.is_array_exotic(heap)
-        && index >= receiver.length()
-        && !receiver.map(heap).length_writable(heap)
-    {
-        return false;
-    }
-    receiver.is_extendable(heap)
-}
-
-impl Object {
-    /// - `proto` must be:
-    /// - arbitrary normal `Object` for JS semantics
-    /// - `FixedArray` of objects (Self-style multiple parents),
-    /// - the hole sentinel; other values are
-    ///   silently ignored (sloppy `__proto__` semantics)
-    /// - cycles and non-extensible receivers throw (TODO: make this optional for Self semantics)
-    pub fn set_prototype(
-        vm: &VM,
-        heap: &mut Heap,
-        state: &ThreadState,
-        scope: &HandleScope<'_>,
-        receiver: Handle<Object>,
-        proto: Handle<Value>,
-    ) -> Result<()> {
-        Self::set_prototype_inner(vm, heap, state, scope, receiver, proto, true)
-    }
-
-    fn set_prototype_uncached(
-        vm: &VM,
-        heap: &mut Heap,
-        state: &ThreadState,
-        scope: &HandleScope<'_>,
-        receiver: Handle<Object>,
-        proto: Handle<Value>,
-    ) -> Result<()> {
-        Self::set_prototype_inner(vm, heap, state, scope, receiver, proto, false)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn set_prototype_inner(
-        vm: &VM,
-        heap: &mut Heap,
-        state: &ThreadState,
-        scope: &HandleScope<'_>,
-        receiver: Handle<Object>,
-        proto: Handle<Value>,
-        cache_transition: bool,
-    ) -> Result<()> {
-        let proto_word = proto.as_tagged(heap);
-        let known = heap.known();
-        let is_null = proto_word.ptr_eq(known.null.get(heap).erase());
-        let is_hole = proto_word.ptr_eq(known.the_hole.get(heap).erase());
-        if !is_null && !is_hole && (proto_word.is_primitive(heap) || !proto_word.is_strong_ptr()) {
-            // silently ignore non-object prototypes (sloppy-mode semantics)
-            return Ok(());
-        }
-
-        {
-            let cond_9 = receiver
-                .as_tagged(heap)
-                .map(heap)
-                .prototype
-                .get(heap)
-                .ptr_eq(proto.as_tagged(heap));
-            if cond_9 {
-                return Ok(());
-            }
-        }
-        {
-            // ES 10.4.7: an immutable-prototype exotic object may only
-            // "set" its current prototype (SameValue → true above).
-            let immutable = receiver
-                .as_tagged(heap)
-                .map(heap)
-                .kind()
-                .is_immutable_prototype();
-            if immutable {
-                bail!(vm, heap, state, VmError::ImmutablePrototype);
-            }
-        }
-        {
-            let cond_10 = receiver.as_tagged(heap).map(heap).kind().is_extendable();
-            if !cond_10 {
-                bail!(vm, heap, state, VmError::NotExtensible);
-            }
-        }
-
-        {
-            let null = heap.known().null.get(heap).erase();
-            let this = receiver.as_tagged(heap).erase();
-            let start = proto.as_tagged(heap);
-            fn walk<'b>(
-                heap: &'b Heap,
-                null: Tagged<'b, Value>,
-                this: Tagged<'b, Value>,
-                mut p: Tagged<'b, Value>,
-            ) -> bool {
-                while p.is_strong_ptr() && !p.ptr_eq(null) {
-                    if p.ptr_eq(this) {
-                        return false;
-                    }
-                    let Some(o) = p.as_heap_object() else {
-                        break;
-                    };
-                    p = o.prototype(heap);
-                }
-                true
-            }
-            if let Some(pairs) = start.get_as::<FixedArray>(heap) {
-                let mut i = 1;
-                while i < pairs.len() {
-                    if !walk(heap, null, this, pairs.at(heap, i)) {
-                        bail!(vm, heap, state, VmError::CyclicPrototype);
-                    }
-                    i += 2;
-                }
-            } else if !walk(heap, null, this, start) {
-                bail!(vm, heap, state, VmError::CyclicPrototype);
-            }
-        }
-
-        let target = if cache_transition {
-            Transition::sibling_target(
-                heap,
-                scope,
-                |heap| receiver.as_tagged(heap).map(heap),
-                SiblingChange::Prototype(proto),
+    fn claim(&self, table: TransitionArray<'_>) -> bool {
+        debug_assert!(self.0 >= 0);
+        table
+            .array()
+            .element_slot(Self::INDEX)
+            .as_raw()
+            .compare_exchange(
+                Smi::new(self.0).encode().to_bits(),
+                Smi::new(!self.0).encode().to_bits(),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
             )
-        } else {
-            Transition::fresh_prototype_target(
-                heap,
-                scope,
-                |heap| receiver.as_tagged(heap).map(heap),
-                SiblingChange::Prototype(proto),
-            )
-        };
-        target.as_tagged(heap).sync_parent_flags(heap);
-        if target.as_tagged(heap).is_multi_parent() {
-            Prototype::register_multi_parent_closure(heap, scope, target);
-        }
-        let mut propagate = MapKind::NONE;
-        if target.as_tagged(heap).kind().is_callable()
-            || target.as_tagged(heap).has_callable_parent()
-        {
-            propagate = propagate.union(MapKind::CALLABLE_PARENT);
-        }
-        if target.as_tagged(heap).is_indexable() {
-            propagate = propagate.union(MapKind::INDEXABLE);
-        }
-        let old_map = receiver.as_tagged(heap).map(heap);
-        Prototype::shape_changed(heap, old_map, ShapeChange { propagate });
-        let host = receiver.as_tagged(heap).erase();
-        receiver
-            .as_tagged(heap)
-            .header
-            .map
-            .set(heap, host, target.as_tagged(heap));
-        Ok(())
+            .is_ok()
+    }
+
+    fn publish(table: TransitionArray<'_>, count: usize) {
+        table
+            .array()
+            .element_slot(Self::INDEX)
+            .store_word(Smi::new(count as i64).encode().to_bits(), Ordering::Release);
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct PartialDescriptor<'s> {
-    pub value: Option<Handle<'s, Value>>,
-    pub get: Option<Handle<'s, Value>>,
-    pub set: Option<Handle<'s, Value>>,
-    pub writable: Option<bool>,
-    pub enumerable: Option<bool>,
-    pub configurable: Option<bool>,
-}
-
-impl<'s> PartialDescriptor<'s> {
-    pub fn value(value: Handle<'s, Value>) -> Self {
-        Self {
-            value: Some(value),
-            ..Self::default()
-        }
-    }
-
-    /// The full data descriptor OrdinarySet uses when the receiver has no
-    /// existing own property: `{ value, writable: true, enumerable: true,
-    /// configurable: true }`.
-    pub fn new_data(value: Handle<'s, Value>) -> Self {
-        Self {
-            value: Some(value),
-            writable: Some(true),
-            enumerable: Some(true),
-            configurable: Some(true),
-            ..Self::default()
-        }
-    }
-
-    /// ES 6.2.6.2 IsDataDescriptor.
-    pub fn is_data_descriptor(&self) -> bool {
-        self.value.is_some() || self.writable.is_some()
-    }
-
-    /// ES 6.2.6.1 IsAccessorDescriptor.
-    pub fn is_accessor_descriptor(&self) -> bool {
-        self.get.is_some() || self.set.is_some()
-    }
-
-    /// ES 6.2.6.3 IsGenericDescriptor.
-    pub fn is_generic_descriptor(&self) -> bool {
-        !self.is_data_descriptor() && !self.is_accessor_descriptor()
-    }
-
-    pub fn complete_against(
-        &self,
-        undefined: Handle<'s, Value>,
-        current: Option<&PropertyDescriptor<'s>>,
-    ) -> PropertyDescriptor<'s> {
-        // accessor if either side (desc first, then current) says so
-        let accessor = self.is_accessor_descriptor()
-            || !self.is_data_descriptor()
-                && current.is_some_and(|c| matches!(c, PropertyDescriptor::Accessor { .. }));
-
-        if accessor {
-            let cur = match current {
-                Some(PropertyDescriptor::Accessor { get, set, .. }) => (Some(*get), Some(*set)),
-                _ => (None, None),
-            };
-            PropertyDescriptor::Accessor {
-                get: self.get.or(cur.0).unwrap_or(undefined),
-                set: self.set.or(cur.1).unwrap_or(undefined),
-                enumerable: self
-                    .enumerable
-                    .or(current.map(c_enumumerable))
-                    .unwrap_or(false),
-                configurable: self
-                    .configurable
-                    .or(current.map(c_configurable))
-                    .unwrap_or(false),
-            }
-        } else {
-            let cur_value = match current {
-                Some(PropertyDescriptor::Data { value, .. }) => Some(*value),
-                _ => None,
-            };
-            PropertyDescriptor::Data {
-                value: self.value.or(cur_value).unwrap_or(undefined),
-                writable: self
-                    .writable
-                    .or(current.and_then(c_writable))
-                    .unwrap_or(false),
-                enumerable: self
-                    .enumerable
-                    .or(current.map(c_enumumerable))
-                    .unwrap_or(false),
-                configurable: self
-                    .configurable
-                    .or(current.map(c_configurable))
-                    .unwrap_or(false),
-            }
-        }
-    }
-}
-
-impl<'s> From<&PropertyDescriptor<'s>> for PartialDescriptor<'s> {
-    fn from(d: &PropertyDescriptor<'s>) -> Self {
-        match *d {
-            PropertyDescriptor::Data {
-                value,
-                writable,
-                enumerable,
-                configurable,
-            } => Self {
-                value: Some(value),
-                get: None,
-                set: None,
-                writable: Some(writable),
-                enumerable: Some(enumerable),
-                configurable: Some(configurable),
-            },
-            PropertyDescriptor::Accessor {
-                get,
-                set,
-                enumerable,
-                configurable,
-            } => Self {
-                value: None,
-                get: Some(get),
-                set: Some(set),
-                writable: None,
-                enumerable: Some(enumerable),
-                configurable: Some(configurable),
-            },
-        }
-    }
-}
-
-fn c_enumumerable(d: &PropertyDescriptor<'_>) -> bool {
-    match d {
-        PropertyDescriptor::Data { enumerable, .. }
-        | PropertyDescriptor::Accessor { enumerable, .. } => *enumerable,
-    }
-}
-
-fn c_configurable(d: &PropertyDescriptor<'_>) -> bool {
-    match d {
-        PropertyDescriptor::Data { configurable, .. }
-        | PropertyDescriptor::Accessor { configurable, .. } => *configurable,
-    }
-}
-
-fn c_writable(d: &PropertyDescriptor<'_>) -> Option<bool> {
-    match d {
-        PropertyDescriptor::Data { writable, .. } => Some(*writable),
-        PropertyDescriptor::Accessor { .. } => None,
-    }
+fn write_entry(
+    heap: &Heap,
+    table: TransitionArray<'_>,
+    index: usize,
+    key: Tagged<'_, Value>,
+    target: Tagged<'_, Map>,
+) {
+    let array = table.array();
+    let slot = TransitionArray::HEADER + 2 * index;
+    array.set(heap, slot, key);
+    array.set(heap, slot + 1, target.erase().as_weak());
 }

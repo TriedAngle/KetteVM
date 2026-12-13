@@ -1,14 +1,14 @@
 use std::io::Write;
 
 use vm_core::{
-    Args, Atom, CallInfo, CallableInfoObject, Convert, DenseString, EdgeVisitable, Errors, Float,
-    Handle, HandleScope, HandleSlice, Heap, HostCtx, Key, LanguageMode, Map, MapInit, MapKind,
-    NameToIndexHashTable, NameToIndexHashTableInit, NativeIndex, Object, ObjectKind, OwnProperty,
-    OwnPropertyLocation, PartialDescriptor, PropertyDescriptor, Prototype, Runtime, RuntimeId,
-    ScriptContextTable, ScriptContextTableInit, SetupError, ShapeChange, ShouldThrow,
-    SiblingChange, Smi, StoreSemantics, StringRef, Symbol, Tagged, ThreadState, Transition, VM,
-    Value, Visitor, VmError, intrinsics::declare_globals, key_hash, raise, raise_runtime,
-    request_shutdown, rt_try, tools::KetteTools,
+    Args, Atom, CallInfo, CallableInfoObject, Convert, DefineRequest, DenseString, EdgeVisitable,
+    Edit, ElementsKind, Errors, Float, GetRequest, Handle, HandleScope, HandleSlice, Heap, Hit,
+    HostCtx, Key, LanguageMode, Lookup, LookupMode, Map, MapInit, MapKind, NameToIndexHashTable,
+    NameToIndexHashTableInit, NativeIndex, Object, ObjectKind, ParentMode, PartialDescriptor,
+    PropertyDescriptor, PropertyHit, PropertyLocation, Prototype, Runtime, RuntimeId,
+    ScriptContextTable, ScriptContextTableInit, SetRequest, SetupError, SlotFlags, Smi,
+    StoreSemantics, StringRef, Symbol, Tagged, ThreadState, Transition, VM, Value, Visitor,
+    VmError, bail, intrinsics::declare_globals, key_hash, request_shutdown, tools::KetteTools,
 };
 
 pub mod bitops;
@@ -172,8 +172,7 @@ impl Runtime for KetteRuntime {
         let kette_array_constructor = vm.register_native(array_constructor);
         let process = process::Process::capture();
         let mut thread = vm.attach();
-        thread.handle_scope(|thread, scope| {
-            let (thread_vm, heap, thread_state) = thread.split();
+        thread.handle_scope(|thread_vm, heap, thread_state, scope| {
             let shared_object_prototype = heap.known().object_prototype.get_handle(heap, &scope);
             let shared_array_prototype = heap.known().array_prototype.get_handle(heap, &scope);
 
@@ -225,12 +224,9 @@ impl Runtime for KetteRuntime {
                 &scope,
             );
 
-            let holey_array_map = Transition::sibling_target(
-                heap,
-                &scope,
-                |h| array_map.as_tagged(h),
-                SiblingChange::Holey,
-            );
+            let holey_array_map =
+                Transition::install(heap, &scope, array_map, Edit::Elements(ElementsKind::Holey))
+                    .target;
 
             let global = realm_object(heap, &scope, object_initial_map);
             let names = heap.allocate_handle::<NameToIndexHashTable>(
@@ -555,7 +551,7 @@ impl Runtime for KetteRuntime {
 
             let map = module_map;
             let console = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -565,7 +561,7 @@ impl Runtime for KetteRuntime {
                 0,
                 Some(callable_map),
             );
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -577,7 +573,7 @@ impl Runtime for KetteRuntime {
             );
             let console_name = thread_vm.interner().intern_str(heap, &scope, "Console");
             let console_name = scope.handle(console_name.as_tagged(heap));
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -593,9 +589,8 @@ impl Runtime for KetteRuntime {
                 global,
                 console_name,
                 PropertyDescriptor::data(console.erase()),
-            )
-            .expect("install console global");
-            Object::add_method_with_map(
+            );
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -605,7 +600,7 @@ impl Runtime for KetteRuntime {
                 0,
                 Some(callable_map),
             );
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -619,7 +614,7 @@ impl Runtime for KetteRuntime {
             // Operator protocol: primitives resolve through their realm
             // trait chain; ordinary objects use the Kette object prototype.
             for (name, index, length) in [("==", eq, 1), ("!=", ne, 1), ("!", not, 0)] {
-                Object::add_method_with_map(
+                Object::install_method_with_map(
                     thread_vm,
                     heap,
                     &scope,
@@ -647,7 +642,7 @@ impl Runtime for KetteRuntime {
                 (">>>", shr, 1),
                 ("~~~", bnot, 0),
             ] {
-                Object::add_method_with_map(
+                Object::install_method_with_map(
                     thread_vm,
                     heap,
                     &scope,
@@ -658,7 +653,7 @@ impl Runtime for KetteRuntime {
                     Some(callable_map),
                 );
             }
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -688,7 +683,7 @@ impl Runtime for KetteRuntime {
                     ("min", num_min, 1),
                     ("max", num_max, 1),
                 ] {
-                    Object::add_method_with_map(
+                    Object::install_method_with_map(
                         thread_vm,
                         heap,
                         &scope,
@@ -707,7 +702,7 @@ impl Runtime for KetteRuntime {
                 (">", string_gt, 1),
                 (">=", string_gte, 1),
             ] {
-                Object::add_method_with_map(
+                Object::install_method_with_map(
                     thread_vm,
                     heap,
                     &scope,
@@ -730,7 +725,7 @@ impl Runtime for KetteRuntime {
                 ("<<<", shl, 1),
                 (">>>", shr, 1),
             ] {
-                Object::add_method_with_map(
+                Object::install_method_with_map(
                     thread_vm,
                     heap,
                     &scope,
@@ -771,7 +766,7 @@ impl Runtime for KetteRuntime {
                 ("<>", bit_concat, 1),
                 ("toString", bit_text, 0),
             ] {
-                Object::add_method_with_map(
+                Object::install_method_with_map(
                     thread_vm,
                     heap,
                     &scope,
@@ -783,7 +778,7 @@ impl Runtime for KetteRuntime {
                 );
             }
             let bit_module = scope.handle(heap.new_object(&scope, proto_map, HandleSlice::EMPTY));
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -793,7 +788,7 @@ impl Runtime for KetteRuntime {
                 1,
                 Some(callable_map),
             );
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -811,8 +806,7 @@ impl Runtime for KetteRuntime {
                 global,
                 bit_array_name,
                 PropertyDescriptor::data(bit_module.erase()),
-            )
-            .expect("install BitArray global");
+            );
 
             let range_map = heap.known().range_map.get_handle(heap, &scope);
             let range_proto_map = heap.allocate_handle::<Map>(
@@ -844,7 +838,7 @@ impl Runtime for KetteRuntime {
                 ("end", range_end, 0),
                 ("toString", range_text, 0),
             ] {
-                Object::add_method_with_map(
+                Object::install_method_with_map(
                     thread_vm,
                     heap,
                     &scope,
@@ -856,7 +850,7 @@ impl Runtime for KetteRuntime {
                 );
             }
             let range_module = scope.handle(heap.new_object(&scope, proto_map, HandleSlice::EMPTY));
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -866,7 +860,7 @@ impl Runtime for KetteRuntime {
                 3,
                 Some(callable_map),
             );
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -876,7 +870,7 @@ impl Runtime for KetteRuntime {
                 2,
                 Some(callable_map),
             );
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -894,8 +888,7 @@ impl Runtime for KetteRuntime {
                 range_module,
                 prototype_name,
                 PropertyDescriptor::data(range_prototype.erase()),
-            )
-            .expect("install Range.prototype");
+            );
             let parent_name = thread_vm.interner().intern_str(heap, &scope, "parent");
             let parent_name = scope.handle(parent_name.as_tagged(heap));
             Object::define_own_property_ordinary(
@@ -904,8 +897,7 @@ impl Runtime for KetteRuntime {
                 range_module,
                 parent_name,
                 PropertyDescriptor::data(range_prototype.erase()),
-            )
-            .expect("install Range.parent");
+            );
 
             let range_name = thread_vm.interner().intern_str(heap, &scope, "Range");
             let range_name = scope.handle(range_name.as_tagged(heap));
@@ -915,8 +907,7 @@ impl Runtime for KetteRuntime {
                 global,
                 range_name,
                 PropertyDescriptor::data(range_module.erase()),
-            )
-            .expect("install Range global");
+            );
 
             let byte_array_map = heap.known().byte_array_map.get_handle(heap, &scope);
             let byte_proto_map = heap.allocate_handle::<Map>(
@@ -946,7 +937,7 @@ impl Runtime for KetteRuntime {
                 ("writeText", byte_write_text, 2),
                 ("fill", byte_fill, 3),
             ] {
-                Object::add_method_with_map(
+                Object::install_method_with_map(
                     thread_vm,
                     heap,
                     &scope,
@@ -979,7 +970,7 @@ impl Runtime for KetteRuntime {
             );
             let byte_module =
                 scope.handle(heap.new_object(&scope, byte_proto_map, HandleSlice::EMPTY));
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -989,7 +980,7 @@ impl Runtime for KetteRuntime {
                 1,
                 Some(callable_map),
             );
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -1007,10 +998,9 @@ impl Runtime for KetteRuntime {
                 global,
                 byte_name,
                 PropertyDescriptor::data(byte_module.erase()),
-            )
-            .expect("install ByteArray global");
+            );
 
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -1020,7 +1010,7 @@ impl Runtime for KetteRuntime {
                 2,
                 Some(callable_map),
             );
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -1030,7 +1020,7 @@ impl Runtime for KetteRuntime {
                 1,
                 Some(callable_map),
             );
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -1040,7 +1030,7 @@ impl Runtime for KetteRuntime {
                 2,
                 Some(callable_map),
             );
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -1050,7 +1040,7 @@ impl Runtime for KetteRuntime {
                 1,
                 Some(callable_map),
             );
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -1060,7 +1050,7 @@ impl Runtime for KetteRuntime {
                 2,
                 Some(callable_map),
             );
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -1070,7 +1060,7 @@ impl Runtime for KetteRuntime {
                 0,
                 Some(callable_map),
             );
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -1080,7 +1070,7 @@ impl Runtime for KetteRuntime {
                 1,
                 Some(callable_map),
             );
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -1090,7 +1080,7 @@ impl Runtime for KetteRuntime {
                 1,
                 Some(callable_map),
             );
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -1131,16 +1121,13 @@ impl Runtime for KetteRuntime {
                 thread_vm,
                 heap,
                 thread_state,
-                global.erase(),
-                global.erase(),
-                object_key.erase(),
-                false,
+                GetRequest::new(global.erase(), object_key.erase()),
             );
             if let Ok(object_ctor) = object_ctor {
                 let object_ctor = scope.handle(object_ctor);
                 if let Some(object_ctor) = object_ctor.as_tagged(heap).as_heap_object() {
                     let object_ctor = scope.handle(object_ctor);
-                    Object::add_method_with_map(
+                    Object::install_method_with_map(
                         thread_vm,
                         heap,
                         &scope,
@@ -1150,7 +1137,7 @@ impl Runtime for KetteRuntime {
                         2,
                         Some(callable_map),
                     );
-                    Object::add_method_with_map(
+                    Object::install_method_with_map(
                         thread_vm,
                         heap,
                         &scope,
@@ -1160,7 +1147,7 @@ impl Runtime for KetteRuntime {
                         1,
                         Some(callable_map),
                     );
-                    Object::add_method_with_map(
+                    Object::install_method_with_map(
                         thread_vm,
                         heap,
                         &scope,
@@ -1170,7 +1157,7 @@ impl Runtime for KetteRuntime {
                         1,
                         Some(callable_map),
                     );
-                    Object::add_method_with_map(
+                    Object::install_method_with_map(
                         thread_vm,
                         heap,
                         &scope,
@@ -1180,7 +1167,7 @@ impl Runtime for KetteRuntime {
                         1,
                         Some(callable_map),
                     );
-                    Object::add_method_with_map(
+                    Object::install_method_with_map(
                         thread_vm,
                         heap,
                         &scope,
@@ -1190,7 +1177,7 @@ impl Runtime for KetteRuntime {
                         2,
                         Some(callable_map),
                     );
-                    Object::add_method_with_map(
+                    Object::install_method_with_map(
                         thread_vm,
                         heap,
                         &scope,
@@ -1200,7 +1187,7 @@ impl Runtime for KetteRuntime {
                         2,
                         Some(callable_map),
                     );
-                    Object::add_method_with_map(
+                    Object::install_method_with_map(
                         thread_vm,
                         heap,
                         &scope,
@@ -1210,7 +1197,7 @@ impl Runtime for KetteRuntime {
                         3,
                         Some(callable_map),
                     );
-                    Object::add_method_with_map(
+                    Object::install_method_with_map(
                         thread_vm,
                         heap,
                         &scope,
@@ -1220,7 +1207,7 @@ impl Runtime for KetteRuntime {
                         1,
                         Some(callable_map),
                     );
-                    Object::add_method_with_map(
+                    Object::install_method_with_map(
                         thread_vm,
                         heap,
                         &scope,
@@ -1230,7 +1217,7 @@ impl Runtime for KetteRuntime {
                         3,
                         Some(callable_map),
                     );
-                    Object::add_method_with_map(
+                    Object::install_method_with_map(
                         thread_vm,
                         heap,
                         &scope,
@@ -1240,7 +1227,7 @@ impl Runtime for KetteRuntime {
                         3,
                         Some(callable_map),
                     );
-                    Object::add_method_with_map(
+                    Object::install_method_with_map(
                         thread_vm,
                         heap,
                         &scope,
@@ -1250,7 +1237,7 @@ impl Runtime for KetteRuntime {
                         2,
                         Some(callable_map),
                     );
-                    Object::add_method_with_map(
+                    Object::install_method_with_map(
                         thread_vm,
                         heap,
                         &scope,
@@ -1260,7 +1247,7 @@ impl Runtime for KetteRuntime {
                         2,
                         Some(callable_map),
                     );
-                    Object::add_method_with_map(
+                    Object::install_method_with_map(
                         thread_vm,
                         heap,
                         &scope,
@@ -1279,16 +1266,13 @@ impl Runtime for KetteRuntime {
                 thread_vm,
                 heap,
                 thread_state,
-                global.erase(),
-                global.erase(),
-                tools_key,
-                false,
+                GetRequest::new(global.erase(), tools_key),
             );
             if let Ok(tools) = tools
                 && let Some(tools) = tools.as_heap_object()
             {
                 let tools = scope.handle(tools);
-                Object::add_method_with_map(
+                Object::install_method_with_map(
                     thread_vm,
                     heap,
                     &scope,
@@ -1298,7 +1282,7 @@ impl Runtime for KetteRuntime {
                     6,
                     Some(callable_map),
                 );
-                Object::add_method_with_map(
+                Object::install_method_with_map(
                     thread_vm,
                     heap,
                     &scope,
@@ -1313,7 +1297,7 @@ impl Runtime for KetteRuntime {
             let atom_name = thread_vm.interner().intern_str(heap, &scope, "Atom");
             let atom_name = scope.handle(atom_name.as_tagged(heap).erase());
             let atom = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -1323,7 +1307,7 @@ impl Runtime for KetteRuntime {
                 1,
                 Some(callable_map),
             );
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -1333,7 +1317,7 @@ impl Runtime for KetteRuntime {
                 1,
                 Some(callable_map),
             );
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -1349,24 +1333,18 @@ impl Runtime for KetteRuntime {
                 global,
                 scope.handle(atom_name.as_tagged(heap).erase().as_name()),
                 PropertyDescriptor::data(atom.erase()),
-            )
-            .expect("install Atom global");
-
-            let none_name = scope.handle(
-                thread_vm
-                    .interner()
-                    .intern_str(heap, &scope, "None")
-                    .as_tagged(heap),
             );
+
             let none = heap.known().null.get_handle(heap, &scope).erase();
-            Object::define_own_property_ordinary(
+            Object::install_data(
+                thread_vm,
                 heap,
                 &scope,
                 global,
-                none_name,
-                PropertyDescriptor::data(none),
-            )
-            .expect("install None global");
+                "None",
+                none,
+                SlotFlags::DATA,
+            );
 
             // `os` exposes host process state; live POSIX calls live in
             // `std/sys.ktt` instead.
@@ -1412,72 +1390,34 @@ impl Runtime for KetteRuntime {
             );
             let env = scope.handle(heap.new_object(&scope, env_map, HandleSlice::EMPTY));
             for (key, value) in &process.env {
-                let key = scope.handle(
-                    thread_vm
-                        .interner()
-                        .intern_str(heap, &scope, key)
-                        .as_tagged(heap),
-                );
                 let value = thread_vm.interner().intern_str(heap, &scope, value);
-                Object::define_own_property_ordinary(
+                Object::install_data(
+                    thread_vm,
                     heap,
                     &scope,
                     env,
                     key,
-                    PropertyDescriptor::data(value.erase()),
-                )
-                .expect("install env variable");
+                    value.erase(),
+                    SlotFlags::DATA,
+                );
             }
 
-            let env_values: Vec<(&str, Handle<'_, Value>)> = vec![
+            for (name, value) in [
                 ("arguments", arguments.erase()),
                 ("script", script),
                 ("executable", executable),
-            ];
-            for (name, value) in env_values {
-                let key = scope.handle(
-                    thread_vm
-                        .interner()
-                        .intern_str(heap, &scope, name)
-                        .as_tagged(heap),
-                );
-                Object::define_own_property_ordinary(
-                    heap,
-                    &scope,
-                    env,
-                    key,
-                    PropertyDescriptor::data(value),
-                )
-                .expect("install env field");
+            ] {
+                Object::install_data(thread_vm, heap, &scope, env, name, value, SlotFlags::DATA);
             }
 
-            let os_values: Vec<(&str, Handle<'_, Value>)> = vec![
-                (
-                    "name",
-                    thread_vm
-                        .interner()
-                        .intern_str(heap, &scope, std::env::consts::OS)
-                        .erase(),
-                ),
-                ("cwd", cwd),
-            ];
-            for (name, value) in os_values {
-                let key = scope.handle(
-                    thread_vm
-                        .interner()
-                        .intern_str(heap, &scope, name)
-                        .as_tagged(heap),
-                );
-                Object::define_own_property_ordinary(
-                    heap,
-                    &scope,
-                    os,
-                    key,
-                    PropertyDescriptor::data(value),
-                )
-                .expect("install os field");
+            let os_name = thread_vm
+                .interner()
+                .intern_str(heap, &scope, std::env::consts::OS)
+                .erase();
+            for (name, value) in [("name", os_name), ("cwd", cwd)] {
+                Object::install_data(thread_vm, heap, &scope, os, name, value, SlotFlags::DATA);
             }
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -1487,7 +1427,7 @@ impl Runtime for KetteRuntime {
                 1,
                 Some(callable_map),
             );
-            Object::add_method_with_map(
+            Object::install_method_with_map(
                 thread_vm,
                 heap,
                 &scope,
@@ -1498,35 +1438,24 @@ impl Runtime for KetteRuntime {
                 Some(callable_map),
             );
 
-            let env_name = scope.handle(
-                thread_vm
-                    .interner()
-                    .intern_str(heap, &scope, "env")
-                    .as_tagged(heap),
-            );
-            Object::define_own_property_ordinary(
+            Object::install_data(
+                thread_vm,
                 heap,
                 &scope,
                 primitives,
-                env_name,
-                PropertyDescriptor::data(env.erase()),
-            )
-            .expect("install env primitive");
-
-            let os_name = scope.handle(
-                thread_vm
-                    .interner()
-                    .intern_str(heap, &scope, "os")
-                    .as_tagged(heap),
+                "env",
+                env.erase(),
+                SlotFlags::DATA,
             );
-            Object::define_own_property_ordinary(
+            Object::install_data(
+                thread_vm,
                 heap,
                 &scope,
                 primitives,
-                os_name,
-                PropertyDescriptor::data(os.erase()),
-            )
-            .expect("install os primitive");
+                "os",
+                os.erase(),
+                SlotFlags::DATA,
+            );
 
             Ok(())
         })
@@ -1543,7 +1472,7 @@ fn shared_global_get<'s>(
     let global = heap.known().global_object.get_handle(heap, scope).erase();
     let key = vm.interner().intern_str(heap, scope, name);
     let key = scope.handle(key.as_tagged(heap).erase());
-    Object::get_property(vm, heap, state, global, global, key, false)
+    Object::get_property(vm, heap, state, GetRequest::new(global, key))
         .ok()
         .map(|value| scope.handle(value))
 }
@@ -1558,7 +1487,7 @@ fn property_of<'s>(
 ) -> Option<Handle<'s, Value>> {
     let key = vm.interner().intern_str(heap, scope, name);
     let key = scope.handle(key.as_tagged(heap).erase());
-    Object::get_property(vm, heap, state, object, object, key, false)
+    Object::get_property(vm, heap, state, GetRequest::new(object, key))
         .ok()
         .map(|value| scope.handle(value))
 }
@@ -1571,21 +1500,7 @@ fn define_value(
     name: &str,
     value: Handle<'_, Value>,
 ) {
-    let key = vm.interner().intern_str(heap, scope, name);
-    let key = scope.handle(key.as_tagged(heap).erase().as_name());
-    Object::define_own_property_ordinary(
-        heap,
-        scope,
-        object,
-        key,
-        PropertyDescriptor::Data {
-            value,
-            writable: true,
-            enumerable: false,
-            configurable: true,
-        },
-    )
-    .expect("install realm property");
+    Object::install_data(vm, heap, scope, object, name, value, SlotFlags::METHOD);
 }
 
 fn define_global(
@@ -1596,7 +1511,7 @@ fn define_global(
     name: &str,
     value: Handle<'_, Value>,
 ) {
-    define_value(vm, heap, scope, global, name, value);
+    Object::install_data(vm, heap, scope, global, name, value, SlotFlags::METHOD);
 }
 
 fn realm_map<'s>(
@@ -1626,13 +1541,15 @@ fn realm_object<'s>(
 
 /// `Array ( ...values )` for the Kette realm.
 
-fn array_constructor<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn array_constructor<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let realm = ctx.realm();
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+    let HostCtx { heap, state, .. } = ctx;
     let Some(realm) = realm else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     state.handle_scope(|scope| {
         let single_len = if args.len() == 1 {
@@ -1646,7 +1563,7 @@ fn array_constructor<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> T
                 Some(number) => {
                     let len = Convert::number_to_uint32(number);
                     if len as f64 != number {
-                        raise!(vm, heap, state, VmError::IndexOutOfBounds);
+                        bail!(heap, state, VmError::IndexOutOfBounds);
                     }
                     Some(len as usize)
                 }
@@ -1670,7 +1587,7 @@ fn array_constructor<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> T
                     .as_handle(&scope)
             }
         };
-        array.as_tagged(heap).erase()
+        Ok(array.as_tagged(heap).erase())
     })
 }
 
@@ -1681,51 +1598,65 @@ fn string_arg(heap: &Heap, args: Args, index: usize) -> Option<String> {
 
 /// `os.setCwd(path)` — changes the process directory and returns the new
 /// path.
-fn os_set_cwd<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn os_set_cwd<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let Some(path) = string_arg(heap, args, 0) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     if let Err(error) = std::env::set_current_dir(&path) {
         let message = format!("cannot change directory to '{path}': {error}");
-        return Errors::raise_with(vm, heap, state, VmError::OsError, &message);
+        return Err(Errors::throw_with(heap, state, VmError::OsError, &message));
     }
     let cwd = std::env::current_dir().unwrap_or_default();
     let cwd = cwd.to_string_lossy();
-    state.handle_scope(|scope| {
+    Ok(state.handle_scope(|scope| {
         let cwd = vm.interner().intern_str(heap, &scope, &cwd);
         cwd.as_tagged(heap).erase()
-    })
+    }))
 }
 
 /// `os.exit(code)` — stops the VM and records the process exit status.
-fn os_exit<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn os_exit<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let code = args.get(heap, 0).to_i64().unwrap_or(0) as i32;
     vm.set_exit_code(code);
-    request_shutdown(vm, heap, state)
+    Err(request_shutdown(vm, heap, state))
 }
 
-fn object_clone<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+fn object_clone<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     state.handle_scope(|scope| {
         let receiver = scope.handle(call.receiver.as_tagged(heap).erase());
         let Some(clone) = Object::clone_shallow(heap, &scope, receiver) else {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         };
-        clone.as_tagged(heap).erase()
+        Ok(clone.as_tagged(heap).erase())
     })
 }
 
 /// `cloneWith ( fields )`
 /// Shallow-clones an object and overlays validated own slots.
-fn object_clone_with<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn object_clone_with<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -1733,77 +1664,74 @@ fn object_clone_with<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Ta
         let receiver = scope.handle(call.receiver.as_tagged(heap).erase());
         let fields = args.get_handle(heap, 0);
         let Some(clone) = Object::clone_shallow(heap, &scope, receiver) else {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         };
         if fields.as_tagged(heap).is_nullish(heap) {
-            return clone.as_tagged(heap).erase();
+            return Ok(clone.as_tagged(heap).erase());
         }
         if fields.as_tagged(heap).as_heap_object().is_none() {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         }
-        let keys = rt_try!(
-            heap,
-            Object::own_property_keys(vm, heap, state, &scope, fields)
-        );
+        let keys = Object::own_property_keys(vm, heap, state, &scope, fields)?;
         for key in keys {
             let key = scope.handle(key.as_tagged(heap).erase());
-            if rt_try!(
-                heap,
-                Object::get_own_property(vm, heap, state, &scope, receiver.erase(), key.erase())
-            )
-            .is_none()
+            if Object::get_own_property(vm, heap, state, &scope, receiver.erase(), key.erase())?
+                .is_none()
             {
-                return Errors::raise_with(
-                    vm,
+                return Err(Errors::throw_with(
                     heap,
                     state,
                     VmError::InvalidOperandType,
                     "cloneWith: unknown slot",
-                );
+                ));
             }
-            let value = rt_try!(
-                heap,
-                Object::get_property(vm, heap, state, fields, fields, key.erase(), false,)
-            );
+            let value =
+                Object::get_property(vm, heap, state, GetRequest::new(fields, key.erase()))?;
             let value = scope.handle(value);
-            let applied = rt_try!(
+            let applied = Object::set_property(
+                vm,
                 heap,
-                Object::set_property(
-                    vm,
-                    heap,
-                    state,
-                    clone.erase(),
-                    clone.erase(),
-                    key.erase(),
-                    value.erase(),
-                    StoreSemantics::Shadow,
-                    false,
-                    LanguageMode::Strict,
-                )
-            );
+                state,
+                SetRequest {
+                    start: clone.erase(),
+                    receiver: clone.erase(),
+                    key: key.erase(),
+                    value: value.erase(),
+                    semantics: StoreSemantics::Shadow,
+                    contextual: false,
+                    mode: LanguageMode::Strict,
+                },
+            )?;
             if let vm_core::SetApplied::Rejected = applied {
-                return Errors::raise_with(
-                    vm,
+                return Err(Errors::throw_with(
                     heap,
                     state,
                     VmError::InvalidOperandType,
                     "cloneWith: slot is not writable",
-                );
+                ));
             }
         }
-        clone.as_tagged(heap).erase()
+        Ok(clone.as_tagged(heap).erase())
     })
 }
 
 /// `Object.keyHash(value)`: hash consistent with Kette `==`.
-fn object_key_hash<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn object_key_hash<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx { heap, .. } = ctx;
     let value = args.get(heap, 0);
-    Smi::new(key_hash(heap, value) as i64).into_tagged()
+    Ok(Smi::new(key_hash(heap, value) as i64).into_tagged())
 }
 
 /// `Object.isPlain(value)` — true for ordinary objects with the object parent.
-fn object_is_plain<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn object_is_plain<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         runtime,
         vm,
@@ -1817,21 +1745,25 @@ fn object_is_plain<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tag
     let plain = value.as_tagged(heap).as_heap_object().is_some()
         && state.handle_scope(|scope| {
             let value = scope.handle(value.as_tagged(heap));
-            match Object::get_prototype(vm, heap, state, value) {
-                Ok(proto) => object_prototype == Some(proto.raw()),
+            match Object::get_prototype_of(vm, heap, state, &scope, value) {
+                Ok(proto) => object_prototype == Some(proto.as_tagged(heap).raw()),
                 Err(_) => false,
             }
         });
     let known = heap.known();
     if plain {
-        known.true_object.get(heap).erase()
+        Ok(known.true_object.get(heap).erase())
     } else {
-        known.false_object.get(heap).erase()
+        Ok(known.false_object.get(heap).erase())
     }
 }
 
 /// `Object.isIndexable(value)` — whether `[]` owns index syntax for this value.
-fn object_is_indexable<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn object_is_indexable<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx { heap, .. } = ctx;
     let value = args.get(heap, 0);
     let indexable = value
@@ -1839,14 +1771,18 @@ fn object_is_indexable<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) ->
         .is_some_and(|object| object.map(heap).is_indexable());
     let known = heap.known();
     if indexable {
-        known.true_object.get(heap).erase()
+        Ok(known.true_object.get(heap).erase())
     } else {
-        known.false_object.get(heap).erase()
+        Ok(known.false_object.get(heap).erase())
     }
 }
 
 /// `Object.isCallable(value)` — whether the value has a call target.
-fn object_is_callable<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn object_is_callable<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx { heap, .. } = ctx;
     let value = args.get(heap, 0);
     let callable = value.is_callable(heap)
@@ -1855,9 +1791,9 @@ fn object_is_callable<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> 
             .is_some_and(|object| object.map(heap).has_callable_parent());
     let known = heap.known();
     if callable {
-        known.true_object.get(heap).erase()
+        Ok(known.true_object.get(heap).erase())
     } else {
-        known.false_object.get(heap).erase()
+        Ok(known.false_object.get(heap).erase())
     }
 }
 
@@ -1866,75 +1802,90 @@ fn object_set_indexable<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx { heap, .. } = ctx;
     let value = args.get(heap, 0);
     let enabled = args.get(heap, 1).is_truthy(heap);
     let changed = value.as_heap_object().is_some_and(|object| {
         if enabled {
-            object.map(heap).mark_indexable(heap);
+            object.map(heap).mark_flags(MapKind::INDEXABLE, heap);
         }
         object.map(heap).is_indexable()
     });
     let known = heap.known();
     if changed {
-        known.true_object.get(heap).erase()
+        Ok(known.true_object.get(heap).erase())
     } else {
-        known.false_object.get(heap).erase()
+        Ok(known.false_object.get(heap).erase())
     }
 }
 
 /// `Object.getProperty(object, name)` — data-property lookup, bypassing the
 /// `[]` index protocol.
-fn object_get_property<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn object_get_property<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let object = args.get_handle(ctx.heap, 0);
     let key = args.get_handle(ctx.heap, 1);
     ctx.handle_scope(|vm, heap, state, scope| {
         let object = scope.handle(object.as_tagged(heap).erase());
-        let key = scope.handle(rt_try!(heap, Object::to_property_key(vm, heap, state, key)));
-        Object::get_data_property(heap, &scope, object, key.erase())
+        let key = scope.handle(Object::to_property_key(vm, heap, state, key)?);
+        Ok(Object::get_data_property(
+            heap,
+            object.as_tagged(heap),
+            key.as_tagged(heap).erase(),
+        ))
     })
 }
 
 /// `Object.setProperty(object, name, value)` — ordinary property write,
 /// bypassing the `[]=` index protocol.
-fn object_set_property<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn object_set_property<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let object = args.get_handle(ctx.heap, 0);
     let raw_key = args.get_handle(ctx.heap, 1);
     let raw_value = args.get_handle(ctx.heap, 2);
     ctx.handle_scope(|vm, heap, state, scope| {
         let object = scope.handle(object.as_tagged(heap).erase());
-        let key = scope.handle(rt_try!(
-            heap,
-            Object::to_property_key(vm, heap, state, raw_key)
-        ));
+        let key = scope.handle(Object::to_property_key(vm, heap, state, raw_key)?);
         let value = scope.handle(raw_value.as_tagged(heap).erase());
         let applied = match Object::set_property(
             vm,
             heap,
             state,
-            object,
-            object,
-            key.erase(),
-            value.erase(),
-            StoreSemantics::Shadow,
-            false,
-            LanguageMode::Strict,
+            SetRequest {
+                start: object,
+                receiver: object,
+                key: key.erase(),
+                value: value.erase(),
+                semantics: StoreSemantics::Shadow,
+                contextual: false,
+                mode: LanguageMode::Strict,
+            },
         ) {
             Ok(applied) => applied,
-            Err(_) => return Errors::raise(vm, heap, state, VmError::InvalidOperandType),
+            Err(_) => return Err(Errors::throw(heap, state, VmError::InvalidOperandType)),
         };
         match applied {
             vm_core::SetApplied::Rejected => {
-                Errors::raise(vm, heap, state, VmError::InvalidOperandType)
+                Err(Errors::throw(heap, state, VmError::InvalidOperandType))
             }
-            _ => value.as_tagged(heap).erase(),
+            _ => Ok(value.as_tagged(heap).erase()),
         }
     })
 }
 
 /// `Object.isType(object, type)` — map identity, the VM's notion of type.
-fn object_is_type<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn object_is_type<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx { heap, .. } = ctx;
     let object = args.get(heap, 0);
     let ty = args.get(heap, 1);
@@ -1944,15 +1895,19 @@ fn object_is_type<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagg
     };
     let known = heap.known();
     if same {
-        known.true_object.get(heap).erase()
+        Ok(known.true_object.get(heap).erase())
     } else {
-        known.false_object.get(heap).erase()
+        Ok(known.false_object.get(heap).erase())
     }
 }
 
 /// `Object.addParent(object, name, parent)` — append or replace one
 /// Self-style parent on an existing object.
-fn object_add_parent<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn object_add_parent<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -1961,16 +1916,13 @@ fn object_add_parent<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> T
     let parent = args.get_handle(heap, 2);
     state.handle_scope(|scope| {
         let Some(target) = target.as_tagged(heap).as_heap_object() else {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         };
         let target = scope.handle(target);
-        let key = rt_try!(heap, Object::to_property_key(vm, heap, state, raw_key));
+        let key = Object::to_property_key(vm, heap, state, raw_key)?;
         let key = scope.handle(key);
-        rt_try!(
-            heap,
-            Object::add_parent_preserving(vm, heap, state, &scope, target, key, parent)
-        );
-        target.as_tagged(heap).erase()
+        Object::add_parent(vm, heap, state, target, key, parent, ParentMode::Preserve)?;
+        Ok(target.as_tagged(heap).erase())
     })
 }
 
@@ -1980,7 +1932,7 @@ fn object_add_parent_uncached<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -1989,16 +1941,21 @@ fn object_add_parent_uncached<'a>(
     let parent = args.get_handle(heap, 2);
     state.handle_scope(|scope| {
         let Some(target) = target.as_tagged(heap).as_heap_object() else {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         };
         let target = scope.handle(target);
-        let key = rt_try!(heap, Object::to_property_key(vm, heap, state, raw_key));
+        let key = Object::to_property_key(vm, heap, state, raw_key)?;
         let key = scope.handle(key);
-        rt_try!(
+        Object::add_parent(
+            vm,
             heap,
-            Object::add_parent_preserving_uncached(vm, heap, state, &scope, target, key, parent)
-        );
-        target.as_tagged(heap).erase()
+            state,
+            target,
+            key,
+            parent,
+            ParentMode::PreserveUncached,
+        )?;
+        Ok(target.as_tagged(heap).erase())
     })
 }
 
@@ -2009,13 +1966,13 @@ fn object_define_in_place<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let old = args.get_handle(heap, 0);
     let new = args.get_handle(heap, 1);
-    state.handle_scope(|scope| {
+    Ok(state.handle_scope(|scope| {
         let old = scope.handle(old.as_tagged(heap).erase());
         let new = scope.handle(new.as_tagged(heap).erase());
         let Some(old_object) = definable_object(heap, old.as_tagged(heap).erase()) else {
@@ -2040,7 +1997,7 @@ fn object_define_in_place<'a>(
         };
         heap.exclusive(|heap| apply_plan(heap, &plan));
         canonical.as_tagged(heap).erase()
-    })
+    }))
 }
 
 struct TransitionPlan<'s> {
@@ -2069,13 +2026,13 @@ fn object_define_in_place_from<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let current = args.get_handle(heap, 0);
     let next = args.get_handle(heap, 1);
-    state.handle_scope(|scope| {
+    Ok(state.handle_scope(|scope| {
         let current = scope.handle(current.as_tagged(heap).erase());
         let next = scope.handle(next.as_tagged(heap).erase());
         let mut plan = TransitionPlan::new();
@@ -2084,7 +2041,7 @@ fn object_define_in_place_from<'a>(
         }
         heap.exclusive(|heap| apply_plan(heap, &plan));
         next.as_tagged(heap).erase()
-    })
+    }))
 }
 
 fn plan_from<'s>(
@@ -2101,24 +2058,20 @@ fn plan_from<'s>(
     let undefined = heap.known().undefined.get_handle(heap, scope).erase();
     for key in Object::own_property_keys(vm, heap, state, scope, next_object.erase()).ok()? {
         let Some(new_property) =
-            Object::own_property_ordinary(heap, scope, next_object.erase(), key)
+            Object::get_own_property_ordinary(heap, scope, next_object.erase(), key)
         else {
             continue;
         };
         let PropertyDescriptor::Data {
             value: new_value, ..
-        } = new_property.desc
+        } = new_property
         else {
             continue;
         };
         let old_value =
-            match Object::own_property_ordinary(heap, scope, current_object.erase(), key) {
-                Some(OwnProperty {
-                    desc:
-                        PropertyDescriptor::Data {
-                            value: old_value, ..
-                        },
-                    ..
+            match Object::get_own_property_ordinary(heap, scope, current_object.erase(), key) {
+                Some(PropertyDescriptor::Data {
+                    value: old_value, ..
                 }) => old_value,
                 _ => undefined,
             };
@@ -2126,25 +2079,31 @@ fn plan_from<'s>(
         if canonical.as_tagged(heap).ptr_eq(new_value.as_tagged(heap)) {
             continue;
         }
-        plan_write(heap, scope, next_object, key, canonical, plan)?;
+        plan_write(heap, next_object, key, canonical, plan)?;
     }
     Some(())
 }
 
 fn plan_write<'s>(
-    heap: &mut Heap,
-    scope: &'s HandleScope<'_>,
+    heap: &Heap,
     target: Handle<'s, Object>,
     key: Handle<'s, Value>,
     value: Handle<'s, Value>,
     plan: &mut TransitionPlan<'s>,
 ) -> Option<()> {
-    let property = Object::own_property_ordinary(heap, scope, target.erase(), key)?;
-    let OwnPropertyLocation::MapSlot(index) = property.location? else {
+    let Hit::Property(PropertyHit {
+        location: PropertyLocation::MapSlot { offset, .. },
+        ..
+    }) = Lookup::find_value(
+        heap,
+        target.as_tagged(heap).erase(),
+        key.as_tagged(heap),
+        LookupMode::Own,
+    )
+    else {
         return None;
     };
-    let offset = target.as_tagged(heap).map(heap).descriptor(index).offset();
-    plan.writes.push((target, offset, value));
+    plan.writes.push((target, offset as usize, value));
     Some(())
 }
 
@@ -2154,7 +2113,7 @@ fn tools_publish_flat_module<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -2164,7 +2123,7 @@ fn tools_publish_flat_module<'a>(
     let old_owners = args.get_handle(heap, 3);
     let owners = args.get_handle(heap, 4);
     let preserve_extras = args.get_handle(heap, 5);
-    state.handle_scope(|scope| {
+    Ok(state.handle_scope(|scope| {
         let module = scope.handle(module.as_tagged(heap).erase());
         let staging = scope.handle(staging.as_tagged(heap).erase());
         let entry = scope.handle(entry.as_tagged(heap).erase());
@@ -2199,7 +2158,7 @@ fn tools_publish_flat_module<'a>(
             .ptr_eq(prototype)
         {
             let prototype = scope.handle(prototype);
-            if Object::set_prototype(vm, heap, state, &scope, storage, prototype).is_err() {
+            if Object::set_prototype_ordinary(heap, &scope, storage, prototype).is_err() {
                 return heap.known().false_object.get(heap).erase();
             }
         }
@@ -2214,7 +2173,7 @@ fn tools_publish_flat_module<'a>(
         };
         for key in keys {
             let Some(new_property) =
-                Object::own_property_ordinary(heap, &scope, staging_object.erase(), key)
+                Object::get_own_property_ordinary(heap, &scope, staging_object.erase(), key)
             else {
                 continue;
             };
@@ -2223,18 +2182,14 @@ fn tools_publish_flat_module<'a>(
                 writable,
                 enumerable,
                 configurable,
-            } = new_property.desc
+            } = new_property
             else {
                 continue;
             };
             let old_value =
-                match Object::own_property_ordinary(heap, &scope, module_object.erase(), key) {
-                    Some(OwnProperty {
-                        desc:
-                            PropertyDescriptor::Data {
-                                value: old_value, ..
-                            },
-                        ..
+                match Object::get_own_property_ordinary(heap, &scope, module_object.erase(), key) {
+                    Some(PropertyDescriptor::Data {
+                        value: old_value, ..
                     }) => old_value,
                     _ => undefined,
                 };
@@ -2259,10 +2214,11 @@ fn tools_publish_flat_module<'a>(
                     heap,
                     state,
                     &scope,
-                    storage.erase(),
-                    key,
-                    desc,
-                    ShouldThrow::DontThrow,
+                    DefineRequest {
+                        target: storage.erase(),
+                        key,
+                        descriptor: desc,
+                    },
                 ),
                 Ok(true)
             ) {
@@ -2277,18 +2233,20 @@ fn tools_publish_flat_module<'a>(
             return heap.known().false_object.get(heap).erase();
         };
         for key in module_keys {
-            if Object::own_property_ordinary(heap, &scope, staging_object.erase(), key).is_some() {
+            if Object::get_own_property_ordinary(heap, &scope, staging_object.erase(), key)
+                .is_some()
+            {
                 continue;
             }
             if key.as_tagged(heap).get_as::<Symbol>(heap).is_none()
                 && key.as_tagged(heap).get_as::<Atom>(heap).is_none()
                 && (!preserve_extras
-                    || Object::own_property_ordinary(heap, &scope, old_owners, key).is_some())
+                    || Object::get_own_property_ordinary(heap, &scope, old_owners, key).is_some())
             {
                 continue;
             }
             let Some(property) =
-                Object::own_property_ordinary(heap, &scope, module_object.erase(), key)
+                Object::get_own_property_ordinary(heap, &scope, module_object.erase(), key)
             else {
                 continue;
             };
@@ -2298,10 +2256,11 @@ fn tools_publish_flat_module<'a>(
                     heap,
                     state,
                     &scope,
-                    storage.erase(),
-                    key,
-                    PartialDescriptor::from(&property.desc),
-                    ShouldThrow::DontThrow,
+                    DefineRequest {
+                        target: storage.erase(),
+                        key,
+                        descriptor: PartialDescriptor::from(&property),
+                    },
                 ),
                 Ok(true)
             ) {
@@ -2311,13 +2270,13 @@ fn tools_publish_flat_module<'a>(
 
         let owners_name = vm.interner().intern_str(heap, &scope, "owners");
         let owners_name = scope.handle(owners_name.as_tagged(heap).erase());
-        if plan_write(heap, &scope, entry_object, owners_name, owners, &mut plan).is_none() {
+        if plan_write(heap, entry_object, owners_name, owners, &mut plan).is_none() {
             return heap.known().false_object.get(heap).erase();
         }
 
         heap.exclusive(|heap| apply_plan(heap, &plan));
         module.as_tagged(heap).erase()
-    })
+    }))
 }
 
 fn apply_plan(heap: &Heap, plan: &TransitionPlan<'_>) {
@@ -2333,7 +2292,7 @@ fn apply_plan(heap: &Heap, plan: &TransitionPlan<'_>) {
         let old_map = old_object.map(heap);
         let new_map = storage_object.map(heap);
         if !old_map.ptr_eq(new_map) {
-            Prototype::shape_changed(heap, old_map, ShapeChange::INVALIDATE_ONLY);
+            Prototype::invalidate(heap, old_map, MapKind::NONE);
         }
         let host = old_object.erase();
         old_object.header.set_map(heap, host, new_map);
@@ -2413,7 +2372,7 @@ fn plan_define_in_place<'s>(
     let keys = Object::own_property_keys(vm, heap, state, scope, new_object.erase()).ok()?;
     for key in keys {
         let Some(new_property) =
-            Object::own_property_ordinary(heap, scope, new_object.erase(), key)
+            Object::get_own_property_ordinary(heap, scope, new_object.erase(), key)
         else {
             continue;
         };
@@ -2422,14 +2381,10 @@ fn plan_define_in_place<'s>(
             writable,
             enumerable,
             configurable,
-        } = new_property.desc
-            && let Some(OwnProperty {
-                desc:
-                    PropertyDescriptor::Data {
-                        value: old_value, ..
-                    },
-                ..
-            }) = Object::own_property_ordinary(heap, scope, old_object.erase(), key)
+        } = new_property
+            && let Some(PropertyDescriptor::Data {
+                value: old_value, ..
+            }) = Object::get_own_property_ordinary(heap, scope, old_object.erase(), key)
             && definable_object(heap, old_value.as_tagged(heap).erase()).is_some()
             && definable_object(heap, new_value.as_tagged(heap).erase()).is_some()
         {
@@ -2447,10 +2402,11 @@ fn plan_define_in_place<'s>(
                 heap,
                 state,
                 scope,
-                storage.erase(),
-                key,
-                desc,
-                ShouldThrow::DontThrow,
+                DefineRequest {
+                    target: storage.erase(),
+                    key,
+                    descriptor: desc,
+                },
             )
             .ok()?
             {
@@ -2463,7 +2419,7 @@ fn plan_define_in_place<'s>(
     let new_kind = new_object.as_tagged(heap).map(heap).kind().kind();
     let old_keys = Object::own_property_keys(vm, heap, state, scope, old_object.erase()).ok()?;
     for key in old_keys {
-        if Object::own_property_ordinary(heap, scope, new_object.erase(), key).is_some() {
+        if Object::get_own_property_ordinary(heap, scope, new_object.erase(), key).is_some() {
             continue;
         }
         if (old_kind == ObjectKind::Array || new_kind == ObjectKind::Array)
@@ -2474,7 +2430,8 @@ fn plan_define_in_place<'s>(
         {
             continue;
         }
-        let Some(property) = Object::own_property_ordinary(heap, scope, old_object.erase(), key)
+        let Some(property) =
+            Object::get_own_property_ordinary(heap, scope, old_object.erase(), key)
         else {
             continue;
         };
@@ -2483,10 +2440,11 @@ fn plan_define_in_place<'s>(
             heap,
             state,
             scope,
-            storage.erase(),
-            key,
-            PartialDescriptor::from(&property.desc),
-            ShouldThrow::DontThrow,
+            DefineRequest {
+                target: storage.erase(),
+                key,
+                descriptor: PartialDescriptor::from(&property),
+            },
         )
         .ok()?
         {
@@ -2510,7 +2468,7 @@ fn object_delete_property<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -2518,18 +2476,15 @@ fn object_delete_property<'a>(
     let raw_key = args.get_handle(heap, 1);
     state.handle_scope(|scope| {
         let target = scope.handle(target.as_tagged(heap).erase());
-        let key = rt_try!(heap, Object::to_property_key(vm, heap, state, raw_key));
+        let key = Object::to_property_key(vm, heap, state, raw_key)?;
         let key = scope.handle(key);
-        let ok = rt_try!(
-            heap,
-            Object::delete_property(vm, heap, state, target.erase(), key.erase())
-        );
+        let ok = Object::delete_property(vm, heap, state, target.erase(), key.erase())?;
         let known = heap.known();
-        if ok {
+        Ok(if ok {
             known.true_object.get(heap).erase()
         } else {
             known.false_object.get(heap).erase()
-        }
+        })
     })
 }
 
@@ -2556,11 +2511,25 @@ fn install_getter<'s>(
         configurable: Some(true),
         ..PartialDescriptor::default()
     };
-    Object::define_property_or_throw(vm, heap, state, scope, target, key, partial)
-        .expect("install getter");
+    Object::define_property_or_throw(
+        vm,
+        heap,
+        state,
+        scope,
+        DefineRequest {
+            target,
+            key,
+            descriptor: partial,
+        },
+    )
+    .expect("install getter");
 }
 
-fn install_accessor<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn install_accessor<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -2569,15 +2538,17 @@ fn install_accessor<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Ta
     let closure = args.get_handle(heap, 2);
     let flags = args.get(heap, 3).to_i64().unwrap_or(0) as u32;
     state.handle_scope(|scope| {
-        let key = rt_try!(heap, Object::to_property_key(vm, heap, state, raw_key));
+        let key = Object::to_property_key(vm, heap, state, raw_key)?;
         let key = scope.handle(key);
         if target.as_tagged(heap).is_primitive(heap) {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         }
         if !closure.as_tagged(heap).is_callable(heap) {
-            raise!(vm, heap, state, VmError::NotCallable);
+            bail!(heap, state, VmError::NotCallable);
         }
         let is_getter = flags & 1 != 0;
+        let target = scope.handle(target.as_tagged(heap));
+        let closure = scope.handle(closure.as_tagged(heap));
         let partial = PartialDescriptor {
             get: is_getter.then_some(closure),
             set: (!is_getter).then_some(closure),
@@ -2585,48 +2556,53 @@ fn install_accessor<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Ta
             configurable: Some(true),
             ..PartialDescriptor::default()
         };
-        rt_try!(
+        Object::define_property_or_throw(
+            vm,
             heap,
-            Object::define_property_or_throw(vm, heap, state, &scope, target, key.erase(), partial)
-        );
-        closure.as_tagged(heap)
+            state,
+            &scope,
+            DefineRequest {
+                target,
+                key: key.erase(),
+                descriptor: partial,
+            },
+        )?;
+        Ok(closure.as_tagged(heap))
     })
 }
 
-fn atom_to_string<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+fn atom_to_string<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let value = args.get_handle(heap, 0).as_tagged(heap);
     if let Some(atom) = value.get_as::<Atom>(heap) {
-        return atom.as_ref().name(heap).erase();
+        return Ok(atom.as_ref().name(heap).erase());
     }
-    Errors::raise_with(
-        vm,
+    Err(Errors::throw_with(
         heap,
         state,
         VmError::InvalidOperandType,
         "Atom.toString expects an atom",
-    )
+    ))
 }
 
 fn atom_from_existing_string<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let value = args.get_handle(heap, 0).as_tagged(heap);
     let Some(string) = StringRef::try_from(heap, value) else {
-        return Errors::raise_with(
-            vm,
+        return Err(Errors::throw_with(
             heap,
             state,
             VmError::InvalidOperandType,
             "Atom.fromExistingString expects a string",
-        );
+        ));
     };
     let text = string.to_rust_string(heap);
     let registry = heap.known().atom_registry.get(heap);
@@ -2641,23 +2617,31 @@ fn atom_from_existing_string<'a>(
         if StringRef::try_from(heap, name.erase())
             .is_some_and(|name| name.to_rust_string(heap) == text)
         {
-            return registry.as_ref().at(heap, index + 1);
+            return Ok(registry.as_ref().at(heap, index + 1));
         }
     }
-    heap.known().null.get(heap).erase()
+    Ok(heap.known().null.get(heap).erase())
 }
 
-fn atom_is_atom<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn atom_is_atom<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx { heap, .. } = ctx;
     let value = args.get_handle(heap, 0).as_tagged(heap);
     if value.get_as::<Atom>(heap).is_some() {
-        heap.known().true_object.get(heap).erase()
+        Ok(heap.known().true_object.get(heap).erase())
     } else {
-        heap.known().false_object.get(heap).erase()
+        Ok(heap.known().false_object.get(heap).erase())
     }
 }
 
-fn is_tail_callable<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn is_tail_callable<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx { heap, .. } = ctx;
     let value = args.get_handle(heap, 0).as_tagged(heap);
     let tail = value
@@ -2665,58 +2649,58 @@ fn is_tail_callable<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Ta
         .and_then(|object| object.callable_info(heap))
         .is_some_and(|info| info.as_ref().tail_callable());
     if tail {
-        heap.known().true_object.get(heap).erase()
+        Ok(heap.known().true_object.get(heap).erase())
     } else {
-        heap.known().false_object.get(heap).erase()
+        Ok(heap.known().false_object.get(heap).erase())
     }
 }
 
-fn console_write<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn console_write<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     if args.is_empty() {
-        return vm.known().undefined.get(heap).erase();
+        return Ok(vm.known().undefined.get(heap).erase());
     }
     let v = args.get_handle(heap, 0);
     state.handle_scope(|scope| {
-        let text = match Object::to_string(vm, heap, state, v) {
-            Ok(t) => {
-                let t = scope.handle(t);
-                t.as_tagged(heap)
-                    .get_as::<DenseString>(heap)
-                    .map(|s| s.to_rust_string(heap))
-                    .unwrap_or_default()
-            }
-            Err(err) => return raise_runtime(heap, err),
-        };
+        let t = scope.handle(Object::to_string(vm, heap, state, v)?);
+        let text = t
+            .as_tagged(heap)
+            .get_as::<DenseString>(heap)
+            .map(|s| s.to_rust_string(heap))
+            .unwrap_or_default();
         print!("{text}");
         let _ = std::io::stdout().flush();
-        vm.known().undefined.get(heap).erase()
+        Ok(vm.known().undefined.get(heap).erase())
     })
 }
 
-fn console_print<'a>(nctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn console_print<'a>(
+    nctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = nctx;
     if args.is_empty() {
         println!();
-        return vm.known().undefined.get(heap).erase();
+        return Ok(vm.known().undefined.get(heap).erase());
     }
     let v = args.get_handle(heap, 0);
     state.handle_scope(|scope| {
-        let text = match Object::to_string(vm, heap, state, v) {
-            Ok(t) => {
-                let t = scope.handle(t);
-                t.as_tagged(heap)
-                    .get_as::<DenseString>(heap)
-                    .map(|s| s.to_rust_string(heap))
-                    .unwrap_or_default()
-            }
-            Err(err) => return raise_runtime(heap, err),
-        };
+        let t = scope.handle(Object::to_string(vm, heap, state, v)?);
+        let text = t
+            .as_tagged(heap)
+            .get_as::<DenseString>(heap)
+            .map(|s| s.to_rust_string(heap))
+            .unwrap_or_default();
         println!("{text}");
-        vm.known().undefined.get(heap).erase()
+        Ok(vm.known().undefined.get(heap).erase())
     })
 }

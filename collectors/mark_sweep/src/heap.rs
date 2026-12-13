@@ -814,7 +814,7 @@ struct RootScanner<'a> {
 impl RootScanner<'_> {
     fn flush(&mut self) {
         if !self.local.is_empty() {
-            self.job.spill(&mut self.local);
+            self.job.worklist.lock().unwrap().append(&mut self.local);
         }
     }
 

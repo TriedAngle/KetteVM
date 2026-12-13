@@ -1,5 +1,5 @@
 use vm_core::{
-    Args, CallInfo, HostCtx, Range, RangeInit, Smi, Tagged, Utf8String, Value, VmError, raise,
+    Args, CallInfo, HostCtx, Range, RangeInit, Smi, Tagged, Utf8String, Value, VmError, bail,
 };
 
 fn boolean<'a>(heap: &'a vm_core::Heap, value: bool) -> Tagged<'a, Value> {
@@ -30,157 +30,183 @@ fn allocate<'a>(
     .erase()
 }
 
-pub fn new<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn new<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let (Some(start), Some(end)) = (range_arg(heap, args, 0), range_arg(heap, args, 1)) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
     let inclusive = args.get(heap, 2).is_truthy(heap);
-    allocate(heap, start, end, start, inclusive)
+    Ok(allocate(heap, start, end, start, inclusive))
 }
 
-pub fn inclusive<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn inclusive<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let (Some(start), Some(end)) = (range_arg(heap, args, 0), range_arg(heap, args, 1)) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
-    allocate(heap, start, end, start, true)
+    Ok(allocate(heap, start, end, start, true))
 }
 
-pub fn exclusive<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn exclusive<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let (Some(start), Some(end)) = (range_arg(heap, args, 0), range_arg(heap, args, 1)) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
-    allocate(heap, start, end, start, false)
+    Ok(allocate(heap, start, end, start, false))
 }
 
-pub fn iterator<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn iterator<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(range) = call.receiver.as_tagged(heap).get_as::<Range>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
     let range = range.as_ref();
-    allocate(
+    Ok(allocate(
         heap,
         range.start(),
         range.end(),
         range.start(),
         range.inclusive(),
-    )
+    ))
 }
 
-pub fn has_next<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn has_next<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(range) = call.receiver.as_tagged(heap).get_as::<Range>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
-    boolean(heap, range.as_ref().has_next())
+    Ok(boolean(heap, range.as_ref().has_next()))
 }
 
-pub fn next<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn next<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(range) = call.receiver.as_tagged(heap).get_as::<Range>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
-    Smi::new(range.as_ref().next_value(heap)).into_tagged()
+    Ok(Smi::new(range.as_ref().next_value(heap)).into_tagged())
 }
 
-pub fn size<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn size<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(range) = call.receiver.as_tagged(heap).get_as::<Range>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
-    Smi::new(range.as_ref().count()).into_tagged()
+    Ok(Smi::new(range.as_ref().count()).into_tagged())
 }
 
-pub fn is_empty<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn is_empty<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(range) = call.receiver.as_tagged(heap).get_as::<Range>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
-    boolean(heap, !range.as_ref().has_next())
+    Ok(boolean(heap, !range.as_ref().has_next()))
 }
 
-pub fn get<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn get<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(range) = call.receiver.as_tagged(heap).get_as::<Range>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
     let Some(index) = range_arg(heap, args, 0) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
     let range = range.as_ref();
     if index < 0 || index >= range.count() {
-        raise!(vm, heap, state, VmError::IndexOutOfBounds)
+        bail!(heap, state, VmError::IndexOutOfBounds)
     }
     let value = range.start() + index * range.step();
-    Smi::new(value).into_tagged()
+    Ok(Smi::new(value).into_tagged())
 }
 
-pub fn contains<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn contains<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(range) = call.receiver.as_tagged(heap).get_as::<Range>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
     let Some(value) = range_arg(heap, args, 0) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
-    boolean(heap, range.as_ref().contains(value))
+    Ok(boolean(heap, range.as_ref().contains(value)))
 }
 
-pub fn start<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn start<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(range) = call.receiver.as_tagged(heap).get_as::<Range>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
-    Smi::new(range.as_ref().start()).into_tagged()
+    Ok(Smi::new(range.as_ref().start()).into_tagged())
 }
 
-pub fn end<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn end<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(range) = call.receiver.as_tagged(heap).get_as::<Range>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
-    Smi::new(range.as_ref().end()).into_tagged()
+    Ok(Smi::new(range.as_ref().end()).into_tagged())
 }
 
-pub fn to_string<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn to_string<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     state.handle_scope(|scope| {
         let Some(range) = call.receiver.as_tagged(heap).get_as::<Range>(heap) else {
-            raise!(vm, heap, state, VmError::InvalidOperandType)
+            bail!(heap, state, VmError::InvalidOperandType)
         };
         let range = range.as_ref();
         let separator = if range.inclusive() { "..=" } else { ".." };
         let text = format!("{}{}{}", range.start(), separator, range.end());
         let text = Utf8String::from_str(heap, &scope, &text);
-        text.as_tagged(heap).erase()
+        Ok(text.as_tagged(heap).erase())
     })
 }

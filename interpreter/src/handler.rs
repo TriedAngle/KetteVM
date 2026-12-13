@@ -159,68 +159,34 @@ pub fn op_test_type(frame: Frame) {
 
 #[handler(LoadLength)]
 pub fn op_load_length(frame: Frame) {
+    let pc = frame.pc();
     let ctx = frame.ctx();
     let vm = ctx.vm();
     let state = ctx.state();
-    let result = state.handle_scope(|scope| -> Acc {
+    let result = state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
         let heap = ctx.heap_mut();
         let value = frame.regs().get(frame.signed::<0>(), heap);
         if let Some(string) = StringRef::try_from(heap, value) {
-            return Acc::set(Smi::new(string.len() as i64).into_tagged());
+            return Ok(Smi::new(string.len() as i64).into_tagged());
         }
         let Some(object) = value.as_heap_object() else {
-            return Acc::set(roots.undefined.get(heap).erase());
+            return Ok(roots.undefined.get(heap).erase());
         };
         let object = scope.handle(object);
         if object.as_tagged(heap).as_ref().is_array_exotic(heap) {
-            return Acc::set(
-                Smi::new(object.as_tagged(heap).as_ref().length() as i64).into_tagged(),
-            );
+            return Ok(Smi::new(object.as_tagged(heap).as_ref().length() as i64).into_tagged());
         }
         let length = heap.known().strings.length.get_handle(heap, &scope).erase();
-        let has_length = match Object::has_property(vm, heap, state, object.erase(), length) {
-            Ok(value) => value,
-            Err(error) => return Acc::set(raise_runtime(heap, error)),
-        };
-        if has_length {
-            let value = match Object::get_property(
-                vm,
-                heap,
-                state,
-                object.erase(),
-                object.erase(),
-                length,
-                false,
-            ) {
-                Ok(value) => value,
-                Err(error) => return Acc::set(raise_runtime(heap, error)),
-            };
-            return Acc::set(value);
+        if Object::has_property(vm, heap, state, object.erase(), length)? {
+            return Object::get_property(vm, heap, state, GetRequest::new(object.erase(), length));
         }
         let size = vm.interner().intern_str(heap, &scope, "size").erase();
-        let has_size = match Object::has_property(vm, heap, state, object.erase(), size) {
-            Ok(value) => value,
-            Err(error) => return Acc::set(raise_runtime(heap, error)),
-        };
-        if has_size {
-            let value = match Object::get_property(
-                vm,
-                heap,
-                state,
-                object.erase(),
-                object.erase(),
-                size,
-                false,
-            ) {
-                Ok(value) => value,
-                Err(error) => return Acc::set(raise_runtime(heap, error)),
-            };
-            return Acc::set(value);
+        if Object::has_property(vm, heap, state, object.erase(), size)? {
+            return Object::get_property(vm, heap, state, GetRequest::new(object.erase(), size));
         }
-        Acc::set(roots.undefined.get(heap).erase())
+        Ok(roots.undefined.get(heap).erase())
     });
-    frame.set_acc(result.get(frame.ctx().heap()));
-    next!()
+    reenter!(pc, result)
 }
 
 #[handler(TailGuard)]
@@ -288,36 +254,32 @@ enum GlobalLoadFast<'a> {
     Miss,
 }
 
-fn global_load_fast<'a>(
+#[cold]
+#[inline(never)]
+fn global_load_slow<'a>(
     heap: &'a Heap,
     vector: Option<Tagged<'a, FeedbackVector>>,
     fb_slot: usize,
-    global: Tagged<'a, Value>,
+    global: Tagged<'a, Object>,
 ) -> GlobalLoadFast<'a> {
-    let hit = match InlineCache::probe_mono(heap, vector, fb_slot, global) {
-        MonoProbe::Value(v) => Some(LoadHit::Value(v)),
-        MonoProbe::Handler(obj, handler) => InlineCache::apply_mono(heap, obj, handler),
-        MonoProbe::Poly {
-            obj,
-            map,
-            pairs,
-            start,
-        } => InlineCache::try_load_resume(heap, obj, map, pairs, start),
-        MonoProbe::Miss | MonoProbe::NotReceiver => None,
+    let Some(vector) = vector else {
+        return GlobalLoadFast::Miss;
     };
-    if let Some(hit) = hit {
-        match hit {
-            LoadHit::Value(v) => return GlobalLoadFast::Value(v),
-            LoadHit::Getter(getter) => return GlobalLoadFast::Getter(getter),
-            LoadHit::NotFound => {
-                return GlobalLoadFast::Value(heap.known().undefined.get(heap).erase());
-            }
-            LoadHit::NativeGetter(_) => {}
+    let site = Site {
+        vector,
+        slot: fb_slot,
+    };
+    match InlineCache::probe_load(heap, site, global.erase()) {
+        LoadProbe::Value(v) => return GlobalLoadFast::Value(v),
+        LoadProbe::Getter(getter) => return GlobalLoadFast::Getter(getter),
+        LoadProbe::NotFound => {
+            return GlobalLoadFast::Value(heap.known().undefined.get(heap).erase());
         }
+        LoadProbe::NativeGetter(_) | LoadProbe::Miss => {}
     }
-    match InlineCache::try_load_global_lexical(heap, vector, fb_slot) {
-        Some(GlobalLexicalHit::Value(v)) => GlobalLoadFast::Value(v),
-        Some(GlobalLexicalHit::Uninitialized) => GlobalLoadFast::Uninitialized,
+    match probe_global_lexical(heap, vector, fb_slot) {
+        Some(GlobalLexicalProbe::Value(v)) => GlobalLoadFast::Value(v),
+        Some(GlobalLexicalProbe::Uninitialized) => GlobalLoadFast::Uninitialized,
         None => GlobalLoadFast::Miss,
     }
 }
@@ -329,9 +291,15 @@ pub fn op_load_global(frame: Frame) {
     let global = match frame.ctx().realm() {
         Some(realm) => realm.global_object.get(heap),
         None => roots.global_object.get(heap),
+    };
+    let feedback = frame.ctx().feedback_ref(heap);
+    if let Some(vector) = feedback
+        && let Some(v) = InlineCache::probe_own_field(heap, Site { vector, slot: fb }, global)
+    {
+        frame.set_acc(v);
+        next!()
     }
-    .erase();
-    match global_load_fast(heap, frame.ctx().feedback_ref(heap), fb, global) {
+    match global_load_slow(heap, feedback, fb, global) {
         GlobalLoadFast::Value(v) => {
             frame.set_acc(v);
             next!()
@@ -341,7 +309,7 @@ pub fn op_load_global(frame: Frame) {
             tail!(slow_global_getter)
         }
         GlobalLoadFast::Uninitialized => {
-            let _ = frame.ctx().raise(VmError::UninitializedVariable);
+            let _ = frame.ctx().throw(VmError::UninitializedVariable);
             tail!(throw_dispatch)
         }
         GlobalLoadFast::Miss => {
@@ -357,9 +325,15 @@ pub fn op_load_global_no_throw(frame: Frame) {
     let global = match frame.ctx().realm() {
         Some(realm) => realm.global_object.get(heap),
         None => roots.global_object.get(heap),
+    };
+    let feedback = frame.ctx().feedback_ref(heap);
+    if let Some(vector) = feedback
+        && let Some(v) = InlineCache::probe_own_field(heap, Site { vector, slot: fb }, global)
+    {
+        frame.set_acc(v);
+        next!()
     }
-    .erase();
-    match global_load_fast(heap, frame.ctx().feedback_ref(heap), fb, global) {
+    match global_load_slow(heap, feedback, fb, global) {
         GlobalLoadFast::Value(v) => {
             frame.set_acc(v);
             next!()
@@ -369,7 +343,7 @@ pub fn op_load_global_no_throw(frame: Frame) {
             tail!(slow_global_getter)
         }
         GlobalLoadFast::Uninitialized => {
-            let _ = frame.ctx().raise(VmError::UninitializedVariable);
+            let _ = frame.ctx().throw(VmError::UninitializedVariable);
             tail!(throw_dispatch)
         }
         GlobalLoadFast::Miss => {
@@ -378,55 +352,74 @@ pub fn op_load_global_no_throw(frame: Frame) {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn load_named_cold<'a>(
+    ctx: &'a Ctx<'_>,
+    recv: Tagged<'a, Value>,
+    name_idx: usize,
+    fb: usize,
+) -> LoadProbe<'a> {
+    let heap = ctx.heap();
+    let realm = ctx.realm();
+    if (!recv.is_ptr() || realm.is_some())
+        && let Some(vector) = ctx.feedback_ref(heap)
+    {
+        let hit = InlineCache::probe_primitive(heap, Site { vector, slot: fb }, recv, realm);
+        if !matches!(hit, LoadProbe::Miss) {
+            return hit;
+        }
+    }
+    let base = ctx.frame_base();
+    let name = ctx
+        .stack()
+        .callable(heap, base)
+        .constant_slot_name(heap, name_idx);
+    InlineCache::probe_stub_load(heap, recv, name, realm)
+}
+
 #[handler(LoadNamedProperty)]
 pub fn op_load_named_property(frame: Frame) {
     let heap = frame.ctx().heap();
     let recv = frame.regs().get(frame.signed::<0>(), heap);
     let fb = frame.unsigned::<2>();
-    let hit = match InlineCache::probe_mono(heap, frame.ctx().feedback_ref(heap), fb, recv) {
-        MonoProbe::Value(v) => Some(LoadHit::Value(v)),
-        MonoProbe::Handler(obj, handler) => InlineCache::apply_mono(heap, obj, handler),
-        MonoProbe::Poly {
-            obj,
-            map,
-            pairs,
-            start,
-        } => InlineCache::try_load_resume(heap, obj, map, pairs, start),
-        MonoProbe::Miss | MonoProbe::NotReceiver => None,
+    let hit = match frame.ctx().feedback_ref(heap) {
+        Some(vector) => InlineCache::probe_load(heap, Site { vector, slot: fb }, recv),
+        None => LoadProbe::Miss,
     };
     let hit = match hit {
-        Some(hit) => Some(hit),
-        None => {
-            let base = frame.ctx().frame_base();
-            let name = frame
-                .ctx()
-                .stack()
-                .callable(heap, base)
-                .constant_slot_name(heap, frame.unsigned::<1>());
-            InlineCache::try_stub_load(heap, recv, name, frame.ctx().realm())
+        LoadProbe::Value(v) => {
+            frame.set_acc(v);
+            next!()
         }
+        LoadProbe::NotFound => {
+            frame.set_acc(heap.known().undefined.get(heap).erase());
+            next!()
+        }
+        LoadProbe::Miss => load_named_cold(frame.ctx(), recv, frame.unsigned::<1>(), fb),
+        other => other,
     };
-    if let Some(hit) = hit {
-        match hit {
-            LoadHit::Value(v) => {
-                frame.set_acc(v);
-                next!()
-            }
-            LoadHit::Getter(getter) => {
-                frame.set_acc(getter);
-                tail!(slow_named_getter)
-            }
-            LoadHit::NativeGetter(accessor) => {
-                frame.set_acc(accessor);
-                tail!(slow_named_native_getter)
-            }
-            LoadHit::NotFound => {
-                frame.set_acc(heap.known().undefined.get(heap).erase());
-                next!()
-            }
+    match hit {
+        LoadProbe::Value(v) => {
+            frame.set_acc(v);
+            next!()
+        }
+        LoadProbe::Getter(getter) => {
+            frame.set_acc(getter);
+            tail!(slow_named_getter)
+        }
+        LoadProbe::NativeGetter(accessor) => {
+            frame.set_acc(accessor);
+            tail!(slow_named_native_getter)
+        }
+        LoadProbe::NotFound => {
+            frame.set_acc(heap.known().undefined.get(heap).erase());
+            next!()
+        }
+        LoadProbe::Miss => {
+            tail!(slow_named_load)
         }
     }
-    tail!(slow_named_load)
 }
 
 #[handler(LoadKeyedProperty)]
@@ -443,13 +436,10 @@ pub fn op_load_keyed_property(frame: Frame) {
             frame.set_acc(v);
             next!()
         }
-        if let Some(ElementHit::Value(v)) = InlineCache::try_load_element(
-            heap,
-            frame.ctx().feedback_ref(heap),
-            fb,
-            recv,
-            idx as usize,
-        ) {
+        if let Some(vector) = frame.ctx().feedback_ref(heap)
+            && let Some(v) =
+                InlineCache::probe_element_load(heap, Site { vector, slot: fb }, recv, idx as usize)
+        {
             frame.set_acc(v);
             next!()
         }
@@ -545,13 +535,14 @@ pub fn op_load_indexed(frame: Frame) {
                 frame.set_acc(v);
                 next!()
             }
-            if let Some(ElementHit::Value(v)) = InlineCache::try_load_element(
-                heap,
-                frame.ctx().feedback_ref(heap),
-                fb,
-                recv,
-                idx as usize,
-            ) {
+            if let Some(vector) = frame.ctx().feedback_ref(heap)
+                && let Some(v) = InlineCache::probe_element_load(
+                    heap,
+                    Site { vector, slot: fb },
+                    recv,
+                    idx as usize,
+                )
+            {
                 frame.set_acc(v);
                 next!()
             }
@@ -566,12 +557,13 @@ pub fn op_load_indexed(frame: Frame) {
             let heap = frame.ctx().heap();
             let recv = frame.regs().get(frame.signed::<0>(), heap);
             let key = frame.acc();
-            let method = InlineCache::try_load_index_method(
+            let vector = frame.ctx().feedback_ref(heap)?;
+            let method = InlineCache::probe_index_method(
                 heap,
-                frame.ctx().feedback_ref(heap),
-                fb,
+                Site { vector, slot: fb },
                 recv,
                 index,
+                false,
             )?;
             let recv = scope.handle(recv);
             let key = scope.handle(key);
@@ -580,8 +572,7 @@ pub fn op_load_indexed(frame: Frame) {
             Some(call_index_get(vm, heap, state, &scope, recv, key, method))
         });
         if let Some(v) = v {
-            frame.set_acc(v);
-            reenter!(pc)
+            reenter!(pc, v)
         }
     }
     tail!(slow_indexed_load)
@@ -646,13 +637,10 @@ pub fn op_load_keyed_property_reg(frame: Frame) {
             frame.set_acc(v);
             next!()
         }
-        if let Some(ElementHit::Value(v)) = InlineCache::try_load_element(
-            heap,
-            frame.ctx().feedback_ref(heap),
-            fb,
-            recv,
-            idx as usize,
-        ) {
+        if let Some(vector) = frame.ctx().feedback_ref(heap)
+            && let Some(v) =
+                InlineCache::probe_element_load(heap, Site { vector, slot: fb }, recv, idx as usize)
+        {
             frame.set_acc(v);
             next!()
         }
@@ -672,8 +660,8 @@ pub fn op_load_element_imm(frame: Frame) {
         frame.set_acc(v);
         next!()
     }
-    if let Some(ElementHit::Value(v)) =
-        InlineCache::try_load_element(heap, frame.ctx().feedback_ref(heap), fb, recv, idx)
+    if let Some(vector) = frame.ctx().feedback_ref(heap)
+        && let Some(v) = InlineCache::probe_element_load(heap, Site { vector, slot: fb }, recv, idx)
     {
         frame.set_acc(v);
         next!()
@@ -691,23 +679,20 @@ pub fn op_store(frame: Frame) {
 
 #[handler(StoreNamedProperty)]
 pub fn op_store_named_property(frame: Frame) {
-    let recv = frame.regs().get(frame.signed::<0>(), frame.ctx().heap());
-    let name_idx = frame.unsigned::<1>();
+    let heap = frame.ctx().heap();
+    let recv = frame.regs().get(frame.signed::<0>(), heap);
     let fb_slot = frame.unsigned::<2>();
-    let name = frame
-        .ctx()
-        .constants_ref(frame.ctx().heap())
-        .at(frame.ctx().heap(), name_idx)
-        .as_name();
-
-    if InlineCache::try_store_fast(
-        frame.ctx().heap(),
-        frame.ctx().feedback_ref(frame.ctx().heap()),
-        fb_slot,
-        recv,
-        name,
-        frame.acc(),
-    ) {
+    if let Some(vector) = frame.ctx().feedback_ref(heap)
+        && InlineCache::probe_store_fast(
+            heap,
+            Site {
+                vector,
+                slot: fb_slot,
+            },
+            recv,
+            frame.acc(),
+        )
+    {
         next!()
     }
     tail!(slow_store_named)
@@ -726,14 +711,15 @@ pub fn op_store_keyed_property(frame: Frame) {
         if recv.store_array_element_in_place(heap, idx, frame.acc()) {
             next!()
         }
-        if let Some(v) = InlineCache::try_store_element(
-            heap,
-            frame.ctx().feedback_ref(heap),
-            fb,
-            recv,
-            idx,
-            frame.acc(),
-        ) {
+        if let Some(vector) = frame.ctx().feedback_ref(heap)
+            && let Some(v) = InlineCache::probe_element_store(
+                heap,
+                Site { vector, slot: fb },
+                recv,
+                idx,
+                frame.acc(),
+            )
+        {
             frame.set_acc(v);
             next!()
         }
@@ -757,14 +743,15 @@ pub fn op_store_indexed(frame: Frame) {
             if recv.store_array_element_in_place(heap, idx, frame.acc()) {
                 next!()
             }
-            if let Some(v) = InlineCache::try_store_element(
-                heap,
-                frame.ctx().feedback_ref(heap),
-                fb,
-                recv,
-                idx,
-                frame.acc(),
-            ) {
+            if let Some(vector) = frame.ctx().feedback_ref(heap)
+                && let Some(v) = InlineCache::probe_element_store(
+                    heap,
+                    Site { vector, slot: fb },
+                    recv,
+                    idx,
+                    frame.acc(),
+                )
+            {
                 frame.set_acc(v);
                 next!()
             }
@@ -780,12 +767,13 @@ pub fn op_store_indexed(frame: Frame) {
             let recv = frame.regs().get(frame.signed::<0>(), heap);
             let key = frame.regs().get(frame.signed::<1>(), heap);
             let value = frame.acc();
-            let method = InlineCache::try_store_index_method(
+            let vector = frame.ctx().feedback_ref(heap)?;
+            let method = InlineCache::probe_index_method(
                 heap,
-                frame.ctx().feedback_ref(heap),
-                fb,
+                Site { vector, slot: fb },
                 recv,
                 index,
+                true,
             )?;
             let recv = scope.handle(recv);
             let key = scope.handle(key);
@@ -797,8 +785,7 @@ pub fn op_store_indexed(frame: Frame) {
             ))
         });
         if let Some(v) = v {
-            frame.set_acc(v);
-            reenter!(pc)
+            reenter!(pc, v)
         }
     }
     tail!(slow_indexed_store)
@@ -817,14 +804,15 @@ pub fn op_store_keyed_property_no_shadow(frame: Frame) {
         if recv.store_array_element_in_place(heap, idx, frame.acc()) {
             next!()
         }
-        if let Some(v) = InlineCache::try_store_element(
-            heap,
-            frame.ctx().feedback_ref(heap),
-            fb,
-            recv,
-            idx,
-            frame.acc(),
-        ) {
+        if let Some(vector) = frame.ctx().feedback_ref(heap)
+            && let Some(v) = InlineCache::probe_element_store(
+                heap,
+                Site { vector, slot: fb },
+                recv,
+                idx,
+                frame.acc(),
+            )
+        {
             frame.set_acc(v);
             next!()
         }
@@ -836,17 +824,18 @@ pub fn op_store_keyed_property_no_shadow(frame: Frame) {
 pub fn op_store_named_property_no_shadow(frame: Frame) {
     let heap = frame.ctx().heap();
     let recv = frame.regs().get(frame.signed::<0>(), heap);
-    let name_idx = frame.unsigned::<1>();
     let fb_slot = frame.unsigned::<2>();
-    let name = frame.ctx().constants_ref(heap).at(heap, name_idx).as_name();
-    if InlineCache::try_store_fast(
-        heap,
-        frame.ctx().feedback_ref(heap),
-        fb_slot,
-        recv,
-        name,
-        frame.acc(),
-    ) {
+    if let Some(vector) = frame.ctx().feedback_ref(heap)
+        && InlineCache::probe_store_fast(
+            heap,
+            Site {
+                vector,
+                slot: fb_slot,
+            },
+            recv,
+            frame.acc(),
+        )
+    {
         next!()
     }
     tail!(slow_store_named_no_shadow)
@@ -857,34 +846,20 @@ pub fn op_store_global(frame: Frame) {
     let heap = frame.ctx().heap();
     let fb = frame.unsigned::<1>();
     let value = frame.acc();
-    let name_idx = frame.unsigned::<0>();
-    let name = frame
-        .ctx()
-        .constants_ref(heap)
-        .at(heap, name_idx)
-        .erase()
-        .as_name();
     let global = match frame.ctx().realm() {
         Some(realm) => realm.global_object.get(heap),
         None => roots.global_object.get(heap),
     }
     .erase();
-    if InlineCache::try_store_fast(
-        heap,
-        frame.ctx().feedback_ref(heap),
-        fb,
-        global,
-        name,
-        value,
-    ) {
-        frame.set_acc(value);
-        next!()
-    }
-    if let Some(v) =
-        InlineCache::try_store_global_lexical(heap, frame.ctx().feedback_ref(heap), fb, value)
-    {
-        frame.set_acc(v);
-        next!()
+    if let Some(vector) = frame.ctx().feedback_ref(heap) {
+        if InlineCache::probe_store_fast(heap, Site { vector, slot: fb }, global, value) {
+            frame.set_acc(value);
+            next!()
+        }
+        if let Some(v) = store_global_lexical(heap, vector, fb, value) {
+            frame.set_acc(v);
+            next!()
+        }
     }
     tail!(slow_store_global)
 }
@@ -897,52 +872,62 @@ pub fn op_add_parent(frame: Frame) {
 #[handler(DefineNamedOwnProperty)]
 pub fn op_define_named_own_property(frame: Frame) {
     let pc = frame.pc();
-    let base = frame.ctx().frame_base();
-    let name_idx = frame.unsigned::<1>();
     let fb = frame.unsigned::<3>();
-    {
+    let grow = {
         let heap = frame.ctx().heap();
         let recv = frame.regs().get(frame.signed::<0>(), heap);
-        let name = frame.ctx().constants_ref(heap).at(heap, name_idx).as_name();
-        if InlineCache::try_store_fast(
-            heap,
-            frame.ctx().feedback_ref(heap),
-            fb,
-            recv,
-            name,
-            frame.acc(),
-        ) {
-            next!()
+        match frame.ctx().feedback_ref(heap).map(|vector| {
+            InlineCache::probe_store(
+                heap,
+                Site { vector, slot: fb },
+                recv,
+                frame.acc(),
+                LanguageMode::Sloppy,
+                StoreOp::Named(StoreKind::DefineOwn),
+            )
+        }) {
+            Some(StoreProbe::Done) => {
+                next!()
+            }
+            Some(StoreProbe::GrowTransition { .. }) => true,
+            _ => false,
+        }
+    };
+    if grow {
+        let state = frame.ctx().state();
+        let (done, val) = state.handle_scope(|scope| {
+            let value = scope.handle(frame.acc());
+            let (recv, target, offset) = {
+                let heap = frame.ctx().heap();
+                let recv_v = frame.regs().get(frame.signed::<0>(), heap);
+                let hit = frame.ctx().feedback_ref(heap).map(|vector| {
+                    InlineCache::probe_store(
+                        heap,
+                        Site { vector, slot: fb },
+                        recv_v,
+                        value.as_tagged(heap),
+                        LanguageMode::Sloppy,
+                        StoreOp::Named(StoreKind::DefineOwn),
+                    )
+                });
+                match hit {
+                    Some(StoreProbe::Done) => return (true, Acc::set(value.as_tagged(heap))),
+                    Some(StoreProbe::GrowTransition { target, offset }) => {
+                        (scope.handle(recv_v), scope.handle(target), offset)
+                    }
+                    _ => return (false, Acc::set(value.as_tagged(heap))),
+                }
+            };
+            let heap = frame.ctx().heap_mut();
+            InlineCache::apply_grow_transition(heap, &scope, recv, target, offset, value);
+            (true, Acc::set(value.as_tagged(heap)))
+        });
+        frame.set_acc(val.get(frame.ctx().heap()));
+        if done {
+            reenter!(pc)
         }
     }
-    let state = frame.ctx().state();
-    let (hit, val) = state.handle_scope(|scope| {
-        let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
-        let value = scope.handle(frame.acc());
-        let heap = frame.ctx().heap_mut();
-        let name = scope.handle(
-            state
-                .stack()
-                .frame_header(base)
-                .constants(heap)
-                .at(heap, name_idx)
-                .erase()
-                .as_name(),
-        );
-        let feedback = state
-            .stack()
-            .frame_header(base)
-            .feedback(heap)
-            .map(|v| scope.handle(v));
-        let hit = InlineCache::try_define_own(heap, &scope, feedback, fb, recv, name, value);
-        (hit, value.as_tagged(heap).erase())
-    });
-    frame.set_acc(val);
-    if hit {
-        reenter!(pc)
-    } else {
-        tail!(slow_define_named_own_property)
-    }
+    tail!(slow_define_named_own_property)
 }
 
 #[handler(DefineKeyedOwnProperty)]
@@ -953,10 +938,10 @@ pub fn op_define_keyed_own_property(frame: Frame) {
     let fb = frame.unsigned::<3>();
     if let Some(index) = key.to_i64()
         && index >= 0
-        && let Some(v) = InlineCache::try_store_element(
+        && let Some(vector) = frame.ctx().feedback_ref(heap)
+        && let Some(v) = InlineCache::probe_element_store(
             heap,
-            frame.ctx().feedback_ref(heap),
-            fb,
+            Site { vector, slot: fb },
             recv,
             index as usize,
             frame.acc(),
@@ -974,14 +959,15 @@ pub fn op_store_in_array_literal(frame: Frame) {
     let array = frame.regs().get(frame.signed::<0>(), heap);
     let index = frame.unsigned::<1>();
     let fb = frame.unsigned::<2>();
-    if let Some(v) = InlineCache::try_store_element(
-        heap,
-        frame.ctx().feedback_ref(heap),
-        fb,
-        array,
-        index,
-        frame.acc(),
-    ) {
+    if let Some(vector) = frame.ctx().feedback_ref(heap)
+        && let Some(v) = InlineCache::probe_element_store(
+            heap,
+            Site { vector, slot: fb },
+            array,
+            index,
+            frame.acc(),
+        )
+    {
         frame.set_acc(v);
         next!()
     }
@@ -1850,8 +1836,7 @@ pub fn op_call_native(frame: Frame) {
         .stack()
         .window(frame.ctx().frame_base(), base, count);
     let v = frame.ctx().call_native_direct(NativeIndex(rt), args);
-    frame.set_acc(v);
-    reenter!(pc)
+    reenter!(pc, v)
 }
 
 #[handler(CreateClosure)]
@@ -1859,10 +1844,9 @@ pub fn op_create_closure(frame: Frame) {
     let pc = frame.pc();
     let base = frame.ctx().frame_base();
     let info_idx = frame.unsigned::<0>();
-    let vm = frame.ctx().vm();
     let state = frame.ctx().state();
     let realm = frame.ctx().realm();
-    let v = state.handle_scope(|scope| -> Acc {
+    let v = state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
         let heap = frame.ctx().heap_mut();
         let Some(info) = scope.cast::<CallableInfoObject>(
             heap,
@@ -1872,7 +1856,7 @@ pub fn op_create_closure(frame: Frame) {
                 .constants(heap)
                 .at(heap, info_idx),
         ) else {
-            return Acc::set(Errors::raise(vm, heap, state, VmError::InvalidOperandType));
+            bail!(heap, state, VmError::InvalidOperandType);
         };
         let context = scope
             .cast::<ContextObject>(
@@ -1887,10 +1871,9 @@ pub fn op_create_closure(frame: Frame) {
             }
             None => Object::create_closure(heap, &scope, info, context),
         };
-        Acc::set(closure.erase())
+        Ok(closure.erase())
     });
-    frame.set_acc(v.get(frame.ctx().heap()));
-    reenter!(pc)
+    reenter!(pc, v)
 }
 
 #[handler(CreateEmptyArrayLiteral)]
@@ -2062,7 +2045,7 @@ pub fn op_load_context_slot(frame: Frame) {
             .get(heap)
             .get_as::<ContextObject>(heap)
         else {
-            let _ = frame.ctx().raise(VmError::InvalidOperandType);
+            let _ = frame.ctx().throw(VmError::InvalidOperandType);
             tail!(throw_dispatch)
         };
         let v = context
@@ -2083,14 +2066,14 @@ pub fn op_load_context_slot(frame: Frame) {
         .get(heap)
         .get_as::<ContextObject>(heap)
     else {
-        let _ = frame.ctx().raise(VmError::InvalidOperandType);
+        let _ = frame.ctx().throw(VmError::InvalidOperandType);
         tail!(throw_dispatch)
     };
     for _ in 0..depth {
         context = match context.as_ref().outer.get(heap) {
             Some(context) => context,
             None => {
-                let _ = frame.ctx().raise(VmError::InvalidOperandType);
+                let _ = frame.ctx().throw(VmError::InvalidOperandType);
                 tail!(throw_dispatch)
             }
         };
@@ -2120,14 +2103,14 @@ pub fn op_store_context_slot(frame: Frame) {
         .get(heap)
         .get_as::<ContextObject>(heap)
     else {
-        let _ = frame.ctx().raise(VmError::InvalidOperandType);
+        let _ = frame.ctx().throw(VmError::InvalidOperandType);
         tail!(throw_dispatch)
     };
     for _ in 0..depth {
         context = match context.as_ref().outer.get(heap) {
             Some(context) => context,
             None => {
-                let _ = frame.ctx().raise(VmError::InvalidOperandType);
+                let _ = frame.ctx().throw(VmError::InvalidOperandType);
                 tail!(throw_dispatch)
             }
         };
@@ -2157,7 +2140,7 @@ pub fn op_push_context(frame: Frame) {
         .get(heap);
     frame.regs().set(r, old);
     if frame.acc().get_as::<ContextObject>(heap).is_none() {
-        let _ = frame.ctx().raise(VmError::InvalidOperandType);
+        let _ = frame.ctx().throw(VmError::InvalidOperandType);
         tail!(throw_dispatch)
     }
     let value = frame.acc();
@@ -2179,7 +2162,7 @@ pub fn op_pop_context(frame: Frame) {
         .get_as::<ContextObject>(frame.ctx().heap())
         .is_none()
     {
-        let _ = frame.ctx().raise(VmError::InvalidOperandType);
+        let _ = frame.ctx().throw(VmError::InvalidOperandType);
         tail!(throw_dispatch)
     }
     frame
@@ -2216,7 +2199,7 @@ pub fn op_create_function_context(frame: Frame) {
             .get_as::<ScopeInfo>(heap)
             .map(|r| r.local_count())
         else {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         };
         let Some(scope_info) = scope.cast::<ScopeInfo>(
             heap,
@@ -2226,7 +2209,7 @@ pub fn op_create_function_context(frame: Frame) {
                 .constants(heap)
                 .at(heap, scope_idx),
         ) else {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         };
         let slots = if count == 0 {
             roots.empty_fixed_array.get_handle(heap, &scope)
@@ -2239,10 +2222,9 @@ pub fn op_create_function_context(frame: Frame) {
             slots,
             scope_info,
         });
-        ctx_obj.erase()
+        Ok(ctx_obj.erase())
     });
-    frame.set_acc(v);
-    reenter!(pc)
+    reenter!(pc, v)
 }
 
 // --- exceptions ---
@@ -2256,7 +2238,7 @@ pub fn op_throw(frame: Frame) {
 pub fn op_throw_reference_error_if_hole(frame: Frame) {
     let heap = frame.ctx().heap();
     if frame.acc() == roots.the_hole.get(heap).erase() {
-        let _ = frame.ctx().raise(VmError::UninitializedVariable);
+        let _ = frame.ctx().throw(VmError::UninitializedVariable);
         tail!(throw_dispatch)
     }
     next!()

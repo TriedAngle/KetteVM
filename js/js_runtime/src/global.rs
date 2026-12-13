@@ -2,8 +2,8 @@
 use crate::JSRuntime;
 use vm_core::{
     Args, CallInfo, Convert, DenseString, Handle, HandleSlice, Heap, HostCtx, Object, Result,
-    Runtime, Smi, StringRef, Tagged, ThreadState, VM, Value, VmError, WellKnown,
-    eval_global_context, materialize::Materialize, raise, raise_runtime, rt_try,
+    Runtime, Smi, StringRef, Tagged, ThreadState, VM, Value, VmError, WellKnown, bail,
+    eval_global_context, materialize::Materialize,
 };
 
 use crate::register_natives;
@@ -19,7 +19,11 @@ register_natives! {
     console_log,
 }
 
-fn eval_runtime<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn eval_runtime<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let ids = &ctx.runtime::<JSRuntime>().ids;
     let HostCtx {
         vm, heap, state, ..
@@ -28,13 +32,13 @@ fn eval_runtime<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged
     let Some(text) =
         StringRef::try_from(heap, source.as_tagged(heap)).map(|s| s.to_rust_string(heap))
     else {
-        return source.as_tagged(heap).erase();
+        return Ok(source.as_tagged(heap).erase());
     };
     state.handle_scope(|scope| {
         let program = match js_compiler::compile_js(&text, bytecode::SourceMode::EvalGlobal, ids) {
             Ok(program) => program,
             Err(_) => {
-                raise!(vm, heap, state, VmError::InvalidDeclaration);
+                bail!(heap, state, VmError::InvalidDeclaration);
             }
         };
         let context = eval_global_context(vm, heap, &scope);
@@ -49,7 +53,7 @@ fn eval_runtime<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged
             None,
         )
         .0;
-        match HostCtx::enter(
+        Ok(match HostCtx::enter(
             vm,
             state.runtime(vm, heap),
             heap,
@@ -59,56 +63,62 @@ fn eval_runtime<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged
             None,
         ) {
             Ok(v) => scope.handle(v),
-            Err(err) => return raise_runtime(heap, err),
+            Err(err) => return Err(err),
         }
-        .as_tagged(heap)
+        .as_tagged(heap))
     })
 }
 
 /// `isNaN ( number )`
 /// [ES 19.2.3](https://tc39.es/ecma262/#sec-isnan-number)
 /// Number(x) is NaN.
-fn is_nan<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn is_nan<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let n = rt_try!(
-        heap,
-        state.handle_scope(|scope| {
-            let arg = scope.handle(args.get(heap, 0));
-            Object::to_numeric(vm, heap, state, arg)
-        })
-    );
-    Convert::boolean(heap, n.is_nan())
+    let n = state.handle_scope(|scope| {
+        let arg = scope.handle(args.get(heap, 0));
+        Object::to_numeric(vm, heap, state, arg)
+    })?;
+    Ok(Convert::boolean(heap, n.is_nan()))
 }
 
 /// `isFinite ( number )`
 /// [ES 19.2.2](https://tc39.es/ecma262/#sec-isfinite-number)
 /// Number(x) is finite.
-fn is_finite<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn is_finite<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let n = rt_try!(
-        heap,
-        state.handle_scope(|scope| {
-            let arg = scope.handle(args.get(heap, 0));
-            Object::to_numeric(vm, heap, state, arg)
-        })
-    );
-    Convert::boolean(heap, n.is_finite())
+    let n = state.handle_scope(|scope| {
+        let arg = scope.handle(args.get(heap, 0));
+        Object::to_numeric(vm, heap, state, arg)
+    })?;
+    Ok(Convert::boolean(heap, n.is_finite()))
 }
 
 /// `parseFloat ( string )`
 /// [ES 19.2.4](https://tc39.es/ecma262/#sec-parsefloat-string)
 /// Longest leading `StrDecimalLiteral` of `string`; no radix or hex form.
-fn parse_float<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn parse_float<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let input = args.get_handle(heap, 0);
-    state.handle_scope(|scope| {
-        let s = scope.handle(rt_try!(heap, Object::to_string(vm, heap, state, input)));
+    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
+        let s = scope.handle(Object::to_string(vm, heap, state, input)?);
         let dense = s
             .as_tagged(heap)
             .get_as::<DenseString>(heap)
@@ -117,14 +127,14 @@ fn parse_float<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<
         let start = text.trim_start_index();
         // Longest leading StrDecimalLiteral; the rest is ignored.
         let Some(end) = text.decimal_prefix_end(start) else {
-            return heap.new_number(f64::NAN);
+            return Ok(heap.new_number(f64::NAN));
         };
         let bytes: Vec<u8> = (start..end).map(|i| text.code_unit(i) as u8).collect();
         let value = core::str::from_utf8(&bytes)
             .ok()
             .and_then(|prefix| prefix.parse::<f64>().ok())
             .unwrap_or(f64::NAN);
-        heap.new_number(value)
+        Ok(heap.new_number(value))
     })
 }
 
@@ -132,21 +142,22 @@ fn parse_float<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<
 /// [ES 19.2.5](https://tc39.es/ecma262/#sec-parseint-string-radix)
 /// Longest integer prefix of `string` in `radix`, honoring a `0x` prefix
 /// when `radix` is 0 or 16.
-fn parse_int<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn parse_int<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let input = args.get_handle(heap, 0);
     let radix_arg = args.get_handle(heap, 1);
-    state.handle_scope(|scope| {
+    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
         // ToString first: step order is observable through `valueOf`.
-        let s = scope.handle(rt_try!(heap, Object::to_string(vm, heap, state, input)));
+        let s = scope.handle(Object::to_string(vm, heap, state, input)?);
         // The radix coercion runs user code, so the string's payload is only
         // borrowed afterwards (trimming and the sign scan are pure).
-        let radix = Convert::number_to_int32(rt_try!(
-            heap,
-            Object::to_numeric(vm, heap, state, radix_arg)
-        ));
+        let radix = Convert::number_to_int32(Object::to_numeric(vm, heap, state, radix_arg)?);
         let dense = s
             .as_tagged(heap)
             .get_as::<DenseString>(heap)
@@ -168,7 +179,7 @@ fn parse_int<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a
         } else if (2..=36).contains(&radix) {
             (radix, radix == 16)
         } else {
-            return heap.new_number(f64::NAN);
+            return Ok(heap.new_number(f64::NAN));
         };
         if strip_prefix
             && lo + 1 < text.len()
@@ -194,32 +205,36 @@ fn parse_int<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a
             lo += 1;
         }
         if lo == digits_start {
-            return heap.new_number(f64::NAN);
+            return Ok(heap.new_number(f64::NAN));
         }
-        heap.new_number(if negative { -value } else { value })
+        Ok(heap.new_number(if negative { -value } else { value }))
     })
 }
 
 /// `print(x)`: ToString(x) to stdout followed by a newline (a shell
 /// convenience, not an ES builtin; the Octane runner reports through it).
-fn print<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn print<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     if args.is_empty() {
         println!();
-        return vm.known().undefined.get(heap).erase();
+        return Ok(vm.known().undefined.get(heap).erase());
     }
     let arg = args.get_handle(heap, 0);
-    state.handle_scope(|scope| {
-        let s = scope.handle(rt_try!(heap, Object::to_string(vm, heap, state, arg)));
+    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
+        let s = scope.handle(Object::to_string(vm, heap, state, arg)?);
         let text = s
             .as_tagged(heap)
             .get_as::<DenseString>(heap)
             .map(|s| s.to_rust_string(heap))
             .unwrap_or_default();
         println!("{text}");
-        vm.known().undefined.get(heap).erase()
+        Ok(vm.known().undefined.get(heap).erase())
     })
 }
 
@@ -270,7 +285,11 @@ fn console_arg_cold(
 /// `console.log(...args)`: ToString every argument, join with single
 /// spaces, and write the result to stdout followed by a newline (Node's
 /// single-line formatting; a shell convenience, not an ES builtin).
-fn console_log<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn console_log<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -284,19 +303,23 @@ fn console_log<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<
         }
         match console_arg_cold(vm, heap, state, arg) {
             Ok(text) => parts.push(text),
-            Err(err) => return raise_runtime(heap, err),
+            Err(err) => return Err(err),
         }
     }
     println!("{}", parts.join(" "));
-    vm.known().undefined.get(heap).erase()
+    Ok(vm.known().undefined.get(heap).erase())
 }
 
 /// `performance.now()`: fractional milliseconds since the Unix epoch
 /// (shell timing convenience mirroring the browser API).
-fn performance_now<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn performance_now<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64() * 1000.0)
         .unwrap_or(0.0);
-    ctx.heap.new_number(ms)
+    Ok(ctx.heap.new_number(ms))
 }

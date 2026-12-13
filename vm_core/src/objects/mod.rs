@@ -48,7 +48,7 @@ pub use dictionary_number::{
     DETAILS_ACCESSOR, DETAILS_CONFIGURABLE, DETAILS_DATA, DETAILS_ENUMERABLE, DETAILS_WRITABLE,
     NumberDictionary, NumberDictionaryInit,
 };
-pub use feedback::{FeedbackVector, FeedbackVectorInit, SiteRead};
+pub use feedback::{CallHit, CallProbe, CallRecord, FeedbackVector, FeedbackVectorInit, SiteRead};
 pub use ffi_objects::{
     CValue, CValueFlags, CValueInit, FLAG_VARIADIC, ForeignLibrary, ForeignLibraryInit, TypeFields,
     TypeInfo, TypeInfoInit,
@@ -65,8 +65,9 @@ pub use prototype_info::PrototypeInfo;
 pub use proxy::{ProxyInit, ProxyObject};
 pub use range::{Range, RangeInit};
 pub use script_context::{
-    GlobalLexicalBinding, NameToIndexHashTable, NameToIndexHashTableInit, ScriptContextTable,
-    ScriptContextTableInit,
+    GlobalLexicalBinding, GlobalLexicalProbe, NameToIndexHashTable, NameToIndexHashTableInit,
+    ScriptContextTable, ScriptContextTableInit, probe_global_lexical, record_global_lexical,
+    store_global_lexical,
 };
 pub use string::{
     DenseString, Encoding, ExternalString, ExternalStringInit, StringData, StringOwn, StringRef,
@@ -96,10 +97,8 @@ pub trait HeapObject: 'static {
     type Init<'a>;
 
     const KIND: ObjectKind;
-
-    fn matches_kind(kind: ObjectKind) -> bool {
-        kind == Self::KIND
-    }
+    /// Bitmask of `ObjectKind` discriminants accepted by `Tagged::get_as::<Self>`.
+    const KIND_MASK: u64 = 1u64 << (Self::KIND as u64);
 
     fn layout_for(config: &Self::Init<'_>) -> Layout;
 

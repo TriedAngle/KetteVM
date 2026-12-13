@@ -194,16 +194,17 @@ pub fn resume<'a>(
         let acc = Acc::set(state.acc_slot().get(ctx.heap()));
         let result = dispatch_at(&mut ctx, ip, acc)?;
         drop(ctx);
-        let rooted = scope.handle(result.get(heap));
         if state.park_pending() {
+            let rooted = scope.handle(result.get(heap));
             return Ok(rooted.as_tagged(heap));
         }
+        let threw = result.is_exception();
         stack.set_top(0);
         state.set_frame_active(false);
-        if rooted.as_tagged(heap) == heap.known().exception.get(heap) {
+        if threw {
             Err(Thrown)
         } else {
-            Ok(rooted.as_tagged(heap))
+            Ok(result.get(heap))
         }
     });
     state.leave_execute();
@@ -241,7 +242,7 @@ pub fn dispatch_at<'h>(ctx: &mut Ctx<'h>, mut ip: *const u8, mut acc: Acc) -> Re
                     ip = offset(ctx, pc);
                 }
                 Unwind::Escaped => {
-                    return Ok(Acc::set(roots.exception.get(ctx.heap()).erase()));
+                    return Ok(Acc::EXCEPTION);
                 }
             }
         }

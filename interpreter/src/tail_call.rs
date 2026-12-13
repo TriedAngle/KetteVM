@@ -66,6 +66,14 @@ macro_rules! set_acc_smi {
     };
 }
 
+/// Set the accumulator from a fallible `Result<Tagged<Value>>`.
+#[macro_export]
+macro_rules! set_acc_result {
+    ($acc:ident, $v:expr) => {
+        $acc = Acc::from_result($v)
+    };
+}
+
 /// Park a float payload in the float register for a slow path.
 #[macro_export]
 macro_rules! set_float {
@@ -114,7 +122,7 @@ macro_rules! reenter {
         let pc = $pc;
         $ctx.reload_code();
         let fault_ip = unsafe { $ctx.code_ptr().add(pc) };
-        if $acc.get($ctx.heap()) == $roots.exception.get($ctx.heap()).erase() {
+        if $acc.is_exception() {
             become throw_dispatch::<STRIDE>(fault_ip, $regs, $acc, $ctx, $table, $roots, $float)
         }
         let size =
@@ -130,6 +138,42 @@ macro_rules! reenter {
         let regs = $ctx.regs();
         let h = $table.get(unsafe { *p });
         become h(p, regs, $acc, $ctx, $table, $roots, $float)
+    }};
+    (result: $op:ident, $pc:expr, $res:expr, $regs:expr, $ctx:expr, $table:expr, $roots:expr, $float:expr) => {{
+        let pc = $pc;
+        match $res {
+            Ok(__v) => {
+                let acc = Acc::set(__v);
+                $ctx.reload_code();
+                let fault_ip = unsafe { $ctx.code_ptr().add(pc) };
+                let size = (if STRIDE == 2 { 2 } else { 1 })
+                    + STRIDE * const { Opcode::$op.operands().len() };
+                if $ctx.state().park_requested() {
+                    let _ = $ctx.state().take_park_request();
+                    $ctx.state().set_resume_pc(pc + size);
+                    $ctx.state().acc_slot().store(acc.get($ctx.heap()));
+                    $ctx.state().set_park_pending(true);
+                    return acc;
+                }
+                let p = fault_ip.wrapping_add(size);
+                let regs = $ctx.regs();
+                let h = $table.get(unsafe { *p });
+                become h(p, regs, acc, $ctx, $table, $roots, $float)
+            }
+            Err(_) => {
+                $ctx.reload_code();
+                let fault_ip = unsafe { $ctx.code_ptr().add(pc) };
+                become throw_dispatch::<STRIDE>(
+                    fault_ip,
+                    $regs,
+                    Acc::EXCEPTION,
+                    $ctx,
+                    $table,
+                    $roots,
+                    $float,
+                )
+            }
+        }
     }};
 }
 
@@ -157,27 +201,32 @@ macro_rules! dispatch_frame {
 #[macro_export]
 macro_rules! call_enter {
     ($op:ident, $result:expr, $pc:expr, $regs:expr, $acc:expr, $ctx:expr, $table:expr, $roots:expr, $float:expr) => {{
-        let (acc, value) = match $result {
-            Ok(StagedCall::Frame) => ($acc, false),
+        let (acc, value, threw) = match $result {
+            Ok(StagedCall::Frame) => ($acc, false, false),
             #[cfg(feature = "jit")]
             Ok(StagedCall::Jit { code }) => utils::enter_compiled($ctx, code),
             Ok(StagedCall::Native {
                 rt,
                 callee_reg,
                 staged,
-            }) => (Acc::set($ctx.call_native(rt, callee_reg, staged)), true),
+            }) => match $ctx.call_native(rt, callee_reg, staged) {
+                Ok(v) => (Acc::set(v), true, false),
+                Err(_) => (Acc::EXCEPTION, true, true),
+            },
             Ok(StagedCall::Proxy { callee_reg, staged }) => {
-                (utils::proxy_apply_staged($ctx, callee_reg, staged), true)
+                let a = utils::proxy_apply_staged($ctx, callee_reg, staged);
+                (a, true, a.is_exception())
             }
             Ok(StagedCall::Bound { callee_reg, staged }) => {
-                (utils::bound_apply_staged($ctx, callee_reg, staged), true)
+                let a = utils::bound_apply_staged($ctx, callee_reg, staged);
+                (a, true, a.is_exception())
             }
-            Err(fault) => (Acc::set(utils::raise_fault($ctx, fault)), true),
+            Err(fault) => (utils::throw_fault($ctx, fault), true, true),
         };
         if value {
             $ctx.reload_code();
             let fault_ip = unsafe { $ctx.code_ptr().add($pc) };
-            if acc.get($ctx.heap()) == $roots.exception.get($ctx.heap()).erase() {
+            if threw {
                 become throw_dispatch::<STRIDE>(fault_ip, $regs, acc, $ctx, $table, $roots, $float)
             }
             let size =
@@ -375,13 +424,13 @@ fn enter<'a, 't>(
     new_target: Option<Handle<'a, Value>>,
 ) -> Result<Acc> {
     match callable.as_tagged(heap).erase().call_target(heap) {
-        None => bail!(vm, heap, state, VmError::NotCallable),
+        None => bail!(heap, state, VmError::NotCallable),
         // the proxy dispatch above already intercepted these
         // proxy and bound-function calls are intercepted before `execute`
         Some(CallTarget::Proxy(_)) | Some(CallTarget::Bound { .. }) => {
-            bail!(vm, heap, state, VmError::NotCallable)
+            bail!(heap, state, VmError::NotCallable)
         }
-        Some(CallTarget::Native(rt)) => Ok(Acc::set(utils::call_native_target(
+        Some(CallTarget::Native(rt)) => Ok(Acc::from_result(utils::call_native_target(
             vm,
             runtime,
             heap,
@@ -399,7 +448,7 @@ fn enter<'a, 't>(
             ..
         }) => {
             if new_target.is_none() && kind.is_class_constructor() {
-                bail!(vm, heap, state, VmError::ClassConstructorCalled);
+                bail!(heap, state, VmError::ClassConstructorCalled);
             }
             let stack = state.stack();
             let new_target_value = match &new_target {
@@ -428,7 +477,7 @@ fn enter<'a, 't>(
             ) {
                 Some(frame) => frame,
                 None => {
-                    bail!(vm, heap, state, VmError::StackOverflow);
+                    bail!(heap, state, VmError::StackOverflow);
                 }
             };
             if !state.is_frame_active() {
@@ -472,7 +521,7 @@ pub fn execute<'a, 't>(
     new_target: Option<Handle<'_, Value>>,
 ) -> Result<Tagged<'a, Value>> {
     if state.rust_stack_exhausted() {
-        bail!(vm, heap, state, VmError::StackOverflow);
+        bail!(heap, state, VmError::StackOverflow);
     }
     let stack = state.stack();
 
@@ -487,8 +536,7 @@ pub fn execute<'a, 't>(
             let rooted = scope.handle(acc.get(heap));
             return Ok(rooted.as_tagged(heap));
         }
-        let rooted = scope.handle(acc.get(heap));
-        let threw = rooted.as_tagged(heap) == heap.known().exception.get(heap);
+        let threw = acc.is_exception();
 
         stack.set_top(saved_top);
         if let Some(outer) = outer {
@@ -499,7 +547,7 @@ pub fn execute<'a, 't>(
         if threw {
             Err(Thrown)
         } else {
-            Ok(rooted.as_tagged(heap))
+            Ok(acc.get(heap))
         }
     });
     state.leave_execute();
@@ -536,16 +584,17 @@ pub fn resume<'a>(
             FloatReg::new(f64::NAN),
         );
         drop(ctx);
-        let rooted = scope.handle(acc.get(heap));
         if state.park_pending() {
+            let rooted = scope.handle(acc.get(heap));
             return Ok(rooted.as_tagged(heap));
         }
+        let threw = acc.is_exception();
         stack.set_top(0);
         state.set_frame_active(false);
-        if rooted.as_tagged(heap) == heap.known().exception.get(heap) {
+        if threw {
             Err(Thrown)
         } else {
-            Ok(rooted.as_tagged(heap))
+            Ok(acc.get(heap))
         }
     });
     state.leave_execute();
@@ -609,7 +658,7 @@ pub extern "rust-preserve-none" fn throw_dispatch<'h, const STRIDE: usize>(
             dispatch_frame!(handler_pc, acc, ctx, table, roots, float)
         }
         if base == ctx.base_anchor() {
-            return Acc::set(roots.exception.get(ctx.heap()).erase());
+            return Acc::EXCEPTION;
         }
         let caller = ctx.stack().pop_frame(base);
         ctx.switch_frame(caller.base);
@@ -681,7 +730,7 @@ fn op_return(frame: Frame) {
                 // a derived constructor escaped without initializing `this`
                 let caller = frame.ctx().stack().pop_frame(frame.ctx().frame_base());
                 frame.ctx().switch_frame(caller.base);
-                let _ = frame.ctx().raise(VmError::UninitializedVariable);
+                let _ = frame.ctx().throw(VmError::UninitializedVariable);
                 let fault_ip = unsafe { frame.ctx().code_ptr().add(caller.pc) };
                 let regs = frame.ctx().regs();
                 become throw_dispatch::<STRIDE>(
@@ -957,12 +1006,11 @@ fn op_construct(frame: Frame) {
         }
         Ok(ConstructStart::Native(rt)) => {
             let val = utils::construct_native(frame.ctx(), rt, callee_reg, args_base, count);
-            frame.set_acc(val);
-            reenter!(pc)
+            reenter!(pc, val)
         }
         Ok(ConstructStart::Slow) => tail!(slow::slow_construct),
         Err(fault) => {
-            frame.set_acc(utils::raise_fault(frame.ctx(), fault));
+            let _ = utils::throw_fault(frame.ctx(), fault);
             tail!(throw_dispatch)
         }
     }

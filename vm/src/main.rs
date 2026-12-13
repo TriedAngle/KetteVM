@@ -241,8 +241,7 @@ fn show_value(thread: &mut Thread, v: Value) -> String {
     if let Some(smi) = Smi::decode(v) {
         return smi.value().to_string();
     }
-    thread.handle_scope(|thread, scope| {
-        let heap = thread.heap();
+    thread.handle_scope(|_, heap, _, scope| {
         // Safety: `v` comes from this execution and no collection has run
         // since it was produced.
         let tagged = unsafe { Tagged::<Value>::from_value_unchecked(v) };
@@ -287,12 +286,11 @@ fn error_text(heap: &Heap, scope: &vm::HandleScope<'_>, v: Tagged<'_, Value>) ->
 
 fn error_property<'a>(
     heap: &'a Heap,
-    scope: &vm::HandleScope<'_>,
+    _scope: &vm::HandleScope<'_>,
     v: Tagged<'a, Value>,
     name: Tagged<'a, SlotName>,
 ) -> Option<String> {
     // error formatting must not run getters or traps
-    let value =
-        vm::Object::get_data_property(heap, scope, scope.handle(v), scope.handle(name.erase()));
+    let value = vm::Object::get_data_property(heap, v, name.erase());
     vm::StringRef::try_from(heap, value).map(|s| s.to_rust_string(heap))
 }

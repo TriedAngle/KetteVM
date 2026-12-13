@@ -16,7 +16,7 @@
 use crate::JSRuntime;
 use vm_core::{
     Args, CallInfo, DenseString, Handle, HandleScope, Heap, Hint, HostCtx, MapKind, Object, Result,
-    Tagged, ThreadState, VM, Value, VmError, bail, raise, raise_runtime, rt_try,
+    Tagged, ThreadState, VM, Value, VmError, bail,
 };
 
 use crate::register_natives;
@@ -455,7 +455,11 @@ fn parse_loose(text: &str) -> Option<f64> {
 
 /// `Date.parse(string)` (ES 21.4.3.2): the ISO form plus the formats our
 /// `toGMTString`/`toString` emit. Unparseable input is NaN.
-fn date_parse<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn date_parse<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -463,16 +467,16 @@ fn date_parse<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'
     // Fast path: a primitive string needs no ToString coercion.
     if let Some(text) = arg.as_tagged(heap).get_as::<DenseString>(heap) {
         let text = text.to_rust_string(heap);
-        return heap.new_number(parse_text(&text));
+        return Ok(heap.new_number(parse_text(&text)));
     }
-    state.handle_scope(|scope| {
-        let s = scope.handle(rt_try!(heap, Object::to_string(vm, heap, state, arg)));
+    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
+        let s = scope.handle(Object::to_string(vm, heap, state, arg)?);
         let text = s
             .as_tagged(heap)
             .get_as::<DenseString>(heap)
             .map(|d| d.to_rust_string(heap))
             .unwrap_or_default();
-        heap.new_number(parse_text(&text))
+        Ok(heap.new_number(parse_text(&text)))
     })
 }
 
@@ -502,7 +506,7 @@ fn date_from_value(
     if tagged.is_primitive(heap) {
         return match tagged.to_number(heap) {
             Some(number) => Ok(time_clip(number)),
-            None => bail!(vm, heap, state, VmError::CannotConvertToNumber),
+            None => bail!(heap, state, VmError::CannotConvertToNumber),
         };
     }
     state.handle_scope(|scope| {
@@ -513,7 +517,7 @@ fn date_from_value(
         } else {
             match value.as_tagged(heap).to_number(heap) {
                 Some(number) => Ok(time_clip(number)),
-                None => bail!(vm, heap, state, VmError::CannotConvertToNumber),
+                None => bail!(heap, state, VmError::CannotConvertToNumber),
             }
         }
     })
@@ -567,7 +571,7 @@ fn component_number(
     if value.as_tagged(heap).is_primitive(heap) {
         return match value.as_tagged(heap).to_number(heap) {
             Some(number) => Ok(number),
-            None => bail!(vm, heap, state, VmError::CannotConvertToNumber),
+            None => bail!(heap, state, VmError::CannotConvertToNumber),
         };
     }
     Object::to_numeric(vm, heap, state, value)
@@ -589,47 +593,53 @@ fn date_from_components(vm: &VM, heap: &mut Heap, state: &ThreadState, args: Arg
 /// `Date ( ...values )`
 /// [ES 21.4.2.1](https://tc39.es/ecma262/#sec-date)
 /// Called, returns `ToDateString(now)`; constructed, wraps the time value.
-fn date_constructor<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn date_constructor<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let known = &ctx.runtime::<JSRuntime>().known;
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     // The call form ignores every argument.
     let Some(new_target) = call.new_target else {
-        return state.handle_scope(|scope| {
+        return Ok(state.handle_scope(|scope| {
             let text = break_down(time_clip(now_millis()))
                 .map(|broken| format_date_string(&broken))
                 .unwrap_or_else(|| "Invalid Date".to_string());
             DenseString::from_utf8(heap, &scope, &text)
                 .as_tagged(heap)
                 .erase()
-        });
+        }));
     };
     let time = if args.is_empty() {
         time_clip(now_millis())
     } else if args.len() == 1 {
         let value = args.get_handle(heap, 0);
-        rt_try!(heap, date_from_value(vm, heap, state, value))
+        date_from_value(vm, heap, state, value)?
     } else {
-        rt_try!(heap, date_from_components(vm, heap, state, args))
+        date_from_components(vm, heap, state, args)?
     };
-    state.handle_scope(|scope| {
+    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
         let map = known.date_instance_map.get_handle(heap, &scope);
         let time = scope.handle(heap.new_number(time));
         let slots = scope.stage(&[time.as_tagged(heap)]);
-        let object = rt_try!(
-            heap,
-            Object::create_from_constructor(vm, heap, state, &scope, new_target, map, slots)
-        );
-        object.as_tagged(heap).erase()
+        let object =
+            Object::create_from_constructor(vm, heap, state, &scope, new_target, map, slots)?;
+        Ok(object.as_tagged(heap).erase())
     })
 }
 
 /// `Date.now ( )`
 /// [ES 21.4.3.1](https://tc39.es/ecma262/#sec-date.now)
 /// Returns the current time value in epoch milliseconds.
-fn date_now<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    ctx.heap.new_number(time_clip(now_millis()))
+fn date_now<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    Ok(ctx.heap.new_number(time_clip(now_millis())))
 }
 
 /// The [[DateValue]] of a receiver, or `None` when it is not a Date.
@@ -642,19 +652,25 @@ fn date_value(heap: &Heap, receiver: Tagged<'_, Value>) -> Option<f64> {
 }
 
 /// `Date.prototype.getTime` (ES 21.4.4.9): the wrapped time value.
-fn date_get_time<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+fn date_get_time<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(millis) = date_value(heap, call.receiver.as_tagged(heap)) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
-    heap.new_number(millis)
+    Ok(heap.new_number(millis))
 }
 
 /// `Date.prototype.valueOf` (ES 21.4.4.40): the same [[DateValue]] access
 /// as `getTime`.
-fn date_value_of<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn date_value_of<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     date_get_time(ctx, call, args)
 }
 
@@ -689,16 +705,18 @@ impl Field {
 
 /// Shared body of the getters: `𝔽(op(LocalTime(tv)))`, NaN for an invalid
 /// Date. `LocalTime` is the identity, so the local and UTC forms coincide.
-fn get_field<'a>(ctx: HostCtx<'a>, receiver: Handle<'_, Value>, field: Field) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+fn get_field<'a>(
+    ctx: HostCtx<'a>,
+    receiver: Handle<'_, Value>,
+    field: Field,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(time) = date_value(heap, receiver.as_tagged(heap)) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     match break_down(time) {
-        Some(broken) => heap.new_number(field.read(&broken)),
-        None => heap.new_number(f64::NAN),
+        Some(broken) => Ok(heap.new_number(field.read(&broken))),
+        None => Ok(heap.new_number(f64::NAN)),
     }
 }
 
@@ -748,7 +766,7 @@ fn store_time<'a>(
     scope: &HandleScope<'_>,
     receiver: Handle<'_, Value>,
     time: f64,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let number = scope.handle(heap.new_number(time));
     let object = receiver
         .as_tagged(heap)
@@ -758,7 +776,7 @@ fn store_time<'a>(
         .as_ref()
         .slot(heap, 0)
         .set(heap, object.erase(), number.as_tagged(heap));
-    number.as_tagged(heap).erase()
+    Ok(number.as_tagged(heap).erase())
 }
 
 /// Shared body of the component setters (ES 21.4.4.20-21.4.4.26): ToNumber the
@@ -771,12 +789,12 @@ fn set_fields<'a>(
     args: Args,
     span: SetSpan,
     invalid_fills_zero: bool,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let Some(current) = date_value(heap, receiver.as_tagged(heap)) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     let first = span.first();
     // The setter's first component is mandatory in the signature: a missing
@@ -784,21 +802,18 @@ fn set_fields<'a>(
     let supplied = args.len().max(1).min(span.count());
     let mut parts = [0.0f64; 7];
     for (offset, part) in parts[first..first + supplied].iter_mut().enumerate() {
-        *part = rt_try!(
-            heap,
-            component_number(vm, heap, state, args.get_handle(heap, offset))
-        );
+        *part = component_number(vm, heap, state, args.get_handle(heap, offset))?;
     }
     let current = if current.is_nan() {
         if !invalid_fills_zero {
-            return heap.new_number(f64::NAN);
+            return Ok(heap.new_number(f64::NAN));
         }
         0.0
     } else {
         current
     };
     let Some(broken) = break_down(current) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     let existing = [
         broken.year as f64,
@@ -818,18 +833,19 @@ fn set_fields<'a>(
 /// `Date.prototype.setTime ( time )`
 /// [ES 21.4.4.27](https://tc39.es/ecma262/#sec-date.prototype.settime)
 /// Sets the time value to `TimeClip(ToNumber(time))`.
-fn date_set_time<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn date_set_time<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let receiver = call.receiver;
     if date_value(heap, receiver.as_tagged(heap)).is_none() {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     }
-    let time = time_clip(rt_try!(
-        heap,
-        component_number(vm, heap, state, args.get_handle(heap, 0))
-    ));
+    let time = time_clip(component_number(vm, heap, state, args.get_handle(heap, 0))?);
     state.handle_scope(|scope| store_time(heap, &scope, receiver, time))
 }
 
@@ -840,58 +856,74 @@ fn date_get_timezone_offset<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(time) = date_value(heap, call.receiver.as_tagged(heap)) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     // `(tv - LocalTime(tv)) / msPerMinute` with `LocalTime` the identity.
-    heap.new_number(if time.is_nan() { f64::NAN } else { 0.0 })
+    Ok(heap.new_number(if time.is_nan() { f64::NAN } else { 0.0 }))
 }
 
 /// `Date.prototype.getYear ( )`
 /// [ES B.2.3.1](https://tc39.es/ecma262/#sec-date.prototype.getyear)
 /// Returns the year minus 1900 (legacy).
-fn date_get_year<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+fn date_get_year<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(time) = date_value(heap, call.receiver.as_tagged(heap)) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     match break_down(time) {
-        Some(broken) => heap.new_number(broken.year as f64 - 1900.0),
-        None => heap.new_number(f64::NAN),
+        Some(broken) => Ok(heap.new_number(broken.year as f64 - 1900.0)),
+        None => Ok(heap.new_number(f64::NAN)),
     }
 }
 
 /// `Date.prototype.getDate ( )`
 /// [ES 21.4.4.2](https://tc39.es/ecma262/#sec-date.prototype.getdate)
 /// Returns the day of the month (1..31).
-fn date_get_date<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn date_get_date<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     get_field(ctx, call.receiver, Field::Date)
 }
 
 /// `Date.prototype.getDay ( )`
 /// [ES 21.4.4.3](https://tc39.es/ecma262/#sec-date.prototype.getday)
 /// Returns the weekday (0 = Sunday).
-fn date_get_day<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn date_get_day<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     get_field(ctx, call.receiver, Field::WeekDay)
 }
 
 /// `Date.prototype.getFullYear ( )`
 /// [ES 21.4.4.4](https://tc39.es/ecma262/#sec-date.prototype.getfullyear)
 /// Returns the full year.
-fn date_get_full_year<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn date_get_full_year<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     get_field(ctx, call.receiver, Field::Year)
 }
 
 /// `Date.prototype.getHours ( )`
 /// [ES 21.4.4.5](https://tc39.es/ecma262/#sec-date.prototype.gethours)
 /// Returns the hour (0..23).
-fn date_get_hours<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn date_get_hours<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     get_field(ctx, call.receiver, Field::Hours)
 }
 
@@ -902,42 +934,62 @@ fn date_get_milliseconds<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     get_field(ctx, call.receiver, Field::Milliseconds)
 }
 
 /// `Date.prototype.getMinutes ( )`
 /// [ES 21.4.4.7](https://tc39.es/ecma262/#sec-date.prototype.getminutes)
 /// Returns the minute (0..59).
-fn date_get_minutes<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn date_get_minutes<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     get_field(ctx, call.receiver, Field::Minutes)
 }
 
 /// `Date.prototype.getMonth ( )`
 /// [ES 21.4.4.8](https://tc39.es/ecma262/#sec-date.prototype.getmonth)
 /// Returns the month index (0..11).
-fn date_get_month<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn date_get_month<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     get_field(ctx, call.receiver, Field::Month)
 }
 
 /// `Date.prototype.getSeconds ( )`
 /// [ES 21.4.4.9](https://tc39.es/ecma262/#sec-date.prototype.getseconds)
 /// Returns the second (0..59).
-fn date_get_seconds<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn date_get_seconds<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     get_field(ctx, call.receiver, Field::Seconds)
 }
 
 /// `Date.prototype.getUTCDate ( )`
 /// [ES 21.4.4.12](https://tc39.es/ecma262/#sec-date.prototype.getutcdate)
 /// Returns the UTC day of the month (1..31).
-fn date_get_utc_date<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn date_get_utc_date<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     get_field(ctx, call.receiver, Field::Date)
 }
 
 /// `Date.prototype.getUTCDay ( )`
 /// [ES 21.4.4.13](https://tc39.es/ecma262/#sec-date.prototype.getutcday)
 /// Returns the UTC weekday (0 = Sunday).
-fn date_get_utc_day<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn date_get_utc_day<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     get_field(ctx, call.receiver, Field::WeekDay)
 }
 
@@ -948,14 +1000,18 @@ fn date_get_utc_full_year<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     get_field(ctx, call.receiver, Field::Year)
 }
 
 /// `Date.prototype.getUTCHours ( )`
 /// [ES 21.4.4.15](https://tc39.es/ecma262/#sec-date.prototype.getutchours)
 /// Returns the UTC hour (0..23).
-fn date_get_utc_hours<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn date_get_utc_hours<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     get_field(ctx, call.receiver, Field::Hours)
 }
 
@@ -966,7 +1022,7 @@ fn date_get_utc_milliseconds<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     get_field(ctx, call.receiver, Field::Milliseconds)
 }
 
@@ -977,14 +1033,18 @@ fn date_get_utc_minutes<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     get_field(ctx, call.receiver, Field::Minutes)
 }
 
 /// `Date.prototype.getUTCMonth ( )`
 /// [ES 21.4.4.18](https://tc39.es/ecma262/#sec-date.prototype.getutcmonth)
 /// Returns the UTC month index (0..11).
-fn date_get_utc_month<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn date_get_utc_month<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     get_field(ctx, call.receiver, Field::Month)
 }
 
@@ -995,28 +1055,40 @@ fn date_get_utc_seconds<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     get_field(ctx, call.receiver, Field::Seconds)
 }
 
 /// `Date.prototype.setDate ( ... )`
 /// [ES 21.4.4.20](https://tc39.es/ecma262/#sec-date.prototype.setdate)
 /// Sets the the day of the month and returns the new time value.
-fn date_set_date<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn date_set_date<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     set_fields(ctx, call.receiver, args, SetSpan::Date, false)
 }
 
 /// `Date.prototype.setFullYear ( ... )`
 /// [ES 21.4.4.21](https://tc39.es/ecma262/#sec-date.prototype.setfullyear)
 /// Sets the the year (and month/day) and returns the new time value.
-fn date_set_full_year<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn date_set_full_year<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     set_fields(ctx, call.receiver, args, SetSpan::Year, true)
 }
 
 /// `Date.prototype.setHours ( ... )`
 /// [ES 21.4.4.22](https://tc39.es/ecma262/#sec-date.prototype.sethours)
 /// Sets the the hour (and minute/second/ms) and returns the new time value.
-fn date_set_hours<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn date_set_hours<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     set_fields(ctx, call.receiver, args, SetSpan::Hours, false)
 }
 
@@ -1027,35 +1099,51 @@ fn date_set_milliseconds<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     set_fields(ctx, call.receiver, args, SetSpan::Milliseconds, false)
 }
 
 /// `Date.prototype.setMinutes ( ... )`
 /// [ES 21.4.4.24](https://tc39.es/ecma262/#sec-date.prototype.setminutes)
 /// Sets the the minute (and second/ms) and returns the new time value.
-fn date_set_minutes<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn date_set_minutes<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     set_fields(ctx, call.receiver, args, SetSpan::Minutes, false)
 }
 
 /// `Date.prototype.setMonth ( ... )`
 /// [ES 21.4.4.25](https://tc39.es/ecma262/#sec-date.prototype.setmonth)
 /// Sets the the month (and day) and returns the new time value.
-fn date_set_month<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn date_set_month<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     set_fields(ctx, call.receiver, args, SetSpan::Month, false)
 }
 
 /// `Date.prototype.setSeconds ( ... )`
 /// [ES 21.4.4.26](https://tc39.es/ecma262/#sec-date.prototype.setseconds)
 /// Sets the the second (and ms) and returns the new time value.
-fn date_set_seconds<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn date_set_seconds<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     set_fields(ctx, call.receiver, args, SetSpan::Seconds, false)
 }
 
 /// `Date.prototype.setUTCDate ( ... )`
 /// [ES 21.4.4.28](https://tc39.es/ecma262/#sec-date.prototype.setutcdate)
 /// Sets the UTC the day of the month and returns the new time value.
-fn date_set_utc_date<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn date_set_utc_date<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     set_fields(ctx, call.receiver, args, SetSpan::Date, false)
 }
 
@@ -1066,14 +1154,18 @@ fn date_set_utc_full_year<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     set_fields(ctx, call.receiver, args, SetSpan::Year, true)
 }
 
 /// `Date.prototype.setUTCHours ( ... )`
 /// [ES 21.4.4.30](https://tc39.es/ecma262/#sec-date.prototype.setutchours)
 /// Sets the UTC the hour (and minute/second/ms) and returns the new time value.
-fn date_set_utc_hours<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn date_set_utc_hours<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     set_fields(ctx, call.receiver, args, SetSpan::Hours, false)
 }
 
@@ -1084,49 +1176,62 @@ fn date_set_utc_milliseconds<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     set_fields(ctx, call.receiver, args, SetSpan::Milliseconds, false)
 }
 
 /// `Date.prototype.setUTCMinutes ( ... )`
 /// [ES 21.4.4.32](https://tc39.es/ecma262/#sec-date.prototype.setutcminutes)
 /// Sets the UTC the minute (and second/ms) and returns the new time value.
-fn date_set_utc_minutes<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn date_set_utc_minutes<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     set_fields(ctx, call.receiver, args, SetSpan::Minutes, false)
 }
 
 /// `Date.prototype.setUTCMonth ( ... )`
 /// [ES 21.4.4.33](https://tc39.es/ecma262/#sec-date.prototype.setutcmonth)
 /// Sets the UTC the month (and day) and returns the new time value.
-fn date_set_utc_month<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn date_set_utc_month<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     set_fields(ctx, call.receiver, args, SetSpan::Month, false)
 }
 
 /// `Date.prototype.setUTCSeconds ( ... )`
 /// [ES 21.4.4.34](https://tc39.es/ecma262/#sec-date.prototype.setutcseconds)
 /// Sets the UTC the second (and ms) and returns the new time value.
-fn date_set_utc_seconds<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn date_set_utc_seconds<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     set_fields(ctx, call.receiver, args, SetSpan::Seconds, false)
 }
 
 /// `Date.prototype.setYear ( year )`
 /// [ES B.2.3.2](https://tc39.es/ecma262/#sec-date.prototype.setyear)
 /// Sets the legacy year (0..99 means 19xx) and returns the new time value.
-fn date_set_year<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn date_set_year<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let receiver = call.receiver;
     let Some(current) = date_value(heap, receiver.as_tagged(heap)) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
-    let year = rt_try!(
-        heap,
-        component_number(vm, heap, state, args.get_handle(heap, 0))
-    );
+    let year = component_number(vm, heap, state, args.get_handle(heap, 0))?;
     let current = if current.is_nan() { 0.0 } else { current };
     let Some(broken) = break_down(current) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     let time = make_time_value([
         make_full_year(year),
@@ -1148,57 +1253,69 @@ fn format_with<'a>(
     _args: Args,
     format: fn(&Broken) -> String,
     invalid: &'static str,
-) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(millis) = date_value(heap, receiver.as_tagged(heap)) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     let text = match break_down(millis) {
         Some(broken) => format(&broken),
         None => invalid.to_string(),
     };
-    state.handle_scope(|scope| {
+    Ok(state.handle_scope(|scope| {
         DenseString::from_utf8(heap, &scope, &text)
             .as_tagged(heap)
             .erase()
-    })
+    }))
 }
 
 /// `Date.prototype.toISOString` (ES 21.4.4.36): the ISO 8601 extended form.
 /// An invalid Date is a RangeError.
-fn date_to_iso_string<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+fn date_to_iso_string<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(millis) = date_value(heap, call.receiver.as_tagged(heap)) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     let Some(broken) = break_down(millis) else {
-        raise!(vm, heap, state, VmError::InvalidTimeValue);
+        bail!(heap, state, VmError::InvalidTimeValue);
     };
-    state.handle_scope(|scope| {
+    Ok(state.handle_scope(|scope| {
         let text = format_iso(&broken);
         DenseString::from_utf8(heap, &scope, &text)
             .as_tagged(heap)
             .erase()
-    })
+    }))
 }
 
 /// `Date.prototype.toGMTString` / `toUTCString` (ES 21.4.4.43).
-fn date_to_gmt_string<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn date_to_gmt_string<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     format_with(ctx, call.receiver, args, format_gmt, "Invalid Date")
 }
 
 /// `Date.prototype.toString` (ES 21.4.4.41; UTC-formatted).
-fn date_to_string<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn date_to_string<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     format_with(ctx, call.receiver, args, format_date_string, "Invalid Date")
 }
 
 /// `Date.prototype.toJSON` (ES 21.4.4.37): `null` for non-finite time
 /// values, otherwise the result of invoking `this.toISOString()`.
-fn date_to_json<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn date_to_json<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let known = &ctx.runtime::<JSRuntime>().known;
     let HostCtx {
         vm, heap, state, ..
@@ -1208,22 +1325,23 @@ fn date_to_json<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged
         let object = scope.handle(this.as_tagged(heap));
         let primitive = match Object::to_primitive(vm, heap, state, object, Hint::Number) {
             Ok(value) => scope.handle(value),
-            Err(err) => return raise_runtime(heap, err),
+            Err(err) => return Err(err),
         };
         if primitive
             .as_tagged(heap)
             .as_number(heap)
             .is_some_and(|number| !number.is_finite())
         {
-            return vm.known().null.get(heap).erase();
+            return Ok(vm.known().null.get(heap).erase());
         }
         let name = known.strings.to_iso_string.get_handle(heap, &scope).erase();
-        let method = match Object::get_property(vm, heap, state, object, object, name, false) {
-            Ok(value) => scope.handle(value),
-            Err(err) => return raise_runtime(heap, err),
-        };
+        let method =
+            match Object::get_property(vm, heap, state, vm_core::GetRequest::new(object, name)) {
+                Ok(value) => scope.handle(value),
+                Err(err) => return Err(err),
+            };
         if !method.as_tagged(heap).is_callable(heap) {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         }
         let call_args = scope.stage(&[object.as_tagged(heap).erase()]);
         // Root the call result before dropping the heap borrow it carries:
@@ -1242,8 +1360,8 @@ fn date_to_json<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged
             Err(err) => Err(err),
         };
         match outcome {
-            Ok(value) => value.as_tagged(heap).erase(),
-            Err(err) => raise_runtime(heap, err),
+            Ok(value) => Ok(value.as_tagged(heap).erase()),
+            Err(err) => Err(err),
         }
     })
 }

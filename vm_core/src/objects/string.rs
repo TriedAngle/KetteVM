@@ -1,6 +1,6 @@
 use crate::{
     EdgeVisitable, GcSlot, Handle, HandleScope, Header, Heap, HeapObject, Key, Map, MapKind,
-    ObjectKind, OptionGcSlot, PropertyDescriptor, RawCell, SlotName, Smi, Tagged, Value, Visitor,
+    ObjectKind, OptionGcSlot, RawCell, SlotName, Smi, Tagged, Value, Visitor,
 };
 use core::{alloc::Layout, cell::UnsafeCell, cmp::Ordering};
 
@@ -393,44 +393,6 @@ impl<'a> StringRef<'a> {
         }
     }
 
-    /// ES 10.4.3.4 StringGetOwnProperty for a String primitive or wrapper:
-    /// `"length"` and in-range indices as full descriptors. The one-unit
-    /// value allocation happens after the string borrow is dropped.
-    pub fn own_descriptor<'s>(
-        heap: &mut Heap,
-        scope: &'s HandleScope<'_>,
-        receiver: Handle<'_, Value>,
-        key: Handle<'_, Value>,
-    ) -> Option<PropertyDescriptor<'s>> {
-        let (own, unit) = {
-            let s = StringRef::from_receiver(heap, receiver.as_tagged(heap))?;
-            let own = s.own_key(heap, key.as_tagged(heap).as_name())?;
-            let unit = match own {
-                StringOwn::Index(i) => Some(s.code_unit(heap, i)),
-                StringOwn::Length(_) => None,
-            };
-            (own, unit)
-        };
-        match own {
-            StringOwn::Length(len) => Some(PropertyDescriptor::Data {
-                value: scope.handle(Smi::new(len as i64).into_tagged()),
-                writable: false,
-                enumerable: false,
-                configurable: false,
-            }),
-            StringOwn::Index(_) => {
-                let unit = unit.expect("index descriptors carry their code unit");
-                let value = DenseString::from_units(heap, scope, &[unit]).erase();
-                Some(PropertyDescriptor::Data {
-                    value,
-                    writable: false,
-                    enumerable: true,
-                    configurable: false,
-                })
-            }
-        }
-    }
-
     /// The one-unit string an index load on a String primitive or wrapper
     /// yields (ES 5.4.3.1): `"ab"[1]` is "b". `None` for out-of-range keys
     /// and non-string receivers, which fall through to the ordinary path.
@@ -451,6 +413,9 @@ impl<'a> StringRef<'a> {
             }
             (i < s.len()).then(|| s.code_unit(heap, i))?
         };
+        if (unit as usize) < 256 {
+            return Some(heap.known().latin1_chars.get(heap).at(heap, unit as usize));
+        }
         Some(
             DenseString::from_units(heap, scope, &[unit])
                 .as_tagged(heap)

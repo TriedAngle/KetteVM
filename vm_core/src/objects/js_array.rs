@@ -2,8 +2,8 @@
 //! and the ToUint32/ToNumber pair ArraySetLength needs.
 
 use crate::{
-    Convert, Handle, HandleScope, Heap, Object, PartialDescriptor, ProxyObject, Result,
-    ShouldThrow, Smi, StringRef, Tagged, ThreadState, VM, Value, VmError, bail,
+    Convert, Handle, HandleScope, Heap, Object, ProxyObject, Result, StringRef, Tagged,
+    ThreadState, VM, Value, VmError, bail,
 };
 
 impl Object {
@@ -55,7 +55,10 @@ impl Object {
         // TODO: typed-array fast path once [[TypedArrayName]] exists.
         let length_key = heap.known().strings.length.get_handle(heap, scope).erase();
         let length_value = scope.handle(Self::get_property(
-            vm, heap, state, obj, obj, length_key, false,
+            vm,
+            heap,
+            state,
+            crate::GetRequest::new(obj, length_key),
         )?);
         let length = Self::to_numeric(vm, heap, state, length_value)?;
         Ok(length.clamp(0.0, 9_007_199_254_740_991.0) as u64)
@@ -74,99 +77,8 @@ impl Object {
         let new_len = Convert::number_to_uint32(Self::to_numeric(vm, heap, state, value)?);
         let number_len = Self::to_numeric(vm, heap, state, value)?;
         if number_len != new_len as f64 {
-            bail!(vm, heap, state, VmError::InvalidArrayLength);
+            bail!(heap, state, VmError::InvalidArrayLength);
         }
         Ok(new_len)
-    }
-
-    /// ArraySetLength ( array, propertyDesc )
-    /// [ES 10.4.2.4](https://tc39.es/ecma262/#sec-arraysetlength)
-    /// Applies a `"length"` descriptor: coerces the new length, deletes
-    /// elements when shrinking, and defers `[[Writable]]: false` until after
-    /// the deletion pass.
-    pub fn array_set_length<'s>(
-        vm: &VM,
-        heap: &mut Heap,
-        state: &ThreadState,
-        scope: &'s HandleScope<'_>,
-        array: Handle<'_, Object>,
-        partial: PartialDescriptor<'s>,
-        should_throw: ShouldThrow,
-    ) -> Result<bool> {
-        if partial.is_accessor_descriptor()
-            || partial.configurable == Some(true)
-            || partial.enumerable == Some(true)
-        {
-            return should_throw.reject(vm, heap, state);
-        }
-        let length_name = heap.known().strings.length.get_handle(heap, scope);
-        let length_value = scope.handle(length_name.as_tagged(heap).erase());
-        let array_value = scope.handle(array.as_tagged(heap).erase());
-        let Some(value) = partial.value else {
-            let current = Self::own_property_ordinary(heap, scope, array_value, length_value);
-            return Self::define_own_property_apply(
-                Some(vm),
-                Some(state),
-                heap,
-                scope,
-                array,
-                length_name,
-                current,
-                &partial,
-                should_throw,
-            );
-        };
-        let new_len = Self::anything_to_array_length(vm, heap, state, value)?;
-        // the descriptor is read after the coercions: re-entrant code
-        // may have changed the length or its writability
-        let old_len = array.as_tagged(heap).length();
-        let writable = array.as_tagged(heap).map(heap).length_writable(heap);
-        let new_len = new_len as usize;
-        if new_len >= old_len {
-            let value = scope.handle(Smi::new(new_len as i64).into_tagged());
-            let coerced = PartialDescriptor {
-                value: Some(value),
-                ..partial
-            };
-            let current = Self::own_property_ordinary(heap, scope, array_value, length_value);
-            return Self::define_own_property_apply(
-                Some(vm),
-                Some(state),
-                heap,
-                scope,
-                array,
-                length_name,
-                current,
-                &coerced,
-                should_throw,
-            );
-        }
-        if !writable {
-            return should_throw.reject(vm, heap, state);
-        }
-        let shrunk = Self::set_array_length(heap, scope, &array, new_len);
-        if partial.writable == Some(false) {
-            let attrs = PartialDescriptor {
-                writable: Some(false),
-                ..PartialDescriptor::default()
-            };
-            let current = Self::own_property_ordinary(heap, scope, array_value, length_value);
-            Self::define_own_property_apply(
-                Some(vm),
-                Some(state),
-                heap,
-                scope,
-                array,
-                length_name,
-                current,
-                &attrs,
-                should_throw,
-            )?;
-        }
-        if shrunk {
-            Ok(true)
-        } else {
-            should_throw.reject(vm, heap, state)
-        }
     }
 }

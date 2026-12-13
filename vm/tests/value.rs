@@ -114,8 +114,7 @@ mod tagged {
     #[test]
     fn heap_object_classification() {
         let mut thread = test_vm();
-        thread.handle_scope(|thread, scope| {
-            let (vm, heap, _) = thread.split();
+        thread.handle_scope(|vm, heap, _, scope| {
             let interned = vm.interner().intern_str(heap, &scope, "x");
             let tagged = interned.as_tagged(heap);
 
@@ -130,8 +129,7 @@ mod tagged {
     #[test]
     fn maybe_weak_roundtrip() {
         let mut thread = test_vm();
-        thread.handle_scope(|thread, scope| {
-            let (vm, heap, _) = thread.split();
+        thread.handle_scope(|vm, heap, _, scope| {
             let interned = vm.interner().intern_str(heap, &scope, "x");
             let strong = interned.as_tagged(heap);
 

@@ -1,8 +1,8 @@
 use super::{JitInstall, JitInstallResult};
 use crate::{
     Args, CallInfo, CallableInfoObject, Convert, Errors, FixedByteArray, Handle, HandleScope,
-    HandleSlice, Heap, HostCtx, KetteTools, Map, MapInit, MapKind, Object, PropertyDescriptor,
-    SetupError, Smi, StringRef, Tagged, VM, Value, VmError,
+    HandleSlice, Heap, HostCtx, KetteTools, Map, MapInit, MapKind, Object, Result as VmResult,
+    SetupError, SlotFlags, Smi, StringRef, Tagged, VM, Value, VmError,
 };
 use bytecode::{OPERAND_SIZES_NARROW, OPERAND_SIZES_WIDE, Opcode, Operand};
 use std::time::Duration;
@@ -21,8 +21,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
     let stats = vm.register_native(jit_stats);
 
     let mut thread = vm.attach();
-    thread.handle_scope(|thread, scope| {
-        let (vm, heap, _state) = thread.split();
+    thread.handle_scope(|vm, heap, _, scope| {
         let primitives = KetteTools::primitives(heap, vm.interner(), &scope)
             .expect("KetteTools primitives are installed before the jit tools");
         let prototype = heap
@@ -55,39 +54,47 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             ("stats", stats, 0),
         ];
         for (name, index, arity) in methods {
-            Object::add_method(vm, heap, &scope, namespace, name, index, arity);
+            Object::install_method(vm, heap, &scope, namespace, name, index, arity);
         }
 
-        let name = vm.interner().intern_str(heap, &scope, "jit");
-        let name = scope.handle(name.as_tagged(heap));
-        Object::define_own_property_ordinary(
+        Object::install_data(
+            vm,
             heap,
             &scope,
             primitives,
-            name,
-            PropertyDescriptor::data(namespace.erase()),
-        )
-        .expect("install jit primitive");
+            "jit",
+            namespace.erase(),
+            SlotFlags::DATA,
+        );
     });
     Ok(())
 }
 
-fn jit_register<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn jit_register<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     if !vm.register_jit() {
-        return Errors::raise_with(vm, heap, state, VmError::EvalError, "JIT is disabled");
+        return Err(Errors::throw_with(
+            heap,
+            state,
+            VmError::EvalError,
+            "JIT is disabled",
+        ));
     }
-    call.receiver.as_tagged(heap)
+    Ok(call.receiver.as_tagged(heap))
 }
 
-fn jit_wake<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn jit_wake<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> VmResult<Tagged<'a, Value>> {
     ctx.vm.jit().wake();
-    ctx.heap.known().undefined.get(ctx.heap).erase()
+    Ok(ctx.heap.known().undefined.get(ctx.heap).erase())
 }
 
-fn jit_wait<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn jit_wait<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> VmResult<Tagged<'a, Value>> {
     let HostCtx { vm, heap, .. } = ctx;
     let millis = args
         .get_handle(heap, 0)
@@ -96,10 +103,14 @@ fn jit_wait<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a,
         .unwrap_or(1000);
     let millis = millis.max(0) as u64;
     let ready = heap.enter_syscall(|| vm.jit().wait(Duration::from_millis(millis)));
-    Convert::boolean(heap, ready)
+    Ok(Convert::boolean(heap, ready))
 }
 
-fn jit_next_batch<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn jit_next_batch<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -110,7 +121,7 @@ fn jit_next_batch<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagg
         .unwrap_or(16)
         .clamp(0, 256) as usize;
     let batch = vm.jit().take_batch(max);
-    state.handle_scope(|scope| {
+    Ok(state.handle_scope(|scope| {
         let mut records = Vec::with_capacity(batch.len());
         for item in batch {
             let values = [
@@ -122,10 +133,14 @@ fn jit_next_batch<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagg
         }
         let staged = scope.stage_handles(&records);
         heap.new_array(&scope, staged).erase()
-    })
+    }))
 }
 
-fn jit_install_batch<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn jit_install_batch<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -188,7 +203,7 @@ fn jit_install_batch<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> T
     }
 
     results.extend(vm.jit().install_batch(installs));
-    state.handle_scope(|scope| {
+    Ok(state.handle_scope(|scope| {
         let mut records = Vec::with_capacity(results.len());
         for result in results {
             let mut values = Vec::with_capacity(3);
@@ -208,10 +223,10 @@ fn jit_install_batch<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> T
         }
         let staged = scope.stage_handles(&records);
         heap.new_array(&scope, staged).erase()
-    })
+    }))
 }
 
-fn jit_fail<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn jit_fail<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> VmResult<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -221,21 +236,20 @@ fn jit_fail<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a,
         .to_i64()
         .and_then(|token| u32::try_from(token).ok())
     else {
-        return Errors::raise_with(
-            vm,
+        return Err(Errors::throw_with(
             heap,
             state,
             VmError::InvalidOperandType,
             "jit.fail expects a token",
-        );
+        ));
     };
     let message = StringRef::try_from(heap, args.get_handle(heap, 1).as_tagged(heap))
         .map(|message| message.to_rust_string(heap))
         .unwrap_or_default();
-    Convert::boolean(heap, vm.jit().fail(token, &message))
+    Ok(Convert::boolean(heap, vm.jit().fail(token, &message)))
 }
 
-fn jit_retry<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn jit_retry<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> VmResult<Tagged<'a, Value>> {
     let HostCtx { vm, heap, .. } = ctx;
     let ok = args
         .get_handle(heap, 0)
@@ -243,10 +257,14 @@ fn jit_retry<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a
         .to_i64()
         .and_then(|token| u32::try_from(token).ok())
         .is_some_and(|token| vm.jit().retry(token));
-    Convert::boolean(heap, ok)
+    Ok(Convert::boolean(heap, ok))
 }
 
-fn jit_describe<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn jit_describe<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -258,32 +276,34 @@ fn jit_describe<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged
             value.get_as::<CallableInfoObject>(heap)
         };
         let Some(info) = info else {
-            return Errors::raise_with(
-                vm,
+            return Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::InvalidOperandType,
                 "jit.describe expects a function or callable info",
-            );
+            ));
         };
         let token = info
             .jit_entry()
             .map(|entry| unsafe { entry.as_ref() }.token())
             .map_or(-1, |token| token as i64);
         match snapshot(vm, heap, &scope, scope.handle(info), token, -1) {
-            Some(record) => record.as_tagged(heap),
-            None => Errors::raise_with(
-                vm,
+            Some(record) => Ok(record.as_tagged(heap)),
+            None => Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::InvalidOperandType,
                 "jit.describe expects a bytecode function",
-            ),
+            )),
         }
     })
 }
 
-fn jit_request_info<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn jit_request_info<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -293,36 +313,33 @@ fn jit_request_info<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Ta
         .to_i64()
         .and_then(|token| u32::try_from(token).ok())
     else {
-        return Errors::raise_with(
-            vm,
+        return Err(Errors::throw_with(
             heap,
             state,
             VmError::InvalidOperandType,
             "jit.requestInfo expects a token",
-        );
+        ));
     };
     let Some(slot) = vm.jit().request_info_slot(token) else {
-        return Errors::raise_with(
-            vm,
+        return Err(Errors::throw_with(
             heap,
             state,
             VmError::InvalidOperandType,
             "jit.requestInfo expects an active request token",
-        );
+        ));
     };
     state.handle_scope(|scope| {
         // Safety: the request keeps this slot rooted and updated until
         // install/fail, and the slot is visited by the GC.
         let info = unsafe { Handle::<CallableInfoObject>::from_location(slot) };
         match snapshot(vm, heap, &scope, info, token as i64, -1) {
-            Some(record) => record.as_tagged(heap),
-            None => Errors::raise_with(
-                vm,
+            Some(record) => Ok(record.as_tagged(heap)),
+            None => Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::InvalidOperandType,
                 "jit request has no bytecode",
-            ),
+            )),
         }
     })
 }
@@ -403,11 +420,15 @@ fn snapshot<'s>(
     Some(scope.handle(heap.new_array(scope, staged).erase()))
 }
 
-fn jit_opcode_table<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn jit_opcode_table<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    _args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    state.handle_scope(|scope| {
+    Ok(state.handle_scope(|scope| {
         let null = heap.known().null.get_handle(heap, &scope).erase();
         let mut records = Vec::with_capacity(256);
         for byte in 0..=u8::MAX {
@@ -457,15 +478,19 @@ fn jit_opcode_table<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> T
         }
         let staged = scope.stage_handles(&records);
         heap.new_array(&scope, staged).erase()
-    })
+    }))
 }
 
-fn jit_stats<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn jit_stats<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    _args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let stats = vm.jit().stats();
-    state.handle_scope(|scope| {
+    Ok(state.handle_scope(|scope| {
         let values = [
             Convert::boolean(heap, stats.enabled),
             Smi::new(stats.pending as i64).into_tagged(),
@@ -479,5 +504,5 @@ fn jit_stats<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> Tagged<'
         ];
         let staged = scope.stage(&values);
         heap.new_array(&scope, staged).erase()
-    })
+    }))
 }

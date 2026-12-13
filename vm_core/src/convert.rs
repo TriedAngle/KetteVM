@@ -176,7 +176,7 @@ impl Convert {
         value: Handle<'_, Value>,
     ) -> Result<Handle<'s, Object>> {
         if value.as_tagged(heap).is_nullish(heap) {
-            bail!(vm, heap, state, VmError::CannotConvertNullishToObject);
+            bail!(heap, state, VmError::CannotConvertNullishToObject);
         }
         if !value.as_tagged(heap).is_primitive(heap) {
             let obj = value
@@ -192,7 +192,7 @@ impl Convert {
             known.symbol_wrapper_map.get(heap)
         } else {
             // TODO: BigInt and any future primitive wrapper kinds.
-            bail!(vm, heap, state, VmError::CannotConvertToObject);
+            bail!(heap, state, VmError::CannotConvertToObject);
         };
         let map = scope.handle(map);
         let value = scope.handle(value.as_tagged(heap));
@@ -351,7 +351,7 @@ impl Convert {
     /// The input is rooted first; the result is anchored at the `&mut Heap`
     /// borrow.
     pub fn to_string<'a>(
-        vm: &VM,
+        _vm: &VM,
         heap: &'a mut Heap,
         state: &ThreadState,
         scope: &HandleScope<'_>,
@@ -393,7 +393,7 @@ impl Convert {
             return Ok(s.as_tagged(heap).erase());
         }
         // Symbols (and anything else reaching this point) are a TypeError.
-        bail!(vm, heap, state, VmError::CannotConvertSymbolToString)
+        bail!(heap, state, VmError::CannotConvertSymbolToString)
     }
 
     /// ES 6.1.6.1.20 `Number::toString`. Rust's `Display` for `f64` stays

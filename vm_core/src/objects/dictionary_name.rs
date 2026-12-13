@@ -1,6 +1,7 @@
 use crate::{
     Atom, DETAILS_ACCESSOR, DETAILS_DATA, EdgeVisitable, GcSlot, Handle, HandleScope, Header, Heap,
-    HeapObject, NumberDictionary, ObjectKind, SlotName, Smi, StringRef, Tagged, Value, Visitor,
+    HeapObject, Map, MapInit, MapKind, NumberDictionary, Object, ObjectKind, SlotFlags, SlotName,
+    Smi, StringRef, Tagged, Value, Visitor,
 };
 use core::alloc::Layout;
 
@@ -360,6 +361,64 @@ impl NameDictionary {
         dict.as_tagged(heap)
             .rehash_into(heap, fresh.as_tagged(heap));
         fresh
+    }
+
+    /// Migrate a fast-properties object to a `NameDictionary` backing store.
+    /// Returns the old map so the caller can invalidate dependent prototype chains.
+    pub fn migrate_object<'s>(
+        heap: &mut Heap,
+        scope: &'s HandleScope<'_>,
+        receiver: Handle<'_, Object>,
+    ) -> Handle<'s, Map> {
+        let (old_map, kind, prototype, rows) = {
+            let obj = receiver.as_tagged(heap);
+            let map = obj.map(heap);
+            let rows: Vec<(Handle<'_, SlotName>, SlotFlags, Handle<'_, Value>)> = map
+                .descriptors()
+                .iter()
+                .map(|d| {
+                    let value = if d.flags().is_accessor() {
+                        d.value.get(heap)
+                    } else {
+                        obj.slot(heap, d.offset()).get(heap)
+                    };
+                    (scope.handle(d.name(heap)), d.flags(), scope.handle(value))
+                })
+                .collect();
+            (
+                scope.handle(map),
+                map.kind(),
+                scope.handle(map.prototype.get(heap)),
+                rows,
+            )
+        };
+        let map = heap.allocate_handle::<Map>(
+            MapInit {
+                kind: kind.union(MapKind::PROPERTIES_DICTIONARY),
+                value_slot_count: 0,
+                descriptors: &[],
+                prototype,
+            },
+            scope,
+        );
+        let mut dict = heap.allocate_handle::<NameDictionary>(
+            NameDictionaryInit {
+                capacity: Self::compute_capacity(rows.len()),
+            },
+            scope,
+        );
+        for (name, flags, value) in &rows {
+            dict = Self::insert(heap, scope, &dict, *name, *value, flags.bits() as i64);
+        }
+        let slots = heap.allocate_hole_array(1).as_handle(scope);
+        slots
+            .as_tagged(heap)
+            .set(heap, 0, dict.as_tagged(heap).erase());
+        let obj = receiver.as_tagged(heap);
+        let host = obj.erase();
+        obj.slots.set(heap, host, slots.as_tagged(heap));
+        obj.header.set_map(heap, host, map.as_tagged(heap));
+        old_map
     }
 }
 

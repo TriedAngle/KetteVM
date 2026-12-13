@@ -1,6 +1,6 @@
 use vm_core::{
     Args, CallInfo, Convert, DenseString, Errors, Handle, HandleScope, Heap, HostCtx, Map, Object,
-    Tagged, ThreadState, VM, Value, VmError, raise, rt_try,
+    Tagged, ThreadState, VM, Value, VmError, bail,
 };
 
 use crate::register_natives;
@@ -20,7 +20,11 @@ register_natives! {
 /// `Error ( message [ , options ] )`
 /// [ES 20.5.1.1](https://tc39.es/ecma262/#sec-error-constructor)
 /// Creates an Error object with non-enumerable `message` and `cause`.
-fn error_constructor<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn error_constructor<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -36,7 +40,7 @@ fn eval_error_constructor<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -52,7 +56,7 @@ fn range_error_constructor<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -68,7 +72,7 @@ fn reference_error_constructor<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -84,7 +88,7 @@ fn syntax_error_constructor<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -100,7 +104,7 @@ fn type_error_constructor<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -116,7 +120,7 @@ fn uri_error_constructor<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -135,71 +139,72 @@ fn make_error<'a>(
     new_target: Option<Handle<'_, Value>>,
     map: Handle<'_, Map>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let message = args.get_handle(heap, 0);
     let options = args.get_handle(heap, 1);
-    let error = scope.handle(rt_try!(
-        heap,
-        Errors::create(vm, heap, state, new_target, map, message, options)
-    ));
-    error.as_tagged(heap).erase()
+    let error = scope.handle(Errors::create(
+        vm, heap, state, new_target, map, message, options,
+    )?);
+    Ok(error.as_tagged(heap).erase())
 }
 
 /// `Error.isError ( arg )`
 /// [ES 20.5.2.1](https://tc39.es/ecma262/#sec-error.iserror)
 /// True when `arg` is an Object with an [[ErrorData]] slot.
-fn error_is_error<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn error_is_error<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx { heap, .. } = ctx;
     let arg = args.get(heap, 0);
     let is_error = arg
         .as_heap_object()
         .is_some_and(|object| object.map(heap).kind().is_error());
-    Convert::boolean(heap, is_error)
+    Ok(Convert::boolean(heap, is_error))
 }
 
 /// `Error.prototype.toString ( )`
 /// [ES 20.5.3.4](https://tc39.es/ecma262/#sec-error.prototype.tostring)
 /// Returns `"name: message"`, omitting either part when it is empty.
-fn error_to_string<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn error_to_string<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
         let receiver = scope.handle(call.receiver.as_tagged(heap));
         if receiver.as_tagged(heap).is_primitive(heap) {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         }
         let name_key = vm.known().strings.name.get_handle(heap, &scope).erase();
         let name_default = vm.interner().intern_str(heap, &scope, "Error").erase();
-        let name = rt_try!(
-            heap,
-            string_property(vm, heap, state, &scope, receiver, name_key, name_default)
-        );
+        let name = string_property(vm, heap, state, &scope, receiver, name_key, name_default)?;
         let message_key = vm.known().strings.message.get_handle(heap, &scope).erase();
         let message_default = vm.known().strings.empty.get_handle(heap, &scope).erase();
-        let message = rt_try!(
+        let message = string_property(
+            vm,
             heap,
-            string_property(
-                vm,
-                heap,
-                state,
-                &scope,
-                receiver,
-                message_key,
-                message_default,
-            )
-        );
+            state,
+            &scope,
+            receiver,
+            message_key,
+            message_default,
+        )?;
         if name.as_tagged(heap).is_empty_string(heap) {
-            return message.as_tagged(heap).erase();
+            return Ok(message.as_tagged(heap).erase());
         }
         if message.as_tagged(heap).is_empty_string(heap) {
-            return name.as_tagged(heap).erase();
+            return Ok(name.as_tagged(heap).erase());
         }
         let separator = vm.interner().intern_str(heap, &scope, ": ").erase();
         let head = DenseString::concat(heap, &scope, name, separator);
-        DenseString::concat(heap, &scope, head.erase(), message)
+        Ok(DenseString::concat(heap, &scope, head.erase(), message)
             .as_tagged(heap)
-            .erase()
+            .erase())
     })
 }
 
@@ -214,7 +219,10 @@ fn string_property<'s>(
     default: Handle<'s, Value>,
 ) -> vm_core::Result<Handle<'s, Value>> {
     let value = scope.handle(Object::get_property(
-        vm, heap, state, receiver, receiver, key, false,
+        vm,
+        heap,
+        state,
+        vm_core::GetRequest::new(receiver, key),
     )?);
     if value.as_tagged(heap) == vm.known().undefined.get(heap) {
         return Ok(default);

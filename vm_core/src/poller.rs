@@ -1,12 +1,6 @@
-//! Native readiness poller primitives.
-//!
-//! The poller itself is driven from Kette: `wait` only owns the blocking
-//! syscall. Registrations live in Kette so the reactor can wake guest threads
-//! through the scheduler.
-
 use crate::{
     Args, CallInfo, Errors, HandleSlice, Heap, HostCtx, KetteTools, Map, MapInit, MapKind, Object,
-    PropertyDescriptor, SetupError, Smi, Tagged, VM, Value, VmError,
+    Result as VmResult, SetupError, SlotFlags, Smi, Tagged, VM, Value, VmError, bail,
 };
 use std::io;
 
@@ -28,8 +22,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
     let nonblocking = vm.register_native(poller_set_nonblocking);
 
     let mut thread = vm.attach();
-    thread.handle_scope(|thread, scope| {
-        let (vm, heap, _state) = thread.split();
+    thread.handle_scope(|vm, heap, _, scope| {
         let primitives = KetteTools::primitives(heap, vm.interner(), &scope)
             .expect("KetteTools primitives are installed before the poller");
         let prototype = heap
@@ -57,7 +50,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             ("setNonBlocking", nonblocking, 1),
         ];
         for (name, index, arity) in methods {
-            Object::add_method(vm, heap, &scope, namespace, name, index, arity);
+            Object::install_method(vm, heap, &scope, namespace, name, index, arity);
         }
 
         let constants = [
@@ -70,38 +63,31 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             ("hup", HUP),
         ];
         for (name, value) in constants {
-            let name = vm.interner().intern_str(heap, &scope, name);
-            let name = scope.handle(name.as_tagged(heap));
             let value = scope.handle(Smi::new(value).into_tagged());
-            Object::define_own_property_ordinary(
-                heap,
-                &scope,
-                namespace,
-                name,
-                PropertyDescriptor::data(value),
-            )
-            .expect("install poller constant");
+            Object::install_data(vm, heap, &scope, namespace, name, value, SlotFlags::DATA);
         }
 
-        let name = vm.interner().intern_str(heap, &scope, "poller");
-        let name = scope.handle(name.as_tagged(heap));
-        Object::define_own_property_ordinary(
+        Object::install_data(
+            vm,
             heap,
             &scope,
             primitives,
-            name,
-            PropertyDescriptor::data(namespace.erase()),
-        )
-        .expect("install poller primitive");
+            "poller",
+            namespace.erase(),
+            SlotFlags::DATA,
+        );
     });
     Ok(())
 }
 
-fn os_error<'a>(ctx: HostCtx<'a>, error: io::Error) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
-    Errors::raise_with(vm, heap, state, VmError::OsError, &error.to_string())
+fn os_error<'a>(ctx: HostCtx<'a>, error: io::Error) -> VmResult<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
+    Err(Errors::throw_with(
+        heap,
+        state,
+        VmError::OsError,
+        &error.to_string(),
+    ))
 }
 
 fn number(heap: &Heap, args: Args, index: usize) -> Option<i64> {
@@ -109,73 +95,79 @@ fn number(heap: &Heap, args: Args, index: usize) -> Option<i64> {
 }
 
 /// `poller.create()` -> `[fd, wake]`
-fn poller_create<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn poller_create<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    _args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     match imp::create() {
         Ok((fd, wake)) => {
             let HostCtx { heap, state, .. } = ctx;
-            state.handle_scope(|scope| {
+            Ok(state.handle_scope(|scope| {
                 let values = scope.stage(&[
                     Smi::new(fd as i64).into_tagged(),
                     Smi::new(wake as i64).into_tagged(),
                 ]);
                 heap.new_array(&scope, values).erase()
-            })
+            }))
         }
         Err(error) => os_error(ctx, error),
     }
 }
 
 /// `poller.ctl(fd, op, target, events, id)` -> status
-fn poller_ctl<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+fn poller_ctl<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> VmResult<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(fd) = number(heap, args, 0) else {
-        return Errors::raise_with(
-            vm,
+        bail!(
             heap,
             state,
             VmError::InvalidOperandType,
-            "poller.ctl expects an fd",
+            "poller.ctl expects an fd"
         );
     };
     let Some(op) = number(heap, args, 1) else {
-        return Errors::raise_with(
-            vm,
+        bail!(
             heap,
             state,
             VmError::InvalidOperandType,
-            "poller.ctl expects an op",
+            "poller.ctl expects an op"
         );
     };
     let Some(target) = number(heap, args, 2) else {
-        return Errors::raise_with(
-            vm,
+        bail!(
             heap,
             state,
             VmError::InvalidOperandType,
-            "poller.ctl expects a target fd",
+            "poller.ctl expects a target fd"
         );
     };
     let events = number(heap, args, 3).unwrap_or(0);
     let id = number(heap, args, 4).unwrap_or(0);
     let status = imp::ctl(fd as i32, op, target as i32, events, id as u64)
         .unwrap_or_else(|error| error.raw_os_error().unwrap_or(-1));
-    Smi::new(status as i64).into_tagged()
+    Ok(Smi::new(status as i64).into_tagged())
 }
 
 /// `poller.wait(fd, wake, timeoutMs)` -> `[id, mask, ...]`
-fn poller_wait<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn poller_wait<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let fd = number(ctx.heap, args, 0);
     let wake = number(ctx.heap, args, 1).unwrap_or(-1);
     let timeout = number(ctx.heap, args, 2).unwrap_or(-1);
     let Some(fd) = fd else {
-        return Errors::raise_with(
-            ctx.vm,
+        bail!(
             ctx.heap,
             ctx.state,
             VmError::InvalidOperandType,
-            "poller.wait expects an fd",
+            "poller.wait expects an fd"
         );
     };
     let events = ctx
@@ -184,7 +176,7 @@ fn poller_wait<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<
     match events {
         Ok(events) => {
             let HostCtx { heap, state, .. } = ctx;
-            state.handle_scope(|scope| {
+            Ok(state.handle_scope(|scope| {
                 let mut values = Vec::with_capacity(events.len() * 2);
                 for (id, mask) in events {
                     values.push(Smi::new(id as i64).into_tagged());
@@ -192,38 +184,43 @@ fn poller_wait<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<
                 }
                 let values = scope.stage(&values);
                 heap.new_array(&scope, values).erase()
-            })
+            }))
         }
         Err(error) => os_error(ctx, error),
     }
 }
 
 /// `poller.wake(fd, wake)` -> nil
-fn poller_wake<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+fn poller_wake<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> VmResult<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(fd) = number(heap, args, 0) else {
-        return Errors::raise_with(
-            vm,
+        bail!(
             heap,
             state,
             VmError::InvalidOperandType,
-            "poller.wake expects an fd",
+            "poller.wake expects an fd"
         );
     };
     let wake = number(heap, args, 1).unwrap_or(-1);
     let _ = imp::wake(fd as i32, wake as i32);
-    heap.known().undefined.get(heap).erase()
+    Ok(heap.known().undefined.get(heap).erase())
 }
 
 /// `poller.close(fd, wake)` -> nil
-fn poller_close<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn poller_close<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx { heap, .. } = ctx;
     let fd = number(heap, args, 0).unwrap_or(-1) as i32;
     let wake = number(heap, args, 1).unwrap_or(-1) as i32;
     imp::close(fd, wake);
-    heap.known().undefined.get(heap).erase()
+    Ok(heap.known().undefined.get(heap).erase())
 }
 
 /// `poller.setNonBlocking(fd)` -> nil
@@ -231,17 +228,14 @@ fn poller_set_nonblocking<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+) -> VmResult<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(fd) = number(heap, args, 0) else {
-        return Errors::raise_with(
-            vm,
+        bail!(
             heap,
             state,
             VmError::InvalidOperandType,
-            "setNonBlocking expects an fd",
+            "setNonBlocking expects an fd"
         );
     };
     #[cfg(unix)]
@@ -249,24 +243,23 @@ fn poller_set_nonblocking<'a>(
         let flags = libc::fcntl(fd as i32, libc::F_GETFL);
         if flags < 0 {
             let error = io::Error::last_os_error();
-            return Errors::raise_with(vm, heap, state, VmError::OsError, &error.to_string());
+            bail!(heap, state, VmError::OsError, &error.to_string());
         }
         if libc::fcntl(fd as i32, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
             let error = io::Error::last_os_error();
-            return Errors::raise_with(vm, heap, state, VmError::OsError, &error.to_string());
+            bail!(heap, state, VmError::OsError, &error.to_string());
         }
     }
     #[cfg(not(unix))]
     {
-        return Errors::raise_with(
-            vm,
+        bail!(
             heap,
             state,
             VmError::OsError,
-            "setNonBlocking is not implemented",
+            "setNonBlocking is not implemented"
         );
     }
-    heap.known().undefined.get(heap).erase()
+    Ok(heap.known().undefined.get(heap).erase())
 }
 
 #[cfg(target_os = "linux")]

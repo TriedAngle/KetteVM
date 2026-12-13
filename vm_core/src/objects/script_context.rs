@@ -1,8 +1,8 @@
 use crate::{
-    ContextInit, ContextObject, DenseString, EdgeVisitable, GcSlot, Handle, HandleScope,
-    HandleSlice, Header, Heap, HeapObject, INFO_GLOBAL, ObjectKind, Result, SCOPE_DECLARATION,
-    SCOPE_SCRIPT, ScopeInfo, ScopeInfoInit, Smi, Tagged, VM, Value, Visitor, VmError,
-    info_is_immutable, info_is_lexical,
+    ContextInit, ContextObject, DenseString, EdgeVisitable, FeedbackVector, GcSlot, Handle,
+    HandleScope, HandleSlice, Header, Heap, HeapObject, INFO_GLOBAL, ObjectKind, Result,
+    SCOPE_DECLARATION, SCOPE_SCRIPT, ScopeInfo, ScopeInfoInit, Smi, Tagged, VM, Value, Visitor,
+    VmError, info_is_immutable, info_is_lexical,
 };
 use core::alloc::Layout;
 
@@ -456,4 +456,82 @@ pub fn global_lexical_set_in<'a>(
         slot_index: found.slot_index,
         info: found.info,
     }))
+}
+
+const GLOBAL_LEXICAL_TAG: i64 = 11;
+
+pub enum GlobalLexicalProbe<'h> {
+    Value(Tagged<'h, Value>),
+    Uninitialized,
+}
+
+#[inline]
+fn read_global_lexical_site<'h>(
+    heap: &'h Heap,
+    vector: Tagged<'h, FeedbackVector>,
+    slot: usize,
+) -> Option<(Tagged<'h, ContextObject>, usize, i64)> {
+    let context = vector
+        .read_site(heap, slot)
+        .as_strong()?
+        .get_as::<ContextObject>(heap)?;
+    let encoded = vector.read_site(heap, slot + 1).to_i64()?;
+    if (encoded & 0xff) != GLOBAL_LEXICAL_TAG {
+        return None;
+    }
+    let payload = encoded >> 8;
+    Some((
+        context,
+        (payload & 0xffff_ffff) as usize,
+        (payload >> 32) & 0xff,
+    ))
+}
+
+#[inline]
+pub fn probe_global_lexical<'h>(
+    heap: &'h Heap,
+    vector: Tagged<'h, FeedbackVector>,
+    slot: usize,
+) -> Option<GlobalLexicalProbe<'h>> {
+    let (context, slot_index, _) = read_global_lexical_site(heap, vector, slot)?;
+    let value = context.slots.get(heap).at(heap, slot_index);
+    Some(if value == heap.known().the_hole.get(heap).erase() {
+        GlobalLexicalProbe::Uninitialized
+    } else {
+        GlobalLexicalProbe::Value(value)
+    })
+}
+
+#[inline]
+pub fn store_global_lexical<'h>(
+    heap: &'h Heap,
+    vector: Tagged<'h, FeedbackVector>,
+    slot: usize,
+    value: Tagged<'h, Value>,
+) -> Option<Tagged<'h, Value>> {
+    let (context, slot_index, info) = read_global_lexical_site(heap, vector, slot)?;
+    let slots = context.slots.get(heap);
+    let binding = slots.as_ref().element_slot(slot_index);
+    if binding.get(heap) == heap.known().the_hole.get(heap).erase() || info_is_immutable(info) {
+        return None;
+    }
+    binding.set(heap, context.erase(), value);
+    Some(value)
+}
+
+pub fn record_global_lexical(
+    heap: &Heap,
+    vector: Tagged<'_, FeedbackVector>,
+    slot: usize,
+    context: Tagged<'_, ContextObject>,
+    slot_index: usize,
+    info: i64,
+) {
+    let host = vector.erase();
+    let payload = (slot_index as i64 & 0xffff_ffff) | ((info & 0xff) << 32);
+    let handler = Smi::new(GLOBAL_LEXICAL_TAG | (payload << 8));
+    vector.write_site(heap, slot, |heap, state, handler_slot| {
+        handler_slot.set_release(heap, host, handler.into_tagged());
+        state.set_release(heap, host, context.erase());
+    });
 }

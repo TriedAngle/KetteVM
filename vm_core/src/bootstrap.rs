@@ -1,11 +1,11 @@
 use crate::ffi::FfiTypes;
 use crate::{
     AccessorInfo, AccessorInfoInit, Cell, CellInit, ContextInit, ContextObject, DenseString,
-    EdgeVisitable, ElementsKind, FixedArray, GcSlot, Handle, HandleData, HandleScope, HandleSlice,
-    Heap, Map, MapInit, MapKind, NameToIndexHashTable, NameToIndexHashTableInit, Object,
-    ObjectInit, PropertyDescriptor, ScopeInfo, ScopeInfoInit, ScriptContextTable,
-    ScriptContextTableInit, SiblingChange, SlotFlags, SlotName, Smi, StringInterner, Symbol,
-    Tagged, Transition, Value, Visitor,
+    EdgeVisitable, Edit, ElementsKind, FixedArray, GcSlot, Handle, HandleData, HandleScope,
+    HandleSlice, Heap, Map, MapInit, MapKind, NameToIndexHashTable, NameToIndexHashTableInit,
+    Object, ObjectInit, PropertyDescriptor, ScopeInfo, ScopeInfoInit, ScriptContextTable,
+    ScriptContextTableInit, SlotFlags, SlotName, Smi, StringInterner, Symbol, Tagged, Transition,
+    Value, Visitor,
 };
 use core::ptr::NonNull;
 
@@ -13,10 +13,6 @@ pub struct WellKnown {
     // vm internal machinery: sentinels, canonical empties, builtin maps
     pub map_map: GcSlot<Map>,
     pub the_hole: GcSlot<Object>,
-    /// Never user-visible: a call returning it signals a pending exception.
-    pub exception: GcSlot<Object>,
-    /// exception map
-    pub exception_map: GcSlot<Map>,
     /// Shared empty backing for objects without data slots (never written in
     /// place; the first property store swaps in a fresh array).
     pub empty_fixed_array: GcSlot<FixedArray>,
@@ -152,11 +148,6 @@ pub struct WellKnown {
     /// Inline-cache state sentinel (never user-visible): a feedback slot
     /// holding it permanently takes the slow path
     pub megamorphic_symbol: GcSlot<Symbol>,
-    /// Transition-tree key for prototype changes (never user-visible):
-    /// a `set_prototype` edge, disambiguated by the child's prototype
-    pub prototype_transition_symbol: GcSlot<Symbol>,
-    pub holey_transition_symbol: GcSlot<Symbol>,
-    pub dictionary_transition_symbol: GcSlot<Symbol>,
     pub number_dictionary_map: GcSlot<Map>,
     pub name_dictionary_map: GcSlot<Map>,
     /// Hidden for-in enumerator: slots [level, keys, index, visited]
@@ -165,6 +156,8 @@ pub struct WellKnown {
     pub proxy_map: GcSlot<Map>,
     pub proxy_callable_map: GcSlot<Map>,
     pub proxy_constructor_map: GcSlot<Map>,
+    /// Pre-allocated single-code-unit Latin-1 strings `[0..256]` for fast string indexing.
+    pub latin1_chars: GcSlot<FixedArray>,
     pub strings: WellKnownStrings,
     pub ffi_types: FfiTypes,
 }
@@ -279,8 +272,6 @@ impl WellKnown {
         Self {
             map_map: smi_slot::<Map>(),
             the_hole: smi_slot::<Object>(),
-            exception: smi_slot::<Object>(),
-            exception_map: smi_slot::<Map>(),
             empty_fixed_array: smi_slot::<FixedArray>(),
             empty_context: smi_slot::<ContextObject>(),
             smi_map: smi_slot::<Map>(),
@@ -364,12 +355,10 @@ impl WellKnown {
             class_constructor_map: smi_slot::<Map>(),
             to_primitive_symbol: smi_slot::<Symbol>(),
             megamorphic_symbol: smi_slot::<Symbol>(),
-            prototype_transition_symbol: smi_slot::<Symbol>(),
-            holey_transition_symbol: smi_slot::<Symbol>(),
-            dictionary_transition_symbol: smi_slot::<Symbol>(),
             proxy_map: smi_slot::<Map>(),
             proxy_callable_map: smi_slot::<Map>(),
             proxy_constructor_map: smi_slot::<Map>(),
+            latin1_chars: smi_slot::<FixedArray>(),
             strings: WellKnownStrings::uninit(),
             ffi_types: FfiTypes::uninit(),
         }
@@ -383,8 +372,6 @@ impl EdgeVisitable for WellKnown {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
         visitor.visit(self.map_map.as_raw());
         visitor.visit(self.the_hole.as_raw());
-        visitor.visit(self.exception.as_raw());
-        visitor.visit(self.exception_map.as_raw());
         visitor.visit(self.empty_fixed_array.as_raw());
         visitor.visit(self.empty_context.as_raw());
         visitor.visit(self.smi_map.as_raw());
@@ -466,14 +453,12 @@ impl EdgeVisitable for WellKnown {
         visitor.visit(self.class_constructor_map.as_raw());
         visitor.visit(self.to_primitive_symbol.as_raw());
         visitor.visit(self.megamorphic_symbol.as_raw());
-        visitor.visit(self.prototype_transition_symbol.as_raw());
-        visitor.visit(self.holey_transition_symbol.as_raw());
-        visitor.visit(self.dictionary_transition_symbol.as_raw());
         visitor.visit(self.proxy_map.as_raw());
         visitor.visit(self.proxy_callable_map.as_raw());
         visitor.visit(self.proxy_constructor_map.as_raw());
         visitor.visit(self.number_dictionary_map.as_raw());
         visitor.visit(self.name_dictionary_map.as_raw());
+        visitor.visit(self.latin1_chars.as_raw());
         self.strings.visit_edges(visitor);
         self.ffi_types.visit_edges(visitor);
     }
@@ -861,6 +846,14 @@ pub fn bootstrap_well_known(heap: &mut Heap) {
     );
     let empty_slots = heap.allocate_handle::<FixedArray>(HandleSlice::EMPTY, &scope);
     known.empty_fixed_array.init(empty_slots.as_tagged(heap));
+    let mut latin1_chars = Vec::with_capacity(256);
+    for b in 0u8..=255u8 {
+        let ch = DenseString::from_units(heap, &scope, &[b as u16]);
+        latin1_chars.push(ch.erase());
+    }
+    let latin1_table =
+        heap.allocate_handle::<FixedArray>(scope.stage_handles(&latin1_chars), &scope);
+    known.latin1_chars.init(latin1_table.as_tagged(heap));
     known
         .global_symbol_registry
         .init(empty_slots.as_tagged(heap));
@@ -913,14 +906,16 @@ pub fn bootstrap_well_known(heap: &mut Heap) {
     let error_name = known.strings.error.get_handle(heap, &scope);
     let empty = known.strings.empty.get_handle(heap, &scope);
     for (key, value) in [(name_key, error_name.erase()), (message_key, empty.erase())] {
-        Object::define_own_property_ordinary(
-            heap,
-            &scope,
-            error_prototype,
-            key,
-            PropertyDescriptor::method(value),
-        )
-        .expect("bootstrap: error prototype properties must be definable");
+        assert!(
+            Object::define_own_property_ordinary(
+                heap,
+                &scope,
+                error_prototype,
+                key,
+                PropertyDescriptor::method(value),
+            ),
+            "bootstrap: error prototype properties must be definable"
+        );
     }
 
     let error_map = alloc_parent_map(
@@ -956,9 +951,6 @@ pub fn bootstrap_well_known(heap: &mut Heap) {
     let false_object = alloc_object(heap, &scope, boolean_map);
     let true_object = alloc_object(heap, &scope, boolean_map);
 
-    let exception_map = alloc_parent_map(heap, &scope, MapKind::ODDBALL, object_prototype);
-    let exception = alloc_object(heap, &scope, exception_map);
-
     known
         .to_primitive_symbol
         .init_tagged(alloc_symbol(heap, &scope, "Symbol.toPrimitive").as_tagged(heap));
@@ -967,17 +959,6 @@ pub fn bootstrap_well_known(heap: &mut Heap) {
     known
         .megamorphic_symbol
         .init_tagged(alloc_symbol(heap, &scope, "<megamorphic>").as_tagged(heap));
-    // transition-tree key for prototype changes (never user-visible)
-    known
-        .prototype_transition_symbol
-        .init_tagged(alloc_symbol(heap, &scope, "<set-prototype>").as_tagged(heap));
-    known
-        .holey_transition_symbol
-        .init_tagged(alloc_symbol(heap, &scope, "<promote-holey>").as_tagged(heap));
-    // transition-tree key for sparse-array normalization (never user-visible)
-    known
-        .dictionary_transition_symbol
-        .init_tagged(alloc_symbol(heap, &scope, "<normalize-dictionary>").as_tagged(heap));
 
     let empty_scope_info = heap.allocate_handle::<ScopeInfo>(
         ScopeInfoInit {
@@ -1001,7 +982,6 @@ pub fn bootstrap_well_known(heap: &mut Heap) {
     known.false_object.init(false_object.as_tagged(heap));
     known.true_object.init(true_object.as_tagged(heap));
     known.boolean_map.init(boolean_map.as_tagged(heap));
-    known.exception.init(exception.as_tagged(heap));
     known
         .object_prototype
         .init(object_prototype.as_tagged(heap));
@@ -1023,13 +1003,13 @@ pub fn bootstrap_well_known(heap: &mut Heap) {
     known
         .symbol_prototype
         .init(object_prototype.as_tagged(heap));
-    known.exception_map.init(exception_map.as_tagged(heap));
-    let holey_array_map = Transition::sibling_target(
+    let holey_array_map = Transition::install(
         heap,
         &scope,
-        |h| js_array_map.as_tagged(h),
-        SiblingChange::Holey,
-    );
+        js_array_map,
+        Edit::Elements(ElementsKind::Holey),
+    )
+    .target;
     known.js_array_map.init(js_array_map.as_tagged(heap));
     known.holey_array_map.init(holey_array_map.as_tagged(heap));
 

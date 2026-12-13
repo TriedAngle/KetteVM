@@ -2,8 +2,8 @@
 use crate::JSRuntime;
 use vm_core::{
     Args, CallInfo, Compare, Convert, DenseString, Errors, Handle, HandleScope, HandleSlice, Heap,
-    HostCtx, NativeIndex, Object, PartialDescriptor, Result, ShouldThrow, Symbol, Tagged,
-    ThreadState, VM, Value, VmError, extend_lifetime, proxy::Proxy, raise, raise_runtime, rt_try,
+    HostCtx, NativeIndex, Object, PartialDescriptor, Result, Symbol, Tagged, ThreadState, VM,
+    Value, VmError, bail,
 };
 
 use crate::register_natives;
@@ -34,7 +34,11 @@ register_natives! {
 /// `Object.prototype.toString ( )`
 /// [ES 20.1.3.6](https://tc39.es/ecma262/#sec-object.prototype.tostring)
 /// The builtin tag from internal slots, overridden by a String `@@toStringTag`.
-fn object_to_string<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn object_to_string<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -51,34 +55,36 @@ fn object_to_string<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Ta
         let receiver = scope.handle(call.receiver.as_tagged(heap));
         let value = receiver.as_tagged(heap);
         if value == vm.known().undefined.get(heap) {
-            return tag_string(heap, &scope, "Undefined");
+            return Ok(tag_string(heap, &scope, "Undefined"));
         }
         if value == vm.known().null.get(heap) {
-            return tag_string(heap, &scope, "Null");
+            return Ok(tag_string(heap, &scope, "Null"));
         }
         let object = if value.is_primitive(heap) {
             match Convert::to_object(vm, heap, state, &scope, receiver) {
                 Ok(object) => scope.handle(object.as_tagged(heap).erase()),
                 // TODO: BigInt wrappers are unimplemented.
-                Err(_) => return tag_string(heap, &scope, "Object"),
+                Err(_) => return Ok(tag_string(heap, &scope, "Object")),
             }
         } else {
             receiver
         };
         let Some(default_tag) = Object::builtin_tag(heap, object.as_tagged(heap)) else {
-            raise!(vm, heap, state, VmError::RevokedProxy);
+            bail!(heap, state, VmError::RevokedProxy);
         };
         let symbol = known.to_string_tag_symbol.get_handle(heap, &scope).erase();
-        let tag = scope.handle(rt_try!(
+        let tag = scope.handle(Object::get_property(
+            vm,
             heap,
-            Object::get_property(vm, heap, state, object, object, symbol, false)
-        ));
+            state,
+            vm_core::GetRequest::new(object, symbol),
+        )?);
         let tag = tag
             .as_tagged(heap)
             .get_as::<DenseString>(heap)
             .map(|tag| tag.to_rust_string(heap))
             .unwrap_or_else(|| default_tag.to_string());
-        tag_string(heap, &scope, &tag)
+        Ok(tag_string(heap, &scope, &tag))
     })
 }
 
@@ -86,44 +92,45 @@ fn object_to_string<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Ta
 /// [ES 20.1.1.1](https://tc39.es/ecma262/#sec-object-value)
 /// Boxes primitives; a `new.target` other than `%Object%` creates an object
 /// from its prototype and ignores `value`.
-fn object_constructor<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn object_constructor<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let object_index = ctx.runtime::<JSRuntime>().indices.object;
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    state.handle_scope(|scope| {
+    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
         if let Some(new_target) = call.new_target
             && !is_native_function(heap, new_target.as_tagged(heap), object_index)
         {
             let map = vm.known().object_initial_map.get_handle(heap, &scope);
-            let object = rt_try!(
+            let object = Object::create_from_constructor(
+                vm,
                 heap,
-                Object::create_from_constructor(
-                    vm,
-                    heap,
-                    state,
-                    &scope,
-                    new_target,
-                    map,
-                    HandleSlice::EMPTY,
-                )
-            );
-            return object.as_tagged(heap).erase();
+                state,
+                &scope,
+                new_target,
+                map,
+                HandleSlice::EMPTY,
+            )?;
+            return Ok(object.as_tagged(heap).erase());
         }
         let value = args.get_handle(heap, 0);
         if value.as_tagged(heap).is_nullish(heap) {
-            return heap
+            return Ok(heap
                 .new_object(
                     &scope,
                     vm.known().object_initial_map.get_handle(heap, &scope),
                     HandleSlice::EMPTY,
                 )
-                .erase();
+                .erase());
         }
         // TODO: BigInt wrappers are unimplemented.
         match Convert::to_object(vm, heap, state, &scope, value) {
-            Ok(object) => object.as_tagged(heap).erase(),
-            Err(err) => raise_runtime(heap, err),
+            Ok(object) => Ok(object.as_tagged(heap).erase()),
+            Err(err) => Err(err),
         }
     })
 }
@@ -143,35 +150,43 @@ fn object_get_prototype_of<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let value = args.get_handle(heap, 0);
-    match Object::get_prototype(vm, heap, state, value) {
-        Ok(proto) => extend_lifetime!(heap, proto),
-        Err(err) => raise_runtime(heap, err),
-    }
+    state.handle_scope(|scope| {
+        let proto = Object::get_prototype_of(vm, heap, state, &scope, value)?;
+        Ok(proto.as_tagged(heap))
+    })
 }
 
 /// `get Object.prototype.__proto__`
 /// [ES 20.1.3.8.1](https://tc39.es/ecma262/#sec-get-object.prototype.__proto__)
 /// Coerces `this` with `ToObject`, then returns its [[Prototype]].
-fn object_proto_get<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn object_proto_get<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let value = call.receiver;
-    match Object::get_prototype(vm, heap, state, value) {
-        Ok(proto) => extend_lifetime!(heap, proto),
-        Err(err) => raise_runtime(heap, err),
-    }
+    state.handle_scope(|scope| {
+        let proto = Object::get_prototype_of(vm, heap, state, &scope, value)?;
+        Ok(proto.as_tagged(heap))
+    })
 }
 
 /// `set Object.prototype.__proto__`
 /// [ES 20.1.3.8.2](https://tc39.es/ecma262/#sec-set-object.prototype.__proto__)
 /// Changes [[Prototype]]; primitives and invalid `proto` values are ignored.
-fn object_proto_set<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn object_proto_set<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -179,7 +194,7 @@ fn object_proto_set<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tag
     let proto = args.get_handle(heap, 0);
     // RequireObjectCoercible precedes every other step.
     if receiver.as_tagged(heap).is_nullish(heap) {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     }
     // A non-object, non-null proto is ignored (step 2).
     if proto.as_tagged(heap).is_primitive(heap)
@@ -187,25 +202,26 @@ fn object_proto_set<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tag
             .as_tagged(heap)
             .ptr_eq(vm.known().null.get(heap).erase())
     {
-        return vm.known().undefined.get(heap).erase();
+        return Ok(vm.known().undefined.get(heap).erase());
     }
     if receiver.as_tagged(heap).is_primitive(heap) {
-        return vm.known().undefined.get(heap).erase();
+        return Ok(vm.known().undefined.get(heap).erase());
     }
-    let status = rt_try!(
-        heap,
-        Proxy::set_prototype_of(vm, heap, state, receiver, proto)
-    );
+    let status = Object::set_prototype_of(vm, heap, state, receiver, proto)?;
     if !status {
-        raise!(vm, heap, state, VmError::ProxySetPrototypeOfFalse);
+        bail!(heap, state, VmError::ProxySetPrototypeOfFalse);
     }
-    vm.known().undefined.get(heap).erase()
+    Ok(vm.known().undefined.get(heap).erase())
 }
 
 /// `Object.create ( proto, properties )`
 /// [ES 20.1.2.2](https://tc39.es/ecma262/#sec-object.create)
 /// A fresh ordinary object with `proto` as its [[Prototype]].
-fn object_create<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn object_create<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -217,27 +233,23 @@ fn object_create<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagge
                 .as_tagged(heap)
                 .ptr_eq(vm.known().null.get(heap).erase())
         {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         }
         let map = vm.known().object_initial_map.get_handle(heap, &scope);
         let obj = heap
             .new_object(&scope, map, HandleSlice::EMPTY)
             .as_handle(&scope);
-        rt_try!(
-            heap,
-            Object::set_prototype(vm, heap, state, &scope, obj, proto)
-        );
+        if let Err(err) = Object::set_prototype_ordinary(heap, &scope, obj, proto) {
+            bail!(heap, state, err);
+        }
         let properties = args.get_handle(heap, 1);
         if !properties
             .as_tagged(heap)
             .ptr_eq(vm.known().undefined.get(heap).erase())
         {
-            rt_try!(
-                heap,
-                define_properties(vm, heap, state, &scope, obj, properties)
-            );
+            define_properties(vm, heap, state, &scope, obj, properties)?;
         }
-        obj.as_tagged(heap).erase()
+        Ok(obj.as_tagged(heap).erase())
     })
 }
 
@@ -248,23 +260,20 @@ fn object_has_own_property<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    state.handle_scope(|scope| {
+    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
         // ToPropertyKey precedes ToObject (ES 20.1.3.2 steps 1-2)
         let raw_key = args.get_handle(heap, 0);
-        let key = rt_try!(heap, Object::to_property_key(vm, heap, state, raw_key));
+        let key = Object::to_property_key(vm, heap, state, raw_key)?;
         let key = scope.handle(key).erase();
         let receiver = call.receiver;
-        let receiver = rt_try!(heap, Convert::to_object(vm, heap, state, &scope, receiver));
-        let found = rt_try!(
-            heap,
-            Object::get_own_property(vm, heap, state, &scope, receiver.erase(), key)
-        )
-        .is_some();
-        Convert::boolean(heap, found)
+        let receiver = Convert::to_object(vm, heap, state, &scope, receiver)?;
+        let found =
+            Object::get_own_property(vm, heap, state, &scope, receiver.erase(), key)?.is_some();
+        Ok(Convert::boolean(heap, found))
     })
 }
 
@@ -275,25 +284,23 @@ fn object_property_is_enumerable<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    state.handle_scope(|scope| {
+    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
         // ToPropertyKey precedes ToObject (ES 20.1.3.4 steps 1-2)
         let raw_key = args.get_handle(heap, 0);
-        let key = rt_try!(heap, Object::to_property_key(vm, heap, state, raw_key));
+        let key = Object::to_property_key(vm, heap, state, raw_key)?;
         let key = scope.handle(key).erase();
         let receiver = call.receiver;
-        let receiver = rt_try!(heap, Convert::to_object(vm, heap, state, &scope, receiver));
-        let enumerable = match rt_try!(
-            heap,
-            Object::get_own_property(vm, heap, state, &scope, receiver.erase(), key)
-        ) {
-            Some(own) => own.desc.is_enumerable(),
-            None => false,
-        };
-        Convert::boolean(heap, enumerable)
+        let receiver = Convert::to_object(vm, heap, state, &scope, receiver)?;
+        let enumerable =
+            match Object::get_own_property(vm, heap, state, &scope, receiver.erase(), key)? {
+                Some(own) => own.is_enumerable(),
+                None => false,
+            };
+        Ok(Convert::boolean(heap, enumerable))
     })
 }
 
@@ -305,18 +312,15 @@ fn object_get_own_property_names<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let value = args.get_handle(heap, 0);
-    state.handle_scope(|scope| {
+    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
         // GetOwnPropertyKeys starts with ToObject (ES 20.1.2.11.1)
-        let target = rt_try!(heap, Convert::to_object(vm, heap, state, &scope, value));
-        let keys = rt_try!(
-            heap,
-            Object::own_property_keys(vm, heap, state, &scope, target.erase())
-        );
+        let target = Convert::to_object(vm, heap, state, &scope, value)?;
+        let keys = Object::own_property_keys(vm, heap, state, &scope, target.erase())?;
         let mut names: Vec<Handle<'_, Value>> = Vec::with_capacity(keys.len());
         for key in keys {
             let value = key.as_tagged(heap);
@@ -326,17 +330,14 @@ fn object_get_own_property_names<'a>(
             // Internal element keys are Smis; [[OwnPropertyKeys]] yields the
             // string spelling of every array index.
             let name = if value.is_smi() {
-                scope.handle(rt_try!(
-                    heap,
-                    Convert::to_string(vm, heap, state, &scope, key)
-                ))
+                scope.handle(Convert::to_string(vm, heap, state, &scope, key)?)
             } else {
                 key
             };
             names.push(name);
         }
         let staged = scope.stage_handles(&names);
-        heap.new_array(&scope, staged).erase()
+        Ok(heap.new_array(&scope, staged).erase())
     })
 }
 
@@ -347,27 +348,22 @@ fn object_get_own_property_descriptor<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    state.handle_scope(|scope| {
+    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
         let raw_target = args.get_handle(heap, 0);
-        let target = rt_try!(
-            heap,
-            Convert::to_object(vm, heap, state, &scope, raw_target)
-        );
+        let target = Convert::to_object(vm, heap, state, &scope, raw_target)?;
         let raw_key = args.get_handle(heap, 1);
-        let key = rt_try!(heap, Object::to_property_key(vm, heap, state, raw_key));
+        let key = Object::to_property_key(vm, heap, state, raw_key)?;
         let key = scope.handle(key).erase();
-        let Some(own) = rt_try!(
-            heap,
-            Object::get_own_property(vm, heap, state, &scope, target.erase(), key)
-        ) else {
-            return vm.known().undefined.get(heap).erase();
+        let Some(own) = Object::get_own_property(vm, heap, state, &scope, target.erase(), key)?
+        else {
+            return Ok(vm.known().undefined.get(heap).erase());
         };
-        let partial = PartialDescriptor::from(&own.desc);
-        rt_try!(heap, Object::descriptor_object(heap, &scope, &partial)).as_tagged(heap)
+        let partial = PartialDescriptor::from(&own);
+        Ok(Object::from_property_descriptor(heap, &scope, &partial)?.as_tagged(heap))
     })
 }
 
@@ -391,17 +387,28 @@ fn define_properties<'s>(
         else {
             continue;
         };
-        if !current.desc.is_enumerable() {
+        if !current.is_enumerable() {
             continue;
         }
-        let desc_obj = Object::get_property(vm, heap, state, properties, properties, key, false)?;
+        let desc_obj =
+            Object::get_property(vm, heap, state, vm_core::GetRequest::new(properties, key))?;
         let desc_obj = scope.handle(desc_obj);
         let partial = Object::to_property_descriptor(vm, heap, state, scope, desc_obj)?;
         descriptors.push((key, partial));
     }
     let obj = scope.handle(obj.as_tagged(heap).erase());
     for (key, partial) in descriptors {
-        Object::define_property_or_throw(vm, heap, state, scope, obj, key, partial)?;
+        Object::define_property_or_throw(
+            vm,
+            heap,
+            state,
+            scope,
+            vm_core::DefineRequest {
+                target: obj,
+                key,
+                descriptor: partial,
+            },
+        )?;
     }
     Ok(())
 }
@@ -413,24 +420,21 @@ fn object_define_properties<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
         let obj = args.get_handle(heap, 0);
         if obj.as_tagged(heap).is_primitive(heap) {
-            raise!(vm, heap, state, VmError::CannotDefineOnPrimitive);
+            bail!(heap, state, VmError::CannotDefineOnPrimitive);
         }
         let obj = scope
             .cast::<Object>(heap, obj.as_tagged(heap))
             .expect("checked to be an object");
         let properties = args.get_handle(heap, 1);
-        rt_try!(
-            heap,
-            define_properties(vm, heap, state, &scope, obj, properties)
-        );
-        obj.as_tagged(heap).erase()
+        define_properties(vm, heap, state, &scope, obj, properties)?;
+        Ok(obj.as_tagged(heap).erase())
     })
 }
 
@@ -444,32 +448,31 @@ fn object_define_property<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
-        // root the target, key, and descriptor across the conversions below
         let target = scope.handle(args.get(heap, 0));
         let key = scope.handle(args.get(heap, 1));
         let attrs = scope.handle(args.get(heap, 2));
-        if rt_try!(
-            heap,
-            Object::define_property(
-                vm,
-                heap,
-                state,
-                &scope,
-                target,
-                key,
-                attrs,
-                ShouldThrow::Throw,
-            )
-        ) {
-            target.as_tagged(heap).erase()
-        } else {
-            Errors::raise(vm, heap, state, VmError::CannotDefineProperty)
+        if target.as_tagged(heap).is_primitive(heap) {
+            bail!(heap, state, VmError::CannotDefineOnPrimitive);
         }
+        let key = scope.handle(Object::to_property_key(vm, heap, state, key)?);
+        let descriptor = Object::to_property_descriptor(vm, heap, state, &scope, attrs)?;
+        Object::define_property_or_throw(
+            vm,
+            heap,
+            state,
+            &scope,
+            vm_core::DefineRequest {
+                target,
+                key: key.erase(),
+                descriptor,
+            },
+        )?;
+        Ok(target.as_tagged(heap).erase())
     })
 }
 
@@ -481,7 +484,7 @@ fn object_set_prototype_of<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -491,24 +494,24 @@ fn object_set_prototype_of<'a>(
         let proto = args.get(heap, 1);
         let proto = scope.handle(proto);
         if obj.as_tagged(heap).is_nullish(heap) {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         }
         if proto.as_tagged(heap).is_primitive(heap)
             && !proto
                 .as_tagged(heap)
                 .ptr_eq(vm.known().null.get(heap).erase())
         {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         }
         if obj.as_tagged(heap).is_primitive(heap) {
-            return obj.as_tagged(heap).erase();
+            return Ok(obj.as_tagged(heap).erase());
         }
 
-        let status = rt_try!(heap, Proxy::set_prototype_of(vm, heap, state, obj, proto));
+        let status = Object::set_prototype_of(vm, heap, state, obj, proto)?;
         if !status {
-            raise!(vm, heap, state, VmError::ProxySetPrototypeOfFalse);
+            bail!(heap, state, VmError::ProxySetPrototypeOfFalse);
         }
-        obj.as_tagged(heap).erase()
+        Ok(obj.as_tagged(heap).erase())
     })
 }
 
@@ -519,25 +522,25 @@ fn object_prevent_extensions<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    state.handle_scope(|scope| {
+    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
         let target = args.get(heap, 0);
         let target = scope.handle(target);
         // the (possibly proxy) receiver is returned after traps ran user
         // code: keep it rooted across the call
         if !target.as_tagged(heap).is_object(heap) {
-            return target.as_tagged(heap).erase(); // primitives returned unchanged
+            return Ok(target.as_tagged(heap).erase()); // primitives returned unchanged
         }
-        let v = rt_try!(heap, Proxy::prevent_extensions(vm, heap, state, target));
+        let v = Object::prevent_extensions(vm, heap, state, target)?;
         if !v {
-            Errors::raise(vm, heap, state, VmError::NotExtensible)
+            Err(Errors::throw(heap, state, VmError::NotExtensible))
         } else {
             // re-read through the handle: the trap above ran user
             // code and may have moved the receiver
-            target.as_tagged(heap).erase()
+            Ok(target.as_tagged(heap).erase())
         }
     })
 }
@@ -545,11 +548,18 @@ fn object_prevent_extensions<'a>(
 /// `Object.is ( value1, value2 )`
 /// [ES 20.1.2.15](https://tc39.es/ecma262/#sec-object.is)
 /// SameValue: `NaN` equals `NaN`, `+0` and `-0` are distinct.
-fn object_is<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn object_is<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx { heap, .. } = ctx;
     let value1 = args.get(heap, 0);
     let value2 = args.get(heap, 1);
-    Convert::boolean(heap, Compare::same_value(heap, value1, value2))
+    Ok(Convert::boolean(
+        heap,
+        Compare::same_value(heap, value1, value2),
+    ))
 }
 
 /// `Object.isExtensible ( obj )`
@@ -559,16 +569,16 @@ fn object_is_extensible<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let obj = args.get_handle(heap, 0);
     if !obj.as_tagged(heap).is_object(heap) {
-        return Convert::boolean(heap, false);
+        return Ok(Convert::boolean(heap, false));
     }
-    let extensible = rt_try!(heap, Proxy::object_is_extensible(vm, heap, state, obj));
-    Convert::boolean(heap, extensible)
+    let extensible = Object::is_extendable(vm, heap, state, obj)?;
+    Ok(Convert::boolean(heap, extensible))
 }
 
 /// `SetIntegrityLevel ( obj, level )`
@@ -585,16 +595,17 @@ fn set_integrity_level(
     target: Handle<'_, Value>,
     frozen: bool,
 ) -> Result<bool> {
-    let status = Proxy::prevent_extensions(vm, heap, state, target)?;
+    let status = Object::prevent_extensions(vm, heap, state, target)?;
     if !status {
         return Ok(false);
     }
+    let target = scope.handle(target.as_tagged(heap));
     let keys = Object::own_property_keys(vm, heap, state, scope, target)?;
     for key in keys {
         let Some(current) = Object::get_own_property(vm, heap, state, scope, target, key)? else {
             continue;
         };
-        let partial = if frozen && current.desc.is_data_descriptor() {
+        let partial = if frozen && current.is_data_descriptor() {
             PartialDescriptor {
                 writable: Some(false),
                 configurable: Some(false),
@@ -606,7 +617,17 @@ fn set_integrity_level(
                 ..PartialDescriptor::default()
             }
         };
-        Object::define_property_or_throw(vm, heap, state, scope, target, key, partial)?;
+        Object::define_property_or_throw(
+            vm,
+            heap,
+            state,
+            scope,
+            vm_core::DefineRequest {
+                target,
+                key,
+                descriptor: partial,
+            },
+        )?;
     }
     Ok(true)
 }
@@ -621,7 +642,7 @@ fn test_integrity_level(
     target: Handle<'_, Value>,
     frozen: bool,
 ) -> Result<bool> {
-    if Proxy::object_is_extensible(vm, heap, state, target)? {
+    if Object::is_extendable(vm, heap, state, target)? {
         return Ok(false);
     }
     let keys = Object::own_property_keys(vm, heap, state, scope, target)?;
@@ -629,10 +650,10 @@ fn test_integrity_level(
         let Some(current) = Object::get_own_property(vm, heap, state, scope, target, key)? else {
             continue;
         };
-        if current.desc.is_configurable() {
+        if current.is_configurable() {
             return Ok(false);
         }
-        if frozen && current.desc.is_data_descriptor() && current.desc.is_writable() {
+        if frozen && current.is_data_descriptor() && current.is_writable() {
             return Ok(false);
         }
     }
@@ -642,23 +663,24 @@ fn test_integrity_level(
 /// `Object.seal ( obj )`
 /// [ES 20.1.2.22](https://tc39.es/ecma262/#sec-object.seal)
 /// Prevents extensions and makes every own property non-configurable.
-fn object_seal<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn object_seal<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let target = args.get_handle(heap, 0);
     if !target.as_tagged(heap).is_object(heap) {
-        return target.as_tagged(heap).erase();
+        return Ok(target.as_tagged(heap).erase());
     }
     state.handle_scope(|scope| {
-        let ok = rt_try!(
-            heap,
-            set_integrity_level(vm, heap, state, &scope, target, false)
-        );
+        let ok = set_integrity_level(vm, heap, state, &scope, target, false)?;
         if !ok {
-            raise!(vm, heap, state, VmError::NotExtensible);
+            bail!(heap, state, VmError::NotExtensible);
         }
-        target.as_tagged(heap).erase()
+        Ok(target.as_tagged(heap).erase())
     })
 }
 
@@ -666,23 +688,24 @@ fn object_seal<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<
 /// [ES 20.1.2.6](https://tc39.es/ecma262/#sec-object.freeze)
 /// Prevents extensions and makes every own property non-configurable and
 /// non-writable.
-fn object_freeze<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn object_freeze<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let target = args.get_handle(heap, 0);
     if !target.as_tagged(heap).is_object(heap) {
-        return target.as_tagged(heap).erase();
+        return Ok(target.as_tagged(heap).erase());
     }
     state.handle_scope(|scope| {
-        let ok = rt_try!(
-            heap,
-            set_integrity_level(vm, heap, state, &scope, target, true)
-        );
+        let ok = set_integrity_level(vm, heap, state, &scope, target, true)?;
         if !ok {
-            raise!(vm, heap, state, VmError::NotExtensible);
+            bail!(heap, state, VmError::NotExtensible);
         }
-        target.as_tagged(heap).erase()
+        Ok(target.as_tagged(heap).erase())
     })
 }
 
@@ -690,39 +713,41 @@ fn object_freeze<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagge
 /// [ES 20.1.2.17](https://tc39.es/ecma262/#sec-object.isfrozen)
 /// Whether the object is non-extensible with no configurable or writable
 /// data properties.
-fn object_is_frozen<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn object_is_frozen<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let target = args.get_handle(heap, 0);
     if !target.as_tagged(heap).is_object(heap) {
-        return Convert::boolean(heap, true);
+        return Ok(Convert::boolean(heap, true));
     }
-    state.handle_scope(|scope| {
-        let frozen = rt_try!(
-            heap,
-            test_integrity_level(vm, heap, state, &scope, target, true)
-        );
-        Convert::boolean(heap, frozen)
+    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
+        let frozen = test_integrity_level(vm, heap, state, &scope, target, true)?;
+        Ok(Convert::boolean(heap, frozen))
     })
 }
 
 /// `Object.isSealed ( obj )`
 /// [ES 20.1.2.18](https://tc39.es/ecma262/#sec-object.issealed)
 /// Whether the object is non-extensible with no configurable properties.
-fn object_is_sealed<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn object_is_sealed<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let target = args.get_handle(heap, 0);
     if !target.as_tagged(heap).is_object(heap) {
-        return Convert::boolean(heap, true);
+        return Ok(Convert::boolean(heap, true));
     }
-    state.handle_scope(|scope| {
-        let frozen = rt_try!(
-            heap,
-            test_integrity_level(vm, heap, state, &scope, target, false)
-        );
-        Convert::boolean(heap, frozen)
+    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
+        let frozen = test_integrity_level(vm, heap, state, &scope, target, false)?;
+        Ok(Convert::boolean(heap, frozen))
     })
 }

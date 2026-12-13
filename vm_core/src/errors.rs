@@ -1,5 +1,5 @@
 use crate::{
-    GcSlot, Handle, HandleScope, HandleSlice, Heap, Map, Object, PropertyDescriptor, Result,
+    DenseString, GcSlot, Handle, HandleSlice, Heap, Map, Object, PropertyDescriptor, Result,
     Tagged, ThreadState, Thrown, VM, Value,
 };
 use std::borrow::Cow;
@@ -12,26 +12,23 @@ macro_rules! vm_errors {
         /// report thrown guest exceptions as `Err(Thrown)`; `VmError` only names
         /// the object [`Errors::throw`] should materialize.
         #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+        #[repr(u8)]
         pub enum VmError {
             $( $variant, )*
-            /// `Cannot perform '<trap>' on a proxy that has been revoked`
-            ProxyRevoked(&'static str),
         }
+
+        const _: () = assert!(core::mem::size_of::<VmError>() == 1);
 
         impl VmError {
             pub const fn kind(self) -> ErrorKind {
                 match self {
-                    Self::ProxyRevoked(_) => ErrorKind::Type,
                     $( Self::$variant => ErrorKind::$kind, )*
                 }
             }
 
-            pub fn text(self) -> Cow<'static, str> {
+            pub const fn text(self) -> &'static str {
                 match self {
-                    Self::ProxyRevoked(trap) => Cow::Owned(format!(
-                        "cannot perform '{trap}' on a proxy that has been revoked"
-                    )),
-                    $( Self::$variant => Cow::Borrowed($text), )*
+                    $( Self::$variant => $text, )*
                 }
             }
 
@@ -41,7 +38,7 @@ macro_rules! vm_errors {
                 if text.contains('%') {
                     Cow::Owned(text.replace('%', arg))
                 } else {
-                    text
+                    Cow::Borrowed(text)
                 }
             }
         }
@@ -155,6 +152,7 @@ vm_errors! {
     ProxySetMismatch => Type, "proxy set trap must match a non-writable, non-configurable property";
     ProxySetPrototypeOfMismatch => Type, "proxy setPrototypeOf trap may not change a non-extensible target's prototype";
     ProxySetPrototypeOfFalse => Type, "proxy setPrototypeOf trap returned false";
+    ProxyRevoked => Type, "cannot perform '%' on a proxy that has been revoked";
     ProxyTrapNotFunction => Type, "proxy trap is not a function";
 }
 
@@ -198,7 +196,7 @@ impl Errors {
                     object,
                     message_key,
                     PropertyDescriptor::method(message.erase()),
-                )?;
+                );
             }
             // InstallErrorCause: `options` must be an Object and
             // `HasProperty(options, "cause")` walks its prototype chain.
@@ -210,10 +208,7 @@ impl Errors {
                         vm,
                         heap,
                         state,
-                        options,
-                        options,
-                        cause_key.erase(),
-                        false,
+                        crate::GetRequest::new(options, cause_key.erase()),
                     )?;
                     let cause = scope.handle(cause);
                     Object::define_own_property_ordinary(
@@ -222,109 +217,67 @@ impl Errors {
                         object,
                         cause_key,
                         PropertyDescriptor::method(cause.erase()),
-                    )?;
+                    );
                 }
             }
             Ok(object.as_tagged(heap).erase())
         })
     }
 
-    fn slot(vm: &VM, kind: ErrorKind) -> &GcSlot<Map> {
+    fn slot(heap: &Heap, kind: ErrorKind) -> &GcSlot<Map> {
         match kind {
-            ErrorKind::Error => &vm.known().error_map,
-            ErrorKind::Eval => &vm.known().eval_error_map,
-            ErrorKind::Range => &vm.known().range_error_map,
-            ErrorKind::Reference => &vm.known().reference_error_map,
-            ErrorKind::Syntax => &vm.known().syntax_error_map,
-            ErrorKind::Type => &vm.known().type_error_map,
-            ErrorKind::Uri => &vm.known().uri_error_map,
+            ErrorKind::Error => &heap.known().error_map,
+            ErrorKind::Eval => &heap.known().eval_error_map,
+            ErrorKind::Range => &heap.known().range_error_map,
+            ErrorKind::Reference => &heap.known().reference_error_map,
+            ErrorKind::Syntax => &heap.known().syntax_error_map,
+            ErrorKind::Type => &heap.known().type_error_map,
+            ErrorKind::Uri => &heap.known().uri_error_map,
         }
     }
 
     /// Materialize `err` and make it the pending exception.
     #[cold]
     #[inline(never)]
-    pub fn throw(vm: &VM, heap: &mut Heap, state: &ThreadState, err: VmError) -> Thrown {
+    pub fn throw(heap: &mut Heap, state: &ThreadState, err: VmError) -> Thrown {
         let text = err.text();
         debug_assert!(
             !text.contains('%'),
-            "parameterized error requires throw_with/raise_with"
+            "parameterized error requires throw_with"
         );
-        Self::throw_with_slot(vm, heap, state, err.kind(), text.as_ref())
+        Self::throw_with_slot(heap, state, err.kind(), text)
     }
 
     /// Materialize `err` with one `%` argument and make it pending.
     #[cold]
     #[inline(never)]
-    pub fn throw_with(
-        vm: &VM,
-        heap: &mut Heap,
-        state: &ThreadState,
-        err: VmError,
-        arg: &str,
-    ) -> Thrown {
+    pub fn throw_with(heap: &mut Heap, state: &ThreadState, err: VmError, arg: &str) -> Thrown {
         let text = err.text_with(arg);
-        Self::throw_with_slot(vm, heap, state, err.kind(), text.as_ref())
-    }
-
-    /// Materialize `err` and return the exception sentinel.
-    #[cold]
-    #[inline(never)]
-    pub fn raise<'a>(
-        vm: &VM,
-        heap: &'a mut Heap,
-        state: &ThreadState,
-        err: VmError,
-    ) -> Tagged<'a, Value> {
-        Self::throw(vm, heap, state, err);
-        vm.known().exception.get(heap).erase()
-    }
-
-    /// Materialize `err` with one `%` argument and return the sentinel.
-    #[cold]
-    #[inline(never)]
-    pub fn raise_with<'a>(
-        vm: &VM,
-        heap: &'a mut Heap,
-        state: &ThreadState,
-        err: VmError,
-        arg: &str,
-    ) -> Tagged<'a, Value> {
-        Self::throw_with(vm, heap, state, err, arg);
-        vm.known().exception.get(heap).erase()
+        Self::throw_with_slot(heap, state, err.kind(), text.as_ref())
     }
 
     #[cold]
     #[inline(never)]
     fn throw_with_slot(
-        vm: &VM,
         heap: &mut Heap,
         state: &ThreadState,
         kind: ErrorKind,
         message: &str,
     ) -> Thrown {
         state.handle_scope(|scope| {
-            let map = Self::slot(vm, kind).get_handle(heap, &scope);
-            let ex = Self::with_message(vm, heap, state, &scope, map, message);
-            state.set_pending_exception(ex);
+            let map = Self::slot(heap, kind).get_handle(heap, &scope);
+            let object = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
+            let msg = DenseString::from_utf8(heap, &scope, message);
+            let message_key = heap.known().strings.message.get_handle(heap, &scope);
+            Object::define_own_property_ordinary(
+                heap,
+                &scope,
+                object,
+                message_key,
+                PropertyDescriptor::method(msg.erase()),
+            );
+            state.set_pending_exception(object.as_tagged(heap));
             Thrown
         })
-    }
-
-    /// Materialize an error object of `map`'s class with a host-side message.
-    #[cold]
-    #[inline(never)]
-    fn with_message<'a>(
-        vm: &VM,
-        heap: &'a mut Heap,
-        state: &ThreadState,
-        scope: &HandleScope<'_>,
-        map: Handle<'_, Map>,
-        message: &str,
-    ) -> Tagged<'a, Value> {
-        let message = vm.interner().intern_str(heap, scope, message).erase();
-        let options = vm.known().undefined.get_handle(heap, scope).erase();
-        Self::create(vm, heap, state, None, map, message, options)
-            .expect("error materialization must not fail")
     }
 }

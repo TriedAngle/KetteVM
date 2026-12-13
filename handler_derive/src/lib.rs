@@ -461,9 +461,19 @@ impl Rewriter {
                 Ok(quote!(#name!(ip, regs, acc, ctx, table, roots, float, #path::<STRIDE>)))
             }
             "reenter" => {
-                let pc = one_arg(name, args)?;
                 let op = op.unwrap();
-                Ok(quote!(#name!(#op, #pc, regs, acc, ctx, table, roots, float)))
+                match split_args(args).as_slice() {
+                    [pc] if !pc.is_empty() => {
+                        Ok(quote!(#name!(#op, #pc, regs, acc, ctx, table, roots, float)))
+                    }
+                    [pc, res] if !pc.is_empty() && !res.is_empty() => Ok(quote!(
+                        #name!(result: #op, #pc, #res, regs, ctx, table, roots, float)
+                    )),
+                    _ => Err(syn::Error::new(
+                        name.span(),
+                        "`reenter!` takes `(pc)` or `(pc, result)`",
+                    )),
+                }
             }
             "dispatch_frame" => {
                 let pc = one_arg(name, args)?;
@@ -530,7 +540,7 @@ impl Rewriter {
             }
 
             // accumulator / float writes
-            "set_acc" | "set_acc_smi" => {
+            "set_acc" | "set_acc_smi" | "set_acc_result" => {
                 self.mut_acc = true;
                 one_arg(method, args).map(|a| quote!(#method!(acc, #a)))
             }
@@ -639,6 +649,9 @@ impl MatchRewriter {
             "set_acc_smi" => {
                 one_arg(method, args).map(|a| quote!(*acc = vm_core::Acc::from_smi_bits(#a)))
             }
+            "set_acc_result" => {
+                one_arg(method, args).map(|a| quote!(*acc = vm_core::Acc::from_result(#a)))
+            }
             "set_float" => one_arg(method, args).map(|a| quote!(float = #a)),
 
             "signed" | "unsigned" => {
@@ -711,15 +724,13 @@ impl MatchRewriter {
                     ))
                 }
             }
-            "reenter" => {
-                let pc = one_arg(name, args)?;
-                Ok(quote!(
+            "reenter" => match split_args(args).as_slice() {
+                [pc] if !pc.is_empty() => Ok(quote!(
                     return {
                         let __next_pc = #pc
                             + vm_core::interpreter::base::<STRIDE>()
                             + STRIDE * const { bytecode::Opcode::#op.operands().len() };
-                        let __threw =
-                            acc.get(ctx.heap()) == roots.exception.get(ctx.heap()).erase();
+                        let __threw = acc.is_exception();
                         ctx.reload_code();
                         if __threw {
                             ctx.set_throw_pc(#pc);
@@ -728,8 +739,30 @@ impl MatchRewriter {
                             loop_match::reenter_offset(ctx, regs, __next_pc)
                         }
                     };
-                ))
-            }
+                )),
+                [pc, res] if !pc.is_empty() && !res.is_empty() => Ok(quote!(
+                    return match #res {
+                        Ok(__v) => {
+                            *acc = vm_core::Acc::set(__v);
+                            let __next_pc = #pc
+                                + vm_core::interpreter::base::<STRIDE>()
+                                + STRIDE * const { bytecode::Opcode::#op.operands().len() };
+                            ctx.reload_code();
+                            loop_match::reenter_offset(ctx, regs, __next_pc)
+                        }
+                        Err(_) => {
+                            *acc = vm_core::Acc::EXCEPTION;
+                            ctx.reload_code();
+                            ctx.set_throw_pc(#pc);
+                            loop_match::throw_ptr()
+                        }
+                    };
+                )),
+                _ => Err(syn::Error::new(
+                    name.span(),
+                    "`reenter!` takes `(pc)` or `(pc, result)`",
+                )),
+            },
             "call_enter" | "dispatch_frame" => Err(syn::Error::new(
                 name.span(),
                 format!("`{name}!` is not implemented for the match backend yet"),

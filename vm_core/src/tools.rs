@@ -5,9 +5,9 @@ use bytecode::{FunctionId, SourceMode, disassemble, disassemble_function};
 use crate::materialize::Materialize;
 use crate::{
     Args, CallInfo, CallableInfoObject, Errors, FixedArray, Handle, HandleScope, HandleSlice, Heap,
-    HostCtx, Map, MapInit, MapKind, NativeIndex, Object, PropertyDescriptor, RawCell, Smi,
-    SourceFunction, SourceUnit, StringInterner, StringRef, Tagged, ThreadState, VM, Value, VmError,
-    WeakFixedArray, WellKnown, eval_global_context, ic, ic::handler_kind_name, raise_runtime,
+    HostCtx, Map, MapInit, MapKind, NativeIndex, Object, PropertyDescriptor, RawCell, Result, Smi,
+    SourceFunction, SourceUnit, StringInterner, StringRef, Tagged, ThreadState, Thrown, VM, Value,
+    VmError, WeakFixedArray, WellKnown, eval_global_context, ic, ic::handler_kind_name,
 };
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -19,12 +19,12 @@ pub struct KetteTools;
 
 /// Stop the current execution: cancel live executions and mark the VM as
 /// shut down. `os.exit` layers its exit status on top of this.
-pub fn request_shutdown<'a>(vm: &VM, heap: &'a mut Heap, state: &ThreadState) -> Tagged<'a, Value> {
+pub fn request_shutdown(vm: &VM, heap: &mut Heap, state: &ThreadState) -> Thrown {
     heap.cancel_executions(&|| {});
     vm.note_shutdown();
     state.set_termination(Termination::Shutdown);
     state.set_pending_exception(vm.known().undefined.get(heap));
-    vm.known().exception.get(heap).erase()
+    Thrown
 }
 
 impl KetteTools {
@@ -32,62 +32,67 @@ impl KetteTools {
         ctx: HostCtx<'a>,
         _call: CallInfo<'_>,
         _args: Args,
-    ) -> Tagged<'a, Value> {
+    ) -> Result<Tagged<'a, Value>> {
         let HostCtx { vm, heap, .. } = ctx;
         heap.collect_minor();
-        vm.known().undefined.get(heap).erase()
+        Ok(vm.known().undefined.get(heap).erase())
     }
 
     pub fn force_major_gc<'a>(
         ctx: HostCtx<'a>,
         _call: CallInfo<'_>,
         _args: Args,
-    ) -> Tagged<'a, Value> {
+    ) -> Result<Tagged<'a, Value>> {
         let HostCtx { vm, heap, .. } = ctx;
         heap.collect();
-        vm.known().undefined.get(heap).erase()
+        Ok(vm.known().undefined.get(heap).erase())
     }
 
-    pub fn shutdown<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+    pub fn shutdown<'a>(
+        ctx: HostCtx<'a>,
+        _call: CallInfo<'_>,
+        _args: Args,
+    ) -> Result<Tagged<'a, Value>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
-        request_shutdown(vm, heap, state)
+        Err(request_shutdown(vm, heap, state))
     }
 
     /// Indirect eval: compile `source` as `language` in a fresh lexical
     /// scope. Free names resolve through the global environment; only
     /// explicit `globalThis` writes persist.
-    pub fn eval<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+    pub fn eval<'a>(
+        ctx: HostCtx<'a>,
+        _call: CallInfo<'_>,
+        args: Args,
+    ) -> Result<Tagged<'a, Value>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
         if args.len() < 2 {
-            return Errors::raise_with(
-                vm,
+            return Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::EvalError,
                 "eval expects (language, source)",
-            );
+            ));
         }
         let Some(language) = string_arg(heap, args, 0) else {
-            return Errors::raise_with(
-                vm,
+            return Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::EvalError,
                 "eval expects a language string",
-            );
+            ));
         };
         let Some(source) = string_arg(heap, args, 1) else {
-            return Errors::raise_with(
-                vm,
+            return Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::EvalError,
                 "eval expects a source string",
-            );
+            ));
         };
         eval_source(
             vm,
@@ -102,36 +107,37 @@ impl KetteTools {
 
     /// REPL eval: compile in `Repl` mode so top-level declarations become
     /// globals of the running image.
-    pub fn eval_repl<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+    pub fn eval_repl<'a>(
+        ctx: HostCtx<'a>,
+        _call: CallInfo<'_>,
+        args: Args,
+    ) -> Result<Tagged<'a, Value>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
         if args.len() < 2 {
-            return Errors::raise_with(
-                vm,
+            return Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::EvalError,
                 "evalRepl expects (language, source)",
-            );
+            ));
         }
         let Some(language) = string_arg(heap, args, 0) else {
-            return Errors::raise_with(
-                vm,
+            return Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::EvalError,
                 "evalRepl expects a language string",
-            );
+            ));
         };
         let Some(source) = string_arg(heap, args, 1) else {
-            return Errors::raise_with(
-                vm,
+            return Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::EvalError,
                 "evalRepl expects a source string",
-            );
+            ));
         };
         let name = if args.len() > 2 {
             string_arg(heap, args, 2).unwrap_or_else(|| "<repl>".to_string())
@@ -151,65 +157,68 @@ impl KetteTools {
 
     /// Compile `(language, source[, function])` and return its bytecode.
     /// Without a function index, prints every function in the program.
-    pub fn bytecode<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+    pub fn bytecode<'a>(
+        ctx: HostCtx<'a>,
+        _call: CallInfo<'_>,
+        args: Args,
+    ) -> Result<Tagged<'a, Value>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
         if args.len() < 2 {
-            return Errors::raise_with(
-                vm,
+            return Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::EvalError,
                 "bytecode expects (language, source[, function])",
-            );
+            ));
         }
         let Some(language) = string_arg(heap, args, 0) else {
-            return Errors::raise_with(
-                vm,
+            return Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::EvalError,
                 "bytecode expects a language string",
-            );
+            ));
         };
         let Some(source) = string_arg(heap, args, 1) else {
-            return Errors::raise_with(
-                vm,
+            return Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::EvalError,
                 "bytecode expects a source string",
-            );
+            ));
         };
         let Some(info) = vm.eval_language(&language) else {
-            return Errors::raise_with(
-                vm,
+            return Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::EvalError,
                 &format!("unknown eval language '{language}'"),
-            );
+            ));
         };
         let program = match (info.compile)(vm, &source, SourceMode::Script, vm.source_info()) {
             Ok(program) => program,
             Err(error) => {
-                return Errors::raise_with(vm, heap, state, VmError::EvalError, &error.to_string());
+                return Err(Errors::throw_with(
+                    heap,
+                    state,
+                    VmError::EvalError,
+                    &error.to_string(),
+                ));
             }
         };
         let text = if args.len() > 2 {
             let Some(index) = args.get_handle(heap, 2).as_tagged(heap).to_i64() else {
-                return Errors::raise_with(
-                    vm,
+                return Err(Errors::throw_with(
                     heap,
                     state,
                     VmError::EvalError,
                     "bytecode function index must be an integer",
-                );
+                ));
             };
             if index < 0 || index as usize >= program.len() {
-                return Errors::raise_with(
-                    vm,
+                return Err(Errors::throw_with(
                     heap,
                     state,
                     VmError::EvalError,
@@ -217,33 +226,36 @@ impl KetteTools {
                         "bytecode function index {index} out of range (0..{})",
                         program.len()
                     ),
-                );
+                ));
             }
             disassemble_function(&program, FunctionId(index as u32))
         } else {
             disassemble(&program)
         };
-        state.handle_scope(|scope| {
+        Ok(state.handle_scope(|scope| {
             let text = vm.interner().intern_str(heap, &scope, &text);
             text.as_tagged(heap).erase()
-        })
+        }))
     }
 
     /// Read `path` and run it as an isolated file unit, inferring the
     /// language from the `.ktt` / `.js` extension. Relative paths resolve
     /// against the current process directory.
-    pub fn eval_file<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+    pub fn eval_file<'a>(
+        ctx: HostCtx<'a>,
+        _call: CallInfo<'_>,
+        args: Args,
+    ) -> Result<Tagged<'a, Value>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
         let Some(path) = string_arg(heap, args, 0) else {
-            return Errors::raise_with(
-                vm,
+            return Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::EvalError,
                 "evalFile expects a path string",
-            );
+            ));
         };
         let path = PathBuf::from(path);
         let path = if path.is_absolute() {
@@ -257,26 +269,24 @@ impl KetteTools {
         let source = match std::fs::read_to_string(&path) {
             Ok(source) => source,
             Err(error) => {
-                return Errors::raise_with(
-                    vm,
+                return Err(Errors::throw_with(
                     heap,
                     state,
                     VmError::EvalError,
                     &format!("cannot read {}: {error}", path.display()),
-                );
+                ));
             }
         };
         let language = match path.extension().and_then(|ext| ext.to_str()) {
             Some("ktt") => "kette",
             Some("js") => "js",
             _ => {
-                return Errors::raise_with(
-                    vm,
+                return Err(Errors::throw_with(
                     heap,
                     state,
                     VmError::EvalError,
                     &format!("evalFile expects a .ktt or .js file: {}", path.display()),
-                );
+                ));
             }
         };
         eval_source(
@@ -293,42 +303,43 @@ impl KetteTools {
     /// `KetteTools.sendTarget(path, start, end)` — resolve a method send
     /// from the live inline caches. Returns `[state, unit, hash, targets]`,
     /// where each target is `[name, unit, start, end, kind]`.
-    pub fn send_target<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+    pub fn send_target<'a>(
+        ctx: HostCtx<'a>,
+        _call: CallInfo<'_>,
+        args: Args,
+    ) -> Result<Tagged<'a, Value>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
         let Some(path) = string_arg(heap, args, 0) else {
-            return Errors::raise_with(
-                vm,
+            return Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::EvalError,
                 "sendTarget expects a path string",
-            );
+            ));
         };
         let Some(start) = args.get_handle(heap, 1).as_tagged(heap).to_i64() else {
-            return Errors::raise_with(
-                vm,
+            return Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::EvalError,
                 "sendTarget expects a byte start",
-            );
+            ));
         };
         let Some(end) = args.get_handle(heap, 2).as_tagged(heap).to_i64() else {
-            return Errors::raise_with(
-                vm,
+            return Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::EvalError,
                 "sendTarget expects a byte end",
-            );
+            ));
         };
         let start = start.max(0) as u32;
         let end = (end.max(start as i64)) as u32;
         let heap_ref: &Heap = heap;
         let result = vm.with_units(|units| query_send(units, heap_ref, &path, start, end));
-        state.handle_scope(|scope| match result {
+        Ok(state.handle_scope(|scope| match result {
             Some(result) => {
                 let state_text = vm.interner().intern_str(heap, &scope, &result.state);
                 let unit_text = vm.interner().intern_str(heap, &scope, &result.unit);
@@ -374,22 +385,25 @@ impl KetteTools {
                 let staged = scope.stage(&values);
                 heap.new_array(&scope, staged).erase()
             }
-        })
+        }))
     }
 
     /// `KetteTools.unitText(name)` — latest source text for a compile unit.
-    pub fn unit_text<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+    pub fn unit_text<'a>(
+        ctx: HostCtx<'a>,
+        _call: CallInfo<'_>,
+        args: Args,
+    ) -> Result<Tagged<'a, Value>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
         let Some(name) = string_arg(heap, args, 0) else {
-            return Errors::raise_with(
-                vm,
+            return Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::EvalError,
                 "unitText expects a unit name",
-            );
+            ));
         };
         let text = vm
             .with_units(|units| {
@@ -400,25 +414,28 @@ impl KetteTools {
                     .map(|unit| unit.source.to_string())
             })
             .unwrap_or_default();
-        state.handle_scope(|scope| {
+        Ok(state.handle_scope(|scope| {
             let text = vm.interner().intern_str(heap, &scope, &text);
             text.as_tagged(heap).erase()
-        })
+        }))
     }
 
     /// `KetteTools.unitHash(name)` — source hash of the latest unit.
-    pub fn unit_hash<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+    pub fn unit_hash<'a>(
+        ctx: HostCtx<'a>,
+        _call: CallInfo<'_>,
+        args: Args,
+    ) -> Result<Tagged<'a, Value>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
         let Some(name) = string_arg(heap, args, 0) else {
-            return Errors::raise_with(
-                vm,
+            return Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::EvalError,
                 "unitHash expects a unit name",
-            );
+            ));
         };
         let hash = vm
             .with_units(|units| {
@@ -429,16 +446,20 @@ impl KetteTools {
                     .map(|unit| unit.hash)
             })
             .unwrap_or(0);
-        state.handle_scope(|scope| {
+        Ok(state.handle_scope(|scope| {
             let text = vm
                 .interner()
                 .intern_str(heap, &scope, &format!("{hash:016x}"));
             text.as_tagged(heap).erase()
-        })
+        }))
     }
 
     /// `KetteTools.unitNames()` — names of the live compile units.
-    pub fn unit_names<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+    pub fn unit_names<'a>(
+        ctx: HostCtx<'a>,
+        _call: CallInfo<'_>,
+        _args: Args,
+    ) -> Result<Tagged<'a, Value>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
@@ -448,7 +469,7 @@ impl KetteTools {
                 .map(|unit| unit.name.clone())
                 .collect::<Vec<_>>()
         });
-        state.handle_scope(|scope| {
+        Ok(state.handle_scope(|scope| {
             let mut entries = Vec::with_capacity(names.len());
             for name in &names {
                 let text = vm.interner().intern_str(heap, &scope, name);
@@ -456,7 +477,7 @@ impl KetteTools {
             }
             let staged = scope.stage_handles(&entries);
             heap.new_array(&scope, staged).erase()
-        })
+        }))
     }
 
     /// `KetteTools.setSourceInfo(mode)` — set the source policy for units
@@ -465,30 +486,28 @@ impl KetteTools {
         ctx: HostCtx<'a>,
         _call: CallInfo<'_>,
         args: Args,
-    ) -> Tagged<'a, Value> {
+    ) -> Result<Tagged<'a, Value>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
         let Some(text) = string_arg(heap, args, 0) else {
-            return Errors::raise_with(
-                vm,
+            return Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::EvalError,
                 "setSourceInfo expects a mode string",
-            );
+            ));
         };
         let Some(info) = bytecode::SourceInfo::parse(&text) else {
-            return Errors::raise_with(
-                vm,
+            return Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::EvalError,
                 &format!("unknown source info mode '{text}'"),
-            );
+            ));
         };
         vm.set_source_info(info);
-        heap.known().undefined.get(heap).erase()
+        Ok(heap.known().undefined.get(heap).erase())
     }
 
     /// Snapshot one callable's feedback vector.
@@ -586,18 +605,17 @@ impl KetteTools {
         ctx: HostCtx<'a>,
         _call: CallInfo<'_>,
         args: Args,
-    ) -> Tagged<'a, Value> {
+    ) -> Result<Tagged<'a, Value>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
         if args.is_empty() {
-            return Errors::raise_with(
-                vm,
+            return Err(Errors::throw_with(
                 heap,
                 state,
                 VmError::InvalidOperandType,
                 "readFeedbackVector expects a function",
-            );
+            ));
         }
         state.handle_scope(|scope| {
             let Some(object) = args
@@ -605,24 +623,22 @@ impl KetteTools {
                 .as_tagged(heap)
                 .get_as::<Object>(heap)
             else {
-                return Errors::raise_with(
-                    vm,
+                return Err(Errors::throw_with(
                     heap,
                     state,
                     VmError::InvalidOperandType,
                     "readFeedbackVector expects a function",
-                );
+                ));
             };
             let Some(info) = object.callable_info(heap) else {
-                return Errors::raise_with(
-                    vm,
+                return Err(Errors::throw_with(
                     heap,
                     state,
                     VmError::InvalidOperandType,
                     "readFeedbackVector expects a function",
-                );
+                ));
             };
-            Self::feedback_snapshot(vm, heap, &scope, scope.handle(info)).as_tagged(heap)
+            Ok(Self::feedback_snapshot(vm, heap, &scope, scope.handle(info)).as_tagged(heap))
         })
     }
 
@@ -671,8 +687,7 @@ impl KetteTools {
                 tools,
                 method_name,
                 PropertyDescriptor::method(method.erase()),
-            )
-            .expect("install tools method");
+            );
         }
 
         let primitives_name = interner.intern_str(heap, scope, "primitives");
@@ -683,8 +698,7 @@ impl KetteTools {
             tools,
             primitives_name,
             PropertyDescriptor::data(primitives.erase()),
-        )
-        .expect("install KetteTools primitives");
+        );
 
         let name_str = interner.intern_str(heap, scope, "KetteTools");
         let name = scope.handle(name_str.as_tagged(heap));
@@ -694,8 +708,7 @@ impl KetteTools {
             global,
             name,
             PropertyDescriptor::data(tools.erase()),
-        )
-        .expect("install KetteTools global");
+        );
     }
 
     /// The object holding VM/runtime primitive namespaces.
@@ -706,12 +719,18 @@ impl KetteTools {
     ) -> Option<Handle<'s, Object>> {
         let global = heap.known().global_object.get_handle(heap, scope);
         let tools_name = interner.intern_str(heap, scope, "KetteTools");
-        let tools_name = scope.handle(tools_name.as_tagged(heap).erase());
-        let tools = Object::get_data_property(heap, scope, global.erase(), tools_name);
+        let tools = Object::get_data_property(
+            heap,
+            global.as_tagged(heap).erase(),
+            tools_name.as_tagged(heap).erase(),
+        );
         let tools = scope.handle(tools.as_heap_object()?);
         let primitives_name = interner.intern_str(heap, scope, "primitives");
-        let primitives_name = scope.handle(primitives_name.as_tagged(heap).erase());
-        let primitives = Object::get_data_property(heap, scope, tools.erase(), primitives_name);
+        let primitives = Object::get_data_property(
+            heap,
+            tools.as_tagged(heap).erase(),
+            primitives_name.as_tagged(heap).erase(),
+        );
         Some(scope.handle(primitives.as_heap_object()?))
     }
 }
@@ -814,7 +833,13 @@ fn query_send(
     }
     if result.targets.is_empty()
         && let Some(load) = load
-        && let Some(value) = ic::load_site_value(heap, vector, load as usize)
+        && let Some(value) = ic::InlineCache::load_site_value(
+            heap,
+            crate::Site {
+                vector,
+                slot: load as usize,
+            },
+        )
         && let Some(target) = query_target(units, heap, value)
     {
         result.state = "load";
@@ -876,15 +901,14 @@ fn eval_source<'a>(
     source: &str,
     mode: bytecode::SourceMode,
     name: &str,
-) -> Tagged<'a, Value> {
+) -> Result<Tagged<'a, Value>> {
     let Some(info) = vm.eval_language(language) else {
-        return Errors::raise_with(
-            vm,
+        return Err(Errors::throw_with(
             heap,
             state,
             VmError::EvalError,
             &format!("unknown eval language '{language}'"),
-        );
+        ));
     };
     let compile = info.compile;
     let runtime = info.runtime;
@@ -892,7 +916,12 @@ fn eval_source<'a>(
     let program = match compile(vm, source, mode, source_info) {
         Ok(program) => program,
         Err(error) => {
-            return Errors::raise_with(vm, heap, state, VmError::EvalError, &error.to_string());
+            return Err(Errors::throw_with(
+                heap,
+                state,
+                VmError::EvalError,
+                &error.to_string(),
+            ));
         }
     };
     let unit_id = vm.next_unit_id();
@@ -924,11 +953,8 @@ fn eval_source<'a>(
                 RawCell::from_word(callables.raw().to_bits())
             }));
         }
-        match result {
-            Ok(value) => scope.handle(value),
-            Err(thrown) => return raise_runtime(heap, thrown),
-        }
-        .as_tagged(heap)
+        let value = result?;
+        Ok(scope.handle(value).as_tagged(heap))
     });
     vm.register_unit(unit);
     result

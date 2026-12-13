@@ -5,7 +5,7 @@ use crate::JSRuntime;
 use vm_core::{
     Args, CallInfo, ContextObject, DenseString, Handle, HandleScope, HandleSlice, Heap, HostCtx,
     Object, PropertyDescriptor, Result, Runtime, Smi, Tagged, ThreadState, VM, Value, VmError,
-    bail, extend_lifetime, materialize::Materialize, raise, raise_runtime, rt_try,
+    bail, extend_lifetime, materialize::Materialize,
 };
 
 use crate::register_natives;
@@ -25,7 +25,7 @@ fn function_constructor<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let ids = &ctx.runtime::<JSRuntime>().ids;
     let HostCtx {
         vm, heap, state, ..
@@ -44,7 +44,7 @@ fn function_constructor<'a>(
                 if i + 1 == args.len() && arg.as_tagged(heap) == vm.known().undefined.get(heap) {
                     String::new()
                 } else {
-                    let text = scope.handle(rt_try!(heap, Object::to_string(vm, heap, state, arg)));
+                    let text = scope.handle(Object::to_string(vm, heap, state, arg)?);
                     text.as_tagged(heap)
                         .get_as::<DenseString>(heap)
                         .map(|s| s.to_rust_string(heap))
@@ -62,11 +62,11 @@ fn function_constructor<'a>(
         let program = match js_compiler::compile_js(&source, bytecode::SourceMode::Eval, ids) {
             Ok(program) => program,
             Err(_) => {
-                raise!(vm, heap, state, VmError::InvalidDeclaration);
+                bail!(heap, state, VmError::InvalidDeclaration);
             }
         };
         let Some(context) = scope.cast::<ContextObject>(heap, context.as_tagged(heap)) else {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         };
         let closure = Materialize::closure_vm(
             vm,
@@ -89,35 +89,37 @@ fn function_constructor<'a>(
             None,
         ) {
             Ok(result) => scope.handle(result),
-            Err(err) => return raise_runtime(heap, err),
+            Err(err) => return Err(err),
         };
-        result.as_tagged(heap).erase()
+        Ok(result.as_tagged(heap).erase())
     })
 }
 
 /// `Function.prototype.toString ( )`
 /// [ES 20.2.3.5](https://tc39.es/ecma262/#sec-function.prototype.tostring)
 /// Returns a NativeFunction-syntax source string for a callable receiver.
-fn function_to_string<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn function_to_string<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let function = call.receiver;
     if !function.as_tagged(heap).is_callable(heap) {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     }
     // TODO: step 2 ([[SourceText]]) is not modelled, so user functions also
     // get the implementation-defined NativeFunction form.
-    state.handle_scope(|scope| {
+    Ok(state.handle_scope(|scope| {
         let name_key = vm.known().strings.name.get_handle(heap, &scope);
-        let name = match Object::own_property_ordinary(
+        let name = match Object::get_own_property_ordinary(
             heap,
             &scope,
             function,
             scope.handle(name_key.as_tagged(heap).erase()),
-        )
-        .map(|own| own.desc)
-        {
+        ) {
             Some(PropertyDescriptor::Data { value, .. }) => value
                 .as_tagged(heap)
                 .get_as::<DenseString>(heap)
@@ -131,19 +133,23 @@ fn function_to_string<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> 
         DenseString::from_utf8(heap, &scope, &source)
             .as_tagged(heap)
             .erase()
-    })
+    }))
 }
 
 /// `Function.prototype.call ( thisArg, ...args )`
 /// [ES 20.2.3.3](https://tc39.es/ecma262/#sec-function.prototype.call)
 /// Invokes the callable receiver with `thisArg` and the forwarded arguments.
-fn function_call<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn function_call<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let function = call.receiver;
     if !function.as_tagged(heap).is_callable(heap) {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     }
     // the arguments are already exactly (thisArg, ...args)
     let forwarded = state.stack().slice(args);
@@ -156,21 +162,25 @@ fn function_call<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged
         forwarded,
         None,
     ) {
-        Ok(result) => extend_lifetime!(heap, result),
-        Err(err) => raise_runtime(heap, err),
+        Ok(result) => Ok(extend_lifetime!(heap, result)),
+        Err(err) => Err(err),
     }
 }
 
 /// `Function.prototype.apply ( thisArg, argArray )`
 /// [ES 20.2.3.1](https://tc39.es/ecma262/#sec-function.prototype.apply)
 /// Invokes the callable receiver with `thisArg` and the elements of `argArray`.
-fn function_apply<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn function_apply<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let function = call.receiver;
     if !function.as_tagged(heap).is_callable(heap) {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     }
     let this_arg = args.get_handle(heap, 0);
     let arg_array = args.get_handle(heap, 1);
@@ -178,10 +188,7 @@ fn function_apply<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagge
         let elements = if arg_array.as_tagged(heap).is_nullish(heap) {
             Vec::new()
         } else {
-            rt_try!(
-                heap,
-                create_list_from_array_like(vm, heap, state, &scope, arg_array)
-            )
+            create_list_from_array_like(vm, heap, state, &scope, arg_array)?
         };
         let mut call_args = Vec::with_capacity(elements.len() + 1);
         call_args.push(this_arg.as_tagged(heap));
@@ -197,9 +204,9 @@ fn function_apply<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagge
             None,
         ) {
             Ok(result) => scope.handle(result),
-            Err(err) => return raise_runtime(heap, err),
+            Err(err) => return Err(err),
         };
-        result.as_tagged(heap).erase()
+        Ok(result.as_tagged(heap).erase())
     })
 }
 
@@ -214,7 +221,7 @@ fn create_list_from_array_like<'s>(
     object: Handle<'_, Value>,
 ) -> Result<Vec<Handle<'s, Value>>> {
     if object.as_tagged(heap).is_primitive(heap) {
-        bail!(vm, heap, state, VmError::CreateListFromArrayLikeNonObject);
+        bail!(heap, state, VmError::CreateListFromArrayLikeNonObject);
     }
     let length = Object::length_of_array_like(vm, heap, state, scope, object)?;
     let mut elements = Vec::with_capacity(length as usize);
@@ -225,10 +232,7 @@ fn create_list_from_array_like<'s>(
             vm,
             heap,
             state,
-            object,
-            object,
-            key.erase(),
-            false,
+            vm_core::GetRequest::new(object, key.erase()),
         )?);
         elements.push(element);
     }
@@ -238,13 +242,17 @@ fn create_list_from_array_like<'s>(
 /// `Function.prototype.bind ( thisArg, ...args )`
 /// [ES 20.2.3.2](https://tc39.es/ecma262/#sec-function.prototype.bind)
 /// Returns a bound function with `thisArg` and the leading arguments fixed.
-fn function_bind<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn function_bind<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let target = call.receiver;
     if !target.as_tagged(heap).is_callable(heap) {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     }
     let this_arg = args.get_handle(heap, 0);
     let prepend: Vec<Handle<'_, Value>> = (1..args.len())
@@ -253,7 +261,7 @@ fn function_bind<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged
     let bound_count = prepend.len();
     state.handle_scope(|scope| {
         let Some(target_object) = target.as_tagged(heap).as_heap_object() else {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         };
         let constructable = target_object.map(heap).kind().is_constructor();
         // BoundFunctionCreate: the [[Prototype]] is the target's
@@ -276,8 +284,8 @@ fn function_bind<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged
             bound_args.as_tagged(heap).erase(),
         ]);
         let bound = scope.handle(heap.new_object(&scope, map, slots));
-        if let Err(err) = Object::set_prototype(vm, heap, state, &scope, bound, prototype) {
-            return raise_runtime(heap, err);
+        if let Err(err) = Object::set_prototype_ordinary(heap, &scope, bound, prototype) {
+            bail!(heap, state, err);
         }
         copy_bound_name_and_length(vm, heap, state, &scope, bound.erase(), target, bound_count)
     })
@@ -296,34 +304,30 @@ fn copy_bound_name_and_length<'a>(
     bound: Handle<'_, Value>,
     target: Handle<'_, Value>,
     bound_count: usize,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let Some(bound_object) = scope.cast::<Object>(heap, bound.as_tagged(heap)) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     let length_key = vm.known().strings.length.get_handle(heap, scope);
     let mut length = 0.0;
     // TODO: HasOwnProperty must run the getOwnPropertyDescriptor trap when the
     // target is a proxy; this reads its ordinary own descriptor instead.
-    let has_length = Object::own_property_ordinary(
+    let has_length = Object::get_own_property_ordinary(
         heap,
         scope,
         target,
         scope.handle(length_key.as_tagged(heap).erase()),
     )
-    .map(|own| own.desc)
     .is_some();
     if has_length {
         let target_length = match Object::get_property(
             vm,
             heap,
             state,
-            target,
-            target,
-            length_key.erase(),
-            false,
+            vm_core::GetRequest::new(target, length_key.erase()),
         ) {
             Ok(value) => scope.handle(value),
-            Err(err) => return raise_runtime(heap, err),
+            Err(err) => return Err(err),
         };
         if let Some(number) = target_length.as_tagged(heap).as_number(heap) {
             // ToIntegerOrInfinity, then the bound arguments are subtracted
@@ -334,35 +338,35 @@ fn copy_bound_name_and_length<'a>(
         }
     }
     let length_value = scope.handle(heap.new_number(length));
-    if let Err(err) = Object::define_own_property_ordinary(
+    Object::define_own_property_ordinary(
         heap,
         scope,
         bound_object,
         length_key,
         PropertyDescriptor::non_enumerable(length_value.erase()),
-    ) {
-        return raise_runtime(heap, err);
-    }
+    );
     let name_key = vm.known().strings.name.get_handle(heap, scope);
-    let target_name =
-        match Object::get_property(vm, heap, state, target, target, name_key.erase(), false) {
-            Ok(value) => scope.handle(value),
-            Err(err) => return raise_runtime(heap, err),
-        };
+    let target_name = match Object::get_property(
+        vm,
+        heap,
+        state,
+        vm_core::GetRequest::new(target, name_key.erase()),
+    ) {
+        Ok(value) => scope.handle(value),
+        Err(err) => return Err(err),
+    };
     // SetFunctionName(F, targetName, "bound"); a non-string name adds nothing
     let name = match target_name.as_tagged(heap).get_as::<DenseString>(heap) {
         Some(name) => format!("bound {}", name.to_rust_string(heap)),
         None => "bound ".to_string(),
     };
     let name = DenseString::from_utf8(heap, scope, &name);
-    if let Err(err) = Object::define_own_property_ordinary(
+    Object::define_own_property_ordinary(
         heap,
         scope,
         bound_object,
         name_key,
         PropertyDescriptor::non_enumerable(name.erase()),
-    ) {
-        return raise_runtime(heap, err);
-    }
-    bound.as_tagged(heap).erase()
+    );
+    Ok(bound.as_tagged(heap).erase())
 }

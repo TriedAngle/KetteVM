@@ -3,7 +3,7 @@
 use crate::JSRuntime;
 use vm_core::{
     Args, CallInfo, Handle, HandleSlice, HostCtx, Object, PropertyDescriptor, Smi, Tagged, Value,
-    VmError, proxy::Proxy, raise, rt_try,
+    VmError, bail, proxy::Proxy,
 };
 
 use crate::register_natives;
@@ -19,28 +19,34 @@ register_natives! {
 /// Requires `new`; both arguments must be Objects. The proxy map mirrors the
 /// target's callability so `typeof` and `[[Call]]`/`[[Construct]]` dispatch
 /// stay observable.
-fn proxy_constructor<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn proxy_constructor<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let construct = call.new_target.is_some();
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+    let HostCtx { heap, state, .. } = ctx;
     if !construct {
-        raise!(vm, heap, state, VmError::ProxyRequiresNew);
+        bail!(heap, state, VmError::ProxyRequiresNew);
     }
     let target = args.get_handle(heap, 0);
     let handler = args.get_handle(heap, 1);
     let ok = target.as_tagged(heap).is_object(heap) && handler.as_tagged(heap).is_object(heap);
     if !ok {
-        raise!(vm, heap, state, VmError::ProxyBadTargetOrHandler);
+        bail!(heap, state, VmError::ProxyBadTargetOrHandler);
     }
-    state.handle_scope(|scope| Proxy::allocate(heap, &scope, target, handler))
+    Ok(state.handle_scope(|scope| Proxy::allocate(heap, &scope, target, handler).erase()))
 }
 
 /// `Proxy.revocable ( target, handler )`
 /// [ES 28.2.2.1](https://tc39.es/ecma262/#sec-proxy.revocable)
 /// Returns `{ proxy, revoke }`; `revoke` is a built-in function with no
 /// arguments that revokes `proxy` and returns `undefined` (idempotently).
-fn proxy_revocable<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn proxy_revocable<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let known = &ctx.runtime::<JSRuntime>().known;
     let idx = &ctx.runtime::<JSRuntime>().indices;
     let HostCtx {
@@ -50,9 +56,9 @@ fn proxy_revocable<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tag
     let handler = args.get_handle(heap, 1);
     let ok = target.as_tagged(heap).is_object(heap) && handler.as_tagged(heap).is_object(heap);
     if !ok {
-        raise!(vm, heap, state, VmError::ProxyBadTargetOrHandler);
+        bail!(heap, state, VmError::ProxyBadTargetOrHandler);
     }
-    state.handle_scope(|scope| {
+    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
         let proxy = scope.handle(Proxy::allocate(heap, &scope, target, handler));
         // revoke = `%__revokeProxy%` bound to the proxy (ES 20.2.4: a
         // built-in function with [[RevocableProxy]]; the revocation itself
@@ -60,7 +66,7 @@ fn proxy_revocable<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tag
         // no `prototype` own property, like a built-in.
         let target = Object::native_function(heap, &scope, idx.proxy_revoke, 0);
         let bound_args =
-            scope.handle(heap.new_array(&scope, scope.stage(&[proxy.as_tagged(heap)])));
+            scope.handle(heap.new_array(&scope, scope.stage(&[proxy.as_tagged(heap).erase()])));
         let map = vm.known().bound_function_map.get_handle(heap, &scope);
         let slots = scope.stage(&[
             target.as_tagged(heap).erase(),
@@ -73,10 +79,9 @@ fn proxy_revocable<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tag
             .function_prototype
             .get_handle(heap, &scope)
             .erase();
-        rt_try!(
-            heap,
-            Object::set_prototype(vm, heap, state, &scope, bound, prototype)
-        );
+        if let Err(err) = Object::set_prototype_ordinary(heap, &scope, bound, prototype) {
+            bail!(heap, state, err);
+        }
         // Built-in function properties: length 0 first, then name "".
         let length_key = vm.known().strings.length.get_handle(heap, &scope);
         let zero: Handle<'_, Value> = scope.handle(Smi::new(0));
@@ -118,16 +123,26 @@ fn proxy_revocable<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tag
             revoke_name,
             PropertyDescriptor::data(revoke.erase()),
         );
-        obj.as_tagged(heap).erase()
+        Ok(obj.as_tagged(heap).erase())
     })
 }
 
 /// Hidden `__revokeProxy(p)`: nulls the proxy's target/handler slots
 /// (idempotent — a null handler already means revoked). Called only by
 /// the REVOKE_PRELUDE closure, which guards it with a done-flag.
-fn proxy_revoke<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx { vm, heap, .. } = ctx;
+fn proxy_revoke<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
     let proxy = args.get_handle(heap, 0);
-    Proxy::revoke(heap, proxy);
-    vm.known().undefined.get(heap).erase()
+    state.handle_scope(|scope| {
+        if let Some(proxy) = scope.cast::<vm_core::ProxyObject>(heap, proxy.as_tagged(heap)) {
+            Proxy::revoke(heap, proxy);
+        }
+    });
+    Ok(vm.known().undefined.get(heap).erase())
 }

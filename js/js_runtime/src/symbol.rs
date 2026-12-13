@@ -1,7 +1,7 @@
 //! ES 20.4: Symbol objects.
 use vm_core::{
     Args, CallInfo, DenseString, Errors, FixedArray, Handle, HandleScope, Heap, HostCtx, MapKind,
-    Object, Symbol, Tagged, Value, VmError, raise, rt_try,
+    Object, Symbol, Tagged, Value, VmError, bail,
 };
 
 use crate::register_natives;
@@ -20,28 +20,29 @@ register_natives! {
 /// [ES 20.4.1.1](https://tc39.es/ecma262/#sec-symbol-constructor)
 /// Creates a new Symbol whose `[[Description]]` is `description` (or
 /// `undefined`); `new Symbol()` is a TypeError.
-fn symbol_constructor<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn symbol_constructor<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     if call.new_target.is_some() {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     }
-    state.handle_scope(|scope| {
+    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
         let description = scope.handle(args.get(heap, 0));
         if description.as_tagged(heap) == vm.known().undefined.get(heap).erase() {
-            return Symbol::new(heap, &scope, None).as_tagged(heap).erase();
+            return Ok(Symbol::new(heap, &scope, None).as_tagged(heap).erase());
         }
-        let description = scope.handle(rt_try!(
-            heap,
-            Object::to_string(vm, heap, state, description)
-        ));
+        let description = scope.handle(Object::to_string(vm, heap, state, description)?);
         let description = scope
             .cast::<DenseString>(heap, description.as_tagged(heap))
             .expect("ToString returns a String");
-        Symbol::new(heap, &scope, Some(description))
+        Ok(Symbol::new(heap, &scope, Some(description))
             .as_tagged(heap)
-            .erase()
+            .erase())
     })
 }
 
@@ -52,17 +53,17 @@ fn symbol_prototype_description<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     state.handle_scope(|scope| {
-        match this_symbol_value(heap, &scope, call.receiver.as_tagged(heap)) {
-            Some(symbol) => symbol.as_tagged(heap).as_ref().description(heap),
-            None => {
-                raise!(vm, heap, state, VmError::IncompatibleSymbolReceiver);
-            }
-        }
+        Ok(
+            match this_symbol_value(heap, &scope, call.receiver.as_tagged(heap)) {
+                Some(symbol) => symbol.as_tagged(heap).as_ref().description(heap),
+                None => {
+                    bail!(heap, state, VmError::IncompatibleSymbolReceiver);
+                }
+            },
+        )
     })
 }
 
@@ -73,18 +74,16 @@ fn symbol_prototype_to_string<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     state.handle_scope(|scope| {
         let receiver = scope.handle(call.receiver.as_tagged(heap));
         let Some(symbol) = this_symbol_value(heap, &scope, receiver.as_tagged(heap)) else {
-            raise!(vm, heap, state, VmError::IncompatibleSymbolReceiver);
+            bail!(heap, state, VmError::IncompatibleSymbolReceiver);
         };
-        descriptive_string(heap, &scope, symbol)
+        Ok(descriptive_string(heap, &scope, symbol)
             .as_tagged(heap)
-            .erase()
+            .erase())
     })
 }
 
@@ -95,14 +94,16 @@ fn symbol_prototype_value_of<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     state.handle_scope(|scope| {
         match this_symbol_value(heap, &scope, call.receiver.as_tagged(heap)) {
-            Some(symbol) => symbol.as_tagged(heap).erase(),
-            None => Errors::raise(vm, heap, state, VmError::IncompatibleSymbolReceiver),
+            Some(symbol) => Ok(symbol.as_tagged(heap).erase()),
+            None => Err(Errors::throw(
+                heap,
+                state,
+                VmError::IncompatibleSymbolReceiver,
+            )),
         }
     })
 }
@@ -114,20 +115,24 @@ fn symbol_prototype_to_primitive<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     symbol_prototype_value_of(ctx, call, args)
 }
 
 /// `Symbol.for ( key )`
 /// [ES 20.4.2.4](https://tc39.es/ecma262/#sec-symbol.for)
 /// Returns the registered symbol for `key`, registering a new one on first use.
-fn symbol_for<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn symbol_for<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    state.handle_scope(|scope| {
+    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
         let key = scope.handle(args.get(heap, 0));
-        let key = scope.handle(rt_try!(heap, Object::to_string(vm, heap, state, key)));
+        let key = scope.handle(Object::to_string(vm, heap, state, key)?);
         let key = scope
             .cast::<DenseString>(heap, key.as_tagged(heap))
             .expect("ToString returns a String");
@@ -138,12 +143,12 @@ fn symbol_for<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'
                 continue;
             };
             if registered.as_ref().content_eq(heap, key.as_tagged(heap)) {
-                return table.as_ref().at(heap, index + 1);
+                return Ok(table.as_ref().at(heap, index + 1));
             }
         }
         let symbol = Symbol::new(heap, &scope, Some(key));
         register_symbol(heap, &scope, key, symbol);
-        symbol.as_tagged(heap).erase()
+        Ok(symbol.as_tagged(heap).erase())
     })
 }
 
@@ -151,22 +156,26 @@ fn symbol_for<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'
 /// [ES 20.4.2.8](https://tc39.es/ecma262/#sec-symbol.keyfor)
 /// Returns the registry key of `symbol`, or `undefined` when it was not
 /// created by `Symbol.for`.
-fn symbol_key_for<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn symbol_key_for<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
         let symbol = scope.handle(args.get(heap, 0));
         let Some(symbol) = symbol.as_tagged(heap).get_as::<Symbol>(heap) else {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         };
         let table = vm.known().global_symbol_registry.get(heap);
         for index in (0..table.as_ref().len()).step_by(2) {
             if table.as_ref().at(heap, index + 1) == symbol.erase() {
-                return table.as_ref().at(heap, index);
+                return Ok(table.as_ref().at(heap, index));
             }
         }
-        vm.known().undefined.get(heap).erase()
+        Ok(vm.known().undefined.get(heap).erase())
     })
 }
 

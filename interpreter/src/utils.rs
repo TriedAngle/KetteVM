@@ -5,10 +5,11 @@ use core::ptr::NonNull;
 #[cfg(feature = "jit")]
 use vm_core::JitCode;
 use vm_core::{
-    Acc, Args, CallInfo, CallTarget, Callee, ErasedRuntimeState, Errors, FeedbackVector,
-    FunctionKind, Handle, HandleScope, HandleSlice, Heap, HostCtx, NativeIndex, Object, Tagged,
-    ThreadState, Thrown, VM, Value, VmError, WellKnown, ic::CallHit, ic::CallProbe, ic::CallRecord,
-    ic::InlineCache, ic::LoadHit, ic::MonoProbe, proxy::Proxy, raise, raise_runtime,
+    Acc, Args, CallHit, CallInfo, CallProbe, CallRecord, CallTarget, Callee, ErasedRuntimeState,
+    Errors, FeedbackVector, FunctionKind, GetRequest, Handle, HandleScope, HandleSlice, Heap,
+    HostCtx, InlineCache, LoadFeedback, LoadProbe, LoadRecord, MissMode, NativeIndex, Object,
+    Proxy, ProxyObject, Result as VmResult, Site, Tagged, ThreadState, Thrown, VM, Value, VmError,
+    WellKnown, bail,
 };
 
 /// Invoke a native function object from `execute`: `args` is the call
@@ -22,7 +23,7 @@ pub fn call_native_target<'a>(
     callable: Handle<'_, Value>,
     args: HandleSlice<'_>,
     new_target: Option<Handle<'a, Value>>,
-) -> Tagged<'a, Value> {
+) -> VmResult<Tagged<'a, Value>> {
     let f = vm.native(rt);
     // Safety: the runtime state is owned by the VM, which outlives this call.
     let runtime: &'a dyn ErasedRuntimeState = unsafe { core::mem::transmute(runtime) };
@@ -78,10 +79,13 @@ pub enum CallFault {
 }
 
 #[inline(always)]
-pub fn raise_fault<'a>(ctx: &'a mut Ctx<'_>, fault: CallFault) -> Tagged<'a, Value> {
+pub fn throw_fault(ctx: &mut Ctx<'_>, fault: CallFault) -> Acc {
     match fault {
-        CallFault::Threw => ctx.vm().known().exception.get(ctx.heap()).erase(),
-        CallFault::Raise(err) => ctx.raise(err),
+        CallFault::Threw => Acc::EXCEPTION,
+        CallFault::Raise(err) => {
+            ctx.throw(err);
+            Acc::EXCEPTION
+        }
     }
 }
 
@@ -178,15 +182,15 @@ pub fn call_target_miss<'a>(
     let target = callee.call_target(heap);
     match &target {
         Some(CallTarget::Native(rt)) => {
-            if let Some(fb) = fb {
-                InlineCache::call_update(heap, feedback, fb, callee, CallRecord::Native(*rt));
+            if let (Some(vector), Some(fb)) = (feedback, fb) {
+                vector.record_call(heap, fb, callee, CallRecord::Native(*rt));
             }
         }
         Some(CallTarget::Bytecode { target, info, .. }) => {
-            if let Some(fb) = fb
+            if let (Some(vector), Some(fb)) = (feedback, fb)
                 && target.erase().ptr_eq(callee)
             {
-                InlineCache::call_update(heap, feedback, fb, callee, CallRecord::Bytecode(*info));
+                vector.record_call(heap, fb, callee, CallRecord::Bytecode(*info));
             }
         }
         None | Some(CallTarget::Proxy(_)) | Some(CallTarget::Bound { .. }) => {}
@@ -288,7 +292,10 @@ pub fn call_scatter_start_sized<'a, const STRIDE: usize, const METHOD: bool, con
     window[1..1 + args.len()].copy_from_slice(args);
     let values = &window[..1 + args.len()];
     let probe = if CACHE {
-        InlineCache::call_probe(x.heap(), x.feedback_ref(x.heap()), fb, callee)
+        match x.feedback_ref(x.heap()) {
+            Some(v) => v.probe_call(x.heap(), fb, callee),
+            None => CallProbe::Miss,
+        }
     } else {
         CallProbe::Miss
     };
@@ -358,34 +365,33 @@ pub fn load_operator(
     callee_reg: i32,
 ) -> Result<(), CallFault> {
     let heap = ctx.heap();
-    let realm = ctx.realm();
     let recv = regs.get(recv_reg, heap);
-    let primitive = recv.is_smi() || realm.is_some_and(|realm| recv.primitive_kind(heap).is_some());
-    let probe = if primitive {
-        InlineCache::probe_smi(heap, ctx.feedback_ref(heap), load_fb, recv, realm)
-    } else {
-        InlineCache::probe_mono(heap, ctx.feedback_ref(heap), load_fb, recv)
-    };
-    let hit = match probe {
-        MonoProbe::Value(value) => Some(value),
-        MonoProbe::Handler(object, handler) => {
-            match InlineCache::apply_mono(heap, object, handler) {
-                Some(LoadHit::Value(value)) => Some(value),
-                _ => None,
-            }
-        }
-        MonoProbe::Poly {
-            obj,
-            map,
-            pairs,
-            start,
-        } => match InlineCache::try_load_resume(heap, obj, map, pairs, start) {
-            Some(LoadHit::Value(value)) => Some(value),
-            _ => None,
-        },
-        MonoProbe::Miss | MonoProbe::NotReceiver => None,
-    };
-    if let Some(callee) = hit {
+    let feedback = ctx.feedback_ref(heap);
+    if let Some(vector) = feedback
+        && let LoadProbe::Value(callee) = InlineCache::probe_load(
+            heap,
+            Site {
+                vector,
+                slot: load_fb,
+            },
+            recv,
+        )
+    {
+        regs.set(callee_reg, callee);
+        return Ok(());
+    }
+    let realm = ctx.realm();
+    if let Some(vector) = feedback
+        && let LoadProbe::Value(callee) = InlineCache::probe_primitive(
+            heap,
+            Site {
+                vector,
+                slot: load_fb,
+            },
+            recv,
+            realm,
+        )
+    {
         regs.set(callee_reg, callee);
         return Ok(());
     }
@@ -394,7 +400,7 @@ pub fn load_operator(
         .stack()
         .callable(heap, base)
         .constant_slot_name(heap, name_idx);
-    if let Some(LoadHit::Value(callee)) = InlineCache::try_stub_load(heap, recv, name, realm) {
+    if let LoadProbe::Value(callee) = InlineCache::probe_stub_load(heap, recv, name, realm) {
         regs.set(callee_reg, callee);
         return Ok(());
     }
@@ -424,6 +430,8 @@ fn resolve_operator(
                 .callable(heap, base)
                 .constant_slot_name(heap, name_idx),
         );
+        let identity =
+            InlineCache::origin(heap, recv.as_tagged(heap), realm).map(|(id, _)| scope.handle(id));
         // Primitive operators resolve in the executing realm; nullish
         // receivers use the realm's object prototype; objects are ordinary.
         let (holder, receiver) = if let Some(kind) = realm.and_then(|realm| {
@@ -449,22 +457,24 @@ fn resolve_operator(
         } else {
             (recv, recv)
         };
-        let mut value = match Object::get_property_in_realm(
+        let (mut value, mut feedback) = match Object::get_property_with_feedback(
             vm,
             heap,
             state,
-            realm,
-            holder,
-            receiver,
-            name.erase(),
-            false,
+            &scope,
+            GetRequest {
+                holder,
+                receiver,
+                key: name.erase(),
+                realm,
+                identity,
+                on_miss: MissMode::Undefined,
+            },
         ) {
-            Ok(value) => scope.handle(value),
-            Err(error) => {
-                let _ = raise_runtime(heap, error);
-                return Err(CallFault::Threw);
-            }
+            Ok(pair) => pair,
+            Err(Thrown) => return Err(CallFault::Threw),
         };
+        let mut guard_map = None;
         // Objects from the shared realm (function objects, wrappers, and
         // primitive prototypes) do not carry Kette operator methods. Fall
         // back to the Kette object prototype when the receiver chain misses.
@@ -473,40 +483,60 @@ fn resolve_operator(
             && value.as_tagged(heap) == heap.known().undefined.get(heap).erase()
         {
             let prototype = scope.handle(realm.object_prototype.get(heap).erase());
-            value = match Object::get_property_in_realm(
+            let (fb_val, fb_info) = match Object::get_property_with_feedback(
                 vm,
                 heap,
                 state,
-                Some(realm),
-                prototype,
-                receiver,
-                name.erase(),
-                false,
+                &scope,
+                GetRequest {
+                    holder: prototype,
+                    receiver,
+                    key: name.erase(),
+                    realm: Some(realm),
+                    identity,
+                    on_miss: MissMode::Undefined,
+                },
             ) {
-                Ok(value) => scope.handle(value),
-                Err(error) => {
-                    let _ = raise_runtime(heap, error);
-                    return Err(CallFault::Threw);
-                }
+                Ok(pair) => pair,
+                Err(Thrown) => return Err(CallFault::Threw),
             };
+            value = fb_val;
+            if !matches!(fb_info, LoadFeedback::NonExistent { .. }) {
+                guard_map = match &fb_info {
+                    LoadFeedback::Field { holder, .. } | LoadFeedback::Parent { holder, .. } => {
+                        Some(scope.handle(holder.as_tagged(heap).map(heap)))
+                    }
+                    _ => Some(scope.handle(realm.object_prototype.get(heap).map(heap))),
+                };
+                feedback = fb_info;
+            }
         }
         let regs = Regs::on_stack(state.stack(), base);
         regs.set(callee_reg, value.as_tagged(heap));
-        InlineCache::update_load(
-            heap,
-            &scope,
+        if let (Some(vector), Some(identity)) = (
             state
                 .stack()
                 .frame_header(base)
                 .feedback(heap)
                 .map(|vector| scope.handle(vector)),
-            load_fb,
-            Some(recv),
-            name,
-            realm.is_none(),
-            realm,
-            realm.map(|realm| scope.handle(realm.object_prototype.get(heap).erase())),
-        );
+            identity,
+        ) {
+            InlineCache::record_load(
+                heap,
+                &scope,
+                Site {
+                    vector,
+                    slot: load_fb,
+                },
+                LoadRecord {
+                    identity,
+                    name,
+                    feedback,
+                    cache_non_existent: realm.is_none(),
+                    guard_map,
+                },
+            );
+        }
         Ok(())
     })
 }
@@ -527,7 +557,11 @@ pub fn call_window_start<'a, const STRIDE: usize>(
 ) -> Result<StagedCall, CallFault> {
     let size = (if STRIDE == 2 { 2 } else { 1 }) + STRIDE * const { Opcode::Call.operands().len() };
     let staged = x.stack().window(x.frame_base(), base, count);
-    match InlineCache::call_probe(x.heap(), x.feedback_ref(x.heap()), fb, callee) {
+    let probe = match x.feedback_ref(x.heap()) {
+        Some(v) => v.probe_call(x.heap(), fb, callee),
+        None => CallProbe::Miss,
+    };
+    match probe {
         CallProbe::Bytecode(CallHit {
             target,
             info,
@@ -579,12 +613,11 @@ pub fn proxy_apply_staged(x: &mut Ctx<'_>, callee_reg: i32, staged: Args) -> Acc
     let runtime = x.runtime();
     state.handle_scope(|scope| {
         let heap = x.heap_mut();
-        let callee = scope.handle(stack.reg(heap, base, callee_reg));
+        let callee = scope
+            .cast::<ProxyObject>(heap, stack.reg(heap, base, callee_reg))
+            .expect("proxy callee");
         let args = scope.stage_args(staged);
-        match Proxy::apply(vm, heap, state, callee, args) {
-            Ok(v) => Acc::set(v),
-            Err(err) => Acc::set(raise_runtime(heap, err)),
-        }
+        Acc::from_result(Proxy::apply(vm, heap, state, callee, args))
     })
 }
 
@@ -601,10 +634,9 @@ pub fn bound_apply_staged(x: &mut Ctx<'_>, callee_reg: i32, staged: Args) -> Acc
         let forwarded: Vec<Handle<'_, Value>> = (1..staged.len())
             .map(|index| staged.get_handle(heap, index))
             .collect();
-        match HostCtx::enter_bound(vm, runtime, heap, state, callee, &forwarded, None) {
-            Ok(value) => Acc::set(value),
-            Err(err) => Acc::set(raise_runtime(heap, err)),
-        }
+        Acc::from_result(HostCtx::enter_bound(
+            vm, runtime, heap, state, callee, &forwarded, None,
+        ))
     })
 }
 
@@ -830,7 +862,7 @@ pub fn construct_native<'a>(
     callee_reg: i32,
     args_base: i32,
     count: usize,
-) -> Tagged<'a, Value> {
+) -> VmResult<Tagged<'a, Value>> {
     let vm = x.vm();
     let (f, leaf) = vm.native_entry(rt);
     let state = x.state();
@@ -841,7 +873,7 @@ pub fn construct_native<'a>(
         stack.stage_construct(heap, base, stack.undefined_word(heap), args_base, count)
     };
     let Some(args) = staged else {
-        raise!(vm, x.heap_mut(), state, VmError::StackOverflow);
+        bail!(x.heap_mut(), state, VmError::StackOverflow);
     };
     let runtime = x.runtime();
     if leaf {

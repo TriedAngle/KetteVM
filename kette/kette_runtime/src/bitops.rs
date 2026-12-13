@@ -1,6 +1,6 @@
 use vm_core::{
     Args, BitArray, BitArrayInit, CallInfo, FixedByteArray, Float, Handle, HostCtx, Smi, Tagged,
-    Utf8String, Value, VmError, bit_program, raise,
+    Utf8String, Value, VmError, bail, bit_program,
 };
 
 /// A bit source for construction: a `BitArray` or raw byte storage.
@@ -225,21 +225,23 @@ fn size_arg(args: Args, heap: &vm_core::Heap, index: &mut usize) -> Option<usize
 }
 
 /// `BitArray.build(program, values...)`
-pub fn bit_build<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn bit_build<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let program = match args
         .get_handle(heap, 0)
         .as_tagged(heap)
         .get_as::<FixedByteArray>(heap)
     {
         Some(program) => program.as_ref().as_slice().to_vec(),
-        None => raise!(vm, heap, state, VmError::InvalidOperandType),
+        None => bail!(heap, state, VmError::InvalidOperandType),
     };
     let mut decoder = match bit_program::Decoder::new(&program) {
         Some(decoder) => decoder,
-        None => raise!(vm, heap, state, VmError::InvalidOperandType),
+        None => bail!(heap, state, VmError::InvalidOperandType),
     };
     let mut builder = BitBuilder::default();
     let mut arg = 1usize;
@@ -251,10 +253,10 @@ pub fn bit_build<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagge
             bit_program::KIND_UTF8 | bit_program::KIND_UTF16 | bit_program::KIND_UTF32
         ) {
             let Some(codepoint) = value.as_tagged(heap).to_i64() else {
-                raise!(vm, heap, state, VmError::InvalidOperandType)
+                bail!(heap, state, VmError::InvalidOperandType)
             };
             let Ok(codepoint) = u32::try_from(codepoint) else {
-                raise!(vm, heap, state, VmError::InvalidOperandType)
+                bail!(heap, state, VmError::InvalidOperandType)
             };
             let little = segment.flags & bit_program::FLAG_LITTLE != 0;
             let encoded = match segment.kind {
@@ -263,7 +265,7 @@ pub fn bit_build<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagge
                 _ => builder.push_utf32(codepoint, little),
             };
             if !encoded {
-                raise!(vm, heap, state, VmError::InvalidOperandType)
+                bail!(heap, state, VmError::InvalidOperandType)
             }
             continue;
         }
@@ -274,43 +276,43 @@ pub fn bit_build<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagge
                 bit_program::KIND_FLOAT => 64,
                 bit_program::KIND_BINARY | bit_program::KIND_BITSTRING => {
                     let Some(source) = source else {
-                        raise!(vm, heap, state, VmError::InvalidOperandType)
+                        bail!(heap, state, VmError::InvalidOperandType)
                     };
                     let bits = source.bit_len(heap);
                     if bits % segment.unit as usize != 0 {
-                        raise!(vm, heap, state, VmError::InvalidOperandType)
+                        bail!(heap, state, VmError::InvalidOperandType)
                     }
                     bits
                 }
-                _ => raise!(vm, heap, state, VmError::InvalidOperandType),
+                _ => bail!(heap, state, VmError::InvalidOperandType),
             },
             bit_program::SIZE_LITERAL => segment.size as usize * segment.unit as usize,
             bit_program::SIZE_ARG => {
                 let Some(units) = size_arg(args, heap, &mut arg) else {
-                    raise!(vm, heap, state, VmError::InvalidOperandType)
+                    bail!(heap, state, VmError::InvalidOperandType)
                 };
                 units * segment.unit as usize
             }
-            _ => raise!(vm, heap, state, VmError::InvalidOperandType),
+            _ => bail!(heap, state, VmError::InvalidOperandType),
         };
         match segment.kind {
             bit_program::KIND_FLOAT => {
                 let Some(value) = value.as_tagged(heap).as_number(heap) else {
-                    raise!(vm, heap, state, VmError::InvalidOperandType)
+                    bail!(heap, state, VmError::InvalidOperandType)
                 };
                 if !builder.push_float(value, bits, segment.flags & bit_program::FLAG_LITTLE != 0) {
-                    raise!(vm, heap, state, VmError::InvalidOperandType)
+                    bail!(heap, state, VmError::InvalidOperandType)
                 }
             }
             bit_program::KIND_INTEGER => {
                 let Some(value) = value.as_tagged(heap).to_i64() else {
-                    raise!(vm, heap, state, VmError::InvalidOperandType)
+                    bail!(heap, state, VmError::InvalidOperandType)
                 };
                 if bits > 64 {
-                    raise!(vm, heap, state, VmError::IntegerOverflow)
+                    bail!(heap, state, VmError::IntegerOverflow)
                 }
                 if segment.flags & bit_program::FLAG_LITTLE != 0 && bits % 8 != 0 {
-                    raise!(vm, heap, state, VmError::InvalidOperandType)
+                    bail!(heap, state, VmError::InvalidOperandType)
                 }
                 builder.push_int(
                     value as u64,
@@ -320,20 +322,20 @@ pub fn bit_build<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagge
             }
             bit_program::KIND_BINARY | bit_program::KIND_BITSTRING => {
                 let Some(source) = source else {
-                    raise!(vm, heap, state, VmError::InvalidOperandType)
+                    bail!(heap, state, VmError::InvalidOperandType)
                 };
                 if bits > source.bit_len(heap) {
-                    raise!(vm, heap, state, VmError::InvalidOperandType)
+                    bail!(heap, state, VmError::InvalidOperandType)
                 }
                 if segment.kind == bit_program::KIND_BINARY && bits % 8 != 0 {
-                    raise!(vm, heap, state, VmError::InvalidOperandType)
+                    bail!(heap, state, VmError::InvalidOperandType)
                 }
                 builder.push_source(heap, source, bits);
             }
-            _ => raise!(vm, heap, state, VmError::InvalidOperandType),
+            _ => bail!(heap, state, VmError::InvalidOperandType),
         }
     }
-    inline(heap, &builder.bytes, builder.bits)
+    Ok(inline(heap, &builder.bytes, builder.bits))
 }
 
 fn capture_value(heap: &vm_core::Heap, captures: &[Handle<'_, Value>], index: u32) -> Option<i64> {
@@ -444,23 +446,25 @@ fn decode_utf32(
 }
 
 /// `BitArray.match(subject, program)` -> capture array or null.
-pub fn bit_match<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn bit_match<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let program = match args
         .get_handle(heap, 1)
         .as_tagged(heap)
         .get_as::<FixedByteArray>(heap)
     {
         Some(program) => program.as_ref().as_slice().to_vec(),
-        None => raise!(vm, heap, state, VmError::InvalidOperandType),
+        None => bail!(heap, state, VmError::InvalidOperandType),
     };
     let mut decoder = match bit_program::Decoder::new(&program) {
         Some(decoder) => decoder,
-        None => raise!(vm, heap, state, VmError::InvalidOperandType),
+        None => bail!(heap, state, VmError::InvalidOperandType),
     };
-    state.handle_scope(move |scope| {
+    Ok(state.handle_scope(move |scope| {
         let heap = &mut *heap;
         let handle = args.get_handle(heap, 0);
         let Some(subject) = handle.as_tagged(heap).get_as::<BitArray>(heap) else {
@@ -631,7 +635,7 @@ pub fn bit_match<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagge
         }
         let staged = scope.stage_handles(&captures);
         heap.new_array(&scope, staged).erase()
-    })
+    }))
 }
 
 fn swap_bytes(value: u64, bits: usize) -> u64 {
@@ -643,36 +647,42 @@ fn swap_bytes(value: u64, bits: usize) -> u64 {
     swapped
 }
 
-pub fn bit_size<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn bit_size<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(bits) = call.receiver.as_tagged(heap).get_as::<BitArray>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
-    Smi::new(bits.as_ref().bit_len() as i64).into_tagged()
+    Ok(Smi::new(bits.as_ref().bit_len() as i64).into_tagged())
 }
 
-pub fn byte_size<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn byte_size<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(bits) = call.receiver.as_tagged(heap).get_as::<BitArray>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
     if !bits.as_ref().is_binary() {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     }
-    Smi::new(bits.as_ref().byte_len() as i64).into_tagged()
+    Ok(Smi::new(bits.as_ref().byte_len() as i64).into_tagged())
 }
 
-pub fn to_string<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn to_string<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     state.handle_scope(|scope| {
         let Some(bits) = call.receiver.as_tagged(heap).get_as::<BitArray>(heap) else {
-            raise!(vm, heap, state, VmError::InvalidOperandType)
+            bail!(heap, state, VmError::InvalidOperandType)
         };
         let bit_len = bits.as_ref().bit_len();
         let bytes = bits.as_ref().copy_bits(heap, 0, bit_len);
@@ -695,11 +705,15 @@ pub fn to_string<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagge
         }
         text.push_str(">>");
         let string = Utf8String::from_str(heap, &scope, &text);
-        string.as_tagged(heap).erase()
+        Ok(string.as_tagged(heap).erase())
     })
 }
 
-pub fn is_binary<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+pub fn is_binary<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx { heap, .. } = ctx;
     let binary = call
         .receiver
@@ -707,110 +721,121 @@ pub fn is_binary<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagge
         .get_as::<BitArray>(heap)
         .is_some_and(|bits| bits.as_ref().is_binary());
     if binary {
-        heap.known().true_object.get(heap).erase()
+        Ok(heap.known().true_object.get(heap).erase())
     } else {
-        heap.known().false_object.get(heap).erase()
+        Ok(heap.known().false_object.get(heap).erase())
     }
 }
 
-pub fn bit_at<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn bit_at<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(bits) = call.receiver.as_tagged(heap).get_as::<BitArray>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
     let Some(index) = args.get(heap, 0).to_i64() else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
     if index < 0 || index as usize >= bits.as_ref().bit_len() {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     }
     if bits.as_ref().bit_at(heap, index as usize) {
-        heap.known().true_object.get(heap).erase()
+        Ok(heap.known().true_object.get(heap).erase())
     } else {
-        heap.known().false_object.get(heap).erase()
+        Ok(heap.known().false_object.get(heap).erase())
     }
 }
 
-pub fn slice<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn slice<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     state.handle_scope(move |scope| {
         let heap = &mut *heap;
         let Some(bits) = call.receiver.as_tagged(heap).get_as::<BitArray>(heap) else {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         };
         let bits = scope.handle(bits);
         let (Some(start), Some(end)) = (args.get(heap, 0).to_i64(), args.get(heap, 1).to_i64())
         else {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         };
         if start < 0 || end < start || end as usize > bits.as_tagged(heap).as_ref().bit_len() {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         }
         let origin = {
             let root = bits.as_tagged(heap).as_ref().root(heap);
             scope.handle(root)
         };
         let offset = bits.as_tagged(heap).as_ref().bit_offset() + start as usize;
-        heap.allocate::<BitArray>(BitArrayInit::View {
-            origin,
-            bit_offset: offset,
-            bit_len: (end - start) as usize,
-        })
-        .erase()
+        Ok(heap
+            .allocate::<BitArray>(BitArrayInit::View {
+                origin,
+                bit_offset: offset,
+                bit_len: (end - start) as usize,
+            })
+            .erase())
     })
 }
 
-pub fn copy<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn copy<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(bits) = call.receiver.as_tagged(heap).get_as::<BitArray>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
     let bit_len = bits.as_ref().bit_len();
     let bytes = bits.as_ref().copy_bits(heap, 0, bit_len);
-    inline(heap, &bytes, bit_len)
+    Ok(inline(heap, &bytes, bit_len))
 }
 
-pub fn concat<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn concat<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(left) = call.receiver.as_tagged(heap).get_as::<BitArray>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
     let Some(right) = args.get(heap, 0).get_as::<BitArray>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
     let mut builder = BitBuilder::default();
     builder.push_source(heap, Source::Bits(left), left.as_ref().bit_len());
     builder.push_source(heap, Source::Bits(right), right.as_ref().bit_len());
-    inline(heap, &builder.bytes, builder.bits)
+    Ok(inline(heap, &builder.bytes, builder.bits))
 }
 
-pub fn xor<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn xor<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(left) = call.receiver.as_tagged(heap).get_as::<BitArray>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
     let Some(right) = args.get(heap, 0).get_as::<BitArray>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
     let bit_len = left.as_ref().bit_len();
     if bit_len != right.as_ref().bit_len() {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     }
     let mut builder = BitBuilder::default();
     for index in 0..bit_len {
         builder.push_bit(left.as_ref().bit_at(heap, index) ^ right.as_ref().bit_at(heap, index));
     }
-    inline(heap, &builder.bytes, builder.bits)
+    Ok(inline(heap, &builder.bytes, builder.bits))
 }
 
 /// Bitwise equality used by the `==` operator.

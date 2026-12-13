@@ -2,9 +2,9 @@ use crate::{
     Args, AtomicI64Object, AtomicI64ObjectInit, AtomicOptionGcSlot, AtomicRefObject,
     AtomicRefObjectInit, CallInfo, Convert, DenseString, EdgeVisitable, Float, Handle, HandleScope,
     HandleSlice, Heap, HostCtx, KetteTools, Map, MapInit, MapKind, Object, PropertyDescriptor,
-    RuntimeId, SetupError, Smi, Tagged, Termination, ThreadKind, ThreadObject, ThreadObjectInit,
-    ThreadState, ThreadStatus, Thrown, VM, Value, Visitor, VmError, extend_lifetime, raise,
-    raise_runtime,
+    Result as VmResult, RuntimeId, SetupError, SlotFlags, Smi, Tagged, Termination, ThreadKind,
+    ThreadObject, ThreadObjectInit, ThreadState, ThreadStatus, Thrown, VM, Value, Visitor, VmError,
+    bail, extend_lifetime,
 };
 use std::{
     collections::HashMap,
@@ -79,8 +79,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
     let atomic_ref_compare_exchange_index = vm.register_leaf_native(atomic_ref_compare_exchange);
 
     let mut thread = vm.attach();
-    thread.handle_scope(|thread, scope| {
-        let (thread_vm, heap, state) = thread.split();
+    thread.handle_scope(|thread_vm, heap, state, scope| {
         let object_prototype = heap
             .known()
             .object_prototype
@@ -100,7 +99,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
         };
 
         let thread_prototype = make_prototype(heap);
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -109,7 +108,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_start_index,
             0,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -118,7 +117,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_join_index,
             0,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -127,7 +126,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_is_alive_index,
             0,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -136,7 +135,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_name_index,
             0,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -145,7 +144,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_id_index,
             0,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -154,7 +153,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_new_platform_index,
             2,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -163,7 +162,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_new_platform_index,
             2,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -172,7 +171,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_new_virtual_index,
             2,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -181,7 +180,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_current_index,
             0,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -190,7 +189,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_mount_index,
             0,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -199,7 +198,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_park_index,
             0,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -208,7 +207,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_park_index,
             1,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -217,7 +216,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_unpark_index,
             0,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -226,7 +225,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_nano_time_index,
             0,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -235,7 +234,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_is_ready_index,
             0,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -244,7 +243,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_interrupt_index,
             0,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -253,7 +252,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_is_interrupted_index,
             0,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -262,7 +261,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_sleep_index,
             1,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -271,7 +270,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_yield_index,
             0,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -280,7 +279,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_available_processors_index,
             0,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -298,7 +297,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
         );
 
         let atomic_prototype = make_prototype(heap);
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -307,7 +306,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             atomic_i64_load_index,
             0,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -316,7 +315,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             atomic_i64_store_index,
             1,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -325,7 +324,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             atomic_i64_swap_index,
             1,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -334,7 +333,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             atomic_i64_compare_exchange_index,
             2,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -352,7 +351,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
         );
 
         let atomic_ref_prototype = make_prototype(heap);
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -361,7 +360,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             atomic_ref_load_index,
             0,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -370,7 +369,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             atomic_ref_store_index,
             1,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -379,7 +378,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             atomic_ref_swap_index,
             1,
         );
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -412,30 +411,28 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
         let main_object = scope
             .cast::<Object>(heap, main.as_tagged(heap).erase())
             .expect("main thread object");
-        let prototype_name = thread_vm.interner().intern_str(heap, &scope, "prototype");
-        let prototype_name = scope.handle(prototype_name.as_tagged(heap));
-        Object::define_own_property_ordinary(
+        Object::install_data(
+            thread_vm,
             heap,
             &scope,
             main_object,
-            prototype_name,
-            PropertyDescriptor::data(thread_prototype.erase()),
-        )
-        .expect("install Thread.prototype");
-        let parent_name = thread_vm.interner().intern_str(heap, &scope, "parent");
-        let parent_name = scope.handle(parent_name.as_tagged(heap));
-        Object::define_own_property_ordinary(
+            "prototype",
+            thread_prototype.erase(),
+            SlotFlags::DATA,
+        );
+        Object::install_data(
+            thread_vm,
             heap,
             &scope,
             main_object,
-            parent_name,
-            PropertyDescriptor::data(thread_prototype.erase()),
-        )
-        .expect("install Thread.parent");
+            "parent",
+            thread_prototype.erase(),
+            SlotFlags::DATA,
+        );
         let main = main.as_tagged(heap);
         state.set_thread_object(main);
         let atomic_i64 = make_prototype(heap);
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -444,18 +441,17 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             atomic_i64_new_index,
             1,
         );
-        let prototype_name = thread_vm.interner().intern_str(heap, &scope, "prototype");
-        let prototype_name = scope.handle(prototype_name.as_tagged(heap));
-        Object::define_own_property_ordinary(
+        Object::install_data(
+            thread_vm,
             heap,
             &scope,
             atomic_i64,
-            prototype_name,
-            PropertyDescriptor::data(atomic_prototype.erase()),
-        )
-        .expect("install AtomicI64.prototype");
+            "prototype",
+            atomic_prototype.erase(),
+            SlotFlags::DATA,
+        );
         let atomic_ref = make_prototype(heap);
-        Object::add_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -464,52 +460,49 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             atomic_ref_new_index,
             1,
         );
-        let prototype_name = thread_vm.interner().intern_str(heap, &scope, "prototype");
-        let prototype_name = scope.handle(prototype_name.as_tagged(heap));
-        Object::define_own_property_ordinary(
+        Object::install_data(
+            thread_vm,
             heap,
             &scope,
             atomic_ref,
-            prototype_name,
-            PropertyDescriptor::data(atomic_ref_prototype.erase()),
-        )
-        .expect("install AtomicRef.prototype");
+            "prototype",
+            atomic_ref_prototype.erase(),
+            SlotFlags::DATA,
+        );
         let atomic_namespace = make_prototype(heap);
-        let atomic_i64_name = thread_vm.interner().intern_str(heap, &scope, "AtomicI64");
-        let atomic_i64_name = scope.handle(atomic_i64_name.as_tagged(heap));
-        Object::define_own_property_ordinary(
+        Object::install_data(
+            thread_vm,
             heap,
             &scope,
             atomic_namespace,
-            atomic_i64_name,
-            PropertyDescriptor::data(atomic_i64.erase()),
-        )
-        .expect("install atomic.AtomicI64");
-        let atomic_ref_name = thread_vm.interner().intern_str(heap, &scope, "AtomicRef");
-        let atomic_ref_name = scope.handle(atomic_ref_name.as_tagged(heap));
-        Object::define_own_property_ordinary(
+            "AtomicI64",
+            atomic_i64.erase(),
+            SlotFlags::DATA,
+        );
+        Object::install_data(
+            thread_vm,
             heap,
             &scope,
             atomic_namespace,
-            atomic_ref_name,
-            PropertyDescriptor::data(atomic_ref.erase()),
-        )
-        .expect("install atomic.AtomicRef");
+            "AtomicRef",
+            atomic_ref.erase(),
+            SlotFlags::DATA,
+        );
         let primitives = KetteTools::primitives(heap, thread_vm.interner(), &scope)
             .expect("KetteTools primitives are installed before threading");
-        let thread_value = main_object.erase();
-        let atomic_value = atomic_namespace.erase();
-        for (name, value) in [("thread", thread_value), ("atomic", atomic_value)] {
-            let name = thread_vm.interner().intern_str(heap, &scope, name);
-            let name = scope.handle(name.as_tagged(heap));
-            Object::define_own_property_ordinary(
+        for (name, value) in [
+            ("thread", main_object.erase()),
+            ("atomic", atomic_namespace.erase()),
+        ] {
+            Object::install_data(
+                thread_vm,
                 heap,
                 &scope,
                 primitives,
                 name,
-                PropertyDescriptor::data(value),
-            )
-            .expect("install concurrency primitive");
+                value,
+                SlotFlags::DATA,
+            );
         }
         Ok(())
     })
@@ -616,12 +609,15 @@ fn init_thread_fields(
             thread,
             scope.handle(name.as_tagged(heap)),
             PropertyDescriptor::data(null),
-        )
-        .expect("thread field");
+        );
     }
 }
 
-fn thread_new_platform<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn thread_new_platform<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -629,7 +625,7 @@ fn thread_new_platform<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) ->
         let name = args.get_handle(heap, 0);
         let target = args.get_handle(heap, 1);
         if !target.as_tagged(heap).is_callable(heap) {
-            raise!(vm, heap, state, VmError::NotCallable);
+            bail!(heap, state, VmError::NotCallable);
         }
         let id = vm.next_thread_id();
         let name = if name.as_tagged(heap).get_as::<DenseString>(heap).is_some() {
@@ -650,12 +646,16 @@ fn thread_new_platform<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) ->
             &scope,
         );
         init_thread_fields(heap, vm, &scope, object);
-        object.as_tagged(heap).erase()
+        Ok(object.as_tagged(heap).erase())
     })
 }
 
 // Creates a not-yet-started virtual thread for `target`.
-fn thread_new_virtual<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn thread_new_virtual<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -663,7 +663,7 @@ fn thread_new_virtual<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> 
         let name = args.get_handle(heap, 0);
         let target = args.get_handle(heap, 1);
         if !target.as_tagged(heap).is_callable(heap) {
-            raise!(vm, heap, state, VmError::NotCallable);
+            bail!(heap, state, VmError::NotCallable);
         }
         let id = vm.next_thread_id();
         let name = if name.as_tagged(heap).get_as::<DenseString>(heap).is_some() {
@@ -687,18 +687,22 @@ fn thread_new_virtual<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> 
         );
         init_thread_fields(heap, vm, &scope, object);
         vm_state.set_thread_object(object.as_tagged(heap));
-        object.as_tagged(heap).erase()
+        Ok(object.as_tagged(heap).erase())
     })
 }
 
 // Starts the target once; a second call throws.
-fn thread_start<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn thread_start<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
         let Some(object) = scope.cast::<ThreadObject>(heap, call.receiver.as_tagged(heap)) else {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         };
         let started = if object.as_tagged(heap).is_virtual(heap) {
             ThreadStatus::Ready
@@ -711,7 +715,7 @@ fn thread_start<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged
             .compare_exchange_smi(Smi::new(ThreadStatus::New as i64), Smi::new(started as i64))
             .is_err()
         {
-            raise!(vm, heap, state, VmError::ThreadAlreadyStarted);
+            bail!(heap, state, VmError::ThreadAlreadyStarted);
         }
         if object.as_tagged(heap).is_virtual(heap) {
             let runtime = if state.is_frame_active() {
@@ -724,7 +728,7 @@ fn thread_start<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged
                 RuntimeId(0)
             };
             object.as_tagged(heap).set_runtime(runtime);
-            return vm.known().undefined.get(heap).erase();
+            return Ok(vm.known().undefined.get(heap).erase());
         }
         let id = object.as_tagged(heap).tid(heap) as u64;
         let platform_state = Arc::new(ThreadState::new(heap, id));
@@ -758,16 +762,16 @@ fn thread_start<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged
             Err(_) => {
                 object.as_tagged(heap).set_state(ThreadStatus::New);
                 vm.remove_thread_state(id);
-                raise!(vm, heap, state, VmError::InvalidOperandType);
+                bail!(heap, state, VmError::InvalidOperandType);
             }
         }
-        vm.known().undefined.get(heap).erase()
+        Ok(vm.known().undefined.get(heap).erase())
     })
 }
 
 fn run_thread(vm: VM, task_state: Arc<ThreadState>, runtime: RuntimeId) {
-    let mut thread = vm.attach_with_state(task_state);
-    thread.handle_scope(|thread, scope| {
+    let mut thread = vm.attach_with_state(Arc::clone(&task_state));
+    task_state.handle_scope(|scope| {
         let callable = {
             let (_, heap, state) = thread.split();
             state
@@ -798,7 +802,11 @@ fn run_thread(vm: VM, task_state: Arc<ThreadState>, runtime: RuntimeId) {
     });
 }
 
-fn thread_join<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn thread_join<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx {
         vm,
         mut heap,
@@ -807,10 +815,10 @@ fn thread_join<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<
     } = ctx;
     state.handle_scope(move |scope| {
         let Some(object) = scope.cast::<ThreadObject>(heap, call.receiver.as_tagged(heap)) else {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         };
         if object.as_tagged(heap).state(heap) == ThreadStatus::New {
-            return vm.known().undefined.get(heap).erase();
+            return Ok(vm.known().undefined.get(heap).erase());
         }
         let current = state
             .thread_object(heap)
@@ -823,7 +831,7 @@ fn thread_join<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<
                     break;
                 };
                 let Some(current) = current else {
-                    raise!(vm, heap, state, VmError::InvalidOperandType);
+                    bail!(heap, state, VmError::InvalidOperandType);
                 };
                 if !wait_state.try_add_waiter(heap, current.as_tagged(heap)) {
                     break;
@@ -839,7 +847,7 @@ fn thread_join<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<
             wait_state.wait_finished(&mut heap);
         }
         if vm.is_shutdown() {
-            return shutdown_now(vm, heap, state);
+            return Err(shutdown_now(vm, heap, state));
         }
         let target = object.as_tagged(heap);
         if let Some(exception) = target.exception(heap) {
@@ -848,30 +856,34 @@ fn thread_join<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<
                 target.clear_exception(heap);
             }
             state.set_pending_exception(exception.as_tagged(heap).erase());
-            return raise_runtime(heap, Thrown);
+            return Err(Thrown);
         }
-        vm.known().undefined.get(heap).erase()
+        Ok(vm.known().undefined.get(heap).erase())
     })
 }
 
-fn thread_is_alive<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+fn thread_is_alive<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> VmResult<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(object) = call.receiver.as_tagged(heap).get_as::<ThreadObject>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
-    Convert::boolean(heap, object.as_ref().is_alive(heap))
+    Ok(Convert::boolean(heap, object.as_ref().is_alive(heap)))
 }
 
-fn thread_name<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+fn thread_name<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> VmResult<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(object) = call.receiver.as_tagged(heap).get_as::<ThreadObject>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
-    object.as_ref().name(heap)
+    Ok(object.as_ref().name(heap))
 }
 
 /// Create the guest `Thread` object for a native thread context.
@@ -898,17 +910,19 @@ pub fn create_thread_object(vm: &VM, heap: &mut Heap, state: &ThreadState) {
     });
 }
 
-fn thread_id<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+fn thread_id<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> VmResult<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(object) = call.receiver.as_tagged(heap).get_as::<ThreadObject>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
-    Smi::new(object.as_ref().tid(heap)).into_tagged()
+    Ok(Smi::new(object.as_ref().tid(heap)).into_tagged())
 }
 
-fn thread_park<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn thread_park<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -917,33 +931,41 @@ fn thread_park<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<
         .and_then(|object| object.erase().get_as::<ThreadObject>(heap))
         .is_some_and(|object| state_for(vm, heap, object).is_some());
     if !has_task {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     }
     if args.is_empty() {
         state.park(heap);
-        return vm.known().undefined.get(heap).erase();
+        return Ok(vm.known().undefined.get(heap).erase());
     }
     let Some(nanos) = args.get(heap, 0).to_number(heap) else {
-        raise!(vm, heap, state, VmError::CannotConvertToNumber);
+        bail!(heap, state, VmError::CannotConvertToNumber);
     };
     if nanos < 0.0 || !nanos.is_finite() {
-        raise!(vm, heap, state, VmError::InvalidTimeValue);
+        bail!(heap, state, VmError::InvalidTimeValue);
     }
     let timed_out = state.park_timed(heap, Duration::from_nanos(nanos as u64));
-    Convert::boolean(heap, timed_out)
+    Ok(Convert::boolean(heap, timed_out))
 }
 
-fn thread_nano_time<'a>(_ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn thread_nano_time<'a>(
+    _ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    _args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let origin = NANO_TIME_ORIGIN.get_or_init(Instant::now);
-    Smi::new(origin.elapsed().as_nanos().max(1) as i64).into_tagged()
+    Ok(Smi::new(origin.elapsed().as_nanos().max(1) as i64).into_tagged())
 }
 
-fn thread_drain_wake<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn thread_drain_wake<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    _args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let waiters = heap.enter_syscall(|| vm.drain_wake());
-    state.handle_scope(|scope| {
+    Ok(state.handle_scope(|scope| {
         let mut values: Vec<Tagged<Value>> = Vec::with_capacity(waiters.len());
         for slot in &waiters {
             if let Some(thread) = slot.load(heap) {
@@ -952,27 +974,31 @@ fn thread_drain_wake<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> 
         }
         let staged = scope.stage(&values);
         heap.new_array(&scope, staged).erase()
-    })
+    }))
 }
 
 fn thread_available_processors<'a>(
     _ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     _args: Args,
-) -> Tagged<'a, Value> {
+) -> VmResult<Tagged<'a, Value>> {
     let count = std::thread::available_parallelism().map_or(1, |count| count.get());
-    Smi::new(count as i64).into_tagged()
+    Ok(Smi::new(count as i64).into_tagged())
 }
 
-fn thread_unpark<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn thread_unpark<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let Some(target) = call.receiver.as_tagged(heap).get_as::<ThreadObject>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     let Some(task) = state_for(vm, heap, target) else {
-        return Convert::boolean(heap, false);
+        return Ok(Convert::boolean(heap, false));
     };
     let woke = task.unpark();
     if woke {
@@ -981,38 +1007,44 @@ fn thread_unpark<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagge
             Smi::new(ThreadStatus::Ready as i64),
         );
     }
-    Convert::boolean(heap, woke)
+    Ok(Convert::boolean(heap, woke))
 }
 
-fn thread_is_ready<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+fn thread_is_ready<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> VmResult<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(object) = call.receiver.as_tagged(heap).get_as::<ThreadObject>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
-    Convert::boolean(
+    Ok(Convert::boolean(
         heap,
         matches!(
             object.as_ref().state(heap),
             ThreadStatus::New | ThreadStatus::Ready
         ),
-    )
+    ))
 }
 
-fn thread_mount<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn thread_mount<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
         let Some(target) = scope.cast::<ThreadObject>(heap, call.receiver.as_tagged(heap)) else {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         };
         if !target.as_tagged(heap).is_virtual(heap) {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         }
         let Some(target_state) = state_for(vm, heap, target.as_tagged(heap)) else {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         };
         let status = target.as_tagged(heap).state(heap);
         // The caller is the executing carrier: it has a thread object
@@ -1020,7 +1052,7 @@ fn thread_mount<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged
         // lookup here.
         let current_task = state.thread_object(heap).is_some();
         if !current_task {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         }
         match status {
             ThreadStatus::New | ThreadStatus::Ready => {
@@ -1035,13 +1067,13 @@ fn thread_mount<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged
                 if !claimed {
                     // Another carrier claimed this submission. Duplicate
                     // submissions are expected with an idempotent scheduler.
-                    return Convert::boolean(heap, false);
+                    return Ok(Convert::boolean(heap, false));
                 }
             }
             // A duplicate submission while the task is already running is
             // ignored; its owner will resubmit it if needed.
-            ThreadStatus::Running => return Convert::boolean(heap, false),
-            _ => raise!(vm, heap, state, VmError::InvalidOperandType),
+            ThreadStatus::Running => return Ok(Convert::boolean(heap, false)),
+            _ => bail!(heap, state, VmError::InvalidOperandType),
         }
 
         if !target_state.begin_mount() {
@@ -1095,62 +1127,72 @@ fn thread_mount<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged
             let waiters = target_state.finish();
             vm.wake_waiters(heap, waiters);
         }
-        Convert::boolean(heap, resubmit)
+        Ok(Convert::boolean(heap, resubmit))
     })
 }
 
-fn thread_interrupt<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn thread_interrupt<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let Some(object) = call.receiver.as_tagged(heap).get_as::<ThreadObject>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     object.as_ref().set_interrupted(true);
     let woke = state_for(vm, heap, object).is_some_and(|task| task.unpark());
     if woke {
         object.as_ref().set_state(ThreadStatus::Ready);
     }
-    Convert::boolean(heap, woke)
+    Ok(Convert::boolean(heap, woke))
 }
 
 fn thread_is_interrupted<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+) -> VmResult<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(object) = call.receiver.as_tagged(heap).get_as::<ThreadObject>(heap) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
-    Convert::boolean(heap, object.as_ref().is_interrupted(heap))
+    Ok(Convert::boolean(heap, object.as_ref().is_interrupted(heap)))
 }
 
-fn thread_current<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn thread_current<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    _args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     if let Some(object) = state.thread_object(heap) {
-        return extend_lifetime!(heap, object.erase());
+        return Ok(extend_lifetime!(heap, object.erase()));
     }
     create_thread_object(vm, heap, state);
     let object = state
         .thread_object(heap)
         .expect("thread object must be installed");
-    extend_lifetime!(heap, object.erase())
+    Ok(extend_lifetime!(heap, object.erase()))
 }
 
-fn thread_sleep<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn thread_sleep<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let Some(millis) = args.get(heap, 0).to_number(heap) else {
-        raise!(vm, heap, state, VmError::CannotConvertToNumber);
+        bail!(heap, state, VmError::CannotConvertToNumber);
     };
     if millis < 0.0 || !millis.is_finite() {
-        raise!(vm, heap, state, VmError::InvalidTimeValue);
+        bail!(heap, state, VmError::InvalidTimeValue);
     }
     let total = Duration::from_millis(millis as u64);
     let current = state
@@ -1159,12 +1201,12 @@ fn thread_sleep<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged
     if let Some(current) = current
         && current.as_ref().is_interrupted(heap)
     {
-        return vm.known().undefined.get(heap).erase();
+        return Ok(vm.known().undefined.get(heap).erase());
     }
     let start = Instant::now();
     loop {
         if vm.is_shutdown() {
-            return shutdown_now(vm, heap, state);
+            return Err(shutdown_now(vm, heap, state));
         }
         let interrupted = {
             let heap = &*heap;
@@ -1183,10 +1225,14 @@ fn thread_sleep<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged
         let wait = (total - elapsed).min(Duration::from_millis(50));
         heap.enter_syscall(|| vm.wait_thread_event(wait));
     }
-    vm.known().undefined.get(heap).erase()
+    Ok(vm.known().undefined.get(heap).erase())
 }
 
-fn thread_yield<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+fn thread_yield<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    _args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -1206,19 +1252,19 @@ fn thread_yield<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> Tagge
     };
     if suspended {
         state.request_yield();
-        return vm.known().undefined.get(heap).erase();
+        return Ok(vm.known().undefined.get(heap).erase());
     }
     if heap.safepoint_poll() {
-        return shutdown_now(vm, heap, state);
+        return Err(shutdown_now(vm, heap, state));
     }
     std::thread::yield_now();
-    vm.known().undefined.get(heap).erase()
+    Ok(vm.known().undefined.get(heap).erase())
 }
 
-fn shutdown_now<'a>(vm: &VM, heap: &'a Heap, state: &ThreadState) -> Tagged<'a, Value> {
+fn shutdown_now(vm: &VM, heap: &Heap, state: &ThreadState) -> Thrown {
     state.set_termination(Termination::Shutdown);
     state.set_pending_exception(vm.known().undefined.get(heap));
-    vm.known().exception.get(heap).erase()
+    Thrown
 }
 
 fn number_to_i64(value: Tagged<Value>, heap: &Heap) -> Option<i64> {
@@ -1242,89 +1288,97 @@ fn i64_to_value<'s>(heap: &mut Heap, scope: &'s HandleScope<'_>, value: i64) -> 
     heap.allocate_handle::<Float>(value as f64, scope).erase()
 }
 
-fn atomic_i64_new<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn atomic_i64_new<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx { heap, state, .. } = ctx;
     state.handle_scope(|scope| {
         let Some(value) = number_to_i64(args.get(heap, 0), heap) else {
-            raise!(ctx.vm, heap, state, VmError::AtomicNonInteger);
+            bail!(heap, state, VmError::AtomicNonInteger);
         };
         let cell = heap.allocate_handle::<AtomicI64Object>(AtomicI64ObjectInit { value }, &scope);
-        cell.as_tagged(heap).erase()
+        Ok(cell.as_tagged(heap).erase())
     })
 }
 
-fn atomic_i64_load<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+fn atomic_i64_load<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> VmResult<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(cell) = call
         .receiver
         .as_tagged(heap)
         .get_as::<AtomicI64Object>(heap)
     else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     let value = cell.as_ref().value();
-    state.handle_scope(|scope| i64_to_value(heap, &scope, value).as_tagged(heap).erase())
+    Ok(state.handle_scope(|scope| i64_to_value(heap, &scope, value).as_tagged(heap).erase()))
 }
 
-fn atomic_i64_store<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+fn atomic_i64_store<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> VmResult<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(cell) = call
         .receiver
         .as_tagged(heap)
         .get_as::<AtomicI64Object>(heap)
     else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     let value = args.get_handle(heap, 0);
     let Some(value) = number_to_i64(value.as_tagged(heap), heap) else {
-        raise!(vm, heap, state, VmError::AtomicNonInteger);
+        bail!(heap, state, VmError::AtomicNonInteger);
     };
     cell.as_ref().value.store(value, Ordering::SeqCst);
-    state.handle_scope(|scope| i64_to_value(heap, &scope, value).as_tagged(heap).erase())
+    Ok(state.handle_scope(|scope| i64_to_value(heap, &scope, value).as_tagged(heap).erase()))
 }
 
-fn atomic_i64_swap<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+fn atomic_i64_swap<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> VmResult<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(cell) = call
         .receiver
         .as_tagged(heap)
         .get_as::<AtomicI64Object>(heap)
     else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     let Some(value) = number_to_i64(args.get(heap, 0), heap) else {
-        raise!(vm, heap, state, VmError::AtomicNonInteger);
+        bail!(heap, state, VmError::AtomicNonInteger);
     };
     let old = cell.as_ref().value.swap(value, Ordering::SeqCst);
-    state.handle_scope(|scope| i64_to_value(heap, &scope, old).as_tagged(heap).erase())
+    Ok(state.handle_scope(|scope| i64_to_value(heap, &scope, old).as_tagged(heap).erase()))
 }
 
 fn atomic_i64_compare_exchange<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+) -> VmResult<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(cell) = call
         .receiver
         .as_tagged(heap)
         .get_as::<AtomicI64Object>(heap)
     else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     let Some(expected) = number_to_i64(args.get(heap, 0), heap) else {
-        raise!(vm, heap, state, VmError::AtomicNonInteger);
+        bail!(heap, state, VmError::AtomicNonInteger);
     };
     let Some(new) = number_to_i64(args.get(heap, 1), heap) else {
-        raise!(vm, heap, state, VmError::AtomicNonInteger);
+        bail!(heap, state, VmError::AtomicNonInteger);
     };
     let observed = match cell.as_ref().value.compare_exchange(
         expected,
@@ -1334,13 +1388,15 @@ fn atomic_i64_compare_exchange<'a>(
     ) {
         Ok(old) | Err(old) => old,
     };
-    state.handle_scope(|scope| i64_to_value(heap, &scope, observed).as_tagged(heap).erase())
+    Ok(state.handle_scope(|scope| i64_to_value(heap, &scope, observed).as_tagged(heap).erase()))
 }
 
-fn atomic_ref_new<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+fn atomic_ref_new<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> VmResult<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let value = args.get_handle(heap, 0);
     let has_value = !args.is_empty();
     state.handle_scope(|scope| {
@@ -1351,7 +1407,7 @@ fn atomic_ref_new<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagg
         };
         let raw = value.as_tagged(heap).raw();
         if raw.is_weak_ptr() {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         }
         let object = heap.allocate_handle::<AtomicRefObject>(
             AtomicRefObjectInit {
@@ -1361,25 +1417,31 @@ fn atomic_ref_new<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagg
             },
             &scope,
         );
-        object.as_tagged(heap).erase()
+        Ok(object.as_tagged(heap).erase())
     })
 }
 
-fn atomic_ref_load<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+fn atomic_ref_load<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> VmResult<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(object) = call
         .receiver
         .as_tagged(heap)
         .get_as::<AtomicRefObject>(heap)
     else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
-    object.as_ref().load(heap)
+    Ok(object.as_ref().load(heap))
 }
 
-fn atomic_ref_store<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+fn atomic_ref_store<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> VmResult<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -1388,81 +1450,83 @@ fn atomic_ref_store<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tag
         .as_tagged(heap)
         .get_as::<AtomicRefObject>(heap)
     else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     let value = args.get_handle(heap, 0).as_tagged(heap);
     if value.raw().is_weak_ptr() {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     }
     object
         .as_ref()
         .store(heap, call.receiver.as_tagged(heap), value);
-    vm.known().undefined.get(heap).erase()
+    Ok(vm.known().undefined.get(heap).erase())
 }
 
-fn atomic_ref_swap<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+fn atomic_ref_swap<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> VmResult<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(object) = call
         .receiver
         .as_tagged(heap)
         .get_as::<AtomicRefObject>(heap)
     else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     let value = args.get_handle(heap, 0).as_tagged(heap);
     if value.raw().is_weak_ptr() {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     }
-    object
+    Ok(object
         .as_ref()
-        .swap(heap, call.receiver.as_tagged(heap), value)
+        .swap(heap, call.receiver.as_tagged(heap), value))
 }
 
 fn atomic_ref_compare_exchange<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+) -> VmResult<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(object) = call
         .receiver
         .as_tagged(heap)
         .get_as::<AtomicRefObject>(heap)
     else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     let expected = args.get_handle(heap, 0).as_tagged(heap);
     let value = args.get_handle(heap, 1).as_tagged(heap);
     if expected.raw().is_weak_ptr() || value.raw().is_weak_ptr() {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     }
-    object.as_ref().compare_exchange(
+    Ok(object.as_ref().compare_exchange(
         heap,
         call.receiver.as_tagged(heap),
         expected.raw().to_bits(),
         value,
-    )
+    ))
 }
 
-fn atomic_i64_add<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+fn atomic_i64_add<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> VmResult<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(cell) = call
         .receiver
         .as_tagged(heap)
         .get_as::<AtomicI64Object>(heap)
     else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     let Some(delta) = number_to_i64(args.get(heap, 0), heap) else {
-        raise!(vm, heap, state, VmError::AtomicNonInteger);
+        bail!(heap, state, VmError::AtomicNonInteger);
     };
     let old = cell.as_ref().value.fetch_add(delta, Ordering::SeqCst);
     let new = old.wrapping_add(delta);
-    state.handle_scope(|scope| i64_to_value(heap, &scope, new).as_tagged(heap).erase())
+    Ok(state.handle_scope(|scope| i64_to_value(heap, &scope, new).as_tagged(heap).erase()))
 }

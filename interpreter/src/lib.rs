@@ -10,9 +10,10 @@ use core::hint::black_box;
 use std::marker::PhantomData;
 use vm_core::{
     Acc, CallTarget, CallableInfoObject, Callee, Compare, ContextInit, ContextObject, Convert, Ctx,
-    Errors, FeedbackVector, FixedArray, HandleSlice, Heap, NativeIndex, Object, Ops, Regs,
-    ScopeInfo, Smi, StringRef, Tagged, Value, VmError, bootstrap::WellKnown, ic::ElementHit,
-    ic::GlobalLexicalHit, ic::InlineCache, ic::LoadHit, ic::MonoProbe, raise, raise_runtime,
+    Errors, FeedbackVector, FixedArray, GetRequest, GlobalLexicalProbe, HandleSlice, Heap,
+    InlineCache, LanguageMode, LoadProbe, NativeIndex, Object, Ops, Regs, ScopeInfo, Site, Smi,
+    StoreKind, StoreOp, StoreProbe, StringRef, Tagged, Thrown, Value, VmError, bail,
+    bootstrap::WellKnown, probe_global_lexical, store_global_lexical,
 };
 
 pub mod handler;

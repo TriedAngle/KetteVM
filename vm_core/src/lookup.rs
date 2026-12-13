@@ -1,451 +1,435 @@
+//! Allocation-free property lookup (`&Heap`) and IC feedback summaries.
+
+use crate::exotic::ExoticOps;
 use crate::{
-    AccessorInfo, AccessorPair, DETAILS_ACCESSOR, DETAILS_CONFIGURABLE, DETAILS_ENUMERABLE,
-    DETAILS_WRITABLE, FixedArray, Handle, HandleScope, Heap, Key, Object, Realm, SlotFlags,
-    SlotName, StringOwn, StringRef, Tagged, Value, proxy::Proxy,
+    AccessorInfo, AccessorPair, FixedArray, Handle, HandleScope, Heap, Key, Map, NativeIndex,
+    Object, ProxyObject, Realm, SetApplied, SlotFlags, SlotName, StringOwn, Tagged, Value,
 };
 
-/// One resolved position of the walk: where the property lives and
-/// what it holds. `Miss` is terminal (chain exhausted).
+#[derive(Clone, Copy)]
+pub enum LookupMode<'h> {
+    Own,
+    Chain { realm: Option<&'h Realm> },
+}
+
+#[derive(Clone, Copy)]
+pub enum PropertyLocation {
+    MapSlot { index: u32, offset: u32 },
+    Dictionary(usize),
+    Element(usize),
+}
+
+#[derive(Clone, Copy)]
+pub enum PropertyKind<'h> {
+    Data(Tagged<'h, Value>),
+    Accessor(Tagged<'h, AccessorPair>),
+    Native(Tagged<'h, AccessorInfo>),
+}
+
+#[derive(Clone, Copy)]
+pub struct PropertyHit<'h> {
+    pub holder: Tagged<'h, Object>,
+    pub location: PropertyLocation,
+    pub kind: PropertyKind<'h>,
+    pub flags: SlotFlags,
+}
+
 pub enum Hit<'h> {
-    /// Chain (or own lookup) exhausted.
     Miss,
-    /// Named data property in a map descriptor.
-    Data {
-        holder: Tagged<'h, Object>,
-        index: usize,
-        offset: usize,
-        value: Tagged<'h, Value>,
-        flags: SlotFlags,
-    },
-    Accessor {
-        holder: Tagged<'h, Object>,
-        index: usize,
-        pair: Tagged<'h, AccessorPair>,
-        flags: SlotFlags,
-    },
-    /// Named data property in a name dictionary.
-    DictionaryData {
-        holder: Tagged<'h, Object>,
-        entry: usize,
-        value: Tagged<'h, Value>,
-        flags: SlotFlags,
-    },
-    DictionaryAccessor {
-        holder: Tagged<'h, Object>,
-        entry: usize,
-        pair: Tagged<'h, AccessorPair>,
-        flags: SlotFlags,
-    },
-    NativeAccessor {
-        holder: Tagged<'h, Object>,
-        index: usize,
-        info: Tagged<'h, AccessorInfo>,
-        flags: SlotFlags,
-    },
-    /// Indexed data element: dense backing or dictionary entry.
-    Element {
-        holder: Tagged<'h, Object>,
-        index: usize,
-        value: Tagged<'h, Value>,
-        flags: SlotFlags,
-    },
-    /// Primitive-string own property: `length` or one char.
+    Property(PropertyHit<'h>),
     StringOwn {
         holder: Tagged<'h, Value>,
         own: StringOwn,
     },
-    /// Self-style parent-pair slot on the holder's own map.
     Parent {
         holder: Tagged<'h, Object>,
         slot: usize,
         value: Tagged<'h, Value>,
     },
-    /// Holder is a proxy; the driver must run the trap.
-    Proxy(Tagged<'h, Value>),
+    Proxy(Tagged<'h, ProxyObject>),
 }
 
-/// Parent-list descent path; cycle checks are linear scans of it.
-#[derive(Clone, Copy)]
-enum Link<'s> {
-    /// Entered parent list; `next` is the next parent slot (odd index).
-    List {
-        pairs: Handle<'s, FixedArray>,
-        next: usize,
+/// Cacheable load summary captured before invoking any getter.
+pub enum LoadFeedback<'s> {
+    Field {
+        holder: Handle<'s, Object>,
+        offset: usize,
+        own: bool,
     },
-    /// Object descended into from a list: return point and cycle-guard
-    /// membership.
-    Parent { value: Handle<'s, Value> },
+    ArrayLength,
+    Accessor {
+        pair: Handle<'s, AccessorPair>,
+        own: bool,
+    },
+    NativeGetter {
+        info: Handle<'s, Value>,
+    },
+    Parent {
+        holder: Handle<'s, Object>,
+        slot: usize,
+    },
+    NonExistent {
+        own_only: bool,
+    },
+    Slow,
 }
 
-/// Property-lookup iterator: [`next`] yields the next resolved
-/// position of the walk, or `Miss` when the chain is exhausted.
-///
-/// [`next`]: Lookup::next
-pub struct Lookup<'s> {
-    key: Handle<'s, Value>,
-    /// `Some(i)` when the key classified as an element index.
-    index: Option<usize>,
-    /// Whether to stop after the start object's own properties.
-    own_only: bool,
-    /// Current position; `None` while picking from a parent list.
-    holder: Option<Handle<'s, Value>>,
-    /// Descent path through parent lists ([`Link`]).
-    chain: Vec<Link<'s>>,
-    /// When present, primitive holders resolve their prototype in this realm.
-    realm: Option<&'s Realm>,
-}
-
-impl<'s> Lookup<'s> {
-    #[inline(always)]
-    pub fn new(
+impl<'s> LoadFeedback<'s> {
+    pub fn from_hit(
         heap: &Heap,
         scope: &'s HandleScope<'_>,
-        start: Handle<'_, Value>,
-        key: Handle<'_, Value>,
-        own_only: bool,
+        receiver: Tagged<'_, Value>,
+        identity: Tagged<'_, Map>,
+        key: Tagged<'_, SlotName>,
+        hit: &Hit<'_>,
     ) -> Self {
-        let key = scope.handle(key.as_tagged(heap).erase());
-        // unclassifiable keys are treated as name-keyed
-        let index = match key.as_tagged(heap).classify_key(heap) {
-            Some(Key::Element(i)) => Some(i),
-            _ => None,
-        };
-        let start = scope.handle(start.as_tagged(heap).erase());
-        let mut it = Lookup {
-            key,
-            index,
-            own_only,
-            holder: None,
-            chain: Vec::new(),
-            realm: None,
-        };
-        if let Some(pairs) = start.as_tagged(heap).get_as::<FixedArray>(heap)
-            && !own_only
-        {
-            it.enter_list(heap, scope, pairs);
-        } else {
-            it.holder = Some(start);
-        }
-        it
-    }
-
-    /// Like [`Lookup::new`], resolving primitive prototypes in `realm`.
-    #[inline(always)]
-    pub fn new_in_realm(
-        heap: &Heap,
-        scope: &'s HandleScope<'_>,
-        start: Handle<'_, Value>,
-        key: Handle<'_, Value>,
-        own_only: bool,
-        realm: &'s Realm,
-    ) -> Self {
-        let mut it = Self::new(heap, scope, start, key, own_only);
-        it.realm = Some(realm);
-        it
-    }
-
-    /// The key as a name (indices appear as canonical Smis).
-    fn name<'h>(&self, heap: &'h Heap) -> Tagged<'h, SlotName> {
-        self.key.as_tagged(heap).as_name()
-    }
-
-    /// Yield the next resolved position, advancing past its holder so
-    /// a later call continues the walk; `Miss` when exhausted.
-    #[inline(always)]
-    pub fn next<'h>(&mut self, heap: &'h Heap, scope: &'s HandleScope<'_>) -> Hit<'h> {
-        let hole = heap.known().the_hole.get(heap).erase();
-        loop {
-            while self.holder.is_none() {
-                if !self.pick_parent(heap, scope) {
-                    return Hit::Miss;
+        let recv_obj = receiver.as_heap_object();
+        let is_own = |h: Tagged<'_, Object>| recv_obj.is_some_and(|r| h.ptr_eq(r));
+        let cacheable = |h: Tagged<'_, Object>| h.map(heap).kind().kind().is_receiver();
+        match *hit {
+            Hit::Property(p) => match (p.location, p.kind) {
+                (PropertyLocation::MapSlot { offset, .. }, PropertyKind::Data(_))
+                    if cacheable(p.holder) =>
+                {
+                    Self::Field {
+                        holder: scope.handle(p.holder),
+                        offset: offset as usize,
+                        own: is_own(p.holder),
+                    }
                 }
+                (PropertyLocation::MapSlot { .. }, PropertyKind::Accessor(pair))
+                    if cacheable(p.holder) =>
+                {
+                    Self::Accessor {
+                        pair: scope.handle(pair),
+                        own: is_own(p.holder),
+                    }
+                }
+                (_, PropertyKind::Native(_))
+                    if recv_obj.is_some_and(|r| {
+                        r.is_array_exotic(heap)
+                            && key.erase().ptr_eq(heap.known().strings.length.get(heap))
+                    }) =>
+                {
+                    Self::ArrayLength
+                }
+                (_, PropertyKind::Native(info)) => Self::NativeGetter {
+                    info: scope.handle(info.erase()),
+                },
+                _ => Self::Slow,
+            },
+            Hit::Parent { holder, slot, .. } if cacheable(holder) => Self::Parent {
+                holder: scope.handle(holder),
+                slot,
+            },
+            Hit::Miss => {
+                let proto = identity.prototype.get(heap);
+                let known = heap.known();
+                let own_only = !proto.is_strong_ptr()
+                    || proto.ptr_eq(known.null.get(heap).erase())
+                    || proto.ptr_eq(known.undefined.get(heap).erase())
+                    || proto.ptr_eq(known.the_hole.get(heap).erase());
+                Self::NonExistent { own_only }
             }
-            let holder = self.holder.as_ref().copied().unwrap();
-            let at = holder.as_tagged(heap);
+            _ => Self::Slow,
+        }
+    }
+}
 
-            if at.is_nullish(heap) || at.ptr_eq(hole) {
-                self.retire_position();
-                continue;
-            }
-            if Proxy::is_proxy(heap, at) {
-                self.advance_past(heap, scope, at);
-                return Hit::Proxy(at);
-            }
-            if let Some(s) = StringRef::from_receiver(heap, at)
-                && let Some(own) = s.own_key(heap, self.name(heap))
-            {
-                self.advance_past(heap, scope, at);
-                return Hit::StringOwn { holder: at, own };
-            }
-            if let Some(o) = at.as_heap_object()
-                && let Some(hit) = self.lookup_in_object(heap, o)
-            {
-                self.advance_past(heap, scope, at);
-                return hit;
-            }
-            if self.own_only {
-                self.retire_position();
+pub enum StoreFeedback<'s> {
+    Field {
+        offset: usize,
+    },
+    Transition {
+        target: Handle<'s, Map>,
+        offset: usize,
+    },
+    Setter {
+        pair: Handle<'s, AccessorPair>,
+        own: bool,
+    },
+    NativeSetter {
+        index: NativeIndex,
+        info: Handle<'s, Value>,
+    },
+    Slow,
+}
+
+pub struct StoreOutcome<'s> {
+    pub applied: SetApplied,
+    pub feedback: StoreFeedback<'s>,
+}
+
+pub struct Lookup;
+
+impl Lookup {
+    #[inline]
+    pub fn find_value<'h>(
+        heap: &'h Heap,
+        start: Tagged<'h, Value>,
+        key: Tagged<'h, Value>,
+        mode: LookupMode<'h>,
+    ) -> Hit<'h> {
+        let classified = key
+            .classify_key(heap)
+            .unwrap_or_else(|| Key::Name(key.as_name()));
+        Self::find(heap, start, classified, mode)
+    }
+
+    #[inline]
+    pub fn find<'h>(
+        heap: &'h Heap,
+        start: Tagged<'h, Value>,
+        key: Key<'h>,
+        mode: LookupMode<'h>,
+    ) -> Hit<'h> {
+        let hole = heap.known().the_hole.get(heap).erase();
+        let (own_only, realm) = match mode {
+            LookupMode::Own => (true, None),
+            LookupMode::Chain { realm } => (false, realm),
+        };
+        let mut current = start;
+        loop {
+            if current.is_nullish(heap) || current.ptr_eq(hole) {
                 return Hit::Miss;
             }
-
-            self.advance_from(heap, scope, at);
+            if let Some(pairs) = current.get_as::<FixedArray>(heap) {
+                return if own_only {
+                    Hit::Miss
+                } else {
+                    find_in_parent_list(heap, pairs, &key, realm)
+                };
+            }
+            if let Some(hit) = probe_holder(heap, current, &key) {
+                return hit;
+            }
+            if own_only {
+                return Hit::Miss;
+            }
+            let Some(next) = next_prototype(heap, current, realm) else {
+                return Hit::Miss;
+            };
+            if let Some(pairs) = next.get_as::<FixedArray>(heap) {
+                return find_in_parent_list(heap, pairs, &key, realm);
+            }
+            current = next;
         }
     }
+}
 
-    fn lookup_in_object<'h>(&self, heap: &'h Heap, o: Tagged<'h, Object>) -> Option<Hit<'h>> {
-        let name = self.name(heap);
+enum Cursor<'h> {
+    List {
+        pairs: Tagged<'h, FixedArray>,
+        next: usize,
+    },
+    Parent(Tagged<'h, Value>),
+}
 
-        if let Some(i) = self.index {
+/// Depth-first search over Self-style multi-parent lists with path cycle guards.
+fn find_in_parent_list<'h>(
+    heap: &'h Heap,
+    first: Tagged<'h, FixedArray>,
+    key: &Key<'h>,
+    realm: Option<&'h Realm>,
+) -> Hit<'h> {
+    let hole = heap.known().the_hole.get(heap).erase();
+    let mut stack = vec![Cursor::List {
+        pairs: first,
+        next: 1,
+    }];
+    let on_path = |stack: &[Cursor<'h>], target: Tagged<'h, Value>| {
+        stack.iter().any(|c| match *c {
+            Cursor::List { pairs, .. } => pairs.erase().ptr_eq(target),
+            Cursor::Parent(value) => value.ptr_eq(target),
+        })
+    };
+
+    while let Some(top) = stack.last_mut() {
+        let next_parent = match top {
+            Cursor::Parent(_) => {
+                stack.pop();
+                continue;
+            }
+            Cursor::List { pairs, next } => {
+                let (pairs, idx) = (*pairs, *next);
+                if idx >= pairs.len() {
+                    stack.pop();
+                    continue;
+                }
+                *next = idx + 2;
+                pairs.at(heap, idx)
+            }
+        };
+        if next_parent.is_nullish(heap)
+            || next_parent.ptr_eq(hole)
+            || next_parent.as_heap_object().is_none()
+            || on_path(&stack, next_parent)
+        {
+            continue;
+        }
+        if let Some(nested) = next_parent.get_as::<FixedArray>(heap) {
+            stack.push(Cursor::List {
+                pairs: nested,
+                next: 1,
+            });
+            continue;
+        }
+        stack.push(Cursor::Parent(next_parent));
+        let mut current = next_parent;
+        while !current.is_nullish(heap) && !current.ptr_eq(hole) {
+            if let Some(hit) = probe_holder(heap, current, key) {
+                return hit;
+            }
+            let Some(next) = next_prototype(heap, current, realm) else {
+                break;
+            };
+            if let Some(pairs) = next.get_as::<FixedArray>(heap) {
+                if !on_path(&stack, pairs.erase()) {
+                    stack.push(Cursor::List { pairs, next: 1 });
+                }
+                break;
+            }
+            current = next;
+        }
+    }
+    Hit::Miss
+}
+
+#[inline]
+fn next_prototype<'h>(
+    heap: &'h Heap,
+    holder: Tagged<'h, Value>,
+    realm: Option<&'h Realm>,
+) -> Option<Tagged<'h, Value>> {
+    let primitive = match realm {
+        Some(realm) => holder
+            .primitive_kind(heap)
+            .and_then(|kind| realm.primitive_prototype(heap, kind))
+            .or_else(|| holder.primitive_prototype(heap)),
+        None => holder.primitive_prototype(heap),
+    };
+    primitive.or_else(|| Some(holder.as_heap_object()?.prototype(heap)))
+}
+
+#[inline]
+fn probe_holder<'h>(heap: &'h Heap, at: Tagged<'h, Value>, key: &Key<'h>) -> Option<Hit<'h>> {
+    let o = at.as_heap_object()?;
+    let kind = o.map(heap).kind();
+    let exotic = if kind.is_ordinary_object() {
+        None
+    } else {
+        let ops = ExoticOps::for_exotic_object(heap, o, kind);
+        if let Some(probe) = ops.probe_own
+            && let Some(hit) = probe(heap, at, key)
+        {
+            return Some(hit);
+        }
+        Some(ops)
+    };
+    match *key {
+        Key::Element(i) => {
             if let Some(dict) = o.element_dictionary(heap)
                 && let Some(entry) = dict.find(heap, i)
             {
-                let details = dict.details_at(heap, entry);
-                let mut flags = SlotFlags::VALUE;
-                if details & DETAILS_WRITABLE != 0 {
-                    flags = flags.union(SlotFlags::WRITABLE);
-                }
-                if details & DETAILS_ENUMERABLE != 0 {
-                    flags = flags.union(SlotFlags::ENUMERABLE);
-                }
-                if details & DETAILS_CONFIGURABLE != 0 {
-                    flags = flags.union(SlotFlags::CONFIGURABLE);
-                }
-                if details & DETAILS_ACCESSOR != 0 {
-                    let pair = dict
-                        .value_at(heap, entry)
-                        .get_as::<AccessorPair>(heap)
-                        .expect("accessor dictionary entry holds a pair");
-                    return Some(Hit::Accessor {
-                        holder: o,
-                        index: i,
-                        pair,
-                        flags: flags.union(SlotFlags::ACCESSOR),
-                    });
-                }
-                let value = o
-                    .arguments_mapped_value(heap, i)
-                    .unwrap_or_else(|| dict.value_at(heap, entry));
-                return Some(Hit::Element {
+                let flags = SlotFlags::new(dict.details_at(heap, entry) as u64);
+                let kind = if flags.is_accessor() {
+                    PropertyKind::Accessor(
+                        dict.value_at(heap, entry)
+                            .get_as::<AccessorPair>(heap)
+                            .expect("accessor dictionary entry holds a pair"),
+                    )
+                } else {
+                    let mapped = exotic
+                        .and_then(|ops| ops.read_element)
+                        .and_then(|read| read(heap, o, i));
+                    PropertyKind::Data(mapped.unwrap_or_else(|| dict.value_at(heap, entry)))
+                };
+                return Some(Hit::Property(PropertyHit {
                     holder: o,
-                    index: i,
-                    value,
+                    location: PropertyLocation::Element(i),
+                    kind,
                     flags,
-                });
+                }));
             }
-            if let Some(value) = o.element_value(heap, i) {
-                // arguments exotic [[Get]]: a mapped index reads the
-                // parameter binding, not the stored element copy
-                let value = o.arguments_mapped_value(heap, i).unwrap_or(value);
-                return Some(Hit::Element {
-                    holder: o,
-                    index: i,
-                    value,
-                    flags: SlotFlags::WRITABLE
-                        .union(SlotFlags::ENUMERABLE)
-                        .union(SlotFlags::CONFIGURABLE),
-                });
-            }
-            return None;
+            let value = o.element_value(heap, i)?;
+            let value = exotic
+                .and_then(|ops| ops.read_element)
+                .and_then(|read| read(heap, o, i))
+                .unwrap_or(value);
+            Some(Hit::Property(PropertyHit {
+                holder: o,
+                location: PropertyLocation::Element(i),
+                kind: PropertyKind::Data(value),
+                flags: SlotFlags::DATA,
+            }))
         }
-
-        if o.is_slow_properties(heap) {
-            let dict = o
-                .property_dictionary(heap)
-                .expect("slow object has a property dictionary");
-            if let Some(entry) = dict.find(heap, name) {
-                let details = dict.details_at(heap, entry);
-                let mut flags = SlotFlags::VALUE;
-                if details & DETAILS_WRITABLE != 0 {
-                    flags = flags.union(SlotFlags::WRITABLE);
-                }
-                if details & DETAILS_ENUMERABLE != 0 {
-                    flags = flags.union(SlotFlags::ENUMERABLE);
-                }
-                if details & DETAILS_CONFIGURABLE != 0 {
-                    flags = flags.union(SlotFlags::CONFIGURABLE);
-                }
-                if details & DETAILS_ACCESSOR != 0 {
-                    let pair = dict
-                        .value_at(heap, entry)
-                        .get_as::<AccessorPair>(heap)
-                        .expect("accessor dictionary entry holds a pair");
-                    return Some(Hit::DictionaryAccessor {
+        Key::Name(name) => {
+            if o.is_slow_properties(heap) {
+                let dict = o
+                    .property_dictionary(heap)
+                    .expect("slow object has a property dictionary");
+                if let Some(entry) = dict.find(heap, name) {
+                    let flags = SlotFlags::new(dict.details_at(heap, entry) as u64);
+                    let kind = if flags.is_accessor() {
+                        PropertyKind::Accessor(
+                            dict.value_at(heap, entry)
+                                .get_as::<AccessorPair>(heap)
+                                .expect("accessor dictionary entry holds a pair"),
+                        )
+                    } else {
+                        PropertyKind::Data(dict.value_at(heap, entry))
+                    };
+                    return Some(Hit::Property(PropertyHit {
                         holder: o,
-                        entry,
-                        pair,
-                        flags: flags.union(SlotFlags::ACCESSOR),
-                    });
+                        location: PropertyLocation::Dictionary(entry),
+                        kind,
+                        flags,
+                    }));
                 }
-                return Some(Hit::DictionaryData {
-                    holder: o,
-                    entry,
-                    value: dict.value_at(heap, entry),
-                    flags,
-                });
-            }
-            if let Some((slot, value)) = o.parent_name(heap, name) {
-                return Some(Hit::Parent {
+                return o.parent_name(heap, name).map(|(slot, value)| Hit::Parent {
                     holder: o,
                     slot,
                     value,
                 });
             }
-            return None;
-        }
-
-        for (index, d) in o.map(heap).descriptors().iter().enumerate() {
-            if !d.name(heap).ptr_eq(name) {
-                continue;
-            }
-            if d.flags().is_accessor() {
-                let value = d.value.get(heap);
-                if let Some(pair) = value.get_as::<AccessorPair>(heap) {
-                    return Some(Hit::Accessor {
-                        holder: o,
-                        index,
-                        pair,
-                        flags: d.flags(),
-                    });
+            for (index, d) in o.map(heap).descriptors().iter().enumerate() {
+                if !d.name(heap).ptr_eq(name) {
+                    continue;
                 }
-                return Some(Hit::NativeAccessor {
+                let (offset, kind) = if d.flags().is_accessor() {
+                    let value = d.value.get(heap);
+                    let kind = if let Some(pair) = value.get_as::<AccessorPair>(heap) {
+                        PropertyKind::Accessor(pair)
+                    } else {
+                        PropertyKind::Native(
+                            value
+                                .get_as::<AccessorInfo>(heap)
+                                .expect("accessor descriptor holds a pair or accessor info"),
+                        )
+                    };
+                    (0, kind)
+                } else {
+                    let offset = d.offset();
+                    (
+                        offset as u32,
+                        PropertyKind::Data(o.slot(heap, offset).get(heap)),
+                    )
+                };
+                return Some(Hit::Property(PropertyHit {
                     holder: o,
-                    index,
-                    info: value
-                        .get_as::<AccessorInfo>(heap)
-                        .expect("accessor descriptor holds a pair or accessor info"),
+                    location: PropertyLocation::MapSlot {
+                        index: index as u32,
+                        offset,
+                    },
+                    kind,
                     flags: d.flags(),
-                });
+                }));
             }
-            let offset = d.offset();
-            return Some(Hit::Data {
-                holder: o,
-                index,
-                offset,
-                value: o.slot(heap, offset).get(heap),
-                flags: d.flags(),
-            });
-        }
-
-        if let Some((slot, value)) = o.parent_name(heap, name) {
-            return Some(Hit::Parent {
+            o.parent_name(heap, name).map(|(slot, value)| Hit::Parent {
                 holder: o,
                 slot,
                 value,
-            });
-        }
-
-        None
-    }
-
-    #[inline(always)]
-    fn pick_parent(&mut self, heap: &Heap, scope: &'s HandleScope<'_>) -> bool {
-        let hole = heap.known().the_hole.get(heap).erase();
-        loop {
-            let top = self.chain.last().copied();
-            let Some(link) = top else {
-                return false;
-            };
-            let Link::List { pairs, next } = link else {
-                self.chain.pop();
-                continue;
-            };
-            let pairs_at = pairs.as_tagged(heap);
-            if next >= pairs_at.len() {
-                self.chain.pop();
-                if matches!(self.chain.last(), Some(Link::Parent { .. })) {
-                    self.chain.pop();
-                }
-                continue;
-            }
-            let parent = pairs_at.at(heap, next);
-            if let Some(Link::List { next, .. }) = self.chain.last_mut() {
-                *next += 2;
-            }
-            if parent.is_nullish(heap) || parent.ptr_eq(hole) || parent.as_heap_object().is_none() {
-                continue;
-            }
-            if let Some(nested) = parent.get_as::<FixedArray>(heap) {
-                self.enter_list(heap, scope, nested);
-                continue;
-            }
-            if self.on_path(heap, parent) {
-                continue;
-            }
-            self.chain.push(Link::Parent {
-                value: scope.handle(parent),
-            });
-            self.holder = Some(scope.handle(parent));
-            return true;
-        }
-    }
-
-    #[inline(always)]
-    fn advance_past(&mut self, heap: &Heap, scope: &'s HandleScope<'_>, holder: Tagged<'_, Value>) {
-        if self.own_only {
-            self.retire_position();
-        } else {
-            self.advance_from(heap, scope, holder);
-        }
-    }
-
-    #[inline(always)]
-    fn advance_from(&mut self, heap: &Heap, scope: &'s HandleScope<'_>, holder: Tagged<'_, Value>) {
-        let primitive = match self.realm {
-            Some(realm) => holder
-                .primitive_kind(heap)
-                .and_then(|kind| realm.primitive_prototype(heap, kind))
-                .or_else(|| holder.primitive_prototype(heap)),
-            None => holder.primitive_prototype(heap),
-        };
-        let next = if let Some(proto) = primitive {
-            proto
-        } else {
-            let Some(o) = holder.as_heap_object() else {
-                self.retire_position();
-                return;
-            };
-            o.prototype(heap)
-        };
-        if let Some(pairs) = next.get_as::<FixedArray>(heap) {
-            if !self.enter_list(heap, scope, pairs) {
-                // Cyclic list: this subtree is missing.
-                self.retire_position();
-            }
-        } else {
-            self.holder = Some(scope.handle(next));
-        }
-    }
-
-    #[inline(always)]
-    fn enter_list(
-        &mut self,
-        heap: &Heap,
-        scope: &'s HandleScope<'_>,
-        pairs: Tagged<'_, FixedArray>,
-    ) -> bool {
-        if self.on_path(heap, pairs.erase()) {
-            return false;
-        }
-        self.chain.push(Link::List {
-            pairs: scope.handle(pairs),
-            next: 1,
-        });
-        self.holder = None;
-        true
-    }
-
-    fn on_path(&self, heap: &Heap, target: Tagged<'_, Value>) -> bool {
-        self.chain.iter().any(|link| match link {
-            Link::List { pairs, .. } => pairs.as_tagged(heap).erase().ptr_eq(target),
-            Link::Parent { value } => value.as_tagged(heap).ptr_eq(target),
-        })
-    }
-
-    #[inline(always)]
-    fn retire_position(&mut self) {
-        self.holder = None;
-        if matches!(self.chain.last(), Some(Link::Parent { .. })) {
-            self.chain.pop();
+            })
         }
     }
 }

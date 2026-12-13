@@ -9,7 +9,7 @@ use handler_derive::match_step;
 use vm_core::{
     Acc, CallTarget, Callee, Ctx, EntryFn, ErasedRuntimeState, Errors, FrameMeta, Handle,
     HandleSlice, Heap, Interpreter, Object, Ops, Regs, Result, Tagged, Termination, ThreadState,
-    Thrown, Unwind, VM, Value, VmError, bail, interpreter::base, interpreter::unwind, raise,
+    Thrown, Unwind, VM, Value, VmError, bail, interpreter::base, interpreter::unwind,
 };
 
 /// A dispatcher entry for the shared frame setup.
@@ -108,18 +108,39 @@ macro_rules! tail {
     };
 }
 
+macro_rules! reenter_result {
+    ($ctx:expr, $regs:expr, $acc:expr, $pc:expr, $next_pc:expr, $res:expr) => {{
+        match $res {
+            Ok(v) => {
+                *$acc = Acc::set(v);
+                $ctx.reload_code();
+                if $ctx.state().park_requested() {
+                    let _ = $ctx.state().take_park_request();
+                    $ctx.state().set_resume_pc($next_pc);
+                    $ctx.state().acc_slot().store(acc!($acc, $ctx));
+                    $ctx.state().set_park_pending(true);
+                    core::ptr::null()
+                } else {
+                    reenter_offset($ctx, $regs, $next_pc)
+                }
+            }
+            Err(_) => {
+                *$acc = Acc::EXCEPTION;
+                $ctx.reload_code();
+                $ctx.set_throw_pc($pc);
+                throw_ptr()
+            }
+        }
+    }};
+}
+
 /// reenter as a cold
 macro_rules! reenter {
     ($ctx:expr, $regs:expr, $acc:expr, $pc:expr, $next_pc:expr, $v:expr) => {{
-        let v = $v;
-        let raw = v.raw().to_bits();
-        // Consume the value (and with it the heap borrow) before touching
-        // `ctx` again; the sentinel word is then read through a fresh
-        // shared borrow.
-        *$acc = Acc::set(v);
-        let sentinel = $ctx.vm().known().exception.get($ctx.heap()).raw().to_bits();
+        let next_acc = $v;
+        *$acc = next_acc;
         $ctx.reload_code();
-        if raw == sentinel {
+        if next_acc.is_exception() {
             $ctx.set_throw_pc($pc);
             throw_ptr()
         } else if $ctx.state().park_requested() {
@@ -138,7 +159,7 @@ macro_rules! reenter {
 /// exception may collect), and re-enter at the faulting instruction.
 macro_rules! raise {
     ($ctx:expr, $acc:expr, $pc:expr, $err:expr) => {{
-        *$acc = Acc::set(utils::raise_fault($ctx, $err));
+        *$acc = utils::throw_fault($ctx, $err);
         $ctx.reload_code();
         $ctx.set_throw_pc($pc);
         throw_ptr()
@@ -186,16 +207,17 @@ pub fn resume<'a>(
         let acc = Acc::set(state.acc_slot().get(ctx.heap()));
         let result = run_dispatch(&mut ctx, ip, acc)?;
         drop(ctx);
-        let rooted = scope.handle(result.get(heap));
         if state.park_pending() {
+            let rooted = scope.handle(result.get(heap));
             return Ok(rooted.as_tagged(heap));
         }
+        let threw = result.is_exception();
         stack.set_top(0);
         state.set_frame_active(false);
-        if rooted.as_tagged(heap) == heap.known().exception.get(heap) {
+        if threw {
             Err(Thrown)
         } else {
-            Ok(rooted.as_tagged(heap))
+            Ok(result.get(heap))
         }
     });
     state.leave_execute();
@@ -213,7 +235,7 @@ pub fn execute_with<'a>(
     dispatch: DispatchFn,
 ) -> Result<Tagged<'a, Value>> {
     if state.rust_stack_exhausted() {
-        bail!(vm, heap, state, VmError::StackOverflow);
+        bail!(heap, state, VmError::StackOverflow);
     }
     let stack = state.stack();
 
@@ -223,15 +245,14 @@ pub fn execute_with<'a>(
 
     state.enter_execute();
     let result = state.handle_scope(|scope| {
-        let result = start(
+        let acc = start(
             vm, runtime, heap, state, callable, args, new_target, dispatch,
         )?;
         if state.park_pending() {
-            let rooted = scope.handle(result);
+            let rooted = scope.handle(acc.get(heap));
             return Ok(rooted.as_tagged(heap));
         }
-        let rooted = scope.handle(result);
-        let threw = rooted.as_tagged(heap) == heap.known().exception.get(heap);
+        let threw = acc.is_exception();
 
         stack.set_top(saved_top);
         if let Some(outer) = outer {
@@ -242,7 +263,7 @@ pub fn execute_with<'a>(
         if threw {
             Err(Thrown)
         } else {
-            Ok(rooted.as_tagged(heap))
+            Ok(acc.get(heap))
         }
     });
     state.leave_execute();
@@ -258,14 +279,14 @@ fn start<'b>(
     args: HandleSlice<'_>,
     new_target: Option<Handle<'b, Value>>,
     dispatch: DispatchFn,
-) -> Result<Tagged<'b, Value>> {
+) -> Result<Acc> {
     match callable.as_tagged(heap).erase().call_target(heap) {
-        None => bail!(vm, heap, state, VmError::NotCallable),
+        None => bail!(heap, state, VmError::NotCallable),
         // proxy and bound-function calls are intercepted before `execute`
         Some(CallTarget::Proxy(_)) | Some(CallTarget::Bound { .. }) => {
-            bail!(vm, heap, state, VmError::NotCallable)
+            bail!(heap, state, VmError::NotCallable)
         }
-        Some(CallTarget::Native(rt)) => Ok(utils::call_native_target(
+        Some(CallTarget::Native(rt)) => Ok(Acc::from_result(utils::call_native_target(
             vm,
             runtime,
             heap,
@@ -274,7 +295,7 @@ fn start<'b>(
             callable.erase(),
             args,
             new_target,
-        )),
+        ))),
         Some(CallTarget::Bytecode {
             target,
             info,
@@ -283,7 +304,7 @@ fn start<'b>(
             ..
         }) => {
             if new_target.is_none() && kind.is_class_constructor() {
-                bail!(vm, heap, state, VmError::ClassConstructorCalled);
+                bail!(heap, state, VmError::ClassConstructorCalled);
             }
             let stack = state.stack();
             let new_target_value = match &new_target {
@@ -312,7 +333,7 @@ fn start<'b>(
             ) {
                 Some(frame) => frame,
                 None => {
-                    bail!(vm, heap, state, VmError::StackOverflow);
+                    bail!(heap, state, VmError::StackOverflow);
                 }
             };
             if !state.is_frame_active() {
@@ -326,8 +347,7 @@ fn start<'b>(
             if let Some(code) = jit {
                 utils::enter_compiled(&mut ctx, code);
             }
-            let value = dispatch(&mut ctx)?;
-            Ok(value.get(heap))
+            dispatch(&mut ctx)
         }
     }
 }
@@ -368,7 +388,7 @@ fn run_dispatch<'h>(ctx: &mut Ctx<'h>, mut ip: *const u8, mut acc: Acc) -> Resul
                     ip = offset(ctx, pc);
                 }
                 Unwind::Escaped => {
-                    return Ok(Acc::set(roots.exception.get(ctx.heap()).erase()));
+                    return Ok(Acc::EXCEPTION);
                 }
             }
         }
@@ -530,17 +550,17 @@ pub fn call_enter<'h>(
         }) => {
             let regs = ctx.regs();
             let v = ctx.call_native(rt, callee_reg, staged);
-            reenter!(ctx, regs, acc, pc, next_pc, v)
+            reenter_result!(ctx, regs, acc, pc, next_pc, v)
         }
         Ok(StagedCall::Proxy { callee_reg, staged }) => {
             let regs = ctx.regs();
             let v = utils::proxy_apply_staged(ctx, callee_reg, staged);
-            reenter!(ctx, regs, acc, pc, next_pc, v.get(ctx.heap()))
+            reenter!(ctx, regs, acc, pc, next_pc, v)
         }
         Ok(StagedCall::Bound { callee_reg, staged }) => {
             let regs = ctx.regs();
             let v = utils::bound_apply_staged(ctx, callee_reg, staged);
-            reenter!(ctx, regs, acc, pc, next_pc, v.get(ctx.heap()))
+            reenter!(ctx, regs, acc, pc, next_pc, v)
         }
     }
 }
@@ -790,7 +810,7 @@ pub fn op_return<'h, const STRIDE: usize>(
                 // A derived constructor escaped without initializing `this`.
                 let caller = ctx.stack().pop_frame(ctx.frame_base());
                 ctx.switch_frame(caller.base);
-                let _ = ctx.raise(VmError::UninitializedVariable);
+                let _ = ctx.throw(VmError::UninitializedVariable);
                 ctx.set_throw_pc(caller.pc);
                 return throw_ptr();
             }
@@ -985,7 +1005,7 @@ pub fn op_construct<'h, const STRIDE: usize>(
         }
         Ok(ConstructStart::Native(rt)) => {
             let v = utils::construct_native(ctx, rt, callee_reg, args_base, count);
-            reenter!(ctx, regs, acc, pc, next_pc, v)
+            reenter_result!(ctx, regs, acc, pc, next_pc, v)
         }
         Ok(ConstructStart::Slow) => {
             // The receiver synthesis may have collected; re-derive the

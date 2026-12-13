@@ -6,12 +6,13 @@ use handler_derive::handler_loop_match as handler;
 use handler_derive::handler_tail_call as handler;
 use vm_core::{
     AccessorInfo, AccessorPair, Args, CallInfo, Compare, ContextInit, ContextObject, Convert,
-    DenseString, Errors, FixedArray, Handle, HandleScope, Heap, Hint, HostCtx, Key, LanguageMode,
-    Object, PartialDescriptor, PropertyDescriptor, Prototype, Range, Realm, SetApplied, SlotName,
-    Smi, StoreSemantics, StringRef, Tagged, ThreadState, VM, Value, VmError, extend_lifetime,
+    DefineRequest, DenseString, Errors, FixedArray, GetRequest, Handle, HandleScope, Heap, Hint,
+    Hit, HostCtx, InlineCache, Key, LanguageMode, LoadRecord, Lookup, LookupMode, MissMode, Object,
+    ParentMode, PartialDescriptor, PropertyDescriptor, Prototype, Proxy, ProxyObject, Range, Realm,
+    SetApplied, SetRequest, Site, SlotName, Smi, StoreKind, StoreOp, StoreProbe, StoreSemantics,
+    StringRef, Tagged, ThreadState, Thrown, VM, Value, VmError, bail, extend_lifetime,
     global_lexical_get, global_lexical_get_in, global_lexical_set, global_lexical_set_in,
-    ic::InlineCache, ic::StoreHit, ic::StoreOutcomeKind, lookup::Hit, lookup::Lookup, proxy::Proxy,
-    raise, raise_runtime, rt_try,
+    record_global_lexical,
 };
 
 #[cfg(not(feature = "fast"))]
@@ -21,7 +22,7 @@ use crate::{Acc, Ctx, TableArg, throw_dispatch};
 #[cfg(feature = "fast")]
 use crate::{
     acc, call_enter, dispatch, dispatch_frame, float, ip, next, pc, reenter, regs, set_acc,
-    set_acc_smi, set_float, tail,
+    set_acc_result, set_acc_smi, set_float, tail,
 };
 
 #[inline(always)]
@@ -29,56 +30,37 @@ pub fn add_body<'a>(
     vm: &'a VM,
     heap: &'a mut Heap,
     state: &'a ThreadState,
+    scope: &HandleScope<'_>,
     roots: RootsArg<'_>,
     lhs: Handle<'_, Value>,
     rhs: Handle<'_, Value>,
-) -> Tagged<'a, Value> {
-    state.handle_scope(|scope| {
-        let lhs = match Object::to_primitive(vm, heap, state, lhs, Hint::Default) {
-            Ok(v) => scope.handle(v),
-            Err(e) => return raise_runtime(heap, e),
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let lhs = scope.handle(Object::to_primitive(vm, heap, state, lhs, Hint::Default)?);
+    let rhs = scope.handle(Object::to_primitive(vm, heap, state, rhs, Hint::Default)?);
+    if StringRef::try_from(heap, lhs.as_tagged(heap)).is_some()
+        || StringRef::try_from(heap, rhs.as_tagged(heap)).is_some()
+    {
+        let a = scope.handle(Convert::to_string(vm, heap, state, scope, lhs)?);
+        let b = scope.handle(Convert::to_string(vm, heap, state, scope, rhs)?);
+        Ok(DenseString::concat(heap, scope, a, b)
+            .as_tagged(heap)
+            .erase())
+    } else {
+        let Some(a) = lhs.as_tagged(heap).to_number(heap) else {
+            bail!(heap, state, VmError::CannotConvertToNumber);
         };
-        let rhs = match Object::to_primitive(vm, heap, state, rhs, Hint::Default) {
-            Ok(v) => scope.handle(v),
-            Err(e) => return raise_runtime(heap, e),
+        let Some(b) = rhs.as_tagged(heap).to_number(heap) else {
+            bail!(heap, state, VmError::CannotConvertToNumber);
         };
-        if StringRef::try_from(heap, lhs.as_tagged(heap)).is_some()
-            || StringRef::try_from(heap, rhs.as_tagged(heap)).is_some()
-        {
-            let a = scope.handle(rt_try!(
-                heap,
-                Convert::to_string(vm, heap, state, &scope, lhs)
-            ));
-            let b = scope.handle(rt_try!(
-                heap,
-                Convert::to_string(vm, heap, state, &scope, rhs)
-            ));
-            DenseString::concat(heap, &scope, a, b)
-                .as_tagged(heap)
-                .erase()
+        // IEEE `-0 + -0` yields +0; the spec demands -0
+        let r = a + b;
+        let r = if r == 0.0 && a.is_sign_negative() && b.is_sign_negative() {
+            -0.0
         } else {
-            let a = match lhs.as_tagged(heap).to_number(heap) {
-                Some(v) => v,
-                None => {
-                    raise!(vm, heap, state, VmError::CannotConvertToNumber);
-                }
-            };
-            let b = match rhs.as_tagged(heap).to_number(heap) {
-                Some(v) => v,
-                None => {
-                    raise!(vm, heap, state, VmError::CannotConvertToNumber);
-                }
-            };
-            // IEEE `-0 + -0` yields +0; the spec demands -0
-            let r = a + b;
-            let r = if r == 0.0 && a.is_sign_negative() && b.is_sign_negative() {
-                -0.0
-            } else {
-                r
-            };
-            heap.new_number(r)
-        }
-    })
+            r
+        };
+        Ok(heap.new_number(r))
+    }
 }
 
 pub fn bitwise_body<'a>(
@@ -89,9 +71,9 @@ pub fn bitwise_body<'a>(
     kind: u8,
     lhs: Handle<'_, Value>,
     rhs: Handle<'_, Value>,
-) -> Tagged<'a, Value> {
-    let a = rt_try!(heap, Object::to_numeric(vm, heap, state, lhs));
-    let b = rt_try!(heap, Object::to_numeric(vm, heap, state, rhs));
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let a = Object::to_numeric(vm, heap, state, lhs)?;
+    let b = Object::to_numeric(vm, heap, state, rhs)?;
     let (ai, bi) = (Convert::number_to_int32(a), Convert::number_to_uint32(b));
     // kind: 0 = `|`, 1 = `^`, 2 = `&`, 3 = `<<`, 4 = `>>`, 5 = `>>>`
     let r: i64 = match kind {
@@ -103,7 +85,7 @@ pub fn bitwise_body<'a>(
         // >>>: the uint32 result is always non-negative
         _ => Convert::number_to_uint32(a).wrapping_shr(bi & 31) as i64,
     };
-    Smi::new(r).into_tagged()
+    Ok(Smi::new(r).into_tagged())
 }
 
 /// compare cold tail: `cmp` selects the relation (0 = loose `==`,
@@ -113,64 +95,61 @@ pub fn compare_body<'a>(
     vm: &'a VM,
     heap: &'a mut Heap,
     state: &'a ThreadState,
+    scope: &HandleScope<'_>,
     roots: RootsArg<'_>,
     cmp: u8,
     lhs: Handle<'_, Value>,
     rhs: Handle<'_, Value>,
-) -> Tagged<'a, Value> {
-    state.handle_scope(|scope| {
-        let x = lhs;
-        let y = rhs;
-        if cmp == 1 {
-            let b = Compare::strict_equal(heap, x.as_tagged(heap), y.as_tagged(heap));
-            return Convert::boolean(heap, b);
-        }
-        let loose = cmp == 0;
-        let x_obj = Compare::is_object_operand(heap, x.as_tagged(heap));
-        let y_obj = Compare::is_object_operand(heap, y.as_tagged(heap));
-        if loose && x_obj && y_obj {
-            let b = Compare::strict_equal(heap, x.as_tagged(heap), y.as_tagged(heap));
-            return Convert::boolean(heap, b);
-        }
-        let hint = if loose { Hint::Default } else { Hint::Number };
-        let x = if x_obj {
-            match Object::to_primitive(vm, heap, state, x, hint) {
-                Ok(v) => scope.handle(v),
-                Err(e) => return raise_runtime(heap, e),
-            }
-        } else {
-            x
-        };
-        let y = if y_obj {
-            match Object::to_primitive(vm, heap, state, y, hint) {
-                Ok(v) => scope.handle(v),
-                Err(e) => return raise_runtime(heap, e),
-            }
-        } else {
-            y
-        };
-        let b = match cmp {
-            0 => Some(Compare::equal(
-                heap,
-                &roots,
-                x.as_tagged(heap),
-                y.as_tagged(heap),
-            )),
-            1 => Some(Compare::strict_equal(
-                heap,
-                x.as_tagged(heap),
-                y.as_tagged(heap),
-            )),
-            2 => Compare::less_than(heap, x.as_tagged(heap), y.as_tagged(heap)),
-            3 => Compare::less_than_or_equal(heap, x.as_tagged(heap), y.as_tagged(heap)),
-            4 => Compare::greater_than(heap, x.as_tagged(heap), y.as_tagged(heap)),
-            _ => Compare::greater_than_or_equal(heap, x.as_tagged(heap), y.as_tagged(heap)),
-        };
-        match b {
-            Some(v) => Convert::boolean(heap, v),
-            None => Errors::raise(vm, heap, state, VmError::CannotConvertToPrimitive),
-        }
-    })
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let x = lhs;
+    let y = rhs;
+    if cmp == 1 {
+        let b = Compare::strict_equal(heap, x.as_tagged(heap), y.as_tagged(heap));
+        return Ok(Convert::boolean(heap, b));
+    }
+    let loose = cmp == 0;
+    let x_obj = Compare::is_object_operand(heap, x.as_tagged(heap));
+    let y_obj = Compare::is_object_operand(heap, y.as_tagged(heap));
+    if loose && x_obj && y_obj {
+        let b = Compare::strict_equal(heap, x.as_tagged(heap), y.as_tagged(heap));
+        return Ok(Convert::boolean(heap, b));
+    }
+    let hint = if loose { Hint::Default } else { Hint::Number };
+    let x = if x_obj {
+        scope.handle(Object::to_primitive(vm, heap, state, x, hint)?)
+    } else {
+        x
+    };
+    let y = if y_obj {
+        scope.handle(Object::to_primitive(vm, heap, state, y, hint)?)
+    } else {
+        y
+    };
+    let b = match cmp {
+        0 => Some(Compare::equal(
+            heap,
+            &roots,
+            x.as_tagged(heap),
+            y.as_tagged(heap),
+        )),
+        1 => Some(Compare::strict_equal(
+            heap,
+            x.as_tagged(heap),
+            y.as_tagged(heap),
+        )),
+        2 => Compare::less_than(heap, x.as_tagged(heap), y.as_tagged(heap)),
+        3 => Compare::less_than_or_equal(heap, x.as_tagged(heap), y.as_tagged(heap)),
+        4 => Compare::greater_than(heap, x.as_tagged(heap), y.as_tagged(heap)),
+        _ => Compare::greater_than_or_equal(heap, x.as_tagged(heap), y.as_tagged(heap)),
+    };
+    match b {
+        Some(v) => Ok(Convert::boolean(heap, v)),
+        None => Err(Errors::throw(
+            heap,
+            state,
+            VmError::CannotConvertToPrimitive,
+        )),
+    }
 }
 
 /// The `IncLoc`/`DecLoc` cold tail shared by both handlers: writes the
@@ -181,41 +160,30 @@ pub fn incdec_body<'a>(
     vm: &'a VM,
     heap: &'a mut Heap,
     state: &'a ThreadState,
+    scope: &HandleScope<'_>,
     roots: RootsArg<'_>,
     base: usize,
     r: i32,
     old: Handle<'_, Value>,
     delta: f64,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     // the old value is rooted by the caller; a Smi never moves anyway
     if let Some(bits) = old.as_tagged(heap).smi_bits() {
         let new = heap.new_number((bits >> 1) as f64 + delta);
         Regs::on_stack(state.stack(), base).set(r, new);
-        return old.as_tagged(heap);
+        return Ok(old.as_tagged(heap));
     }
-    state.handle_scope(|scope| {
-        let n = rt_try!(heap, Object::to_numeric(vm, heap, state, old));
-        let old_num: Handle<'_, Value> =
-            if n.fract() == 0.0 && Smi::in_range(n as i64) && !(n == 0.0 && n.is_sign_negative()) {
-                scope.handle(Smi::new(n as i64).into_tagged())
-            } else {
-                scope.handle(heap.new_number(n))
-            };
-        let new = heap.new_number(n + delta);
-        // `to_numeric` may have re-entered guest code and moved the stack.
-        Regs::on_stack(state.stack(), base).set(r, new);
-        old_num.as_tagged(heap).erase()
-    })
-}
-
-/// Map a `[[Set]]` outcome to the IC outcome kind. Strict-mode
-/// rejections raise inside `Object::set_property`.
-fn set_outcome_kind(applied: SetApplied) -> StoreOutcomeKind {
-    match applied {
-        SetApplied::Rejected | SetApplied::Done => StoreOutcomeKind::Done,
-        SetApplied::Transition => StoreOutcomeKind::Transition,
-        SetApplied::CallSetter => StoreOutcomeKind::CallSetter,
-    }
+    let n = Object::to_numeric(vm, heap, state, old)?;
+    let old_num: Handle<'_, Value> =
+        if n.fract() == 0.0 && Smi::in_range(n as i64) && !(n == 0.0 && n.is_sign_negative()) {
+            scope.handle(Smi::new(n as i64).into_tagged())
+        } else {
+            scope.handle(heap.new_number(n))
+        };
+    let new = heap.new_number(n + delta);
+    // `to_numeric` may have re-entered guest code and moved the stack.
+    Regs::on_stack(state.stack(), base).set(r, new);
+    Ok(old_num.as_tagged(heap).erase())
 }
 
 /// The named-store tail: generic `[[Set]]` (setters, traps, defines),
@@ -226,6 +194,7 @@ pub fn store_named_tail_body<'a>(
     vm: &'a VM,
     heap: &'a mut Heap,
     state: &'a ThreadState,
+    scope: &HandleScope<'_>,
     roots: RootsArg<'_>,
     base: usize,
     recv: Handle<'_, Value>,
@@ -234,9 +203,9 @@ pub fn store_named_tail_body<'a>(
     fb_slot: Option<usize>,
     semantics: StoreSemantics,
     mode: LanguageMode,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     store_named_tail(
-        vm, heap, state, roots, base, recv, name, value, fb_slot, semantics, false, mode,
+        vm, heap, state, scope, roots, base, recv, name, value, fb_slot, semantics, false, mode,
     )
 }
 
@@ -247,7 +216,8 @@ pub fn store_named_tail<'a>(
     vm: &'a VM,
     heap: &'a mut Heap,
     state: &'a ThreadState,
-    roots: RootsArg<'_>,
+    scope: &HandleScope<'_>,
+    _roots: RootsArg<'_>,
     base: usize,
     recv: Handle<'_, Value>,
     name: Handle<'_, SlotName>,
@@ -256,49 +226,45 @@ pub fn store_named_tail<'a>(
     semantics: StoreSemantics,
     contextual: bool,
     mode: LanguageMode,
-) -> Tagged<'a, Value> {
-    state.handle_scope(|scope| {
-        // the receiver's map before the store: the state key when the
-        // outcome transitions it
-        let prev = recv
-            .as_tagged(heap)
-            .as_heap_object()
-            .map(|o| scope.handle(o.map(heap)));
-        let key = scope.handle(name.as_tagged(heap).erase());
-        let applied = match Object::set_property(
-            vm,
-            heap,
-            state,
-            recv,
-            recv,
-            key.erase(),
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let prev = recv
+        .as_tagged(heap)
+        .as_heap_object()
+        .map(|o| scope.handle(o.map(heap)));
+    let key = scope.handle(name.as_tagged(heap).erase());
+    let outcome = Object::set_property_with_feedback(
+        vm,
+        heap,
+        state,
+        scope,
+        SetRequest {
+            start: recv,
+            receiver: recv,
+            key,
             value,
             semantics,
             contextual,
             mode,
-        ) {
-            Ok(applied) => applied,
-            Err(e) => return raise_runtime(heap, e),
-        };
-        let kind = set_outcome_kind(applied);
-        if let (Some(fb), Some(prev)) = (fb_slot, prev) {
-            InlineCache::update_store(
-                heap,
-                &scope,
-                state
-                    .stack()
-                    .frame_header(base)
-                    .feedback(heap)
-                    .map(|v| scope.handle(v)),
-                fb,
-                recv.erase(),
-                name,
-                prev,
-                kind,
-            );
-        }
-        value.as_tagged(heap).erase()
-    })
+        },
+    )?;
+    if let (Some(fb), Some(prev), Some(vector)) = (
+        fb_slot,
+        prev,
+        state
+            .stack()
+            .frame_header(base)
+            .feedback(heap)
+            .map(|v| scope.handle(v)),
+    ) {
+        InlineCache::record_store(
+            heap,
+            scope,
+            Site { vector, slot: fb },
+            prev,
+            outcome.feedback,
+        );
+    }
+    Ok(value.as_tagged(heap).erase())
 }
 
 // --- arithmetic ---
@@ -339,20 +305,13 @@ macro_rules! numeric_slow {
             let pc = frame.pc();
             let vm = frame.ctx().vm();
             let state = frame.ctx().state();
-            state.handle_scope(|scope| {
+            let val = state.handle_scope(|scope| {
                 let lhs = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
                 let rhs = scope.handle(frame.acc());
                 let heap = frame.ctx().heap_mut();
-                let val = match Object::numeric_op(vm, heap, state, lhs, rhs, |$a, $b| $body) {
-                    Ok(val) => val,
-                    Err(e) => {
-                        frame.set_acc(raise_runtime(heap, e));
-                        return;
-                    }
-                };
-                frame.set_acc(val);
+                Object::numeric_op(vm, heap, state, lhs, rhs, |$a, $b| $body)
             });
-            reenter!(pc)
+            reenter!(pc, val)
         }
     };
     ($op:ident, $name:ident, immediate, |$a:ident, $b:ident| $body:expr) => {
@@ -362,20 +321,13 @@ macro_rules! numeric_slow {
             let pc = frame.pc();
             let vm = frame.ctx().vm();
             let state = frame.ctx().state();
-            state.handle_scope(|scope| {
+            let val = state.handle_scope(|scope| {
                 let lhs = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
                 let rhs = scope.handle(Smi::new(frame.signed::<1>() as i64).into_tagged());
                 let heap = frame.ctx().heap_mut();
-                let val = match Object::numeric_op(vm, heap, state, lhs, rhs, |$a, $b| $body) {
-                    Ok(val) => val,
-                    Err(e) => {
-                        frame.set_acc(raise_runtime(heap, e));
-                        return;
-                    }
-                };
-                frame.set_acc(val);
+                Object::numeric_op(vm, heap, state, lhs, rhs, |$a, $b| $body)
             });
-            reenter!(pc)
+            reenter!(pc, val)
         }
     };
 }
@@ -399,14 +351,13 @@ pub fn slow_negate(frame: Frame) {
     let pc = frame.pc();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
-    let val = state.handle_scope(|scope| {
+    let val = state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
         let arg = scope.handle(frame.acc());
         let heap = frame.ctx().heap_mut();
-        let n = rt_try!(heap, Object::to_numeric(vm, heap, state, arg));
-        heap.new_number(-n)
+        let n = Object::to_numeric(vm, heap, state, arg)?;
+        Ok(heap.new_number(-n))
     });
-    frame.set_acc(val);
-    reenter!(pc)
+    reenter!(pc, val)
 }
 
 #[handler(Add)]
@@ -418,10 +369,9 @@ pub fn slow_add(frame: Frame) {
     let v = state.handle_scope(|scope| {
         let lhs = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let rhs = scope.handle(frame.acc());
-        add_body(vm, frame.ctx().heap_mut(), state, roots, lhs, rhs)
+        add_body(vm, frame.ctx().heap_mut(), state, &scope, roots, lhs, rhs)
     });
-    frame.set_acc(v);
-    reenter!(pc)
+    reenter!(pc, v)
 }
 
 #[handler(AddImmediate)]
@@ -433,10 +383,9 @@ pub fn slow_add_immediate(frame: Frame) {
     let v = state.handle_scope(|scope| {
         let lhs = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let rhs = scope.handle(Smi::new(frame.signed::<1>() as i64).into_tagged());
-        add_body(vm, frame.ctx().heap_mut(), state, roots, lhs, rhs)
+        add_body(vm, frame.ctx().heap_mut(), state, &scope, roots, lhs, rhs)
     });
-    frame.set_acc(v);
-    reenter!(pc)
+    reenter!(pc, v)
 }
 
 // --- local arithmetic ---
@@ -475,28 +424,21 @@ macro_rules! loc_slow {
             let vm = frame.ctx().vm();
             let state = frame.ctx().state();
             let window = frame.regs();
-            state.handle_scope(|scope| {
+            let val = state.handle_scope(|scope| {
                 let lhs = scope.handle(frame.regs().get(dst, frame.ctx().heap()));
                 let rhs = scope.handle(frame.regs().get(frame.signed::<1>(), frame.ctx().heap()));
                 let heap = frame.ctx().heap_mut();
-                let known = &*roots;
                 let val = if $sub {
-                    match Object::numeric_op(vm, heap, state, lhs, rhs, |a, b| a - b) {
-                        Ok(val) => val,
-                        Err(e) => {
-                            frame.set_acc(raise_runtime(heap, e));
-                            return;
-                        }
-                    }
+                    Object::numeric_op(vm, heap, state, lhs, rhs, |a, b| a - b)
                 } else {
-                    add_body(vm, heap, state, roots, lhs, rhs)
+                    add_body(vm, heap, state, &scope, roots, lhs, rhs)
                 };
-                if val.raw().to_bits() != known.exception.raw().to_bits() {
-                    window.set(dst, val);
+                if let Ok(v) = val {
+                    window.set(dst, v);
                 }
-                frame.set_acc(val);
+                val
             });
-            reenter!(pc)
+            reenter!(pc, val)
         }
     };
 }
@@ -519,8 +461,7 @@ macro_rules! bitwise_slow {
                 let rhs = scope.handle(frame.acc());
                 bitwise_body(vm, frame.ctx().heap_mut(), state, roots, $kind, lhs, rhs)
             });
-            frame.set_acc(val);
-            reenter!(pc)
+            reenter!(pc, val)
         }
     };
     ($op:ident, $name:ident, $kind:expr, immediate) => {
@@ -535,8 +476,7 @@ macro_rules! bitwise_slow {
                 let rhs = scope.handle(Smi::new(frame.signed::<1>() as i64).into_tagged());
                 bitwise_body(vm, frame.ctx().heap_mut(), state, roots, $kind, lhs, rhs)
             });
-            frame.set_acc(val);
-            reenter!(pc)
+            reenter!(pc, val)
         }
     };
 }
@@ -585,10 +525,18 @@ pub fn slow_equal(frame: Frame) {
     let v = state.handle_scope(|scope| {
         let lhs = scope.handle(frame.acc());
         let rhs = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
-        compare_body(vm, frame.ctx().heap_mut(), state, roots, 0, lhs, rhs)
+        compare_body(
+            vm,
+            frame.ctx().heap_mut(),
+            state,
+            &scope,
+            roots,
+            0,
+            lhs,
+            rhs,
+        )
     });
-    frame.set_acc(v);
-    reenter!(pc)
+    reenter!(pc, v)
 }
 
 macro_rules! compare_slow {
@@ -602,10 +550,18 @@ macro_rules! compare_slow {
             let val = state.handle_scope(|scope| {
                 let lhs = scope.handle(frame.acc());
                 let rhs = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
-                compare_body(vm, frame.ctx().heap_mut(), state, roots, $cmp, lhs, rhs)
+                compare_body(
+                    vm,
+                    frame.ctx().heap_mut(),
+                    state,
+                    &scope,
+                    roots,
+                    $cmp,
+                    lhs,
+                    rhs,
+                )
             });
-            frame.set_acc(val);
-            reenter!(pc)
+            reenter!(pc, val)
         }
     };
 }
@@ -621,15 +577,14 @@ pub fn slow_instance_of(frame: Frame) {
     let pc = frame.pc();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
-    let val = state.handle_scope(|scope| {
+    let val = state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
         let object = scope.handle(frame.acc());
         let callable = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let heap = frame.ctx().heap_mut();
-        let result = rt_try!(heap, Object::instance_of(vm, heap, state, object, callable));
-        Convert::boolean(heap, result)
+        let result = Object::instance_of(vm, heap, state, object, callable)?;
+        Ok(Convert::boolean(heap, result))
     });
-    frame.set_acc(val);
-    reenter!(pc)
+    reenter!(pc, val)
 }
 
 #[handler(CompareJump)]
@@ -676,22 +631,20 @@ pub fn slow_compare_jump(frame: Frame) {
                 _ => {
                     let vm = frame.ctx().vm();
                     let state = frame.ctx().state();
-                    let v = state.handle_scope(|scope| {
+                    let truthy = state.handle_scope(|scope| -> vm_core::Result<bool> {
                         let lhs = scope.handle(frame.acc());
                         let rhs = scope.handle(frame.regs().get(r, frame.ctx().heap()));
-                        compare_body(vm, frame.ctx().heap_mut(), state, roots, cmp, lhs, rhs)
+                        let heap = frame.ctx().heap_mut();
+                        let v = scope
+                            .handle(compare_body(vm, heap, state, &scope, roots, cmp, lhs, rhs)?);
+                        Ok(v.as_tagged(heap).is_truthy(heap))
                     });
-                    // erase the heap borrow into the acc slot before the
-                    // sentinel read through the shared heap
-                    frame.set_acc(v);
-                    let result = frame.acc();
-                    let heap = frame.ctx().heap();
-                    if result.raw().to_bits() == roots.exception.get(heap).erase().raw().to_bits() {
-                        // `reenter!` routes the sentinel into
-                        // `throw_dispatch` at the faulting instruction
-                        reenter!(pc)
+                    match truthy {
+                        Ok(b) => b,
+                        Err(Thrown) => {
+                            reenter!(pc, Err(Thrown))
+                        }
                     }
-                    result.is_truthy(heap)
                 }
             }
         }
@@ -757,10 +710,19 @@ pub fn slow_inc_loc(frame: Frame) {
     let base = frame.ctx().frame_base();
     let v = state.handle_scope(|scope| {
         let old = scope.handle(frame.regs().get(r, frame.ctx().heap()));
-        incdec_body(vm, frame.ctx().heap_mut(), state, roots, base, r, old, 1.0)
+        incdec_body(
+            vm,
+            frame.ctx().heap_mut(),
+            state,
+            &scope,
+            roots,
+            base,
+            r,
+            old,
+            1.0,
+        )
     });
-    frame.set_acc(v);
-    reenter!(pc)
+    reenter!(pc, v)
 }
 
 #[handler(DecLoc)]
@@ -773,10 +735,19 @@ pub fn slow_dec_loc(frame: Frame) {
     let base = frame.ctx().frame_base();
     let v = state.handle_scope(|scope| {
         let old = scope.handle(frame.regs().get(r, frame.ctx().heap()));
-        incdec_body(vm, frame.ctx().heap_mut(), state, roots, base, r, old, -1.0)
+        incdec_body(
+            vm,
+            frame.ctx().heap_mut(),
+            state,
+            &scope,
+            roots,
+            base,
+            r,
+            old,
+            -1.0,
+        )
     });
-    frame.set_acc(v);
-    reenter!(pc)
+    reenter!(pc, v)
 }
 
 // --- loads ---
@@ -795,7 +766,7 @@ fn load_keyed_body<'a>(
     key: Handle<'_, Value>,
     fallback: bool,
     or_hole: bool,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     debug_assert!(
         !(fallback && or_hole),
         "the index fallback cannot report holes"
@@ -804,15 +775,18 @@ fn load_keyed_body<'a>(
         let recv = scope.handle(recv.as_tagged(heap).erase());
         let key = scope.handle(key.as_tagged(heap).erase());
         if let Some(Key::Element(i)) = key.as_tagged(heap).erase().classify_key(heap) {
-            let feedback = state
+            if let Some(vector) = state
                 .stack()
                 .frame_header(base)
                 .feedback(heap)
-                .map(|v| scope.handle(v));
-            if fallback {
-                InlineCache::update_load_indexed(heap, scope, feedback, fb, Some(recv), i);
-            } else {
-                InlineCache::update_load_element(heap, scope, feedback, fb, Some(recv), i);
+                .map(|v| scope.handle(v))
+            {
+                let site = Site { vector, slot: fb };
+                if fallback {
+                    InlineCache::record_indexed_load(heap, scope, site, recv, i);
+                } else {
+                    InlineCache::record_element_load(heap, scope, site, recv, i);
+                }
             }
             let name = scope.handle(key.as_tagged(heap).erase().as_name());
             if realm.is_some()
@@ -820,10 +794,10 @@ fn load_keyed_body<'a>(
                 && let Some(bytes) = s.utf8_bytes(heap)
                 && i < bytes.len()
             {
-                return Smi::new(bytes[i] as i64).into_tagged();
+                return Ok(Smi::new(bytes[i] as i64).into_tagged());
             }
             if let Some(unit) = StringRef::index_element(heap, scope, recv, name) {
-                return scope.handle(unit).as_tagged(heap).erase();
+                return Ok(scope.handle(unit).as_tagged(heap).erase());
             }
         }
         if fallback {
@@ -838,37 +812,42 @@ fn load_keyed_body<'a>(
                     .index_get
                     .get_handle(heap, scope)
                     .erase();
-                let method = match Object::get_property_in_realm(
-                    vm, heap, state, realm, recv, recv, name, false,
+                let method = match Object::get_property(
+                    vm,
+                    heap,
+                    state,
+                    GetRequest {
+                        realm,
+                        ..GetRequest::new(recv, name)
+                    },
                 ) {
                     Ok(value) => scope.handle(value),
-                    Err(error) => return raise_runtime(heap, error),
+                    Err(error) => return Err(Thrown),
                 };
                 let undefined = heap.known().undefined.get_handle(heap, scope).erase();
                 if method.as_tagged(heap) == undefined.as_tagged(heap) {
-                    return Errors::raise_with(
-                        vm,
+                    return Err(Errors::throw_with(
                         heap,
                         state,
                         VmError::InvalidOperandType,
                         "indexable object has no [] method",
-                    );
+                    ));
                 }
                 return call_index_get(vm, heap, state, scope, recv, key, method);
             }
-            let hit = match realm {
-                Some(realm) => {
-                    Lookup::new_in_realm(heap, scope, recv, key, false, realm).next(heap, scope)
-                }
-                None => Lookup::new(heap, scope, recv, key, false).next(heap, scope),
-            };
+            let hit = Lookup::find_value(
+                heap,
+                recv.as_tagged(heap),
+                key.as_tagged(heap),
+                LookupMode::Chain { realm },
+            );
             if matches!(hit, Hit::Miss) {
                 if recv
                     .as_tagged(heap)
                     .as_heap_object()
                     .is_some_and(|obj| obj.is_array_exotic(heap))
                 {
-                    return heap.known().undefined.get(heap).erase();
+                    return Ok(heap.known().undefined.get(heap).erase());
                 }
                 let name = heap
                     .known()
@@ -876,11 +855,17 @@ fn load_keyed_body<'a>(
                     .index_get
                     .get_handle(heap, scope)
                     .erase();
-                let method = match Object::get_property_in_realm(
-                    vm, heap, state, realm, recv, recv, name, false,
+                let method = match Object::get_property(
+                    vm,
+                    heap,
+                    state,
+                    GetRequest {
+                        realm,
+                        ..GetRequest::new(recv, name)
+                    },
                 ) {
                     Ok(v) => scope.handle(v),
-                    Err(e) => return raise_runtime(heap, e),
+                    Err(e) => return Err(Thrown),
                 };
                 let undefined = heap.known().undefined.get_handle(heap, scope).erase();
                 if method.as_tagged(heap) != undefined.as_tagged(heap) {
@@ -895,23 +880,35 @@ fn load_keyed_body<'a>(
                         args,
                         None,
                     ) {
-                        Ok(v) => scope.handle(v).as_tagged(heap).erase(),
-                        Err(e) => raise_runtime(heap, e),
+                        Ok(v) => Ok(scope.handle(v).as_tagged(heap).erase()),
+                        Err(Thrown) => Err(Thrown),
                     };
                 }
-                return heap.known().undefined.get(heap).erase();
+                return Ok(heap.known().undefined.get(heap).erase());
             }
         }
-        let out = if or_hole {
-            Object::get_property_or_hole(vm, heap, state, recv, recv, key)
-        } else {
-            Object::get_property_in_realm(vm, heap, state, realm, recv, recv, key, false)
-        };
+        let out = Object::get_property(
+            vm,
+            heap,
+            state,
+            GetRequest {
+                holder: recv,
+                receiver: recv,
+                key,
+                realm: if or_hole { None } else { realm },
+                identity: None,
+                on_miss: if or_hole {
+                    MissMode::Hole
+                } else {
+                    MissMode::Undefined
+                },
+            },
+        );
         let out = match out {
             Ok(v) => scope.handle(v),
-            Err(e) => return raise_runtime(heap, e),
+            Err(e) => return Err(Thrown),
         };
-        out.as_tagged(heap).erase()
+        Ok(out.as_tagged(heap).erase())
     }
 }
 
@@ -930,9 +927,8 @@ pub fn slow_bind_this(frame: Frame) {
             frame.regs().set(0, value);
             reenter!(pc)
         }
-        Err(err) => {
-            frame.set_acc(raise_runtime(frame.ctx().heap_mut(), err));
-            reenter!(pc)
+        Err(Thrown) => {
+            reenter!(pc, Err(Thrown))
         }
     }
 }
@@ -952,12 +948,9 @@ pub fn slow_keyed_load(frame: Frame) {
         let heap = frame.ctx().heap_mut();
         // GetValue's ToObject(base) runs before ToPropertyKey(key)
         if recv.as_tagged(heap).is_nullish(heap) {
-            raise!(vm, heap, state, VmError::CannotGetPropertyOfNullish);
+            bail!(heap, state, VmError::CannotGetPropertyOfNullish);
         }
-        let key = scope.handle(rt_try!(
-            heap,
-            Object::to_property_key(vm, heap, state, raw_key)
-        ));
+        let key = scope.handle(Object::to_property_key(vm, heap, state, raw_key)?);
         load_keyed_body(
             vm,
             heap,
@@ -973,8 +966,7 @@ pub fn slow_keyed_load(frame: Frame) {
             false,
         )
     });
-    frame.set_acc(v);
-    reenter!(pc)
+    reenter!(pc, v)
 }
 
 fn array_slice<'a>(
@@ -1041,18 +1033,15 @@ pub fn slow_indexed_load(frame: Frame) {
         if let Some((start, end, inclusive)) = bounds
             && let Some(result) = array_slice(&mut *heap, &scope, recv, start, end, inclusive)
         {
-            return match result {
+            return Ok(match result {
                 Ok(value) => extend_lifetime!(heap, value),
-                Err(error) => raise!(vm, heap, state, error),
-            };
+                Err(error) => bail!(heap, state, error),
+            });
         }
         if recv.as_tagged(heap).is_nullish(heap) {
-            raise!(vm, heap, state, VmError::CannotGetPropertyOfNullish);
+            bail!(heap, state, VmError::CannotGetPropertyOfNullish);
         }
-        let key = scope.handle(rt_try!(
-            heap,
-            Object::to_property_key(vm, heap, state, raw_key)
-        ));
+        let key = scope.handle(Object::to_property_key(vm, heap, state, raw_key)?);
         load_keyed_body(
             vm,
             heap,
@@ -1068,8 +1057,7 @@ pub fn slow_indexed_load(frame: Frame) {
             false,
         )
     });
-    frame.set_acc(v);
-    reenter!(pc)
+    reenter!(pc, v)
 }
 
 #[handler(LoadKeyedPropertyReg)]
@@ -1092,19 +1080,16 @@ pub fn slow_keyed_load_reg(frame: Frame) {
         if let Some((start, end, inclusive)) = bounds
             && let Some(result) = array_slice(&mut *heap, &scope, recv, start, end, inclusive)
         {
-            return match result {
+            return Ok(match result {
                 Ok(value) => extend_lifetime!(heap, value),
-                Err(error) => raise!(vm, heap, state, error),
-            };
+                Err(error) => bail!(heap, state, error),
+            });
         }
         // GetValue's ToObject(base) runs before ToPropertyKey(key)
         if recv.as_tagged(heap).is_nullish(heap) {
-            raise!(vm, heap, state, VmError::CannotGetPropertyOfNullish);
+            bail!(heap, state, VmError::CannotGetPropertyOfNullish);
         }
-        let key = scope.handle(rt_try!(
-            heap,
-            Object::to_property_key(vm, heap, state, raw_key)
-        ));
+        let key = scope.handle(Object::to_property_key(vm, heap, state, raw_key)?);
         load_keyed_body(
             vm,
             heap,
@@ -1120,8 +1105,7 @@ pub fn slow_keyed_load_reg(frame: Frame) {
             false,
         )
     });
-    frame.set_acc(v);
-    reenter!(pc)
+    reenter!(pc, v)
 }
 
 #[handler(LoadElementImm)]
@@ -1153,8 +1137,7 @@ pub fn slow_keyed_load_imm(frame: Frame) {
             false,
         )
     });
-    frame.set_acc(v);
-    reenter!(pc)
+    reenter!(pc, v)
 }
 
 #[handler(LoadNamedProperty)]
@@ -1169,8 +1152,7 @@ pub fn slow_named_getter(frame: Frame) {
         let heap = frame.ctx().heap_mut();
         call_getter(vm, heap, state, &scope, recv, getter)
     });
-    frame.set_acc(v);
-    reenter!(pc)
+    reenter!(pc, v)
 }
 
 #[handler(LoadNamedProperty)]
@@ -1184,12 +1166,12 @@ pub fn slow_named_native_getter(frame: Frame) {
         let accessor = scope.handle(frame.acc());
         let heap = frame.ctx().heap_mut();
         let Some(info) = accessor.as_tagged(heap).get_as::<AccessorInfo>(heap) else {
-            return heap.known().undefined.get(heap).erase();
+            return Ok(heap.known().undefined.get(heap).erase());
         };
         let Some(index) = info.getter() else {
-            return heap.known().undefined.get(heap).erase();
+            return Ok(heap.known().undefined.get(heap).erase());
         };
-        let result = scope.handle(vm.native(index)(
+        vm.native(index)(
             HostCtx::new(vm, state.runtime(vm, heap), heap, state),
             CallInfo {
                 callee: Some(accessor),
@@ -1197,11 +1179,9 @@ pub fn slow_named_native_getter(frame: Frame) {
                 new_target: None,
             },
             Args::EMPTY,
-        ));
-        result.as_tagged(heap).erase()
+        )
     });
-    frame.set_acc(v);
-    reenter!(pc)
+    reenter!(pc, v)
 }
 #[handler(LoadGlobal)]
 #[cold]
@@ -1215,8 +1195,7 @@ pub fn slow_global_getter(frame: Frame) {
         let heap = frame.ctx().heap_mut();
         call_getter(vm, heap, state, &scope, recv, getter)
     });
-    frame.set_acc(v);
-    reenter!(pc)
+    reenter!(pc, v)
 }
 
 macro_rules! named_load_slow {
@@ -1230,7 +1209,7 @@ macro_rules! named_load_slow {
             let vm = frame.ctx().vm();
             let state = frame.ctx().state();
             let realm = frame.ctx().realm();
-            let v = state.handle_scope(|scope| -> Acc {
+            let v = state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
                 let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
                 let heap = frame.ctx().heap_mut();
                 let name = scope.handle(
@@ -1239,52 +1218,60 @@ macro_rules! named_load_slow {
                         .callable(heap, base)
                         .constant_slot_name(heap, name_idx),
                 );
-                let out = match realm {
-                    Some(realm) => {
-                        let holder = match recv
-                            .as_tagged(heap)
-                            .primitive_kind(heap)
-                            .and_then(|kind| realm.primitive_prototype(heap, kind))
-                        {
-                            Some(proto) => scope.handle(proto),
-                            None => recv,
-                        };
-                        Object::get_property_in_realm(
-                            vm,
-                            heap,
-                            state,
-                            Some(realm),
-                            holder,
-                            recv,
-                            name.erase(),
-                            false,
-                        )
-                    }
-                    None => Object::get_property(vm, heap, state, recv, recv, name.erase(), false),
+                let identity = InlineCache::origin(heap, recv.as_tagged(heap), realm)
+                    .map(|(id, _)| scope.handle(id));
+                let holder = match realm {
+                    Some(realm) => match recv
+                        .as_tagged(heap)
+                        .primitive_kind(heap)
+                        .and_then(|kind| realm.primitive_prototype(heap, kind))
+                    {
+                        Some(proto) => scope.handle(proto),
+                        None => recv,
+                    },
+                    None => recv,
                 };
-                let out = match out {
-                    Ok(v) => scope.handle(v),
-                    Err(e) => return Acc::set(raise_runtime(heap, e)),
-                };
-                InlineCache::update_load(
+                let (out, feedback) = Object::get_property_with_feedback(
+                    vm,
                     heap,
+                    state,
                     &scope,
+                    GetRequest {
+                        holder,
+                        receiver: recv,
+                        key: name.erase(),
+                        realm,
+                        identity,
+                        on_miss: MissMode::Undefined,
+                    },
+                )?;
+                if let (Some(vector), Some(identity)) = (
                     state
                         .stack()
                         .frame_header(base)
                         .feedback(heap)
                         .map(|v| scope.handle(v)),
-                    fb_slot,
-                    Some(scope.handle(recv.as_tagged(heap))),
-                    scope.handle(name.as_tagged(heap).erase().as_name()),
-                    true,
-                    realm,
-                    None,
-                );
-                Acc::set(out.as_tagged(heap).erase())
+                    identity,
+                ) {
+                    InlineCache::record_load(
+                        heap,
+                        &scope,
+                        Site {
+                            vector,
+                            slot: fb_slot,
+                        },
+                        LoadRecord {
+                            identity,
+                            name: scope.handle(name.as_tagged(heap).erase().as_name()),
+                            feedback,
+                            cache_non_existent: true,
+                            guard_map: None,
+                        },
+                    );
+                }
+                Ok(out.as_tagged(heap).erase())
             });
-            frame.set_acc(v.get(frame.ctx().heap()));
-            reenter!(pc)
+            reenter!(pc, v)
         }
     };
 }
@@ -1302,7 +1289,7 @@ pub fn global_load_body<'a>(
     name_idx: usize,
     fb_slot: usize,
     throws: bool,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     state.handle_scope(|scope| {
         let global = realm
             .map(|realm| realm.global_object.get(heap))
@@ -1323,49 +1310,66 @@ pub fn global_load_body<'a>(
         let lexical = match global_lexical_get_in(realm_table, heap, name_value) {
             Ok(Some((value, binding))) => Some((scope.handle(value), binding)),
             Ok(None) => None,
-            Err(err) => raise!(vm, heap, state, err),
+            Err(err) => bail!(heap, state, err),
         };
         if let Some((value, binding)) = lexical {
-            InlineCache::update_global_lexical(
-                heap,
-                state.stack().frame_header(base).feedback(heap),
-                fb_slot,
-                binding.context,
-                binding.slot_index,
-                binding.info,
-            );
-            return value.as_tagged(heap).erase();
+            if let Some(vector) = state.stack().frame_header(base).feedback(heap) {
+                record_global_lexical(
+                    heap,
+                    vector,
+                    fb_slot,
+                    binding.context,
+                    binding.slot_index,
+                    binding.info,
+                );
+            }
+            return Ok(value.as_tagged(heap).erase());
         }
-        let out = match Object::get_property(
+        let identity = scope.handle(global_handle.as_tagged(heap).map(heap));
+        let (out, feedback) = match Object::get_property_with_feedback(
             vm,
             heap,
             state,
-            global_value,
-            global_value,
-            name.erase(),
-            throws,
+            &scope,
+            GetRequest {
+                holder: global_value,
+                receiver: global_value,
+                key: name.erase(),
+                realm: None,
+                identity: Some(identity),
+                on_miss: if throws {
+                    MissMode::Throw
+                } else {
+                    MissMode::Undefined
+                },
+            },
         ) {
-            Ok(v) => scope.handle(v),
-            Err(e) => return raise_runtime(heap, e),
+            Ok(pair) => pair,
+            Err(e) => return Err(Thrown),
         };
+        if let Some(vector) = state
+            .stack()
+            .frame_header(base)
+            .feedback(heap)
+            .map(|v| scope.handle(v))
         {
-            InlineCache::update_load(
+            InlineCache::record_load(
                 heap,
                 &scope,
-                state
-                    .stack()
-                    .frame_header(base)
-                    .feedback(heap)
-                    .map(|v| scope.handle(v)),
-                fb_slot,
-                Some(global_handle.erase()),
-                scope.handle(name.as_tagged(heap).erase().as_name()),
-                false,
-                None,
-                None,
+                Site {
+                    vector,
+                    slot: fb_slot,
+                },
+                LoadRecord {
+                    identity,
+                    name,
+                    feedback,
+                    cache_non_existent: false,
+                    guard_map: None,
+                },
             );
         }
-        out.as_tagged(heap).erase()
+        Ok(out.as_tagged(heap).erase())
     })
 }
 
@@ -1390,8 +1394,7 @@ pub fn slow_global_load(frame: Frame) {
         fb_slot,
         true,
     );
-    frame.set_acc(val);
-    reenter!(pc)
+    reenter!(pc, val)
 }
 
 #[handler(LoadGlobalNoThrow)]
@@ -1415,8 +1418,7 @@ pub fn slow_global_load_no_throw(frame: Frame) {
         fb_slot,
         false,
     );
-    frame.set_acc(val);
-    reenter!(pc)
+    reenter!(pc, val)
 }
 
 // --- stores ---
@@ -1426,6 +1428,7 @@ pub fn keyed_store_body<'a>(
     vm: &'a VM,
     heap: &'a mut Heap,
     state: &'a ThreadState,
+    scope: &HandleScope<'_>,
     roots: RootsArg<'_>,
     base: usize,
     fb: usize,
@@ -1435,163 +1438,151 @@ pub fn keyed_store_body<'a>(
     semantics: StoreSemantics,
     mode: LanguageMode,
     fallback: bool,
-) -> Tagged<'a, Value> {
-    state.handle_scope(|scope| {
-        // PutValue's ToObject(base) runs before ToPropertyKey(key)
-        if recv.as_tagged(heap).is_nullish(heap) {
-            raise!(vm, heap, state, VmError::CannotSetPropertyOfNullish);
-        }
-        let key = scope.handle(rt_try!(
-            heap,
-            Object::to_property_key(vm, heap, state, raw_key)
-        ));
-        if fallback
-            && !recv
-                .as_tagged(heap)
-                .as_heap_object()
-                .is_some_and(|obj| obj.is_array_exotic(heap))
+) -> vm_core::Result<Tagged<'a, Value>> {
+    // PutValue's ToObject(base) runs before ToPropertyKey(key)
+    if recv.as_tagged(heap).is_nullish(heap) {
+        bail!(heap, state, VmError::CannotSetPropertyOfNullish);
+    }
+    let key = scope.handle(Object::to_property_key(vm, heap, state, raw_key)?);
+    if fallback
+        && !recv
+            .as_tagged(heap)
+            .as_heap_object()
+            .is_some_and(|obj| obj.is_array_exotic(heap))
+    {
+        if recv
+            .as_tagged(heap)
+            .as_heap_object()
+            .is_some_and(|object| object.map(heap).is_indexable())
         {
-            if recv
-                .as_tagged(heap)
-                .as_heap_object()
-                .is_some_and(|object| object.map(heap).is_indexable())
-            {
-                let name = heap
-                    .known()
-                    .strings
-                    .index_set
-                    .get_handle(heap, &scope)
-                    .erase();
-                let method = match Object::get_property(vm, heap, state, recv, recv, name, false) {
-                    Ok(value) => scope.handle(value),
-                    Err(error) => return raise_runtime(heap, error),
-                };
-                let undefined = heap.known().undefined.get_handle(heap, &scope).erase();
-                if method.as_tagged(heap) == undefined.as_tagged(heap) {
-                    return Errors::raise_with(
-                        vm,
-                        heap,
-                        state,
-                        VmError::InvalidOperandType,
-                        "indexable object has no []= method",
-                    );
-                }
-                let key = scope.handle(key.as_tagged(heap).erase());
-                return call_index_set(vm, heap, state, &scope, recv, key, value, method);
+            let name = heap
+                .known()
+                .strings
+                .index_set
+                .get_handle(heap, scope)
+                .erase();
+            let method = match Object::get_property(vm, heap, state, GetRequest::new(recv, name)) {
+                Ok(value) => scope.handle(value),
+                Err(error) => return Err(Thrown),
+            };
+            let undefined = heap.known().undefined.get_handle(heap, scope).erase();
+            if method.as_tagged(heap) == undefined.as_tagged(heap) {
+                return Err(Errors::throw_with(
+                    heap,
+                    state,
+                    VmError::InvalidOperandType,
+                    "indexable object has no []= method",
+                ));
             }
-            let hit = Lookup::new(heap, &scope, recv, key.erase(), false).next(heap, &scope);
-            if matches!(hit, Hit::Miss) {
-                let name = heap
-                    .known()
-                    .strings
-                    .index_set
-                    .get_handle(heap, &scope)
-                    .erase();
-                let method = match Object::get_property(vm, heap, state, recv, recv, name, false) {
-                    Ok(v) => scope.handle(v),
-                    Err(e) => return raise_runtime(heap, e),
-                };
-                let undefined = heap.known().undefined.get_handle(heap, &scope).erase();
-                if method.as_tagged(heap) != undefined.as_tagged(heap) {
-                    let args = scope.stage(&[
-                        recv.as_tagged(heap).erase(),
-                        key.as_tagged(heap).erase(),
-                        value.as_tagged(heap).erase(),
-                    ]);
-                    match HostCtx::enter(
-                        vm,
-                        state.runtime(vm, heap),
-                        heap,
-                        state,
-                        method,
-                        args,
-                        None,
-                    ) {
-                        Ok(_) => {
-                            if key.as_tagged(heap).as_index().is_some() {
-                                let feedback = state
-                                    .stack()
-                                    .frame_header(base)
-                                    .feedback(heap)
-                                    .map(|v| scope.handle(v));
-                                InlineCache::update_store_indexed(heap, &scope, feedback, fb, recv);
-                            }
-                            return value.as_tagged(heap).erase();
+            let key = scope.handle(key.as_tagged(heap).erase());
+            return call_index_set(vm, heap, state, scope, recv, key, value, method);
+        }
+        let hit = Lookup::find_value(
+            heap,
+            recv.as_tagged(heap),
+            key.as_tagged(heap).erase(),
+            LookupMode::Chain { realm: None },
+        );
+        if matches!(hit, Hit::Miss) {
+            let name = heap
+                .known()
+                .strings
+                .index_set
+                .get_handle(heap, scope)
+                .erase();
+            let method = match Object::get_property(vm, heap, state, GetRequest::new(recv, name)) {
+                Ok(v) => scope.handle(v),
+                Err(e) => return Err(Thrown),
+            };
+            let undefined = heap.known().undefined.get_handle(heap, scope).erase();
+            if method.as_tagged(heap) != undefined.as_tagged(heap) {
+                let args = scope.stage(&[
+                    recv.as_tagged(heap).erase(),
+                    key.as_tagged(heap).erase(),
+                    value.as_tagged(heap).erase(),
+                ]);
+                match HostCtx::enter(vm, state.runtime(vm, heap), heap, state, method, args, None) {
+                    Ok(_) => {
+                        if key.as_tagged(heap).as_index().is_some()
+                            && let Some(vector) = state
+                                .stack()
+                                .frame_header(base)
+                                .feedback(heap)
+                                .map(|v| scope.handle(v))
+                        {
+                            InlineCache::record_indexed_store(
+                                heap,
+                                scope,
+                                Site { vector, slot: fb },
+                                recv,
+                            );
                         }
-                        Err(e) => return raise_runtime(heap, e),
+                        return Ok(value.as_tagged(heap).erase());
                     }
+                    Err(e) => return Err(Thrown),
                 }
             }
         }
-        // Fresh array/list construction is the hot no-shadow case: a dense
-        // array element can be stored directly without walking the chain.
-        if semantics == StoreSemantics::WriteThrough
-            && let Some(i) = key.as_tagged(heap).as_index()
-            && let Some(obj) = recv.as_tagged(heap).as_heap_object()
-            && obj.is_array_exotic(heap)
-            && obj.map(heap).kind().is_dense_elements()
+    }
+    // Fresh array/list construction is the hot no-shadow case: a dense
+    // array element can be stored directly without walking the chain.
+    if semantics == StoreSemantics::WriteThrough
+        && let Some(i) = key.as_tagged(heap).as_index()
+        && let Some(obj) = recv.as_tagged(heap).as_heap_object()
+        && obj.is_array_exotic(heap)
+        && obj.map(heap).kind().is_dense_elements()
+    {
+        let grew = i >= obj.length();
+        let obj = scope.handle(obj);
+        Object::store_array_element(heap, scope, &obj, i, &value);
+        if let Some(vector) = state
+            .stack()
+            .frame_header(base)
+            .feedback(heap)
+            .map(|v| scope.handle(v))
         {
-            let grew = i >= obj.length();
-            let obj = scope.handle(obj);
-            Object::store_array_element(heap, &scope, &obj, i, &value);
-            InlineCache::update_store_element(
-                heap,
-                &scope,
-                state
-                    .stack()
-                    .frame_header(base)
-                    .feedback(heap)
-                    .map(|v| scope.handle(v)),
-                fb,
-                Some(recv),
-                grew,
-            );
-            return value.as_tagged(heap).erase();
+            InlineCache::record_element_store(heap, scope, Site { vector, slot: fb }, recv, grew);
         }
-        let element = key.as_tagged(heap).as_index();
-        let grew = element.is_some_and(|i| {
-            recv.as_tagged(heap)
-                .as_heap_object()
-                .is_some_and(|obj| obj.is_array_exotic(heap) && i >= obj.length())
-        });
-        let applied = match Object::set_property(
-            vm,
-            heap,
-            state,
-            recv,
-            recv,
-            key.erase(),
+        return Ok(value.as_tagged(heap).erase());
+    }
+    let element = key.as_tagged(heap).as_index();
+    let grew = element.is_some_and(|i| {
+        recv.as_tagged(heap)
+            .as_heap_object()
+            .is_some_and(|obj| obj.is_array_exotic(heap) && i >= obj.length())
+    });
+    let applied = match Object::set_property(
+        vm,
+        heap,
+        state,
+        SetRequest {
+            start: recv,
+            receiver: recv,
+            key: key.erase(),
             value,
             semantics,
-            false,
+            contextual: false,
             mode,
-        ) {
-            Ok(applied) => applied,
-            Err(e) => return raise_runtime(heap, e),
-        };
-        let kind = set_outcome_kind(applied);
-        if kind != StoreOutcomeKind::CallSetter
-            && element.is_some()
-            && recv
-                .as_tagged(heap)
-                .as_heap_object()
-                .is_some_and(|obj| obj.is_array_exotic(heap))
-        {
-            InlineCache::update_store_element(
-                heap,
-                &scope,
-                state
-                    .stack()
-                    .frame_header(base)
-                    .feedback(heap)
-                    .map(|v| scope.handle(v)),
-                fb,
-                Some(recv),
-                grew,
-            );
-        }
-        value.as_tagged(heap).erase()
-    })
+        },
+    ) {
+        Ok(applied) => applied,
+        Err(e) => return Err(Thrown),
+    };
+    if !matches!(applied, SetApplied::CallSetter)
+        && element.is_some()
+        && recv
+            .as_tagged(heap)
+            .as_heap_object()
+            .is_some_and(|obj| obj.is_array_exotic(heap))
+        && let Some(vector) = state
+            .stack()
+            .frame_header(base)
+            .feedback(heap)
+            .map(|v| scope.handle(v))
+    {
+        InlineCache::record_element_store(heap, scope, Site { vector, slot: fb }, recv, grew);
+    }
+    Ok(value.as_tagged(heap).erase())
 }
 
 #[handler(StoreKeyedProperty)]
@@ -1610,6 +1601,7 @@ pub fn slow_keyed_store(frame: Frame) {
             vm,
             frame.ctx().heap_mut(),
             state,
+            &scope,
             roots,
             base,
             fb,
@@ -1621,8 +1613,7 @@ pub fn slow_keyed_store(frame: Frame) {
             false,
         )
     });
-    frame.set_acc(val);
-    reenter!(pc)
+    reenter!(pc, val)
 }
 
 #[handler(StoreIndexed)]
@@ -1641,6 +1632,7 @@ pub fn slow_indexed_store(frame: Frame) {
             vm,
             frame.ctx().heap_mut(),
             state,
+            &scope,
             roots,
             base,
             fb,
@@ -1652,8 +1644,7 @@ pub fn slow_indexed_store(frame: Frame) {
             true,
         )
     });
-    frame.set_acc(val);
-    reenter!(pc)
+    reenter!(pc, val)
 }
 
 #[handler(StoreKeyedPropertyNoShadow)]
@@ -1672,6 +1663,7 @@ pub fn slow_keyed_store_no_shadow(frame: Frame) {
             vm,
             frame.ctx().heap_mut(),
             state,
+            &scope,
             roots,
             base,
             fb,
@@ -1683,8 +1675,7 @@ pub fn slow_keyed_store_no_shadow(frame: Frame) {
             false,
         )
     });
-    frame.set_acc(val);
-    reenter!(pc)
+    reenter!(pc, val)
 }
 
 pub fn call_getter<'a>(
@@ -1694,11 +1685,11 @@ pub fn call_getter<'a>(
     scope: &HandleScope<'_>,
     receiver: Handle<'_, Value>,
     getter: Handle<'_, Value>,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let args = scope.stage(&[receiver.as_tagged(heap).erase()]);
     match HostCtx::enter(vm, state.runtime(vm, heap), heap, state, getter, args, None) {
-        Ok(v) => scope.handle(v).as_tagged(heap).erase(),
-        Err(e) => raise_runtime(heap, e),
+        Ok(v) => Ok(scope.handle(v).as_tagged(heap).erase()),
+        Err(e) => Err(Thrown),
     }
 }
 
@@ -1710,14 +1701,14 @@ pub fn call_index_get<'a>(
     receiver: Handle<'_, Value>,
     key: Handle<'_, Value>,
     method: Handle<'_, Value>,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let args = scope.stage(&[
         receiver.as_tagged(heap).erase(),
         key.as_tagged(heap).erase(),
     ]);
     match HostCtx::enter(vm, state.runtime(vm, heap), heap, state, method, args, None) {
-        Ok(v) => scope.handle(v).as_tagged(heap).erase(),
-        Err(e) => raise_runtime(heap, e),
+        Ok(v) => Ok(scope.handle(v).as_tagged(heap).erase()),
+        Err(e) => Err(Thrown),
     }
 }
 
@@ -1730,29 +1721,34 @@ pub fn call_index_set<'a>(
     key: Handle<'_, Value>,
     value: Handle<'_, Value>,
     method: Handle<'_, Value>,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let args = scope.stage(&[
         receiver.as_tagged(heap).erase(),
         key.as_tagged(heap).erase(),
         value.as_tagged(heap).erase(),
     ]);
     match HostCtx::enter(vm, state.runtime(vm, heap), heap, state, method, args, None) {
-        Ok(_) => value.as_tagged(heap).erase(),
-        Err(e) => raise_runtime(heap, e),
+        Ok(_) => Ok(value.as_tagged(heap).erase()),
+        Err(e) => Err(Thrown),
     }
 }
 
 macro_rules! apply_store_hit {
     ($vm:expr, $heap:expr, $state:expr, $roots:expr, $scope:expr, $recv:expr, $value:expr, $hit:expr, $mode:expr) => {
         match $hit {
-            StoreHit::Done => $value.as_tagged($heap).erase(),
-            StoreHit::Setter(setter) => {
+            StoreProbe::Done => Ok($value.as_tagged($heap).erase()),
+            StoreProbe::GrowTransition { target, offset } => {
+                let target = $scope.handle(target);
+                InlineCache::apply_grow_transition($heap, $scope, $recv, target, offset, $value);
+                Ok($value.as_tagged($heap).erase())
+            }
+            StoreProbe::Setter(setter) => {
                 let setter = $scope.handle(setter);
                 let args = $scope.stage(&[
                     $recv.as_tagged($heap).erase(),
                     $value.as_tagged($heap).erase(),
                 ]);
-                match HostCtx::enter(
+                let v = HostCtx::enter(
                     $vm,
                     $state.runtime($vm, $heap),
                     $heap,
@@ -1760,13 +1756,11 @@ macro_rules! apply_store_hit {
                     setter,
                     args,
                     None,
-                ) {
-                    Ok(v) => $scope.handle(v).as_tagged($heap).erase(),
-                    Err(e) => raise_runtime($heap, e),
-                }
+                )?;
+                Ok($scope.handle(v).as_tagged($heap).erase())
             }
-            StoreHit::NativeSetter { index, accessor } => {
-                let accessor = $scope.handle(accessor);
+            StoreProbe::NativeSetter { index, info } => {
+                let accessor = $scope.handle(info);
                 let args = $scope.stage(&[$value.as_tagged($heap).erase()]).as_args();
                 let info = CallInfo {
                     callee: Some(accessor),
@@ -1777,44 +1771,36 @@ macro_rules! apply_store_hit {
                     HostCtx::new($vm, $state.runtime($vm, $heap), $heap, $state),
                     info,
                     args,
-                ));
-                if result.as_tagged($heap) == $roots.exception.get($heap).erase() {
-                    result.as_tagged($heap).erase()
-                } else if result.as_tagged($heap) == $roots.false_object.get($heap).erase() {
-                    // rejected by the native setter (ArraySetLength): a
-                    // strict store throws, a sloppy one is a no-op
-                    if $mode.is_strict() {
-                        Errors::raise($vm, $heap, $state, VmError::CannotSetProperty)
-                    } else {
-                        $value.as_tagged($heap).erase()
-                    }
+                )?);
+                if result.as_tagged($heap) == $roots.false_object.get($heap).erase()
+                    && $mode.is_strict()
+                {
+                    Err(Errors::throw($heap, $state, VmError::CannotSetProperty))
                 } else {
-                    $value.as_tagged($heap).erase()
+                    Ok($value.as_tagged($heap).erase())
                 }
             }
+            StoreProbe::Miss => unreachable!(),
         }
     };
 }
 
 macro_rules! cached_store {
-    ($vm:expr, $heap:expr, $state:expr, $roots:expr, $scope:expr, $base:expr, $fb:expr, $recv:expr, $name:expr, $value:expr, $mode:expr) => {{
-        if let Some(hit) = InlineCache::try_store(
-            $heap,
-            $scope,
-            $state
-                .stack()
-                .frame_header($base)
-                .feedback($heap)
-                .map(|v| $scope.handle(v)),
-            $fb,
-            $recv.erase(),
-            $name,
-            $value,
-            $mode,
-        ) {
-            return apply_store_hit!(
-                $vm, $heap, $state, $roots, $scope, $recv, $value, hit, $mode
+    ($vm:expr, $heap:expr, $state:expr, $roots:expr, $scope:expr, $base:expr, $fb:expr, $recv:expr, $_name:expr, $value:expr, $mode:expr) => {{
+        if let Some(vector) = $state.stack().frame_header($base).feedback($heap) {
+            let hit = InlineCache::probe_store(
+                $heap,
+                Site { vector, slot: $fb },
+                $recv.as_tagged($heap),
+                $value.as_tagged($heap),
+                $mode,
+                StoreOp::Named(StoreKind::Set),
             );
+            if !matches!(hit, StoreProbe::Miss) {
+                return apply_store_hit!(
+                    $vm, $heap, $state, $roots, $scope, $recv, $value, hit, $mode
+                );
+            }
         }
     }};
 }
@@ -1849,6 +1835,7 @@ pub fn slow_store_named(frame: Frame) {
             vm,
             heap,
             state,
+            &scope,
             roots,
             base,
             recv,
@@ -1859,8 +1846,7 @@ pub fn slow_store_named(frame: Frame) {
             mode,
         )
     });
-    frame.set_acc(v);
-    reenter!(pc)
+    reenter!(pc, v)
 }
 
 fn define_descriptor<'s>(
@@ -1924,27 +1910,38 @@ pub fn slow_define_named_own_property(frame: Frame) {
             .frame_header(base)
             .feedback(heap)
             .map(|v| scope.handle(v));
-        if InlineCache::try_define_own(heap, &scope, feedback, fb, recv, name, value) {
-            return value.as_tagged(heap).erase();
-        }
         let prev_map = recv
             .as_tagged(heap)
             .as_heap_object()
             .map(|o| scope.handle(o.map(heap)));
         let name_value = scope.handle(name.as_tagged(heap).erase());
         let partial = define_descriptor(heap, &scope, value, flags);
-        if let Err(e) =
-            Object::define_property_or_throw(vm, heap, state, &scope, recv, name_value, partial)
-        {
-            return raise_runtime(heap, e);
+        if let Err(e) = Object::define_property_or_throw(
+            vm,
+            heap,
+            state,
+            &scope,
+            DefineRequest {
+                target: recv,
+                key: name_value,
+                descriptor: partial,
+            },
+        ) {
+            return Err(Thrown);
         }
-        if let Some(prev_map) = prev_map {
-            InlineCache::update_define_own(heap, &scope, feedback, fb, recv, name, prev_map);
+        if let (Some(vector), Some(prev_map)) = (feedback, prev_map) {
+            InlineCache::record_define_own(
+                heap,
+                &scope,
+                Site { vector, slot: fb },
+                recv,
+                name,
+                prev_map,
+            );
         }
-        value.as_tagged(heap).erase()
+        Ok(value.as_tagged(heap).erase())
     });
-    frame.set_acc(val);
-    reenter!(pc)
+    reenter!(pc, val)
 }
 
 #[handler(DefineKeyedOwnProperty)]
@@ -1956,15 +1953,12 @@ pub fn slow_define_keyed_own_property(frame: Frame) {
     let fb = frame.unsigned::<3>();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
-    let val = state.handle_scope(|scope| {
+    let val = state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let raw_key = scope.handle(frame.regs().get(frame.signed::<1>(), frame.ctx().heap()));
         let value = scope.handle(frame.acc());
         let heap = frame.ctx().heap_mut();
-        let key = scope.handle(rt_try!(
-            heap,
-            Object::to_property_key(vm, heap, state, raw_key)
-        ));
+        let key = scope.handle(Object::to_property_key(vm, heap, state, raw_key)?);
         let feedback = state
             .stack()
             .frame_header(base)
@@ -1980,8 +1974,29 @@ pub fn slow_define_keyed_own_property(frame: Frame) {
                 .as_heap_object()
                 .is_some_and(|o| o.is_array_exotic(heap))
         });
-        if is_name && InlineCache::try_define_own(heap, &scope, feedback, fb, recv, key, value) {
-            return value.as_tagged(heap).erase();
+        if is_name && let Some(vector) = feedback {
+            match InlineCache::probe_store(
+                heap,
+                Site {
+                    vector: vector.as_tagged(heap),
+                    slot: fb,
+                },
+                recv.as_tagged(heap),
+                value.as_tagged(heap),
+                LanguageMode::Sloppy,
+                StoreOp::Keyed {
+                    kind: StoreKind::DefineOwn,
+                    name: key.as_tagged(heap),
+                },
+            ) {
+                StoreProbe::Done => return Ok(value.as_tagged(heap).erase()),
+                StoreProbe::GrowTransition { target, offset } => {
+                    let target = scope.handle(target);
+                    InlineCache::apply_grow_transition(heap, &scope, recv, target, offset, value);
+                    return Ok(value.as_tagged(heap).erase());
+                }
+                _ => {}
+            }
         }
         let prev_map = recv
             .as_tagged(heap)
@@ -1994,22 +2009,28 @@ pub fn slow_define_keyed_own_property(frame: Frame) {
         });
         let key_value = scope.handle(key.as_tagged(heap).erase());
         let partial = define_descriptor(heap, &scope, value, flags);
-        if let Err(e) =
-            Object::define_property_or_throw(vm, heap, state, &scope, recv, key_value, partial)
-        {
-            return raise_runtime(heap, e);
-        }
-        if array_element.is_some() {
-            InlineCache::update_store_element(heap, &scope, feedback, fb, Some(recv), grew);
-        } else if is_name {
-            if let Some(prev_map) = prev_map {
-                InlineCache::update_define_own(heap, &scope, feedback, fb, recv, key, prev_map);
+        Object::define_property_or_throw(
+            vm,
+            heap,
+            state,
+            &scope,
+            DefineRequest {
+                target: recv,
+                key: key_value,
+                descriptor: partial,
+            },
+        )?;
+        if let Some(vector) = feedback {
+            let site = Site { vector, slot: fb };
+            if array_element.is_some() {
+                InlineCache::record_element_store(heap, &scope, site, recv, grew);
+            } else if is_name && let Some(prev_map) = prev_map {
+                InlineCache::record_define_own(heap, &scope, site, recv, key, prev_map);
             }
         }
-        value.as_tagged(heap).erase()
+        Ok(value.as_tagged(heap).erase())
     });
-    frame.set_acc(val);
-    reenter!(pc)
+    reenter!(pc, val)
 }
 
 #[handler(StoreInArrayLiteral)]
@@ -2021,7 +2042,7 @@ pub fn slow_store_in_array_literal(frame: Frame) {
     let fb = frame.unsigned::<2>();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
-    let val = state.handle_scope(|scope| {
+    let val = state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let value = scope.handle(frame.acc());
         let heap = frame.ctx().heap_mut();
@@ -2035,15 +2056,23 @@ pub fn slow_store_in_array_literal(frame: Frame) {
             .as_heap_object()
             .is_some_and(|o| o.is_array_exotic(heap) && index >= o.length());
         let key = scope.handle(Smi::new(index as i64).into_tagged());
-        rt_try!(
+        Object::define_property_or_throw(
+            vm,
             heap,
-            Object::create_data_property_or_throw(vm, heap, state, &scope, recv, key, value)
-        );
-        InlineCache::update_store_element(heap, &scope, feedback, fb, Some(recv), grew);
-        value.as_tagged(heap).erase()
+            state,
+            &scope,
+            DefineRequest {
+                target: recv,
+                key,
+                descriptor: PartialDescriptor::data(value),
+            },
+        )?;
+        if let Some(vector) = feedback {
+            InlineCache::record_element_store(heap, &scope, Site { vector, slot: fb }, recv, grew);
+        }
+        Ok(value.as_tagged(heap).erase())
     });
-    frame.set_acc(val);
-    reenter!(pc)
+    reenter!(pc, val)
 }
 
 #[handler(StoreGlobal)]
@@ -2076,18 +2105,20 @@ pub fn slow_store_global(frame: Frame) {
         let realm_table = realm.map(|realm| realm.script_context_table.get(heap));
         match global_lexical_set_in(realm_table, heap, name_value, value.as_tagged(heap)) {
             Ok(Some(binding)) => {
-                InlineCache::update_global_lexical(
-                    heap,
-                    state.stack().frame_header(base).feedback(heap),
-                    fb_slot,
-                    binding.context,
-                    binding.slot_index,
-                    binding.info,
-                );
-                return value.as_tagged(heap).erase();
+                if let Some(vector) = state.stack().frame_header(base).feedback(heap) {
+                    record_global_lexical(
+                        heap,
+                        vector,
+                        fb_slot,
+                        binding.context,
+                        binding.slot_index,
+                        binding.info,
+                    );
+                }
+                return Ok(value.as_tagged(heap).erase());
             }
             Ok(None) => {}
-            Err(err) => raise!(vm, heap, state, err),
+            Err(err) => bail!(heap, state, err),
         }
         cached_store!(
             vm, heap, state, roots, &scope, base, fb_slot, global, name, value, mode
@@ -2098,6 +2129,7 @@ pub fn slow_store_global(frame: Frame) {
             vm,
             heap,
             state,
+            &scope,
             roots,
             base,
             global,
@@ -2109,8 +2141,7 @@ pub fn slow_store_global(frame: Frame) {
             mode,
         )
     });
-    frame.set_acc(val);
-    reenter!(pc)
+    reenter!(pc, val)
 }
 
 #[handler(StoreNamedPropertyNoShadow)]
@@ -2142,6 +2173,7 @@ pub fn slow_store_named_no_shadow(frame: Frame) {
             vm,
             heap,
             state,
+            &scope,
             roots,
             base,
             recv,
@@ -2152,8 +2184,7 @@ pub fn slow_store_named_no_shadow(frame: Frame) {
             mode,
         )
     });
-    frame.set_acc(val);
-    reenter!(pc)
+    reenter!(pc, val)
 }
 
 #[handler(AddParent)]
@@ -2179,15 +2210,12 @@ pub fn slow_add_parent(frame: Frame) {
                 .as_name(),
         );
         let Some(receiver) = scope.cast::<Object>(heap, receiver.as_tagged(heap)) else {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         };
-        if let Err(e) = Object::add_parent(vm, heap, state, &scope, receiver, name, value) {
-            return raise_runtime(heap, e);
-        }
-        value.as_tagged(heap).erase()
+        Object::add_parent(vm, heap, state, receiver, name, value, ParentMode::Default)?;
+        Ok(value.as_tagged(heap).erase())
     });
-    frame.set_acc(val);
-    reenter!(pc)
+    reenter!(pc, val)
 }
 
 // --- construct ---
@@ -2201,27 +2229,24 @@ pub fn slow_construct(frame: Frame) {
     let base = frame.ctx().frame_base();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
-    let val = state.handle_scope(|scope| {
+    let val = state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
         let callee = scope.handle(frame.regs().get(callee_reg, frame.ctx().heap()));
         let heap = frame.ctx().heap_mut();
         let Some(obj) = callee.as_tagged(heap).as_heap_object() else {
-            return Acc::set(Errors::raise(vm, heap, state, VmError::InvalidOperandType));
+            bail!(heap, state, VmError::InvalidOperandType);
         };
         if !obj.map(heap).kind().is_constructor() {
-            return Acc::set(Errors::raise(vm, heap, state, VmError::InvalidOperandType));
+            bail!(heap, state, VmError::InvalidOperandType);
         }
         let args = state.stack().args(base, args_base, count);
-        if Proxy::is_proxy(heap, callee.as_tagged(heap)) {
-            return match Proxy::construct(vm, heap, state, callee, args, callee) {
-                Ok(v) => Acc::set(v),
-                Err(e) => Acc::set(raise_runtime(heap, e)),
-            };
+        if let Some(proxy) = scope.cast::<ProxyObject>(heap, callee.as_tagged(heap)) {
+            return Proxy::construct(vm, heap, state, proxy, args, callee);
         }
         if obj.map(heap).kind().is_bound() {
             let forwarded: Vec<Handle<'_, Value>> = (0..args.len())
                 .map(|index| args.get_handle(heap, index))
                 .collect();
-            return match HostCtx::enter_bound(
+            return HostCtx::enter_bound(
                 vm,
                 state.runtime(vm, heap),
                 heap,
@@ -2229,10 +2254,7 @@ pub fn slow_construct(frame: Frame) {
                 callee,
                 &forwarded,
                 Some(callee),
-            ) {
-                Ok(value) => Acc::set(value),
-                Err(e) => Acc::set(raise_runtime(heap, e)),
-            };
+            );
         }
         // a derived constructor's `this` is the hole until `super()` binds
         // it; ordinary and base-class constructors synthesize the receiver
@@ -2246,22 +2268,14 @@ pub fn slow_construct(frame: Frame) {
         let receiver = if derived {
             roots.the_hole.get_handle(heap, &scope).erase()
         } else {
-            let r = match Object::create_construct_receiver_value(
-                vm,
-                heap,
-                state,
-                callee_obj.erase(),
-            ) {
-                Ok(r) => r,
-                Err(e) => return Acc::set(raise_runtime(heap, e)),
-            };
+            let r = Object::create_construct_receiver_value(vm, heap, state, callee_obj.erase())?;
             scope.handle(r)
         };
         let mut staged: Vec<Tagged<'_, Value>> = Vec::with_capacity(count + 1);
         staged.push(receiver.as_tagged(heap).erase());
         staged.extend(args.iter(heap));
         let staged = scope.stage(&staged);
-        let result = match HostCtx::enter(
+        let result = scope.handle(HostCtx::enter(
             vm,
             state.runtime(vm, heap),
             heap,
@@ -2269,22 +2283,15 @@ pub fn slow_construct(frame: Frame) {
             callee_obj.erase(),
             staged,
             Some(callee_obj.erase()),
-        ) {
-            Ok(v) => scope.handle(v),
-            Err(e) => return Acc::set(raise_runtime(heap, e)),
-        };
-        if result.as_tagged(heap) == roots.exception.get(heap).erase() {
-            return Acc::set(roots.exception.get(heap).erase());
-        }
+        )?);
         if result.as_tagged(heap).is_primitive(heap) {
             if derived {
-                return Acc::set(Errors::raise(vm, heap, state, VmError::InvalidOperandType));
+                bail!(heap, state, VmError::InvalidOperandType);
             }
-            Acc::set(receiver.as_tagged(heap).erase())
+            Ok(receiver.as_tagged(heap).erase())
         } else {
-            Acc::set(result.as_tagged(heap).erase())
+            Ok(result.as_tagged(heap).erase())
         }
     });
-    frame.set_acc(val.get(frame.ctx().heap()));
-    reenter!(pc)
+    reenter!(pc, val)
 }

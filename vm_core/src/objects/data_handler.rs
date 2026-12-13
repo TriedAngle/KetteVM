@@ -1,6 +1,6 @@
 use crate::{
-    EdgeVisitable, GcSlot, Header, Heap, HeapObject, Map, MaybeWeak, MaybeWeakGcSlot, ObjectKind,
-    Smi, Tagged, Value, Visitor,
+    Cell, EdgeVisitable, GcSlot, Header, Heap, HeapObject, Map, MaybeWeak, MaybeWeakGcSlot,
+    ObjectKind, Smi, Tagged, Value, Visitor,
 };
 use core::alloc::Layout;
 
@@ -8,13 +8,13 @@ use core::alloc::Layout;
 pub struct DataHandler {
     pub header: Header,
     pub smi_handler: GcSlot<Smi>,
-    pub validity_cell: MaybeWeakGcSlot,
+    pub validity_cell: MaybeWeakGcSlot<Cell>,
     pub data: [MaybeWeakGcSlot; 0],
 }
 
 pub struct DataHandlerInit<'a> {
     pub smi_handler: Smi,
-    pub validity_cell: Tagged<'a, MaybeWeak<Value>>,
+    pub validity_cell: Option<Tagged<'a, Cell>>,
     pub data: &'a [Tagged<'a, MaybeWeak<Value>>],
 }
 
@@ -42,8 +42,15 @@ impl DataHandler {
     }
 
     #[inline]
-    pub fn validity_cell<'a>(&self, heap: &'a Heap) -> Tagged<'a, MaybeWeak<Value>> {
+    pub fn validity_cell<'a>(&self, heap: &'a Heap) -> Tagged<'a, MaybeWeak<Cell>> {
         self.validity_cell.get(heap)
+    }
+
+    #[inline(always)]
+    pub fn is_cell_valid(&self, heap: &Heap) -> bool {
+        self.validity_cell
+            .get_strong(heap)
+            .is_none_or(|c| c.is_valid(heap))
     }
 
     #[inline]
@@ -53,11 +60,11 @@ impl DataHandler {
         unsafe { core::slice::from_raw_parts(self.data.as_ptr(), len) }
     }
 
-    #[inline]
+    #[inline(always)]
     fn data_slot(&self, i: usize) -> &MaybeWeakGcSlot {
         debug_assert!(i < self.data_len());
         // Safety: checked against the inline data section.
-        unsafe { self.data_slots().get_unchecked(i) }
+        unsafe { &*self.data.as_ptr().add(i) }
     }
 
     #[inline]
@@ -86,7 +93,12 @@ impl HeapObject for DataHandler {
         };
         self.header.map.init(map);
         self.smi_handler.set(heap, host, config.smi_handler);
-        self.validity_cell.set(heap, host, config.validity_cell);
+        match config.validity_cell {
+            Some(cell) => self.validity_cell.set(heap, host, cell),
+            None => self
+                .validity_cell
+                .set(heap, host, Tagged::<MaybeWeak<Cell>>::CLEARED),
+        }
         for (i, value) in config.data.iter().enumerate() {
             self.data_slot(i).set(heap, host, *value);
         }

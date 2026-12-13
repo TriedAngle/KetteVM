@@ -1,7 +1,6 @@
 use crate::bitops;
 use vm_core::{
-    Args, CallInfo, Convert, HostCtx, Smi, StringRef, Tagged, Utf8String, Value, VmError, raise,
-    raise_runtime,
+    Args, CallInfo, Convert, HostCtx, Smi, StringRef, Tagged, Utf8String, Value, VmError, bail,
 };
 
 fn string_bytes(heap: &vm_core::Heap, value: Tagged<'_, Value>) -> Option<Vec<u8>> {
@@ -32,14 +31,13 @@ fn integer(value: Tagged<'_, Value>, heap: &vm_core::Heap) -> Option<i64> {
 
 fn checked<'a>(
     value: i64,
-    vm: &'a vm_core::VM,
     heap: &'a mut vm_core::Heap,
     state: &'a vm_core::ThreadState,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     if Smi::in_range(value) {
-        Smi::new(value).into_tagged()
+        Ok(Smi::new(value).into_tagged())
     } else {
-        raise!(vm, heap, state, VmError::IntegerOverflow)
+        bail!(heap, state, VmError::IntegerOverflow)
     }
 }
 
@@ -78,54 +76,60 @@ fn equals(heap: &vm_core::Heap, a: Tagged<'_, Value>, b: Tagged<'_, Value>) -> b
 
 macro_rules! numeric_binary {
     ($name:ident, $body:expr) => {
-        pub fn $name<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-            let HostCtx {
-                vm, heap, state, ..
-            } = ctx;
+        pub fn $name<'a>(
+            ctx: HostCtx<'a>,
+            call: CallInfo<'_>,
+            args: Args,
+        ) -> vm_core::Result<Tagged<'a, Value>> {
+            let HostCtx { heap, state, .. } = ctx;
             let (Some(a), Some(b)) = (
                 number(call.receiver.as_tagged(heap), heap),
                 number(args.get(heap, 0), heap),
             ) else {
-                raise!(vm, heap, state, VmError::InvalidOperandType)
+                bail!(heap, state, VmError::InvalidOperandType)
             };
             let op: fn(f64, f64) -> f64 = $body;
             let result = op(a, b);
-            heap.new_number(result)
+            Ok(heap.new_number(result))
         }
     };
 }
 
 macro_rules! numeric_unary {
     ($name:ident, $body:expr) => {
-        pub fn $name<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-            let HostCtx {
-                vm, heap, state, ..
-            } = ctx;
+        pub fn $name<'a>(
+            ctx: HostCtx<'a>,
+            call: CallInfo<'_>,
+            _args: Args,
+        ) -> vm_core::Result<Tagged<'a, Value>> {
+            let HostCtx { heap, state, .. } = ctx;
             let Some(a) = number(call.receiver.as_tagged(heap), heap) else {
-                raise!(vm, heap, state, VmError::InvalidOperandType)
+                bail!(heap, state, VmError::InvalidOperandType)
             };
             let op: fn(f64) -> f64 = $body;
-            heap.new_number(op(a))
+            Ok(heap.new_number(op(a)))
         }
     };
 }
 
 macro_rules! numeric_integral {
     ($name:ident, $body:expr) => {
-        pub fn $name<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-            let HostCtx {
-                vm, heap, state, ..
-            } = ctx;
+        pub fn $name<'a>(
+            ctx: HostCtx<'a>,
+            call: CallInfo<'_>,
+            _args: Args,
+        ) -> vm_core::Result<Tagged<'a, Value>> {
+            let HostCtx { heap, state, .. } = ctx;
             let receiver = call.receiver.as_tagged(heap);
             let smi = receiver.smi_bits();
             if let Some(bits) = smi {
-                return Tagged::from_smi_bits(bits).erase();
+                return Ok(Tagged::from_smi_bits(bits).erase());
             }
             let Some(a) = number(receiver, heap) else {
-                raise!(vm, heap, state, VmError::InvalidOperandType)
+                bail!(heap, state, VmError::InvalidOperandType)
             };
             let op: fn(f64) -> f64 = $body;
-            heap.new_number(op(a))
+            Ok(heap.new_number(op(a)))
         }
     };
 }
@@ -165,18 +169,20 @@ numeric_binary!(max, |a, b| a.max(b));
 
 macro_rules! numeric_compare {
     ($name:ident, $body:expr) => {
-        pub fn $name<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-            let HostCtx {
-                vm, heap, state, ..
-            } = ctx;
+        pub fn $name<'a>(
+            ctx: HostCtx<'a>,
+            call: CallInfo<'_>,
+            args: Args,
+        ) -> vm_core::Result<Tagged<'a, Value>> {
+            let HostCtx { heap, state, .. } = ctx;
             let (Some(a), Some(b)) = (
                 number(call.receiver.as_tagged(heap), heap),
                 number(args.get(heap, 0), heap),
             ) else {
-                raise!(vm, heap, state, VmError::InvalidOperandType)
+                bail!(heap, state, VmError::InvalidOperandType)
             };
             let op: fn(f64, f64) -> bool = $body;
-            boolean(heap, op(a, b))
+            Ok(boolean(heap, op(a, b)))
         }
     };
 }
@@ -187,40 +193,44 @@ numeric_compare!(number_gt, |a, b| a > b);
 numeric_compare!(number_gte, |a, b| a >= b);
 
 /// `-x` (no argument) and `x - y` share the method name.
-pub fn number_sub<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn number_sub<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let receiver = call.receiver.as_tagged(heap);
     if args.is_empty() {
         if let Some(i) = receiver.to_i64() {
-            return checked(i.checked_neg().unwrap_or(i64::MAX), vm, heap, state);
+            return checked(i.checked_neg().unwrap_or(i64::MAX), heap, state);
         }
         let Some(a) = number(receiver, heap) else {
-            raise!(vm, heap, state, VmError::InvalidOperandType)
+            bail!(heap, state, VmError::InvalidOperandType)
         };
-        heap.new_number(-a)
+        Ok(heap.new_number(-a))
     } else {
         let (Some(a), Some(b)) = (number(receiver, heap), number(args.get(heap, 0), heap)) else {
-            raise!(vm, heap, state, VmError::InvalidOperandType)
+            bail!(heap, state, VmError::InvalidOperandType)
         };
-        heap.new_number(a - b)
+        Ok(heap.new_number(a - b))
     }
 }
 
 macro_rules! integer_binary {
     ($name:ident, $body:expr) => {
-        pub fn $name<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-            let HostCtx {
-                vm, heap, state, ..
-            } = ctx;
+        pub fn $name<'a>(
+            ctx: HostCtx<'a>,
+            call: CallInfo<'_>,
+            args: Args,
+        ) -> vm_core::Result<Tagged<'a, Value>> {
+            let HostCtx { heap, state, .. } = ctx;
             let a = integer(call.receiver.as_tagged(heap), heap);
             let b = integer(args.get(heap, 0), heap);
             let (Some(a), Some(b)) = (a, b) else {
-                raise!(vm, heap, state, VmError::InvalidOperandType)
+                bail!(heap, state, VmError::InvalidOperandType)
             };
             let op: fn(i64, i64) -> i64 = $body;
-            checked(op(a, b), vm, heap, state)
+            checked(op(a, b), heap, state)
         }
     };
 }
@@ -232,89 +242,89 @@ integer_binary!(number_bxor, |a, b| a ^ b);
 fn shift_left<'a>(
     value: i64,
     count: i64,
-    vm: &'a vm_core::VM,
     heap: &'a mut vm_core::Heap,
     state: &'a vm_core::ThreadState,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     if count < 0 {
-        return shift_right(value, count.saturating_neg(), vm, heap, state);
+        return shift_right(value, count.saturating_neg(), heap, state);
     }
     if count >= 63 {
         return if value == 0 {
-            Smi::new(0).into_tagged()
+            Ok(Smi::new(0).into_tagged())
         } else {
-            raise!(vm, heap, state, VmError::IntegerOverflow)
+            bail!(heap, state, VmError::IntegerOverflow)
         };
     }
     let result = (value as i128) << (count as u32);
     if result < Smi::MIN as i128 || result > Smi::MAX as i128 {
-        raise!(vm, heap, state, VmError::IntegerOverflow)
+        bail!(heap, state, VmError::IntegerOverflow)
     }
-    Smi::new(result as i64).into_tagged()
+    Ok(Smi::new(result as i64).into_tagged())
 }
 
 fn shift_right<'a>(
     value: i64,
     count: i64,
-    vm: &'a vm_core::VM,
     heap: &'a mut vm_core::Heap,
     state: &'a vm_core::ThreadState,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     if count < 0 {
-        return shift_left(value, count.saturating_neg(), vm, heap, state);
+        return shift_left(value, count.saturating_neg(), heap, state);
     }
     if count >= 64 {
-        return Smi::new(if value < 0 { -1 } else { 0 }).into_tagged();
+        return Ok(Smi::new(if value < 0 { -1 } else { 0 }).into_tagged());
     }
-    Smi::new(value >> count).into_tagged()
+    Ok(Smi::new(value >> count).into_tagged())
 }
 
 pub fn number_shift_left<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let (Some(value), Some(count)) = (
         integer(call.receiver.as_tagged(heap), heap),
         integer(args.get(heap, 0), heap),
     ) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
-    shift_left(value, count, vm, heap, state)
+    shift_left(value, count, heap, state)
 }
 
 pub fn number_shift_right<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let (Some(value), Some(count)) = (
         integer(call.receiver.as_tagged(heap), heap),
         integer(args.get(heap, 0), heap),
     ) else {
-        raise!(vm, heap, state, VmError::InvalidOperandType)
+        bail!(heap, state, VmError::InvalidOperandType)
     };
-    shift_right(value, count, vm, heap, state)
+    shift_right(value, count, heap, state)
 }
 
-pub fn number_bnot<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+pub fn number_bnot<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     match integer(call.receiver.as_tagged(heap), heap) {
-        Some(value) => Smi::new(!value).into_tagged(),
-        None => raise!(vm, heap, state, VmError::InvalidOperandType),
+        Some(value) => Ok(Smi::new(!value).into_tagged()),
+        None => bail!(heap, state, VmError::InvalidOperandType),
     }
 }
 
 /// `String + value`: stringifies the right operand and concatenates.
-pub fn string_add<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+pub fn string_add<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -322,45 +332,51 @@ pub fn string_add<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagge
         let mut bytes = match string_bytes(heap, call.receiver.as_tagged(heap)) {
             Some(bytes) => bytes,
             None => {
-                let text = match Convert::to_string(vm, heap, state, &scope, call.receiver.clone())
-                {
-                    Ok(value) => scope.handle(value),
-                    Err(error) => return raise_runtime(heap, error),
-                };
+                let text = scope.handle(Convert::to_string(
+                    vm,
+                    heap,
+                    state,
+                    &scope,
+                    call.receiver.clone(),
+                )?);
                 string_bytes(heap, text.as_tagged(heap)).unwrap_or_default()
             }
         };
         let mut right = match string_bytes(heap, args.get(heap, 0)) {
             Some(bytes) => bytes,
             None => {
-                let text =
-                    match Convert::to_string(vm, heap, state, &scope, args.get_handle(heap, 0)) {
-                        Ok(value) => scope.handle(value),
-                        Err(error) => return raise_runtime(heap, error),
-                    };
+                let text = scope.handle(Convert::to_string(
+                    vm,
+                    heap,
+                    state,
+                    &scope,
+                    args.get_handle(heap, 0),
+                )?);
                 string_bytes(heap, text.as_tagged(heap)).unwrap_or_default()
             }
         };
         bytes.append(&mut right);
-        match Utf8String::from_bytes(heap, &scope, &bytes) {
+        Ok(match Utf8String::from_bytes(heap, &scope, &bytes) {
             Some(text) => text.as_tagged(heap).erase(),
             None => Utf8String::from_str(heap, &scope, "")
                 .as_tagged(heap)
                 .erase(),
-        }
+        })
     })
 }
 
 macro_rules! string_compare {
     ($name:ident, $body:expr) => {
-        pub fn $name<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
-            let HostCtx {
-                vm, heap, state, ..
-            } = ctx;
+        pub fn $name<'a>(
+            ctx: HostCtx<'a>,
+            call: CallInfo<'_>,
+            args: Args,
+        ) -> vm_core::Result<Tagged<'a, Value>> {
+            let HostCtx { heap, state, .. } = ctx;
             let a = StringRef::try_from(heap, call.receiver.as_tagged(heap));
             let b = StringRef::try_from(heap, args.get(heap, 0));
             let (Some(a), Some(b)) = (a, b) else {
-                raise!(vm, heap, state, VmError::InvalidOperandType)
+                bail!(heap, state, VmError::InvalidOperandType)
             };
             let op: fn(&str, &str) -> bool = $body;
             let result = match (a.utf8_bytes(heap), b.utf8_bytes(heap)) {
@@ -370,7 +386,7 @@ macro_rules! string_compare {
                 },
                 _ => op(&a.to_rust_string(heap), &b.to_rust_string(heap)),
             };
-            boolean(heap, result)
+            Ok(boolean(heap, result))
         }
     };
 }
@@ -380,23 +396,38 @@ string_compare!(string_lte, |a, b| a <= b);
 string_compare!(string_gt, |a, b| a > b);
 string_compare!(string_gte, |a, b| a >= b);
 
-pub fn any_eq<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+pub fn any_eq<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx { heap, .. } = ctx;
-    boolean(
+    Ok(boolean(
         heap,
         equals(heap, call.receiver.as_tagged(heap), args.get(heap, 0)),
-    )
+    ))
 }
 
-pub fn any_ne<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+pub fn any_ne<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx { heap, .. } = ctx;
-    boolean(
+    Ok(boolean(
         heap,
         !equals(heap, call.receiver.as_tagged(heap), args.get(heap, 0)),
-    )
+    ))
 }
 
-pub fn any_not<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
+pub fn any_not<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx { heap, .. } = ctx;
-    boolean(heap, !call.receiver.as_tagged(heap).is_truthy(heap))
+    Ok(boolean(
+        heap,
+        !call.receiver.as_tagged(heap).is_truthy(heap),
+    ))
 }

@@ -9,8 +9,9 @@ use crate::JitEntry;
 use crate::stack::StackStamp;
 use crate::{
     Args, CallInfo, Errors, FeedbackVector, FixedArray, Handle, HostCtx, LanguageMode, NativeIndex,
-    Realm, RuntimeId, ThreadState, VM, VmError, Word, api::ErasedRuntimeState, heap::Heap,
-    heap::Register, stack::FrameMeta, stack::Stack, value::Tagged, value::Value,
+    Realm, Result, RuntimeId, STRONG_PTR, ThreadState, Thrown, VM, VmError, Word,
+    api::ErasedRuntimeState, heap::Heap, heap::Register, stack::FrameMeta, stack::Stack,
+    value::Tagged, value::Value,
 };
 use bytecode::Opcode;
 use core::cell::Cell;
@@ -170,9 +171,27 @@ pub const fn base<const STRIDE: usize>() -> usize {
 pub struct Acc(Value);
 
 impl Acc {
+    /// Sentinel value for an unwinding exception. Uses `STRONG_PTR` at null
+    /// address (`0x1`), which is never a valid Smi or heap pointer, so
+    /// checking `is_exception` is a constant compare with zero memory loads.
+    pub const EXCEPTION: Self = Acc(Value::from_bits(STRONG_PTR));
+
+    #[inline(always)]
+    pub const fn is_exception(self) -> bool {
+        self.0.to_bits() == STRONG_PTR
+    }
+
     #[inline(always)]
     pub fn set(v: Tagged<'_, Value>) -> Self {
         Acc(v.raw())
+    }
+
+    #[inline(always)]
+    pub fn from_result(res: Result<Tagged<'_, Value>>) -> Self {
+        match res {
+            Ok(v) => Acc::set(v),
+            Err(Thrown) => Self::EXCEPTION,
+        }
     }
 
     #[inline(always)]
@@ -182,6 +201,7 @@ impl Acc {
 
     #[inline(always)]
     pub fn get<'h>(self, _heap: &'h Heap) -> Tagged<'h, Value> {
+        debug_assert!(!self.is_exception(), "Acc::EXCEPTION is not a heap value");
         // Safety: the dispatch-chain freshness invariant.
         unsafe { Tagged::from_value_unchecked(self.0) }
     }
@@ -495,7 +515,7 @@ impl<'s> Ctx<'s> {
         rt: NativeIndex,
         callee_reg: i32,
         window: Args,
-    ) -> Tagged<'_, Value> {
+    ) -> Result<Tagged<'_, Value>> {
         let callee = self.stack().reg_handle(self.frame_base(), callee_reg);
         let receiver = window.get_handle(self.heap(), 0);
         self.call_native_inner(
@@ -511,7 +531,7 @@ impl<'s> Ctx<'s> {
     /// Invoke a registry native in place: `args` are the declared
     /// arguments, there is no callee and the receiver is undefined.
     #[inline(always)]
-    pub fn call_native_direct(&mut self, rt: NativeIndex, args: Args) -> Tagged<'_, Value> {
+    pub fn call_native_direct(&mut self, rt: NativeIndex, args: Args) -> Result<Tagged<'_, Value>> {
         let receiver = self.heap().known().undefined.root_handle().erase();
         // `CallNative` stays on the safe (staged) path unconditionally.
         self.call_native_inner(rt, None, receiver, args, true, args)
@@ -526,7 +546,7 @@ impl<'s> Ctx<'s> {
         args: Args,
         force_staged: bool,
         root: Args,
-    ) -> Tagged<'_, Value> {
+    ) -> Result<Tagged<'_, Value>> {
         let (vm, state) = (self.vm, self.state);
         let (f, leaf) = vm.native_entry(rt);
         let leaf = leaf && !force_staged;
@@ -548,14 +568,13 @@ impl<'s> Ctx<'s> {
         } else {
             // The native may re-enter and grow (move) the stack; stage every
             // handle it can see in the handle block, which never moves.
-            state.handle_scope(|scope| {
-                let heap = self.heap_mut();
-                let receiver = scope.handle(receiver.as_tagged(heap));
-                let callee = callee.map(|callee| scope.handle(callee.as_tagged(heap)));
-                let args = scope.stage_args(args);
-                let nctx = HostCtx::new(vm, state.runtime(vm, heap), heap, state);
-                f(nctx, CallInfo::new(callee, receiver, None), args)
-            })
+            let scope = state.scope();
+            let heap = self.heap_mut();
+            let receiver = scope.handle(receiver.as_tagged(heap));
+            let callee = callee.map(|callee| scope.handle(callee.as_tagged(heap)));
+            let args = scope.stage_args(args);
+            let nctx = HostCtx::new(vm, state.runtime(vm, heap), heap, state);
+            f(nctx, CallInfo::new(callee, receiver, None), args)
         };
         // A park below the task's top interpreter entry (a nested
         // interpreter call or native callback) has Rust frames below it
@@ -568,9 +587,9 @@ impl<'s> Ctx<'s> {
     }
 
     #[inline(always)]
-    pub fn raise(&mut self, err: VmError) -> Tagged<'_, Value> {
-        let (vm, state) = (self.vm, self.state);
-        Errors::raise(vm, self.heap_mut(), state, err)
+    pub fn throw(&mut self, err: VmError) -> Thrown {
+        let state = self.state;
+        Errors::throw(self.heap_mut(), state, err)
     }
 }
 

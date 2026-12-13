@@ -2,9 +2,9 @@ use crate::stub_cache::StubCache;
 use crate::{
     AllocError, FeedbackVector, FixedArray, Float, GcHost, Handle, HandleScope, HandleSlice,
     HeapBackend, HeapObject, HeapObjectRaw, HoleArrayInit, LocalHeap, Map, MaybeWeak,
-    MaybeWeakStore, Object, ObjectInit, ObjectRawInit, ObjectSlotsInit, PrototypeRegistry, RawCell,
-    Realm, STRONG_PTR, SharedHeap, Smi, Tagged, ThreadState, Tlab, TlabKind, Value, Visitor,
-    WEAK_PTR, WeakFixedArray, Word, bootstrap::WellKnown,
+    MaybeWeakStore, Object, ObjectInit, ObjectRawInit, ObjectSlotsInit, RawCell, Realm, STRONG_PTR,
+    SharedHeap, Smi, Tagged, ThreadState, Tlab, TlabKind, Value, Visitor, WEAK_PTR, WeakFixedArray,
+    Word, bootstrap::WellKnown,
 };
 use core::{
     alloc::Layout, cell::Cell, marker::PhantomData, ops::FnOnce, ptr::NonNull,
@@ -896,9 +896,7 @@ pub struct Heap {
     local: Option<Box<dyn LocalHeap>>,
     tlab: Tlab,
     known: *const WellKnown,
-    prototype_registry: *const PrototypeRegistry,
     stub_cache: Arc<Mutex<StubCache>>,
-    transition_lock: Arc<Mutex<()>>,
     #[cfg(feature = "stress-minor-gc")]
     stress_armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -961,10 +959,6 @@ impl Heap {
         unsafe { &*self.known }
     }
 
-    pub fn prototype_registry(&self) -> &'static PrototypeRegistry {
-        unsafe { &*self.prototype_registry }
-    }
-
     pub fn write_barrier(&self, host: Tagged<'_, Value>, slot: &RawCell, value: Tagged<'_, Value>) {
         self.local()
             .write_barrier(host.raw().to_bits(), slot, value.raw().to_bits())
@@ -976,10 +970,6 @@ impl Heap {
 
     pub fn stub_cache(&self) -> &Mutex<StubCache> {
         &self.stub_cache
-    }
-
-    pub fn transition_lock(&self) -> &Mutex<()> {
-        &self.transition_lock
     }
 
     #[inline]
@@ -1668,7 +1658,6 @@ impl core::fmt::Debug for Heap {
 pub struct GlobalHeap {
     shared: Arc<dyn SharedHeap>,
     stub_cache: Arc<Mutex<StubCache>>,
-    transition_lock: Arc<Mutex<()>>,
     #[cfg(feature = "stress-minor-gc")]
     stress_armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -1678,7 +1667,6 @@ impl GlobalHeap {
         Self {
             shared,
             stub_cache: Arc::new(Mutex::new(StubCache::new())),
-            transition_lock: Arc::new(Mutex::new(())),
             #[cfg(feature = "stress-minor-gc")]
             stress_armed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -1700,14 +1688,12 @@ impl GlobalHeap {
         {}
     }
 
-    pub fn new_local(&self, known: &WellKnown, prototype_registry: &PrototypeRegistry) -> Heap {
+    pub fn new_local(&self, known: &WellKnown) -> Heap {
         Heap {
             local: Some(self.shared.new_local()),
             tlab: Tlab::empty(),
             known: known as *const WellKnown,
-            prototype_registry: prototype_registry as *const PrototypeRegistry,
             stub_cache: Arc::clone(&self.stub_cache),
-            transition_lock: Arc::clone(&self.transition_lock),
             #[cfg(feature = "stress-minor-gc")]
             stress_armed: std::sync::Arc::clone(&self.stress_armed),
         }

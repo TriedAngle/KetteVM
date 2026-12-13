@@ -14,8 +14,8 @@ use crate::{
     Atom, CallableInfoInit, CallableInfoObject, Code, CodeInit, ContextObject, DenseString,
     FeedbackVector, FeedbackVectorInit, FixedArray, FixedByteArray, FunctionKind, Handle,
     HandleScope, HandleSlice, HandlerEntryInit, HandlerTable, HandlerTableInit, Heap, Object,
-    RuntimeId, ScopeInfo, ScopeInfoInit, Smi, StringData, Thread, ThreadState, Utf8String, VM,
-    Value, decode_wtf8, mode_from_strict,
+    RuntimeId, ScopeInfo, ScopeInfoInit, Smi, StringData, ThreadState, Utf8String, VM, Value,
+    decode_wtf8, mode_from_strict,
 };
 use bytecode::{AtomSwitchTable, CallableKind, Constant, FunctionId, Program};
 
@@ -23,35 +23,6 @@ use bytecode::{AtomSwitchTable, CallableKind, Constant, FunctionId, Program};
 pub struct Materialize;
 
 impl Materialize {
-    /// Materialize a compiled program into a closure object (function map,
-    /// empty context) ready for `Thread::execute`.
-    pub fn script<'s>(
-        thread: &mut Thread,
-        scope: &'s HandleScope<'_>,
-        program: &Program,
-        runtime: RuntimeId,
-    ) -> Handle<'s, Object> {
-        let empty = {
-            let (_vm, heap, _state) = thread.split();
-            heap.known().empty_context.get_handle(heap, scope)
-        };
-        Self::closure(thread, scope, program, runtime, empty)
-    }
-
-    pub fn closure<'s, 'c>(
-        thread: &mut Thread,
-        scope: &'s HandleScope<'_>,
-        program: &Program,
-        runtime: RuntimeId,
-        context: Handle<'c, ContextObject>,
-    ) -> Handle<'s, Object>
-    where
-        'c: 's,
-    {
-        let (vm, heap, state) = thread.split();
-        Self::closure_vm(vm, heap, state, scope, program, runtime, context, None).0
-    }
-
     pub fn closure_vm<'s>(
         vm: &VM,
         heap: &mut Heap,

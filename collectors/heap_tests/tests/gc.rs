@@ -41,15 +41,13 @@ where
     }
 
     // the interner's strong entries keep well-known strings unique
-    thread.handle_scope(|t, scope| {
-        let (thread_vm, heap, _) = t.split();
+    thread.handle_scope(|thread_vm, heap, _, scope| {
         let again = thread_vm.interner().intern_str(heap, &scope, "length");
         assert_eq!(
             // Interned names compare by word identity.
             again.as_tagged(heap).raw().to_bits(),
             known.strings.length.get(heap).raw().to_bits()
         );
-        let _ = scope;
     });
 }
 
@@ -60,39 +58,29 @@ where
     let vm = heap_tests::vm::<B>(B::Config::default());
     let mut thread = vm.attach();
 
-    thread.handle_scope(|t, scope| {
-        let string = DenseString::from_latin1(t.heap(), &scope, b"survivor");
-        {
-            let staged = {
-                let heap = t.heap();
-                scope.stage(&[Smi::new(42).into_tagged(), string.as_tagged(heap).erase()])
-            };
-            let array = t.heap().allocate_handle::<FixedArray>(staged, &scope);
+    thread.handle_scope(|vm, heap, _, scope| {
+        let string = DenseString::from_latin1(heap, &scope, b"survivor");
+        let staged = scope.stage(&[Smi::new(42).into_tagged(), string.as_tagged(heap).erase()]);
+        let array = heap.allocate_handle::<FixedArray>(staged, &scope);
 
-            t.heap().collect();
-            t.heap().collect();
+        heap.collect();
+        heap.collect();
 
-            // a full collection promotes (moves) young objects, so compare
-            // survival, not addresses: the rooted handles must still resolve
-            // to live strong pointers in the heap
-            {
-                let heap = t.heap();
-                let string = string.as_tagged(heap).raw();
-                let array = array.as_tagged(heap).raw();
-                assert!(
-                    string.is_strong_ptr() && heap_tests::contains(vm.heap(), string.raw_addr())
-                );
-                assert!(array.is_strong_ptr() && heap_tests::contains(vm.heap(), array.raw_addr()));
-            }
-            {
-                let heap = t.heap();
-                let array = array.as_tagged(heap);
-                assert_eq!(Smi::decode(array.at(heap, 0).raw()).unwrap().value(), 42);
-                assert_eq!(array.at(heap, 1).raw(), string.as_tagged(heap).raw());
-                let string = string.as_tagged(heap);
-                assert!(heap_tests::matches_ascii(string.data(heap), b"survivor"));
-            };
-        }
+        // a full collection promotes (moves) young objects, so compare
+        // survival, not addresses: the rooted handles must still resolve
+        // to live strong pointers in the heap
+        let string_raw = string.as_tagged(heap).raw();
+        let array_raw = array.as_tagged(heap).raw();
+        assert!(
+            string_raw.is_strong_ptr() && heap_tests::contains(vm.heap(), string_raw.raw_addr())
+        );
+        assert!(array_raw.is_strong_ptr() && heap_tests::contains(vm.heap(), array_raw.raw_addr()));
+
+        let array = array.as_tagged(heap);
+        assert_eq!(Smi::decode(array.at(heap, 0).raw()).unwrap().value(), 42);
+        assert_eq!(array.at(heap, 1).raw(), string_raw);
+        let string = string.as_tagged(heap);
+        assert!(heap_tests::matches_ascii(string.data(heap), b"survivor"));
     });
 }
 
@@ -106,19 +94,18 @@ where
     let vm = heap_tests::vm::<B>(B::Config::default());
     let mut thread = vm.attach();
 
-    thread.handle_scope(|t, scope| {
+    thread.handle_scope(|vm, heap, _, scope| {
         let bytes = [1u8, 2, 3, 4, 5];
-        let code = t.heap().allocate_handle::<vm::Code>(
+        let code = heap.allocate_handle::<vm::Code>(
             vm::CodeInit {
-                runtime: heap_tests::runtime_id::<vm::VmCore>(&vm),
+                runtime: heap_tests::runtime_id::<vm::VmCore>(vm),
                 bytes: &bytes,
             },
             &scope,
         );
 
-        t.heap().collect();
+        heap.collect();
 
-        let heap = t.heap();
         let code = code.as_tagged(heap);
         assert_eq!(code.header.map(heap).kind(), vm::MapKind::CODE);
         assert_eq!(code.header.map(heap).kind().kind(), vm::ObjectKind::Code);
@@ -134,11 +121,9 @@ where
     let vm = heap_tests::vm::<B>(B::Config::default());
     {
         let mut thread = vm.attach();
-        thread.handle_scope(|t, _scope| {
+        thread.handle_scope(|_, heap, _, scope| {
             for _ in 0..8 {
-                let _ = t
-                    .heap()
-                    .allocate::<FixedArray>(_scope.stage(&[Smi::new(0).into_tagged()]));
+                let _ = heap.allocate::<FixedArray>(scope.stage(&[Smi::new(0).into_tagged()]));
             }
         });
     }

@@ -10,10 +10,10 @@ use crate::poller;
 use crate::{
     AccessorInfo, Args, CallInfo, CallableInfoInit, CallableInfoObject, ContextObject, Convert,
     EdgeVisitable, FixedArray, FunctionKind, Handle, HandleScope, Heap, HostCtx, INFO_GLOBAL,
-    MODE_CLASS, MODE_LET, Map, MapInit, MapKind, Object, PropertyDescriptor, Runtime, RuntimeId,
-    ScriptContextTable, SetupError, SlotFlags, Smi, Tagged, VM, Value, Visitor, VmError,
-    frame_context_value, info_is_lexical, info_mode, lookup::Hit, lookup::Lookup, mode_from_strict,
-    raise, rt_try, threading, tools::KetteTools,
+    MODE_CLASS, MODE_LET, Map, MapInit, MapKind, Object, PropertyDescriptor, Result, Runtime,
+    RuntimeId, ScriptContextTable, SetupError, SlotFlags, Smi, Tagged, VM, Value, Visitor, VmError,
+    bail, frame_context_value, info_is_lexical, info_mode, lookup::Hit, lookup::Lookup,
+    mode_from_strict, threading, tools::KetteTools,
 };
 
 // ---- array `length` ----
@@ -24,23 +24,25 @@ pub fn array_length_get<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+) -> Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
     let Some(object) = call.receiver.as_tagged(heap).as_heap_object() else {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     };
     if !object.as_ref().is_array_exotic(heap) {
-        raise!(vm, heap, state, VmError::InvalidOperandType);
+        bail!(heap, state, VmError::InvalidOperandType);
     }
-    Smi::new(object.as_ref().length() as i64).into_tagged()
+    Ok(Smi::new(object.as_ref().length() as i64).into_tagged())
 }
 
 /// ArraySetLength ( array, propertyDesc )
 /// [ES 10.4.2.4](https://tc39.es/ecma262/#sec-arraysetlength)
 /// Applies a new array length; false when remaining elements block the shrink.
-pub fn array_length_set<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+pub fn array_length_set<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -48,19 +50,16 @@ pub fn array_length_set<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) ->
         let holder = call.receiver;
         let value = args.get(heap, 0);
         let Some(obj) = holder.as_tagged(heap).as_heap_object() else {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         };
         if !obj.as_ref().is_array_exotic(heap) {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         }
         let obj = scope.handle(obj);
         let value = scope.handle(value);
         // ToUint32 and ToNumber each coerce the value (an object runs
         // valueOf twice); unequal results are an invalid length
-        let new_len = rt_try!(
-            heap,
-            Object::anything_to_array_length(vm, heap, state, value)
-        );
+        let new_len = Object::anything_to_array_length(vm, heap, state, value)?;
         // the descriptor is read after the coercions (re-entrant code may
         // have redefined it); a non-writable length refuses a different value
         let length_name = vm.known().strings.length.get(heap);
@@ -72,11 +71,11 @@ pub fn array_length_set<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) ->
             .find(|d| d.name(heap).ptr_eq(length_name))
             .is_some_and(|d| d.flags().is_writable());
         if !writable && new_len as usize != obj.as_tagged(heap).length() {
-            return Convert::boolean(heap, false);
+            return Ok(Convert::boolean(heap, false));
         }
         // apply, then report whether every dropped element could be deleted
         let shrunk = Object::set_array_length(heap, &scope, &obj, new_len as usize);
-        Convert::boolean(heap, shrunk)
+        Ok(Convert::boolean(heap, shrunk))
     })
 }
 
@@ -99,16 +98,18 @@ fn function_prototype_call<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     _args: Args,
-) -> Tagged<'a, Value> {
-    ctx.vm.known().undefined.get(ctx.heap).erase()
+) -> Result<Tagged<'a, Value>> {
+    Ok(ctx.vm.known().undefined.get(ctx.heap).erase())
 }
 
 /// The `%ThrowTypeError%` [[Call]] (ES 10.2.3).
-fn throw_type_error<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> Tagged<'a, Value> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
-    raise!(vm, heap, state, VmError::InvalidOperandType)
+fn throw_type_error<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    _args: Args,
+) -> Result<Tagged<'a, Value>> {
+    let HostCtx { heap, state, .. } = ctx;
+    bail!(heap, state, VmError::InvalidOperandType)
 }
 
 impl Runtime for VmCore {
@@ -138,8 +139,7 @@ impl Runtime for VmCore {
             vm.register_native(KetteTools::unit_hash),
         ];
         let mut thread = vm.attach();
-        thread.handle_scope(|thread, scope| {
-            let heap = thread.heap();
+        thread.handle_scope(|vm, heap, _, scope| {
             // the canonical empty function object: callable, non-constructable,
             // [[Prototype]] = %Object.prototype%
             let object_prototype = heap
@@ -206,14 +206,8 @@ impl Runtime for VmCore {
                     &scope,
                     function_prototype,
                     key,
-                    PropertyDescriptor::Data {
-                        value,
-                        writable: false,
-                        enumerable: false,
-                        configurable: true,
-                    },
-                )
-                .expect("Function.prototype metadata");
+                    PropertyDescriptor::from_flags(value, SlotFlags::CONFIGURABLE),
+                );
             }
 
             // %ThrowTypeError% (ES 10.2.3): frozen, non-constructable,
@@ -228,20 +222,14 @@ impl Runtime for VmCore {
                     &scope,
                     throw_type_error,
                     key,
-                    PropertyDescriptor::Data {
-                        value,
-                        writable: false,
-                        enumerable: false,
-                        configurable: false,
-                    },
-                )
-                .expect("ThrowTypeError metadata");
+                    PropertyDescriptor::from_flags(value, SlotFlags::VALUE),
+                );
             }
             if let Some(info) = throw_type_error.as_tagged(heap).callable_info(heap) {
                 info.as_ref()
                     .set_name(heap, Some(empty.as_tagged(heap).erase()));
             }
-            Object::make_non_extensible(heap, &scope, throw_type_error);
+            Object::prevent_extensions_ordinary(heap, &scope, throw_type_error);
             vm.known()
                 .throw_type_error
                 .init(throw_type_error.as_tagged(heap));
@@ -261,7 +249,7 @@ impl Runtime for VmCore {
                 info.as_ref().set_natives(heap, Some(getter), Some(setter));
             }
             json::install(heap, &scope, vm.interner(), json_parse, json_stringify);
-            KetteTools::install(thread.heap(), vm.known(), vm.interner(), &scope, tools)
+            KetteTools::install(heap, vm.known(), vm.interner(), &scope, tools)
         });
         drop(thread);
         bindings::install(vm)?;
@@ -310,15 +298,19 @@ pub fn read_global_declarations<'s>(
 
 pub fn global_property_flags_in(
     heap: &Heap,
-    scope: &HandleScope<'_>,
+    _scope: &HandleScope<'_>,
     global: Handle<'_, Value>,
     name: Handle<'_, Value>,
 ) -> Option<SlotFlags> {
-    let mut lookup = Lookup::new(heap, scope, global, name, true);
-    match lookup.next(heap, scope) {
-        Hit::Data { flags, .. }
-        | Hit::Accessor { flags, .. }
-        | Hit::NativeAccessor { flags, .. } => Some(flags),
+    match Lookup::find_value(
+        heap,
+        global.as_tagged(heap),
+        name.as_tagged(heap),
+        crate::LookupMode::Own,
+    ) {
+        Hit::Property(p) if matches!(p.location, crate::PropertyLocation::MapSlot { .. }) => {
+            Some(p.flags)
+        }
         _ => None,
     }
 }
@@ -344,7 +336,7 @@ pub fn can_declare_global_var_in(
     global
         .as_tagged(heap)
         .as_heap_object()
-        .is_some_and(|object| object.is_extendable(heap))
+        .is_some_and(|object| object.map(heap).kind().is_extendable())
 }
 
 pub fn can_declare_global_function(
@@ -366,7 +358,7 @@ pub fn can_declare_global_function_in(
         return global
             .as_tagged(heap)
             .as_heap_object()
-            .is_some_and(|object| object.is_extendable(heap));
+            .is_some_and(|object| object.map(heap).kind().is_extendable());
     };
     flags.is_configurable()
         || (!flags.is_accessor() && flags.is_writable() && flags.is_enumerable())
@@ -395,7 +387,7 @@ pub fn create_global_var_binding_in(
     let Some(global) = scope.cast::<Object>(heap, global.as_tagged(heap)) else {
         return false;
     };
-    if !global.as_tagged(heap).is_extendable(heap) {
+    if !global.as_tagged(heap).map(heap).kind().is_extendable() {
         return false;
     }
     let key = scope.handle(name.as_tagged(heap).as_name());
@@ -412,7 +404,6 @@ pub fn create_global_var_binding_in(
             configurable: deletable,
         },
     )
-    .expect("global binding define cannot throw")
 }
 
 pub fn create_global_function_binding(
@@ -455,10 +446,13 @@ pub fn create_global_function_binding_in(
     };
     let key = scope.handle(name.as_tagged(heap).as_name());
     Object::define_own_property_ordinary(heap, scope, global, key, desc)
-        .expect("global function binding define cannot throw")
 }
 
-pub fn declare_globals<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+pub fn declare_globals<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> Result<Tagged<'a, Value>> {
     let realm = ctx.realm();
     let HostCtx {
         vm, heap, state, ..
@@ -466,12 +460,12 @@ pub fn declare_globals<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) ->
     let declarations = args.get_handle(heap, 0);
     state.handle_scope(|scope| {
         let Some(meta) = scope.cast::<FixedArray>(heap, declarations.as_tagged(heap)) else {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         };
         let Some((vars, func_names, func_infos)) =
             read_global_declarations(heap, &scope, meta.as_tagged(heap))
         else {
-            raise!(vm, heap, state, VmError::InvalidGlobalDeclarations);
+            bail!(heap, state, VmError::InvalidGlobalDeclarations);
         };
 
         let Some(context_value) = frame_context_value(state, heap) else {
@@ -525,13 +519,13 @@ pub fn declare_globals<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) ->
                 let same_repl_mode =
                     repl_entry && existing.is_repl_context() && same_mode && info_is_lexical(*mode);
                 if !same_repl_mode {
-                    raise!(vm, heap, state, VmError::InvalidDeclaration);
+                    bail!(heap, state, VmError::InvalidDeclaration);
                 }
             }
             if global_property_flags_in(heap, &scope, global_value, *name)
                 .is_some_and(|flags| !flags.is_configurable())
             {
-                raise!(vm, heap, state, VmError::InvalidDeclaration);
+                bail!(heap, state, VmError::InvalidDeclaration);
             }
         }
         for name in vars.iter().chain(func_names.iter()) {
@@ -540,17 +534,17 @@ pub fn declare_globals<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) ->
                 .lookup(heap, name.as_tagged(heap))
                 .is_some()
             {
-                raise!(vm, heap, state, VmError::InvalidDeclaration);
+                bail!(heap, state, VmError::InvalidDeclaration);
             }
         }
         for name in &func_names {
             if !can_declare_global_function_in(heap, &scope, global_value, *name) {
-                raise!(vm, heap, state, VmError::InvalidOperandType);
+                bail!(heap, state, VmError::InvalidOperandType);
             }
         }
         for name in &vars {
             if !can_declare_global_var_in(heap, &scope, global_value, *name) {
-                raise!(vm, heap, state, VmError::InvalidOperandType);
+                bail!(heap, state, VmError::InvalidOperandType);
             }
         }
 
@@ -572,14 +566,14 @@ pub fn declare_globals<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) ->
             };
             let value = scope.handle(value.erase());
             if !create_global_function_binding_in(heap, &scope, global_value, *name, value, false) {
-                raise!(vm, heap, state, VmError::InvalidGlobalDeclaration);
+                bail!(heap, state, VmError::InvalidGlobalDeclaration);
             }
         }
         for name in &vars {
             if !create_global_var_binding_in(heap, &scope, global_value, *name, false) {
-                raise!(vm, heap, state, VmError::InvalidGlobalDeclaration);
+                bail!(heap, state, VmError::InvalidGlobalDeclaration);
             }
         }
-        vm.known().undefined.get(heap).erase()
+        Ok(vm.known().undefined.get(heap).erase())
     })
 }

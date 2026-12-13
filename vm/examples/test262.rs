@@ -144,8 +144,7 @@ fn run_test(
 /// The pending exception's `name` property (error class), for categorizing
 /// uncaught exceptions in the stats.
 fn exception_name(thread: &mut vm::Thread) -> String {
-    thread.handle_scope(|thread, scope| {
-        let (thread_vm, heap, state) = thread.split();
+    thread.handle_scope(|thread_vm, heap, state, scope| {
         let name_key = thread_vm.interner().intern_str(heap, &scope, "name");
         let Some(ex) = state.take_pending_exception_tagged(heap) else {
             return "exception".into();
@@ -154,12 +153,8 @@ fn exception_name(thread: &mut vm::Thread) -> String {
             return "exception".into();
         };
         // exception categorization must not run getters
-        let value = vm::Object::get_data_property(
-            heap,
-            &scope,
-            scope.handle(o.erase()),
-            scope.handle(name_key.as_tagged(heap).erase()),
-        );
+        let value =
+            vm::Object::get_data_property(heap, o.erase(), name_key.as_tagged(heap).erase());
         value
             .get_as::<vm::DenseString>(heap)
             .map(|s| s.to_rust_string(heap))

@@ -66,8 +66,7 @@ fn test_vm() -> VM {
 fn every_object_kind_visits_its_entire_layout() {
     let vm = test_vm();
     let mut thread = vm.attach();
-    thread.handle_scope(|thread, scope| {
-        let heap = thread.heap();
+    thread.handle_scope(|_, heap, _, scope| {
         let null = heap.known().null.get_handle(heap, &scope).erase();
         let undefined = heap.known().undefined.get_handle(heap, &scope).erase();
         let empty_array = heap.known().empty_fixed_array.get_handle(heap, &scope);
@@ -279,21 +278,21 @@ fn every_object_kind_visits_its_entire_layout() {
         }
 
         let handler_data = [weak(undefined.clone()), weak(object.erase())];
-        let data_handler = heap.allocate_handle::<DataHandler>(
-            DataHandlerInit {
-                smi_handler: Smi::new(1),
-                validity_cell: {
-                    let cell = heap
-                        .known()
-                        .invalid_prototype_validity_cell
-                        .get_handle(heap, &scope)
-                        .erase();
-                    weak(cell)
-                },
-                data: &handler_data,
-            },
-            &scope,
-        );
+        let validity_cell = heap
+            .known()
+            .invalid_prototype_validity_cell
+            .get_handle(heap, &scope);
+        let data_handler =
+            heap.allocate_token_enter_heap(DataHandler::layout_for(2), |token, heap| {
+                token.allocate_handle::<DataHandler>(
+                    DataHandlerInit {
+                        smi_handler: Smi::new(1),
+                        validity_cell: Some(validity_cell.as_tagged(heap)),
+                        data: &handler_data,
+                    },
+                    &scope,
+                )
+            });
         {
             let raw = data_handler.as_tagged(heap).as_ref();
             assert_edges!(

@@ -1,5 +1,5 @@
 use crate::{
-    Atom, AtomicGcSlot, AtomicMaybeWeakGcSlot, AtomicOptionGcSlot, Cell, Compare, DenseString,
+    Atom, AtomicGcSlot, AtomicMaybeWeakGcSlot, AtomicOptionGcSlot, Cell, DenseString,
     EdgeVisitable, FixedArray, GcSlot, Handle, Header, Heap, HeapObject, MaybeWeak, NativeIndex,
     ObjectKind, OptionGcSlot, PrototypeInfo, Smi, StringRef, Symbol, Tagged, TransitionArray,
     Value, Visitor, WeakFixedArray, Word,
@@ -99,11 +99,6 @@ impl Map {
         self.kind().contains(MapKind::INDEXABLE)
     }
 
-    /// Mark this map as using `[]`/`[]=` for indexed access.
-    pub fn mark_indexable(&self, heap: &Heap) {
-        self.mark_flags(MapKind::INDEXABLE, heap);
-    }
-
     pub fn has_callable_parent(&self) -> bool {
         MapKind::new(self.flags.load_smi_acquire().value() as u64)
             .contains(MapKind::CALLABLE_PARENT)
@@ -187,115 +182,6 @@ impl Map {
         self.transitions
             .decode(heap, word)
             .map(TransitionArray::new)
-    }
-
-    pub fn find_transition<'a>(
-        &self,
-        heap: &'a Heap,
-        name: Tagged<'a, SlotName>,
-        flags: SlotFlags,
-        pair: Option<(Tagged<'a, Value>, Tagged<'a, Value>)>,
-    ) -> Option<Tagged<'a, Map>> {
-        let array = self.transition_array(heap)?;
-        for i in 0..array.count(heap) {
-            if !array.key(heap, i).ptr_eq(name.erase()) {
-                continue;
-            }
-            let Some(target) = array.target(heap, i) else {
-                continue;
-            };
-
-            let Some(row) = target
-                .descriptors()
-                .iter()
-                .find(|d| d.name(heap).ptr_eq(name) && d.flags() == flags)
-            else {
-                continue;
-            };
-
-            if let Some((get, set)) = pair {
-                let matches = row
-                    .value
-                    .get(heap)
-                    .get_as::<AccessorPair>(heap)
-                    .is_some_and(|p| {
-                        Compare::same_value(heap, get, p.get.get(heap))
-                            && Compare::same_value(heap, set, p.set.get(heap))
-                    });
-                if !matches {
-                    continue;
-                }
-            }
-            return Some(target);
-        }
-        None
-    }
-
-    pub fn find_remove_transition<'a>(
-        &self,
-        heap: &'a Heap,
-        name: Tagged<'a, SlotName>,
-    ) -> Option<Tagged<'a, Map>> {
-        let array = self.transition_array(heap)?;
-        for i in 0..array.count(heap) {
-            if !array.key(heap, i).ptr_eq(name.erase()) {
-                continue;
-            }
-            let Some(target) = array.target(heap, i) else {
-                continue;
-            };
-            if target.descriptor_count() + 1 == self.descriptor_count()
-                && !target
-                    .descriptors()
-                    .iter()
-                    .any(|d| d.name(heap).ptr_eq(name))
-            {
-                return Some(target);
-            }
-        }
-        None
-    }
-
-    fn find_special_transition<'a>(
-        &self,
-        heap: &'a Heap,
-        sentinel: Tagged<'a, Symbol>,
-        matches: impl Fn(Tagged<'a, Map>) -> bool,
-    ) -> Option<Tagged<'a, Map>> {
-        let array = self.transition_array(heap)?;
-        for i in 0..array.count(heap) {
-            if !array.key(heap, i).ptr_eq(sentinel.erase()) {
-                continue;
-            }
-            let Some(target) = array.target(heap, i) else {
-                continue;
-            };
-            if matches(target) {
-                return Some(target);
-            }
-        }
-        None
-    }
-
-    pub fn find_prototype_transition<'a>(
-        &self,
-        heap: &'a Heap,
-        proto: Tagged<'a, Value>,
-    ) -> Option<Tagged<'a, Map>> {
-        let sentinel = heap.known().prototype_transition_symbol.get(heap);
-        self.find_special_transition(heap, sentinel, |target| {
-            target.prototype.get(heap).ptr_eq(proto)
-        })
-    }
-
-    pub fn find_holey_transition<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, Map>> {
-        let sentinel = heap.known().holey_transition_symbol.get(heap);
-        self.find_special_transition(heap, sentinel, |_| true)
-    }
-
-    pub fn find_dictionary_transition<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, Map>> {
-        let sentinel = heap.known().dictionary_transition_symbol.get(heap);
-        self.find_special_transition(heap, sentinel, |_| true)
     }
 }
 /// Inherited map flags from a parent-pair list.
@@ -477,6 +363,17 @@ impl MapKind {
     /// Arguments exotic object: slots[0] is `[[ParameterMap]]`.
     pub const ARGUMENTS: MapKind = MapKind(1 << 29);
 
+    /// Flags indicating hidden VM internal slots stored in `Object::slots[0..k]`.
+    pub const INTERNAL_SLOTS: MapKind = MapKind(
+        Self::CALLABLE.0
+            | Self::CLASS_CONSTRUCTOR.0
+            | Self::BOUND.0
+            | Self::ARGUMENTS.0
+            | Self::PRIMITIVE_WRAPPER.0
+            | Self::DATE.0
+            | Self::ERROR.0,
+    );
+
     pub const UTF8: MapKind = MapKind(1 << 11);
     pub const LATIN1: MapKind = MapKind(1 << 14);
     pub const PROTOTYPE: MapKind = MapKind(1 << 15);
@@ -606,6 +503,14 @@ impl MapKind {
         self.0 & Self::KIND_MASK == ObjectKind::Array as u64
     }
 
+    const EXOTIC_MASK: u64 = Self::KIND_MASK | Self::ARGUMENTS.0 | Self::PRIMITIVE_WRAPPER.0;
+
+    /// Fast check for plain `Object` maps with no exotic MOP hooks.
+    #[inline(always)]
+    pub const fn is_ordinary_object(self) -> bool {
+        self.0 & Self::EXOTIC_MASK == ObjectKind::Object as u64
+    }
+
     /// Whether values with this map participate in property lookup.
     #[inline(always)]
     pub const fn is_receiver(self) -> bool {
@@ -613,15 +518,21 @@ impl MapKind {
         k >= ObjectKind::Object as u64 && k < ObjectKind::ReceiverEnd as u64
     }
 
+    /// Whether this map's `ObjectKind` matches `kind` without decoding all variants.
+    #[inline(always)]
+    pub const fn is_kind(self, kind: ObjectKind) -> bool {
+        self.0 & Self::KIND_MASK == kind as u64
+    }
+
     #[inline(always)]
     pub const fn is_oddball(self) -> bool {
-        self.0 & Self::KIND_MASK == ObjectKind::Oddball as u64
+        self.is_kind(ObjectKind::Oddball)
     }
 
     /// Whether this map is a Proxy.
     #[inline(always)]
     pub const fn is_proxy(self) -> bool {
-        self.0 & Self::KIND_MASK == ObjectKind::Proxy as u64
+        self.is_kind(ObjectKind::Proxy)
     }
 
     /// The indexed-elements storage kind.
@@ -699,6 +610,11 @@ impl MapKind {
     }
 
     #[inline(always)]
+    pub const fn has_internal_slots(self) -> bool {
+        self.0 & Self::INTERNAL_SLOTS.0 != 0
+    }
+
+    #[inline(always)]
     pub const fn is_bound(self) -> bool {
         self.0 & Self::BOUND.0 != 0
     }
@@ -722,8 +638,13 @@ impl SlotFlags {
     pub const CONFIGURABLE: SlotFlags = SlotFlags(1 << 2);
     pub const ENUMERABLE: SlotFlags = SlotFlags(1 << 3);
 
-    /// The plain data slot: no flags set.
+    /// Plain data slot: no attributes set.
     pub const VALUE: SlotFlags = SlotFlags(0);
+    /// Default data slot: writable, enumerable, configurable.
+    pub const DATA: SlotFlags =
+        SlotFlags(Self::WRITABLE.0 | Self::CONFIGURABLE.0 | Self::ENUMERABLE.0);
+    /// Builtin method slot: writable, non-enumerable, configurable.
+    pub const METHOD: SlotFlags = SlotFlags(Self::WRITABLE.0 | Self::CONFIGURABLE.0);
 
     pub const fn new(bits: u64) -> Self {
         Self(bits)

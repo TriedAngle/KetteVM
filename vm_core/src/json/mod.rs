@@ -6,8 +6,8 @@
 
 use crate::{
     Args, Atom, CallInfo, DenseString, Errors, Float, Handle, HandleScope, HandleSlice, Heap,
-    HostCtx, Map, MapInit, MapKind, NativeIndex, Object, PropertyDescriptor, Smi, StringInterner,
-    StringRef, Symbol, Tagged, ThreadState, VM, Value, VmError,
+    HostCtx, Map, MapInit, MapKind, NativeIndex, Object, PropertyDescriptor, Result, Smi,
+    StringInterner, StringRef, Symbol, Tagged, ThreadState, VM, Value, VmError, bail,
 };
 
 type ParseResult<T> = std::result::Result<T, String>;
@@ -16,18 +16,21 @@ type ParseResult<T> = std::result::Result<T, String>;
 /// [ES 25.5.1](https://tc39.es/ecma262/#sec-json.parse)
 /// Parses one JSON text; strings are normalized to UTF-8 first.
 // TODO: the reviver argument is not implemented.
-pub fn parse_native<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+pub fn parse_native<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let value = args.get_handle(heap, 0);
     let Some(string) = StringRef::try_from(heap, value.as_tagged(heap)) else {
-        return Errors::raise_with(
-            vm,
+        bail!(
             heap,
             state,
             VmError::InvalidOperandType,
-            "JSON.parse expects a string",
+            "JSON.parse expects a string"
         );
     };
     let text = string.to_rust_string(heap);
@@ -44,8 +47,13 @@ pub fn parse_native<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Ta
             parser.parse()
         };
         match parsed {
-            Ok(value) => value.as_tagged(heap).erase(),
-            Err(message) => Errors::raise_with(vm, heap, state, VmError::JsonSyntaxError, &message),
+            Ok(value) => Ok(value.as_tagged(heap).erase()),
+            Err(message) => Err(Errors::throw_with(
+                heap,
+                state,
+                VmError::JsonSyntaxError,
+                &message,
+            )),
         }
     })
 }
@@ -59,7 +67,7 @@ pub fn stringify_native<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -68,10 +76,10 @@ pub fn stringify_native<'a>(
         let value = scope.handle(value.as_tagged(heap).erase());
         let mut stack = Vec::new();
         match stringify_value(vm, heap, state, &scope, value, &mut stack, 0) {
-            Ok(None) => vm.known().undefined.get(heap).erase(),
+            Ok(None) => Ok(vm.known().undefined.get(heap).erase()),
             Ok(Some(text)) => {
                 let text = vm.interner().intern_str(heap, &scope, &text);
-                text.as_tagged(heap).erase()
+                Ok(text.as_tagged(heap).erase())
             }
             Err(message) => {
                 let error = if message.starts_with("circular") {
@@ -79,7 +87,7 @@ pub fn stringify_native<'a>(
                 } else {
                     VmError::InvalidOperandType
                 };
-                Errors::raise_with(vm, heap, state, error, &message)
+                Err(Errors::throw_with(heap, state, error, &message))
             }
         }
     })
@@ -175,14 +183,15 @@ impl<'i, 'h, 's, 'd> Parser<'i, 'h, 's, 'd> {
                 .scope
                 .cast::<Object>(self.heap, object.as_tagged(self.heap).erase())
                 .expect("JSON object is an object");
-            Object::define_own_property_ordinary(
+            if !Object::define_own_property_ordinary(
                 self.heap,
                 self.scope,
                 object_value,
                 key,
                 PropertyDescriptor::data(value),
-            )
-            .map_err(|error| format!("cannot define property: {error:?}"))?;
+            ) {
+                return Err("cannot define property".to_string());
+            }
             self.skip_whitespace();
             match self.peek() {
                 Some(b',') => {
@@ -470,7 +479,7 @@ fn stringify_value<'s, 'd>(
                 out.push(',');
             }
             let key = scope.handle(Smi::new(index as i64).into_tagged());
-            let child = Object::get_property(vm, heap, state, value, value, key, false)
+            let child = Object::get_property(vm, heap, state, crate::GetRequest::new(value, key))
                 .map_err(|error| format!("cannot read array element: {error:?}"))?;
             let child = scope.handle(child);
             match stringify_value(vm, heap, state, scope, child, stack, depth + 1)? {
@@ -511,10 +520,10 @@ fn stringify_value<'s, 'd>(
             };
             let own = Object::get_own_property(vm, heap, state, scope, value, key)
                 .map_err(|error| format!("cannot read property: {error:?}"))?;
-            if !own.is_some_and(|property| property.desc.is_enumerable()) {
+            if !own.is_some_and(|property| property.is_enumerable()) {
                 continue;
             }
-            let child = Object::get_property(vm, heap, state, value, value, key, false)
+            let child = Object::get_property(vm, heap, state, crate::GetRequest::new(value, key))
                 .map_err(|error| format!("cannot read property: {error:?}"))?;
             let child = scope.handle(child);
             if let Some(text) = stringify_value(vm, heap, state, scope, child, stack, depth + 1)? {
@@ -555,8 +564,7 @@ pub fn install(
             json,
             key,
             PropertyDescriptor::method(scope.handle(function.as_tagged(heap).erase())),
-        )
-        .expect("install JSON method");
+        );
     }
     let global = heap.known().global_object.get_handle(heap, scope);
     let key = interner.intern_str(heap, scope, "JSON");
@@ -572,8 +580,7 @@ pub fn install(
             enumerable: false,
             configurable: true,
         },
-    )
-    .expect("install JSON global");
+    );
 }
 
 fn quote(text: &str) -> String {

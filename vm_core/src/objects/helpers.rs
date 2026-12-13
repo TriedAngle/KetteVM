@@ -1,8 +1,7 @@
 use crate::{
     CallableInfoInit, CallableInfoObject, DenseString, Float, FunctionKind, Handle, HandleScope,
-    HandleSlice, Heap, Map, MapInit, MapKind, NativeIndex, Object, PropertyDescriptor, Prototype,
-    Result, ShapeChange, SlotFlags, SlotName, Smi, StringRef, Tagged, ThreadState, VM, Value,
-    WellKnown, mode_from_strict,
+    HandleSlice, Heap, Map, MapInit, MapKind, NativeIndex, Object, PropertyDescriptor, Result,
+    SlotFlags, Smi, StringRef, Tagged, ThreadState, VM, Value, WellKnown, mode_from_strict,
 };
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -69,51 +68,6 @@ impl Object {
         Self::make_native_object(heap, scope, index, false, length, Some(map))
     }
 
-    /// Drop `EXTENDABLE` without touching any descriptor. Used for
-    /// intrinsics that must be created extensible and then frozen.
-    pub fn make_non_extensible(heap: &mut Heap, scope: &HandleScope<'_>, obj: Handle<'_, Object>) {
-        let (kind, value_slot_count, prototype, descriptors) = {
-            let map = obj.as_tagged(heap).map(heap);
-            let kind = map.kind();
-            if !kind.is_extendable() {
-                return;
-            }
-            let descriptors: Vec<(Handle<'_, SlotName>, SlotFlags, Handle<'_, Value>)> = map
-                .descriptors()
-                .iter()
-                .map(|d| {
-                    (
-                        scope.handle(d.name(heap)),
-                        d.flags(),
-                        scope.handle(d.value.get(heap)),
-                    )
-                })
-                .collect();
-            (
-                kind,
-                map.value_slot_count(),
-                scope.handle(map.prototype.get(heap)),
-                descriptors,
-            )
-        };
-        let new_map = heap.allocate_handle::<Map>(
-            MapInit {
-                kind: MapKind::new(kind.bits() & !MapKind::EXTENDABLE.bits()),
-                value_slot_count,
-                descriptors: &descriptors,
-                prototype,
-            },
-            scope,
-        );
-        let old_map = obj.as_tagged(heap).map(heap);
-        Prototype::shape_changed(heap, old_map, ShapeChange::INVALIDATE_ONLY);
-        obj.as_tagged(heap).header.set_map(
-            heap,
-            obj.as_tagged(heap).erase(),
-            new_map.as_tagged(heap),
-        );
-    }
-
     fn make_native_object<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
@@ -167,8 +121,7 @@ impl Object {
                 enumerable: false,
                 configurable: true,
             },
-        )
-        .expect("install builtin length");
+        );
         obj
     }
 
@@ -253,8 +206,7 @@ impl Object {
             proto,
             constructor_name,
             PropertyDescriptor::method(fn_obj.erase()),
-        )
-        .expect("install constructor name");
+        );
         let prototype_name = heap.known().strings.prototype.get_handle(heap, scope);
         Object::define_own_property_ordinary(
             heap,
@@ -267,8 +219,7 @@ impl Object {
                 enumerable: false,
                 configurable: false,
             },
-        )
-        .expect("install constructor prototype");
+        );
 
         // global.Name = fn
         let global = heap.known().global_object.get_handle(heap, scope);
@@ -280,8 +231,7 @@ impl Object {
             global,
             name,
             PropertyDescriptor::method(fn_obj.erase()),
-        )
-        .expect("install global constructor");
+        );
         (fn_obj, proto)
     }
 
@@ -303,15 +253,14 @@ impl Object {
             function,
             name_key,
             PropertyDescriptor::non_enumerable(name_str.erase()),
-        )
-        .expect("install builtin name");
+        );
         if let Some(info) = function.as_tagged(heap).callable_info(heap) {
             info.as_ref()
                 .set_name(heap, Some(name_str.as_tagged(heap).erase()));
         }
     }
 
-    pub fn add_method(
+    pub fn install_method(
         vm: &VM,
         heap: &mut Heap,
         scope: &HandleScope<'_>,
@@ -320,11 +269,11 @@ impl Object {
         index: NativeIndex,
         length: u32,
     ) {
-        Self::add_method_with_map(vm, heap, scope, receiver, name, index, length, None);
+        Self::install_method_with_map(vm, heap, scope, receiver, name, index, length, None);
     }
 
-    /// [`Object::add_method`] with an explicit map for the method object.
-    pub fn add_method_with_map(
+    /// [`Object::install_method`] with an explicit map for the method object.
+    pub fn install_method_with_map(
         vm: &VM,
         heap: &mut Heap,
         scope: &HandleScope<'_>,
@@ -335,17 +284,38 @@ impl Object {
         map: Option<Handle<'_, Map>>,
     ) {
         let method = Self::make_native_object(heap, scope, index, false, length, map);
-        let name_str = vm.interner().intern_str(heap, scope, name);
-        let method_name = scope.handle(name_str.as_tagged(heap));
         Self::set_builtin_name(vm, heap, scope, method, name);
+        Self::install_data(
+            vm,
+            heap,
+            scope,
+            receiver,
+            name,
+            method.erase(),
+            SlotFlags::METHOD,
+        );
+    }
+
+    /// Intern `name` and define an ordinary own data property with `flags`.
+    pub fn install_data(
+        vm: &VM,
+        heap: &mut Heap,
+        scope: &HandleScope<'_>,
+        receiver: Handle<'_, Object>,
+        name: &str,
+        value: Handle<'_, Value>,
+        flags: SlotFlags,
+    ) {
+        let key = vm.interner().intern_str(heap, scope, name);
+        let key = scope.handle(key.as_tagged(heap));
+        let value = scope.handle(value.as_tagged(heap));
         Object::define_own_property_ordinary(
             heap,
             scope,
             receiver,
-            method_name,
-            PropertyDescriptor::method(method.erase()),
-        )
-        .expect("install builtin method");
+            key,
+            PropertyDescriptor::from_flags(value, flags),
+        );
     }
 
     /// `OrdinaryCreateFromConstructor ( newTarget, "%X.prototype%", [[PrimitiveValue]] )`

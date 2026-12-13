@@ -1,9 +1,28 @@
 use crate::{
-    AtomicMaybeWeakGcSlot, EdgeVisitable, GcSlot, Header, Heap, HeapObject, Map, MaybeWeak,
+    AtomicMaybeWeakGcSlot, CallTarget, CallableInfoObject, ContextObject, EdgeVisitable,
+    FunctionKind, GcSlot, Header, Heap, HeapObject, Map, MaybeWeak, NativeIndex, Object,
     ObjectKind, Smi, Tagged, Value, Visitor, WeakFixedArray,
 };
 use core::{alloc::Layout, sync::atomic::Ordering};
 use structures::seqlock::SeqLock;
+
+pub struct CallHit<'h> {
+    pub target: Tagged<'h, Object>,
+    pub info: Tagged<'h, CallableInfoObject>,
+    pub context: Tagged<'h, ContextObject>,
+    pub kind: FunctionKind,
+}
+
+pub enum CallProbe<'h> {
+    Bytecode(CallHit<'h>),
+    Native(NativeIndex),
+    Miss,
+}
+
+pub enum CallRecord<'h> {
+    Bytecode(Tagged<'h, CallableInfoObject>),
+    Native(NativeIndex),
+}
 
 /// Shared feedback storage. Each site is a `[state, handler]` pair:
 /// hole (unset), weak map + handler (mono), strong `WeakFixedArray`
@@ -77,6 +96,46 @@ impl FeedbackVector {
         }
     }
 
+    /// Look up `map` in a polymorphic `WeakFixedArray` `[map, handler, ...]` table.
+    #[inline(always)]
+    pub fn find_poly_handler<'a>(
+        heap: &'a Heap,
+        state: Tagged<'a, MaybeWeak<Value>>,
+        map: Tagged<'a, Map>,
+    ) -> Option<Tagged<'a, MaybeWeak<Value>>> {
+        let pairs = state.as_strong()?.get_as::<WeakFixedArray>(heap)?;
+        let len = pairs.len();
+        let mut i = 0;
+        while i + 1 < len {
+            if pairs.get(heap, i).is_weak_ref_to(map) {
+                return Some(pairs.get(heap, i + 1));
+            }
+            i += 2;
+        }
+        None
+    }
+
+    /// Probe a feedback site for `map` (monomorphic or polymorphic).
+    ///
+    /// Lock-free: writers publish `handler` (Release) before `state` (Release)
+    /// and never transition a live `Mono(A)` directly to `Mono(B)`.
+    #[inline(always)]
+    pub fn probe_handler<'a>(
+        &self,
+        heap: &'a Heap,
+        slot: usize,
+        map: Tagged<'a, Map>,
+    ) -> Option<Tagged<'a, MaybeWeak<Value>>> {
+        let state = self.read_site(heap, slot);
+        if state.is_weak_ref_to(map) {
+            return Some(self.read_site(heap, slot + 1));
+        }
+        if state.is_weak_ptr() {
+            return None;
+        }
+        Self::find_poly_handler(heap, state, map)
+    }
+
     /// Runs `f` with the writer lock held. `f` must not allocate, park, or
     /// panic.
     #[inline]
@@ -91,19 +150,26 @@ impl FeedbackVector {
             .write(|| f(heap, self.slot(slot), self.slot(slot + 1)))
     }
 
-    /// Writes a monomorphic `[weak map, handler]` pair.
+    /// Transitions an empty (hole or GC-cleared) site to monomorphic `[weak map, handler]`.
+    /// Returns `false` if another writer already populated the site.
     pub fn set_mono(
         &self,
         heap: &Heap,
         slot: usize,
         map: Tagged<'_, Map>,
         handler: Tagged<'_, MaybeWeak<Value>>,
-    ) {
+    ) -> bool {
         let host = self.tagged(heap);
+        let hole = heap.known().the_hole.get(heap).erase();
         self.write_site(heap, slot, |heap, state, handler_slot| {
-            state.set_release(heap, host, map.erase().as_weak());
+            let current = state.get_acquire(heap);
+            if current.as_strong().is_some_and(|s| s != hole) {
+                return false;
+            }
             handler_slot.set_release(heap, host, handler);
-        });
+            state.set_release(heap, host, map.erase().as_weak());
+            true
+        })
     }
 
     /// Replaces the handler if the state still refers to `map`.
@@ -153,9 +219,117 @@ impl FeedbackVector {
         let host = self.tagged(heap);
         let hole = heap.known().the_hole.get(heap).erase();
         self.write_site(heap, slot, |heap, state, handler| {
-            state.set_release(heap, host, map.erase());
             handler.set_release(heap, host, hole);
+            state.set_release(heap, host, map.erase());
         });
+    }
+
+    #[inline(always)]
+    pub fn probe_call<'h>(
+        &self,
+        heap: &'h Heap,
+        slot: usize,
+        callee: Tagged<'h, Value>,
+    ) -> CallProbe<'h> {
+        let state = self.read_site(heap, slot);
+        if !state.is_weak_ptr() {
+            if state == heap.known().megamorphic_symbol.get(heap) {
+                return probe_call_megamorphic(heap, callee);
+            }
+            return CallProbe::Miss;
+        }
+        if !state.is_weak_ref_to(callee) {
+            return CallProbe::Miss;
+        }
+        let Some(target) = callee.as_heap_object() else {
+            return CallProbe::Miss;
+        };
+        let handler = self.read_site(heap, slot + 1);
+        if let Some(tag) = handler.to_i64() {
+            return if tag & 1 != 0 && target.map(heap).kind().is_callable() {
+                CallProbe::Native(NativeIndex((tag >> 1) as usize))
+            } else {
+                CallProbe::Miss
+            };
+        }
+        let Some(info_word) = handler.as_strong() else {
+            return CallProbe::Miss;
+        };
+        let Some(info) = target.callable_info(heap) else {
+            return CallProbe::Miss;
+        };
+        if !info.erase().ptr_eq(info_word) {
+            return CallProbe::Miss;
+        }
+        let context_word = target.slot(heap, 1).get(heap);
+        debug_assert!(context_word.get_as::<ContextObject>(heap).is_some());
+        // Safety: every bytecode closure verified by `callable_info` stores its
+        // `ContextObject` in slot 1.
+        let context: Tagged<'h, ContextObject> = unsafe { context_word.cast() };
+        let kind = FunctionKind::decode(((info.descriptor() >> 32) & 0xf) as i64);
+        CallProbe::Bytecode(CallHit {
+            target,
+            info,
+            context,
+            kind,
+        })
+    }
+
+    pub fn record_call(
+        &self,
+        heap: &Heap,
+        slot: usize,
+        callee: Tagged<'_, Value>,
+        record: CallRecord<'_>,
+    ) {
+        let host = self.tagged(heap);
+        let mega = heap.known().megamorphic_symbol.get(heap).erase();
+        let payload = match record {
+            CallRecord::Native(index) => Smi::new(1 | ((index.0 as i64) << 1))
+                .into_tagged()
+                .as_maybe_weak(),
+            CallRecord::Bytecode(info) => info.erase().as_weak(),
+        };
+        self.write_site(heap, slot, |heap, state, handler_slot| {
+            let cur_state = state.get_acquire(heap);
+            if cur_state == mega {
+                return;
+            }
+            let cur_handler = handler_slot.get_acquire(heap);
+            let same_target = cur_state.is_weak_ref_to(callee);
+            let same_info =
+                matches!(record, CallRecord::Bytecode(info) if cur_handler.is_weak_ref_to(info));
+            if cur_state.is_weak_ptr()
+                && cur_state.as_strong().is_some()
+                && !same_target
+                && !same_info
+            {
+                state.set_release(heap, host, mega);
+                return;
+            }
+            handler_slot.set_release(heap, host, payload);
+            state.set_release(heap, host, callee.as_weak());
+        });
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn probe_call_megamorphic<'h>(heap: &'h Heap, callee: Tagged<'h, Value>) -> CallProbe<'h> {
+    match callee.call_target(heap) {
+        Some(CallTarget::Native(index)) => CallProbe::Native(index),
+        Some(CallTarget::Bytecode {
+            target,
+            info,
+            context,
+            kind,
+        }) => CallProbe::Bytecode(CallHit {
+            target,
+            info,
+            context,
+            kind,
+        }),
+        _ => CallProbe::Miss,
     }
 }
 

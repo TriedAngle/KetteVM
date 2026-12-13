@@ -1,24 +1,19 @@
 use crate::{
-    Args, ErasedRuntimeState, Handle, HandleScope, HandleSlice, Heap, Object, Realm, Result,
-    Tagged, ThreadState, Thrown, VM, Value, VmError, api::Runtime,
+    Args, ErasedRuntimeState, Errors, Handle, HandleScope, HandleSlice, Heap, Object, Realm,
+    Result, Tagged, ThreadState, Thrown, VM, Value, VmError, api::Runtime,
 };
 
 /// Return `Err(Thrown)` after materializing `err`.
 #[macro_export]
 macro_rules! bail {
-    ($vm:expr, $heap:expr, $state:expr, $err:expr) => {
-        return Err($crate::Errors::throw($vm, $heap, $state, $err))
+    ($ctx:expr, $err:expr) => {
+        return Err($ctx.throw($err))
     };
-    ($vm:expr, $heap:expr, $state:expr, $err:expr, $arg:expr) => {
-        return Err($crate::Errors::throw_with($vm, $heap, $state, $err, $arg))
+    ($heap:expr, $state:expr, $err:expr) => {
+        return Err($crate::Errors::throw($heap, $state, $err))
     };
-}
-
-/// Return the exception sentinel after materializing `err`.
-#[macro_export]
-macro_rules! raise {
-    ($vm:expr, $heap:expr, $state:expr, $err:expr) => {
-        return $crate::Errors::raise($vm, $heap, $state, $err)
+    ($heap:expr, $state:expr, $err:expr, $arg:expr) => {
+        return Err($crate::Errors::throw_with($heap, $state, $err, $arg))
     };
 }
 
@@ -64,6 +59,20 @@ impl<'a> HostCtx<'a> {
         self.runtime.realm()
     }
 
+    /// Materialize `err` as the pending exception on this thread.
+    #[cold]
+    #[inline(never)]
+    pub fn throw(&mut self, err: VmError) -> Thrown {
+        Errors::throw(self.heap, self.state, err)
+    }
+
+    /// Materialize `err` with one `%` argument as the pending exception.
+    #[cold]
+    #[inline(never)]
+    pub fn throw_with(&mut self, err: VmError, arg: &str) -> Thrown {
+        Errors::throw_with(self.heap, self.state, err, arg)
+    }
+
     /// Root a handle scope and hand the closure the context parts at their
     /// real (heap) lifetime, so values produced inside are `Tagged<'a>`.
     #[inline(always)]
@@ -94,7 +103,7 @@ impl<'a> HostCtx<'a> {
     ) -> Result<Tagged<'h, Value>> {
         let scope = state.scope();
         let Some(callable) = scope.cast::<Object>(heap, callable.as_tagged(heap)) else {
-            bail!(vm, heap, state, VmError::NotCallable);
+            bail!(heap, state, VmError::NotCallable);
         };
         let new_target = match new_target {
             None => None,
@@ -102,7 +111,7 @@ impl<'a> HostCtx<'a> {
                 // new.target may be exotic (a constructor proxy)
                 let nt = nt.as_tagged(heap);
                 if !nt.is_strong_ptr() {
-                    bail!(vm, heap, state, VmError::NewTargetNotObject);
+                    bail!(heap, state, VmError::NewTargetNotObject);
                 }
                 Some(scope.handle(nt))
             }
@@ -141,7 +150,7 @@ impl<'a> HostCtx<'a> {
     ) -> Result<Tagged<'h, Value>> {
         state.handle_scope(|scope| {
             let Some(function) = bound.as_tagged(heap).as_heap_object() else {
-                bail!(vm, heap, state, VmError::NotCallable);
+                bail!(heap, state, VmError::NotCallable);
             };
             let slots = function.slots(heap);
             let target = scope.handle(slots.at(heap, 0));
@@ -211,23 +220,7 @@ impl<'a> CallInfo<'a> {
         }
     }
 }
-pub type NativeFn = for<'a, 'i> fn(HostCtx<'a>, CallInfo<'i>, Args) -> Tagged<'a, Value>;
-
-/// Return the exception sentinel for an already-pending exception.
-pub fn raise_runtime<'a>(heap: &'a Heap, _thrown: Thrown) -> Tagged<'a, Value> {
-    heap.known().exception.get(heap).erase()
-}
-
-/// `?` for runtime bodies: fold a `Thrown` into the sentinel channel.
-#[macro_export]
-macro_rules! rt_try {
-    ($heap:expr, $e:expr) => {
-        match $e {
-            Ok(v) => v,
-            Err($crate::Thrown) => return $crate::raise_runtime($heap, $crate::Thrown),
-        }
-    };
-}
+pub type NativeFn = for<'a, 'i> fn(HostCtx<'a>, CallInfo<'i>, Args) -> Result<Tagged<'a, Value>>;
 
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NativeIndex(pub usize);

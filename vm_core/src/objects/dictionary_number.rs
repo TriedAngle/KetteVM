@@ -1,6 +1,6 @@
 use crate::{
-    EdgeVisitable, GcSlot, Handle, HandleScope, Header, Heap, HeapObject, ObjectKind, Smi, Tagged,
-    Value, Visitor,
+    EdgeVisitable, GcSlot, Handle, HandleScope, Header, Heap, HeapObject, ObjectKind, SlotFlags,
+    Smi, Tagged, Value, Visitor,
 };
 use core::alloc::Layout;
 
@@ -33,11 +33,11 @@ pub struct NumberDictionary {
 /// key | value | details
 pub const ENTRY_WORDS: usize = 3;
 
-pub const DETAILS_ACCESSOR: i64 = 1;
-pub const DETAILS_WRITABLE: i64 = 1 << 1;
-pub const DETAILS_ENUMERABLE: i64 = 1 << 2;
-pub const DETAILS_CONFIGURABLE: i64 = 1 << 3;
-/// plain data element: writable, enumerable, configurable
+pub const DETAILS_ACCESSOR: i64 = SlotFlags::ACCESSOR.bits() as i64;
+pub const DETAILS_WRITABLE: i64 = SlotFlags::WRITABLE.bits() as i64;
+pub const DETAILS_CONFIGURABLE: i64 = SlotFlags::CONFIGURABLE.bits() as i64;
+pub const DETAILS_ENUMERABLE: i64 = SlotFlags::ENUMERABLE.bits() as i64;
+/// Plain data element: writable, enumerable, configurable.
 pub const DETAILS_DATA: i64 = DETAILS_WRITABLE | DETAILS_ENUMERABLE | DETAILS_CONFIGURABLE;
 
 const FLAG_SLOW_ELEMENTS: i64 = 1;

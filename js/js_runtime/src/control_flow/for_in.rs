@@ -2,7 +2,7 @@ use crate::JSRuntime;
 use js_compiler::native::NativeIds;
 use vm_core::{
     Args, CallInfo, DenseString, FixedArray, Handle, HandleScope, Heap, HostCtx, Object, Result,
-    Smi, StringRef, Symbol, Tagged, ThreadState, VM, Value, VmError, proxy::Proxy, raise, rt_try,
+    Smi, StringRef, Symbol, Tagged, ThreadState, VM, Value, VmError, bail, proxy::Proxy,
 };
 
 register_natives! {
@@ -25,21 +25,21 @@ pub fn for_in_enumerate<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> Tagged<'a, Value> {
+) -> vm_core::Result<Tagged<'a, Value>> {
     let known = &ctx.runtime::<JSRuntime>().known;
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let subject = args.get_handle(heap, 0);
-    state.handle_scope(|scope| {
+    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
         if subject.as_tagged(heap).is_nullish(heap) {
-            return vm.known().undefined.get(heap).erase();
+            return Ok(vm.known().undefined.get(heap).erase());
         }
         let Some(level) = for_in_initial_level(heap, subject.as_tagged(heap)) else {
-            return vm.known().undefined.get(heap).erase();
+            return Ok(vm.known().undefined.get(heap).erase());
         };
         let level = scope.handle(level);
-        let keys = rt_try!(heap, for_in_level_keys(vm, heap, state, &scope, level));
+        let keys = for_in_level_keys(vm, heap, state, &scope, level)?;
         let staged = scope.stage_handles(&keys);
         let keys = heap.allocate_handle::<FixedArray>(staged, &scope);
         let empty = vm.known().empty_fixed_array.get(heap);
@@ -52,7 +52,7 @@ pub fn for_in_enumerate<'a>(
         ];
         let staged = scope.stage(&words);
         let enumerator = heap.new_object(&scope, map, staged);
-        enumerator.erase()
+        Ok(enumerator.erase())
     })
 }
 
@@ -107,7 +107,11 @@ fn for_in_level_keys<'s>(
 /// for-in step (`%ForInIteratorPrototype%.next`)
 /// [ES 14.7.5.10.2.1](https://tc39.es/ecma262/#sec-%foriniteratorprototype%.next)
 /// Returns the next key, or undefined when the chain is exhausted.
-pub fn for_in_next<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tagged<'a, Value> {
+pub fn for_in_next<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Tagged<'a, Value>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -117,10 +121,10 @@ pub fn for_in_next<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tag
             .as_tagged(heap)
             .ptr_eq(vm.known().undefined.get(heap))
         {
-            return vm.known().undefined.get(heap).erase();
+            return Ok(vm.known().undefined.get(heap).erase());
         }
         let Some(enumerator) = scope.cast::<Object>(heap, enumerator.as_tagged(heap)) else {
-            raise!(vm, heap, state, VmError::InvalidOperandType);
+            bail!(heap, state, VmError::InvalidOperandType);
         };
         loop {
             let keys = enumerator
@@ -141,8 +145,8 @@ pub fn for_in_next<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tag
 
             // snapshot exhausted: advance to the prototype and snapshot it
             if index == keys.len() {
-                if !rt_try!(heap, for_in_advance(vm, heap, state, &scope, enumerator)) {
-                    return vm.known().undefined.get(heap).erase();
+                if !for_in_advance(vm, heap, state, &scope, enumerator)? {
+                    return Ok(vm.known().undefined.get(heap).erase());
                 }
                 continue;
             }
@@ -174,10 +178,7 @@ pub fn for_in_next<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tag
                 continue;
             }
 
-            let Some(own) = rt_try!(
-                heap,
-                Object::get_own_property(vm, heap, state, &scope, level, key)
-            ) else {
+            let Some(own) = Object::get_own_property(vm, heap, state, &scope, level, key)? else {
                 continue;
             };
             // register yielded and shadowing keys, each at most once
@@ -200,8 +201,8 @@ pub fn for_in_next<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Tag
                 FOR_IN_VISITED,
                 table.as_tagged(heap).erase(),
             );
-            if own.desc.is_enumerable() {
-                return key.as_tagged(heap);
+            if own.is_enumerable() {
+                return Ok(key.as_tagged(heap));
             }
         }
     })
@@ -247,10 +248,20 @@ fn for_in_next_level<'a>(
     if level.as_tagged(heap).is_primitive(heap) {
         return Ok(level.as_tagged(heap).primitive_prototype(heap));
     }
-    if Proxy::is_proxy(heap, level.as_tagged(heap)) {
-        let null = heap.known().null.get(heap).raw();
-        let proto = Proxy::get_prototype_of(vm, heap, state, level)?;
-        return Ok((proto.raw() != null).then_some(proto));
+    if level
+        .as_tagged(heap)
+        .get_as::<vm_core::ProxyObject>(heap)
+        .is_some()
+    {
+        return state.handle_scope(|scope| {
+            let proxy = scope
+                .cast::<vm_core::ProxyObject>(heap, level.as_tagged(heap))
+                .expect("checked proxy");
+            let null = heap.known().null.get(heap).raw();
+            let proto = Proxy::get_prototype_of(vm, heap, state, &scope, proxy)?;
+            let proto = proto.as_tagged(heap);
+            Ok((proto.raw() != null).then_some(proto))
+        });
     }
     let Some(object) = level.as_tagged(heap).as_heap_object() else {
         return Ok(None);

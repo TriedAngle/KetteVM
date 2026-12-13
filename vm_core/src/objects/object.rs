@@ -1,13 +1,11 @@
-use crate::extend_lifetime;
 use crate::{
     AccessorPair, Atom, AtomicGcSlot, CValue, CallableInfoObject, ContextObject, Convert,
     DETAILS_ACCESSOR, DETAILS_CONFIGURABLE, DETAILS_DATA, DETAILS_ENUMERABLE, DETAILS_WRITABLE,
     DenseString, EdgeVisitable, ElementsKind, FixedArray, Float, FunctionKind, GcSlot, Handle,
     HandleScope, HandleSlice, Header, Heap, HeapObject, HeapObjectRaw, Hint, HostCtx, Key, Map,
     MapInit, MapKind, NameDictionary, NativeIndex, NumberDictionary, NumberDictionaryInit,
-    ObjectKind, PropertyDescriptor, Prototype, Result, ShapeChange, SiblingChange, SlotName, Smi,
-    StringRef, Symbol, Tagged, ThreadState, Transition, VM, Value, Visitor, VmError, WrapperKind,
-    bail, errors::Errors, raise_runtime,
+    ObjectKind, PropertyDescriptor, Prototype, Result, SlotName, Smi, StringRef, Symbol, Tagged,
+    ThreadState, VM, Value, Visitor, VmError, WrapperKind, bail, errors::Errors,
 };
 use core::alloc::Layout;
 
@@ -56,8 +54,7 @@ macro_rules! build_closure {
                     enumerable: false,
                     configurable: true,
                 },
-            )
-            .expect("fresh closure length define"),
+            ),
             "fresh closure accepts length"
         );
         assert!(
@@ -72,8 +69,7 @@ macro_rules! build_closure {
                     enumerable: false,
                     configurable: true,
                 },
-            )
-            .expect("fresh closure name define"),
+            ),
             "fresh closure accepts name"
         );
 
@@ -96,8 +92,7 @@ macro_rules! build_closure {
                         enumerable: false,
                         configurable: true,
                     },
-                )
-                .expect("fresh prototype constructor define"),
+                ),
                 "fresh prototype accepts constructor"
             );
             assert!(
@@ -112,8 +107,7 @@ macro_rules! build_closure {
                         enumerable: false,
                         configurable: false,
                     },
-                )
-                .expect("fresh closure prototype define"),
+                ),
                 "fresh closure accepts prototype"
             );
         }
@@ -153,7 +147,7 @@ impl Object {
         if !kind.is_callable() || kind.is_bound() || kind.is_proxy() {
             return None;
         }
-        if kind.kind() == ObjectKind::CValue {
+        if kind.is_kind(ObjectKind::CValue) {
             // Safety: the map kind is the type witness.
             let value = unsafe { self.tagged(heap).cast::<CValue>() };
             return value.callable(heap);
@@ -174,23 +168,6 @@ impl Object {
     #[inline(always)]
     pub fn is_array_exotic(&self, heap: &Heap) -> bool {
         self.map(heap).kind().is_array()
-    }
-
-    /// The JSArray `length` internal slot when `self` is an array named
-    /// `name`, for the IC's field-accessor check. `None` for any other name
-    /// or non-array.
-    #[inline]
-    pub fn array_length<'a>(
-        &self,
-        heap: &'a Heap,
-        name: Tagged<'a, SlotName>,
-    ) -> Option<Tagged<'a, Value>> {
-        if !self.is_array_exotic(heap) {
-            return None;
-        }
-        name.erase()
-            .ptr_eq(heap.known().strings.length.get(heap))
-            .then(|| self.length.get(heap).erase())
     }
 
     /// The object's map (shape).
@@ -232,12 +209,6 @@ impl Object {
         self.elements.get(heap)
     }
 
-    /// Whether the object's map allows adding new properties.
-    #[inline(always)]
-    pub fn is_extendable(&self, heap: &Heap) -> bool {
-        self.map(heap).kind().is_extendable()
-    }
-
     /// The slot holding the value of the data slot at `offset`.
     #[inline(always)]
     pub fn slot<'a>(&self, heap: &'a Heap, offset: usize) -> &'a GcSlot {
@@ -250,17 +221,27 @@ impl Object {
     }
 
     #[inline(always)]
-    pub fn elements_array<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, FixedArray>> {
-        let kind = self.map(heap).kind();
+    pub fn elements_array_with_kind<'a>(
+        &self,
+        heap: &'a Heap,
+        kind: MapKind,
+    ) -> Option<Tagged<'a, FixedArray>> {
         // JSReceiver layout guard: non-receiver heap objects (strings,
         // pairs, ...) do not have this layout
         if !kind.is_receiver() || kind.is_proxy() || !kind.is_dense_elements() {
             // dictionary-backed: not a FixedArray
             return None;
         }
+        let raw = self.elements.get(heap);
+        debug_assert!(raw.get_as::<FixedArray>(heap).is_some());
         // Safety: the receiver map's elements kind says the backing store
         // is a FixedArray.
-        Some(unsafe { self.elements.get(heap).cast::<FixedArray>() })
+        Some(unsafe { raw.cast::<FixedArray>() })
+    }
+
+    #[inline(always)]
+    pub fn elements_array<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, FixedArray>> {
+        self.elements_array_with_kind(heap, self.map(heap).kind())
     }
 
     /// The sparse-elements backing store, when the receiver is in
@@ -278,22 +259,12 @@ impl Object {
 
     pub fn promote_holey(heap: &mut Heap, scope: &HandleScope<'_>, receiver: &Handle<'_, Object>) {
         let obj = receiver.as_tagged(heap);
-        let map = obj.map(heap);
         // one-way lattice: only packed maps promote; holey and
         // dictionary maps are already past this rung
-        if map.kind().elements() != ElementsKind::Packed {
+        if obj.map(heap).kind().elements() != ElementsKind::Packed {
             return;
         }
-        let map = scope.handle(map);
-        // the map swap must invalidate chains keyed on the old map:
-        // later shape changes fire on the new map lineage only
-        Prototype::shape_changed(heap, map.as_tagged(heap), ShapeChange::INVALIDATE_ONLY);
-        let target =
-            Transition::sibling_target(heap, scope, |h| map.as_tagged(h), SiblingChange::Holey);
-        let obj = receiver.as_tagged(heap);
-        obj.header
-            .map
-            .set(heap, obj.erase(), target.as_tagged(heap));
+        Self::promote_elements(heap, scope, *receiver, ElementsKind::Holey);
     }
 
     /// Self-style parent-name slot in this object's parent pairs.
@@ -363,7 +334,7 @@ impl Object {
         if !kind.is_array() || i >= self.length() {
             return None;
         }
-        let elements = self.elements.get(heap).get_as::<FixedArray>(heap)?;
+        let elements = self.elements_array_with_kind(heap, kind)?;
         if i >= elements.len() {
             return None;
         }
@@ -377,11 +348,7 @@ impl Object {
     #[inline(always)]
     pub fn element_value_dense<'a>(&self, heap: &'a Heap, i: usize) -> Option<Tagged<'a, Value>> {
         let kind = self.map(heap).kind();
-        // JSReceiver layout guard (see `elements_array`)
-        if !kind.is_receiver() || kind.is_proxy() || !kind.is_dense_elements() {
-            return None;
-        }
-        let elements = self.elements.get(heap).get_as::<FixedArray>(heap)?;
+        let elements = self.elements_array_with_kind(heap, kind)?;
         if kind.is_holey() {
             // `length`/capacity can exceed the backing store: those
             // indices are holes
@@ -397,7 +364,7 @@ impl Object {
             // packed: arrays promise capacity covers `length`, so one
             // bounds check suffices; other receivers are bounded by
             // capacity alone
-            if self.is_array_exotic(heap) {
+            if kind.is_array() {
                 if i >= self.length() {
                     return None;
                 }
@@ -493,7 +460,7 @@ impl<'a> Tagged<'a, Value> {
         if !kind.is_array() || !kind.is_dense_elements() || i >= obj.length() {
             return false;
         }
-        let Some(elements) = obj.elements_array(heap) else {
+        let Some(elements) = obj.elements_array_with_kind(heap, kind) else {
             return false;
         };
         if i >= elements.len() {
@@ -529,7 +496,7 @@ impl<'a> Tagged<'a, Value> {
             let parent = obj.callable_parent(heap)?;
             return parent.erase().call_target(heap);
         }
-        if kind.kind() == ObjectKind::CValue {
+        if kind.is_kind(ObjectKind::CValue) {
             // Safety: the map kind is the type witness.
             let value = unsafe { obj.cast::<CValue>() };
             return value
@@ -974,11 +941,9 @@ impl Object {
         receiver: &Handle<'_, Object>,
     ) {
         let obj = receiver.as_tagged(heap);
-        let map = obj.map(heap);
-        if map.kind().is_dictionary_elements() {
+        if obj.map(heap).kind().is_dictionary_elements() {
             return;
         }
-        let map = scope.handle(map);
         let mut entries: Vec<(usize, Handle<'_, Value>)> = Vec::new();
         let obj = receiver.as_tagged(heap);
         if let Some(elements) = obj.elements_array(heap) {
@@ -998,20 +963,10 @@ impl Object {
         for (k, v) in &entries {
             dict = NumberDictionary::insert(heap, scope, &dict, *k, *v, DETAILS_DATA);
         }
-        // the map swap must invalidate chains keyed on the old map
-        Prototype::shape_changed(heap, map.as_tagged(heap), ShapeChange::INVALIDATE_ONLY);
-        let target = Transition::sibling_target(
-            heap,
-            scope,
-            |h| map.as_tagged(h),
-            SiblingChange::Dictionary,
-        );
         let obj = receiver.as_tagged(heap);
         obj.elements
             .set(heap, obj.erase(), dict.as_tagged(heap).erase());
-        obj.header
-            .map
-            .set(heap, obj.erase(), target.as_tagged(heap));
+        Self::promote_elements(heap, scope, *receiver, ElementsKind::Dictionary);
     }
 
     fn densify_elements(
@@ -1025,10 +980,8 @@ impl Object {
         if !map.kind().is_dictionary_elements() {
             return;
         }
-        let map = scope.handle(map);
         let mut entries: Vec<(usize, Handle<'_, Value>)> = Vec::new();
         let mut highest = None;
-        let obj = receiver.as_tagged(heap);
         if let Some(dict) = obj.element_dictionary(heap) {
             dict.for_each_entry(heap, |k, v, _| {
                 entries.push((k, scope.handle(v)));
@@ -1044,15 +997,10 @@ impl Object {
         for (k, v) in &entries {
             elements.as_tagged(heap).set(heap, *k, v.as_tagged(heap));
         }
-        Prototype::shape_changed(heap, map.as_tagged(heap), ShapeChange::INVALIDATE_ONLY);
-        let target =
-            Transition::sibling_target(heap, scope, |h| map.as_tagged(h), SiblingChange::Holey);
         let obj = receiver.as_tagged(heap);
         obj.elements
             .set(heap, obj.erase(), elements.as_tagged(heap).erase());
-        obj.header
-            .map
-            .set(heap, obj.erase(), target.as_tagged(heap));
+        Self::promote_elements(heap, scope, *receiver, ElementsKind::Holey);
     }
 }
 
@@ -1118,72 +1066,6 @@ impl<'a> Tagged<'a, Object> {
             return parent_list_callable(heap, proto, visited);
         }
         callable_value(heap, proto, visited)
-    }
-
-    /// `[[ParameterMap]]`: `None` for unmapped arguments objects.
-    /// Layout of the internal map: `[context, index0, slot0, ...]`; deleted
-    /// entries are holes (the map itself is never observable).
-    pub fn arguments_parameter_map(self, heap: &'a Heap) -> Option<Tagged<'a, FixedArray>> {
-        if !self.map(heap).kind().is_arguments() {
-            return None;
-        }
-        self.slots(heap).at(heap, 0).get_as::<FixedArray>(heap)
-    }
-
-    /// The environment binding an arguments index maps to.
-    pub fn arguments_mapping(
-        self,
-        heap: &'a Heap,
-        index: usize,
-    ) -> Option<(Tagged<'a, ContextObject>, usize)> {
-        let map = self.arguments_parameter_map(heap)?;
-        if map.len() < 3 {
-            return None;
-        }
-        let context = map.at(heap, 0).get_as::<ContextObject>(heap)?;
-        let mut i = 1;
-        while i + 1 < map.len() {
-            if map.at(heap, i).to_i64() == Some(index as i64) {
-                let slot = map.at(heap, i + 1).to_i64()?;
-                return usize::try_from(slot).ok().map(|slot| (context, slot));
-            }
-            i += 2;
-        }
-        None
-    }
-
-    /// `Get(map, P)`: the current value of the mapped parameter binding.
-    pub fn arguments_mapped_value(self, heap: &'a Heap, index: usize) -> Option<Tagged<'a, Value>> {
-        let (context, slot) = self.arguments_mapping(heap, index)?;
-        let slots = context.slots.get(heap);
-        (slot < slots.len()).then(|| slots.at(heap, slot))
-    }
-
-    /// `Set(map, P, V, false)`: writes the mapped parameter binding.
-    pub fn arguments_mapped_set(self, heap: &Heap, index: usize, value: Tagged<'_, Value>) {
-        let Some((context, slot)) = self.arguments_mapping(heap, index) else {
-            return;
-        };
-        let slots = context.slots.get(heap);
-        if slot < slots.len() {
-            slots.set(heap, slot, value);
-        }
-    }
-
-    /// `Delete(map, P)`: breaks the index-to-parameter correspondence.
-    pub fn arguments_remove_mapping(self, heap: &Heap, index: usize) {
-        let Some(map) = self.arguments_parameter_map(heap) else {
-            return;
-        };
-        let hole = heap.known().the_hole.get(heap).erase();
-        let mut i = 1;
-        while i + 1 < map.len() {
-            if map.at(heap, i).to_i64() == Some(index as i64) {
-                map.set(heap, i, hole);
-                return;
-            }
-            i += 2;
-        }
     }
 }
 
@@ -1309,19 +1191,13 @@ impl Object {
 
 impl HeapObject for Object {
     const KIND: ObjectKind = ObjectKind::Object;
-
-    fn matches_kind(kind: ObjectKind) -> bool {
-        matches!(
-            kind,
-            ObjectKind::Object
-                | ObjectKind::Array
-                | ObjectKind::ByteArray
-                | ObjectKind::String
-                | ObjectKind::Oddball
-                | ObjectKind::CValue
-                | ObjectKind::ThreadObject
-        )
-    }
+    const KIND_MASK: u64 = (1u64 << ObjectKind::Object as u64)
+        | (1u64 << ObjectKind::Array as u64)
+        | (1u64 << ObjectKind::ByteArray as u64)
+        | (1u64 << ObjectKind::String as u64)
+        | (1u64 << ObjectKind::Oddball as u64)
+        | (1u64 << ObjectKind::CValue as u64)
+        | (1u64 << ObjectKind::ThreadObject as u64);
     type Init<'a> = ObjectInit<'a>;
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
@@ -1504,8 +1380,7 @@ impl Object {
                     enumerable: false,
                     configurable: true,
                 },
-            )
-            .expect("arguments length define"),
+            ),
             "arguments length is configurable"
         );
         let callee_key = heap.known().strings.callee.get_handle(heap, scope);
@@ -1524,8 +1399,7 @@ impl Object {
             },
         };
         assert!(
-            Object::define_own_property_ordinary(heap, scope, obj, callee_key, callee)
-                .expect("arguments callee define"),
+            Object::define_own_property_ordinary(heap, scope, obj, callee_key, callee),
             "fresh arguments object accepts callee"
         );
         assert!(
@@ -1540,8 +1414,7 @@ impl Object {
                     enumerable: false,
                     configurable: true,
                 },
-            )
-            .expect("arguments iterator define"),
+            ),
             "arguments iterator is configurable"
         );
         obj.as_tagged(heap)
@@ -1560,24 +1433,23 @@ impl Object {
         let runtime = state.runtime(vm, heap);
         HostCtx::new(vm, runtime, heap, state).handle_scope(|vm, heap, state, scope| {
             // 1. exotic @@toPrimitive (GetMethod)
+            let sym = heap
+                .known()
+                .to_primitive_symbol
+                .get_handle(heap, &scope)
+                .erase();
             let exotic = scope.handle(Object::get_property(
                 vm,
                 heap,
                 state,
-                value,
-                value,
-                heap.known()
-                    .to_primitive_symbol
-                    .get_handle(heap, &scope)
-                    .erase(),
-                false,
+                crate::GetRequest::new(value, sym),
             )?);
             if exotic.as_tagged(heap) != heap.known().undefined.get(heap)
                 && exotic.as_tagged(heap) != heap.known().null.get(heap)
             {
                 if !exotic.as_tagged(heap).is_callable(heap) {
                     // GetMethod: a non-callable, non-nullish method is a TypeError
-                    bail!(vm, heap, state, VmError::SymbolToPrimitiveNotCallable);
+                    bail!(heap, state, VmError::SymbolToPrimitiveNotCallable);
                 }
                 let s = &heap.known().strings;
                 let hint_string = scope.handle(match hint {
@@ -1595,7 +1467,7 @@ impl Object {
                 return if result.as_tagged(heap).is_primitive(heap) {
                     Ok(result.as_tagged(heap))
                 } else {
-                    bail!(vm, heap, state, VmError::SymbolToPrimitiveNotPrimitive)
+                    bail!(heap, state, VmError::SymbolToPrimitiveNotPrimitive)
                 };
             }
 
@@ -1616,7 +1488,10 @@ impl Object {
             };
             for name in method_names {
                 let method = scope.handle(Object::get_property(
-                    vm, heap, state, value, value, name, false,
+                    vm,
+                    heap,
+                    state,
+                    crate::GetRequest::new(value, name),
                 )?);
                 if !method.as_tagged(heap).is_callable(heap) {
                     continue;
@@ -1630,7 +1505,7 @@ impl Object {
                 }
                 // object result: try the next method name
             }
-            bail!(vm, heap, state, VmError::CannotConvertObjectToPrimitive)
+            bail!(heap, state, VmError::CannotConvertObjectToPrimitive)
         })
     }
 
@@ -1645,7 +1520,7 @@ impl Object {
             let v = scope.handle(Self::to_primitive(vm, heap, state, value, Hint::Number)?);
             v.as_tagged(heap)
                 .to_number(heap)
-                .ok_or_else(|| Errors::throw(vm, heap, state, VmError::CannotConvertToNumber))
+                .ok_or_else(|| Errors::throw(heap, state, VmError::CannotConvertToNumber))
         })
     }
 
@@ -1727,7 +1602,7 @@ impl Object {
             let interned = match scope.cast::<DenseString>(heap, stringified.as_tagged(heap)) {
                 Some(s) => vm.interner().intern_value(heap, &scope, &s),
                 // ToString never yields a non-string.
-                None => bail!(vm, heap, state, VmError::CannotConvertSymbolToString),
+                None => bail!(heap, state, VmError::CannotConvertSymbolToString),
             };
             let word = interned.as_tagged(heap);
             // canonical index strings name the same property as their
@@ -1772,7 +1647,7 @@ impl Object {
         callable: Handle<'_, Value>,
     ) -> Result<bool> {
         if !callable.as_tagged(heap).is_callable(heap) {
-            bail!(vm, heap, state, VmError::InstanceofRightNotCallable);
+            bail!(heap, state, VmError::InstanceofRightNotCallable);
         }
         // OrdinaryHasInstance step 3: a non-object is never an instance.
         if object.as_tagged(heap).is_primitive(heap) {
@@ -1781,22 +1656,21 @@ impl Object {
         // 4. P = Get(C, "prototype") — full [[Get]]; a getter may run user
         // code and move the heap, so only its result has to be rooted here
         state.handle_scope(|scope| {
+            let proto_key = heap
+                .known()
+                .strings
+                .prototype
+                .get_handle(heap, &scope)
+                .erase();
             let proto = scope.handle(Object::get_property(
                 vm,
                 heap,
                 state,
-                callable,
-                callable,
-                heap.known()
-                    .strings
-                    .prototype
-                    .get_handle(heap, &scope)
-                    .erase(),
-                false,
+                crate::GetRequest::new(callable, proto_key),
             )?);
             // 5. P must be an object
             if proto.as_tagged(heap).is_primitive(heap) {
-                bail!(vm, heap, state, VmError::FunctionPrototypeNotObject);
+                bail!(heap, state, VmError::FunctionPrototypeNotObject);
             }
             Ok(Self::has_proto_in_chain(
                 heap,
@@ -1850,12 +1724,17 @@ impl Object {
             .get_handle(heap, scope)
             .erase();
         let proto = scope.handle(Object::get_property(
-            vm, heap, state, new_target, new_target, proto_name, false,
+            vm,
+            heap,
+            state,
+            crate::GetRequest::new(new_target, proto_name),
         )?);
         let obj = scope.handle(heap.new_object(scope, map, slots));
         // a non-object `newTarget.prototype` falls back to the map's own one
-        if let Some(proto) = scope.cast::<Object>(heap, proto.as_tagged(heap)) {
-            Object::set_prototype(vm, heap, state, scope, obj, proto.erase())?;
+        if let Some(proto) = scope.cast::<Object>(heap, proto.as_tagged(heap))
+            && let Err(err) = Object::set_prototype_ordinary(heap, scope, obj, proto.erase())
+        {
+            bail!(heap, state, err);
         }
         Ok(obj)
     }
@@ -1865,9 +1744,9 @@ impl Object {
     /// hole for derived class constructors — run the target's `[[Construct]]`
     /// with `args`, and prefer an object result.
     pub fn construct_forward<'a>(
-        vm: &VM,
+        vm: &'a VM,
         heap: &'a mut Heap,
-        state: &ThreadState,
+        state: &'a ThreadState,
         target: Handle<'_, Value>,
         args: &[Handle<'_, Value>],
         new_target: Handle<'_, Value>,
@@ -1878,19 +1757,7 @@ impl Object {
             .as_heap_object()
             .is_some_and(|function| function.map(heap).kind().is_bound());
         if is_bound {
-            let value = match HostCtx::enter_bound(
-                vm,
-                runtime,
-                heap,
-                state,
-                target,
-                args,
-                Some(new_target),
-            ) {
-                Ok(value) => extend_lifetime!(heap, value),
-                Err(err) => raise_runtime(heap, err),
-            };
-            return Ok(value);
+            return HostCtx::enter_bound(vm, runtime, heap, state, target, args, Some(new_target));
         }
         state.handle_scope(|scope| {
             let derived = target
@@ -1922,12 +1789,7 @@ impl Object {
             if result.as_tagged(heap).is_primitive(heap) {
                 if derived {
                     // a derived constructor may only return objects
-                    bail!(
-                        vm,
-                        heap,
-                        state,
-                        VmError::DerivedConstructorReturnedNonObject
-                    );
+                    bail!(heap, state, VmError::DerivedConstructorReturnedNonObject);
                 }
                 return Ok(receiver.as_tagged(heap));
             }
