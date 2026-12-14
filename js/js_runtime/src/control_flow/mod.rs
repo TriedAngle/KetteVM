@@ -1443,13 +1443,7 @@ fn create_arguments<'a>(
             .collect();
         let function = scope.handle(state.stack().callable(heap, base).erase());
         let parameter_map = if mapped {
-            let Some(context) = state
-                .stack()
-                .context(heap, base)
-                .get_as::<ContextObject>(heap)
-            else {
-                bail!(heap, state, VmError::InvalidOperandType);
-            };
+            let context = state.stack().context(heap, base);
             let mut entries: Vec<Handle<'_, Dynamic>> =
                 Vec::with_capacity(1 + (args.len().saturating_sub(1) / 2) * 2);
             entries.push(scope.handle(context.erase()));

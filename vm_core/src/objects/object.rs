@@ -1,12 +1,12 @@
 use crate::{
-    AccessorPair, Atom, AtomicGcSlot, CValue, CallableInfoObject, ContextObject, Convert,
+    AccessorPair, Atom, AtomicGcSlot, CValue, CallableInfoObject, Code, ContextObject, Convert,
     DETAILS_ACCESSOR, DETAILS_CONFIGURABLE, DETAILS_DATA, DETAILS_ENUMERABLE, DETAILS_WRITABLE,
-    DenseString, Dynamic, EdgeVisitable, ElementsKind, FixedArray, Float, FunctionKind, GcObject,
-    GcSlot, Handle, HandleScope, HandleSlice, Header, Heap, HeapObject, HeapObjectRaw, HeapRef,
-    Hint, HostCtx, Key, Map, MapInit, MapKind, Name, NameDictionary, NativeIndex, NumberDictionary,
-    NumberDictionaryInit, Object, ObjectKind, PropertyDescriptor, Prototype, RawValue, Result,
-    SlotName, Smi, StringRef, Symbol, ThreadState, VM, Value, Visitor, VmError, WrapperKind, bail,
-    errors::Errors,
+    DenseString, Dynamic, EdgeVisitable, ElementsKind, FixedArray, Float, FunctionDataVal,
+    FunctionKind, GcObject, GcSlot, Handle, HandleScope, HandleSlice, Header, Heap, HeapObject,
+    HeapObjectRaw, HeapRef, Hint, HostCtx, Key, Map, MapInit, MapKind, Name, NameDictionary,
+    NativeIndex, NumberDictionary, NumberDictionaryInit, Object, ObjectKind, PropertyDescriptor,
+    Prototype, RawValue, Result, SlotName, Smi, StringRef, Symbol, ThreadState, VM, Value, Visitor,
+    VmError, WrapperKind, bail, errors::Errors,
 };
 use core::alloc::Layout;
 
@@ -393,6 +393,7 @@ pub enum CallTarget<'h> {
         target: HeapRef<'h, BaseObject>,
         info: HeapRef<'h, CallableInfoObject>,
         context: HeapRef<'h, ContextObject>,
+        code: HeapRef<'h, Code>,
         kind: FunctionKind,
     },
     Native(NativeIndex),
@@ -516,34 +517,22 @@ impl<'h> Value<'h> {
             });
         }
         let slots = obj.slots(heap);
-        let info_raw = slots.at(heap, 0).raw();
-        debug_assert!(info_raw.is_strong_ptr());
-        let info = unsafe {
-            HeapRef::from_non_null(core::ptr::NonNull::new_unchecked(
-                info_raw.raw_addr() as *mut CallableInfoObject
-            ))
+        let info_obj = slots.at(heap, 0).as_object()?;
+        debug_assert!(info_obj.is::<CallableInfoObject>(heap));
+        let info = unsafe { info_obj.cast_unchecked::<CallableInfoObject>() };
+        let code = match info.function_data(heap) {
+            FunctionDataVal::Native(index) => return Some(CallTarget::Native(index)),
+            FunctionDataVal::Code(code) => code,
         };
-        if let Some(index) = info.native_index(heap) {
-            return Some(CallTarget::Native(index));
-        }
-        let context_raw = slots.at(heap, 1).raw();
-        debug_assert!(context_raw.is_strong_ptr());
-        let context = unsafe {
-            HeapRef::from_non_null(core::ptr::NonNull::new_unchecked(
-                context_raw.raw_addr() as *mut ContextObject
-            ))
-        };
-        let descriptor = info.descriptor();
-        let register_count = (descriptor & 0xffff) as usize;
-        let formal_min = ((descriptor >> 16) & 0xffff) as usize;
-        let kind = FunctionKind::decode(((descriptor >> 32) & 0xf) as i64);
-        debug_assert_eq!(register_count, info.register_count());
-        debug_assert_eq!(formal_min, info.formal_parameter_count() + 1);
-        debug_assert_eq!(kind, info.function_kind());
+        let context_obj = slots.at(heap, 1).as_object()?;
+        debug_assert!(context_obj.is::<ContextObject>(heap));
+        let context = unsafe { context_obj.cast_unchecked::<ContextObject>() };
+        let kind = info.function_kind();
         Some(CallTarget::Bytecode {
             target: obj,
             info,
             context,
+            code,
             kind,
         })
     }

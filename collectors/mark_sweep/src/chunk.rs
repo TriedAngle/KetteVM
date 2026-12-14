@@ -63,14 +63,17 @@ impl ChunkHeader {
             .store(if young { FLAG_YOUNG } else { 0 }, Ordering::Release);
     }
 
+    #[inline(always)]
     pub fn object_base(&self) -> usize {
         self as *const Self as usize + HEADER_SIZE
     }
 
+    #[inline(always)]
     pub fn young(&self) -> bool {
         self.flags.load(Ordering::Acquire) & FLAG_YOUNG != 0
     }
 
+    #[inline(always)]
     fn remembered_index(&self, addr: usize) -> (usize, u32) {
         let bit = (addr - self.object_base()) >> 3;
         debug_assert!(
@@ -80,9 +83,14 @@ impl ChunkHeader {
         (bit >> 6, (bit & 63) as u32)
     }
 
+    #[inline(always)]
     pub fn remember(&self, slot_addr: usize) {
         let (word, bit) = self.remembered_index(slot_addr);
-        self.remembered[word].fetch_or(1 << bit, Ordering::AcqRel);
+        let mask = 1u64 << bit;
+        let slot = &self.remembered[word];
+        if slot.load(Ordering::Relaxed) & mask == 0 {
+            slot.fetch_or(mask, Ordering::Release);
+        }
     }
 
     pub fn remembered_iter(&self, usable: usize) -> impl Iterator<Item = usize> {

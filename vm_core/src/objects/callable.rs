@@ -1,9 +1,9 @@
 #[cfg(feature = "jit")]
 use crate::JitEntry;
 use crate::{
-    Code, DenseString, Dynamic, EdgeVisitable, FeedbackVector, FixedArray, GcObject, GcSlot,
-    Handle, HandlerTable, Header, Heap, HeapObject, HeapRef, LanguageMode, Name, NativeIndex,
-    ObjectKind, Smi, Value, Visitor,
+    Code, DenseString, EdgeVisitable, FeedbackVector, FixedArray, GcObject, GcSlot, GcType, Handle,
+    HandlerTable, Header, Heap, HeapObject, HeapRef, LanguageMode, Name, NativeIndex, ObjectKind,
+    RawValue, Smi, StrongPayload, Value, Visitor,
 };
 use core::alloc::Layout;
 use core::cell::Cell;
@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 /// Packed frame facts and callable flags.
 ///
 /// Layout: `register_count (16) | formal_min (16) | kind (4) | mode (2) |
-/// tail_callable (1)`. `formal_min` is
+/// tail_callable (1) | needs_bind_this (1)`. `formal_min` is
 /// `formal_parameter_count + 1`; the low 32 bits keep the old descriptor
 /// layout used by the inline cache.
 #[derive(Clone, Copy)]
@@ -31,6 +31,7 @@ impl CallableFlags {
     const MODE_SHIFT: u64 = 36;
     const MODE_MASK: u64 = 0x3 << Self::MODE_SHIFT;
     const TAIL_CALLABLE: u64 = 1 << 38;
+    const NEEDS_BIND_THIS: u64 = 1 << 39;
 
     #[inline]
     pub fn new(
@@ -39,6 +40,7 @@ impl CallableFlags {
         kind: FunctionKind,
         mode: u8,
         tail_callable: bool,
+        needs_bind_this: bool,
     ) -> Self {
         debug_assert!(register_count <= u16::MAX as usize);
         debug_assert!((1..=u16::MAX as usize).contains(&formal_min));
@@ -51,6 +53,11 @@ impl CallableFlags {
                 | ((mode as u64 & 0x3) << Self::MODE_SHIFT)
                 | if tail_callable {
                     Self::TAIL_CALLABLE
+                } else {
+                    0
+                }
+                | if needs_bind_this {
+                    Self::NEEDS_BIND_THIS
                 } else {
                     0
                 },
@@ -88,6 +95,11 @@ impl CallableFlags {
     }
 
     #[inline(always)]
+    pub fn is_class_constructor(self) -> bool {
+        ((self.0 & Self::KIND_MASK) >> Self::KIND_SHIFT) >= FunctionKind::BaseClassConstructor as u64
+    }
+
+    #[inline(always)]
     pub fn mode(self) -> u8 {
         ((self.0 & Self::MODE_MASK) >> Self::MODE_SHIFT) as u8
     }
@@ -95,6 +107,11 @@ impl CallableFlags {
     #[inline(always)]
     pub fn tail_callable(self) -> bool {
         self.0 & Self::TAIL_CALLABLE != 0
+    }
+
+    #[inline(always)]
+    pub fn needs_bind_this(self) -> bool {
+        self.0 & Self::NEEDS_BIND_THIS != 0
     }
 
     #[inline(always)]
@@ -169,12 +186,58 @@ impl CallableSourceSpan {
     }
 }
 
+/// Marker for `CallableInfoObject::function_data`: either a `Code` pointer
+/// (bytecode function) or a `Smi` native-registry index (native function).
+pub struct FunctionData;
+
+#[derive(Clone, Copy)]
+pub enum FunctionDataVal<'h> {
+    Code(HeapRef<'h, Code>),
+    Native(NativeIndex),
+}
+
+impl GcType for FunctionData {
+    type Anchored<'h> = FunctionDataVal<'h>;
+
+    #[inline(always)]
+    unsafe fn decode<'h>(raw: RawValue, heap: &'h Heap) -> FunctionDataVal<'h> {
+        if let Some(smi) = Smi::decode(raw) {
+            debug_assert!(smi.value() >= 0);
+            FunctionDataVal::Native(NativeIndex(smi.value() as usize))
+        } else {
+            debug_assert!(raw.is_strong_ptr());
+            let code = unsafe { <Code as GcType>::decode(raw, heap) };
+            debug_assert!(code.upcast().is::<Code>(heap));
+            FunctionDataVal::Code(code)
+        }
+    }
+
+    #[inline(always)]
+    fn encode<'h>(val: FunctionDataVal<'h>, _heap: &Heap) -> RawValue {
+        match val {
+            FunctionDataVal::Code(code) => code.raw(),
+            FunctionDataVal::Native(index) => Smi::new(index.0 as i64).encode(),
+        }
+    }
+
+    #[inline(always)]
+    fn barrier_value<'h>(raw: RawValue) -> Option<Value<'h>> {
+        if raw.is_ptr() {
+            debug_assert!(raw.is_strong_ptr());
+            Some(unsafe { Value::from_raw_unchecked(raw) })
+        } else {
+            None
+        }
+    }
+}
+impl StrongPayload for FunctionData {}
+
 #[repr(C)]
 pub struct CallableInfoObject {
     pub header: Header,
     /// `function_data`: a `Code` for bytecode functions or a `Smi`
     /// native-registry index for native functions.
-    pub function_data: GcSlot<Dynamic>,
+    pub function_data: GcSlot<FunctionData>,
     pub constants: GcSlot<FixedArray>,
     pub handlers: GcSlot<Option<HandlerTable>>,
     /// Inline-cache state for this function's property-access sites;
@@ -268,6 +331,7 @@ pub enum CallableInfoInit<'a> {
         expected_slots: usize,
         mode: u8,
         tail_callable: bool,
+        needs_bind_this: bool,
         source_unit: u32,
         source_span: bytecode::SourceSpan,
     },
@@ -305,10 +369,12 @@ impl HeapObject for CallableInfoObject {
                 expected_slots,
                 mode,
                 tail_callable,
+                needs_bind_this,
                 source_unit,
                 source_span,
             } => {
-                self.function_data.set(heap, &*self, code.get(heap).erase());
+                self.function_data
+                    .set(heap, &*self, FunctionDataVal::Code(code.get(heap)));
                 self.constants.set(heap, &*self, constants.get(heap));
                 self.flags.set(CallableFlags::new(
                     *register_count,
@@ -316,6 +382,7 @@ impl HeapObject for CallableInfoObject {
                     FunctionKind::Normal,
                     *mode,
                     *tail_callable,
+                    *needs_bind_this,
                 ));
                 self.metadata
                     .set(CallableMetadata::new(0, *expected_slots, *source_unit));
@@ -328,10 +395,10 @@ impl HeapObject for CallableInfoObject {
             }
             CallableInfoInit::Native { index, mode } => {
                 self.function_data
-                    .set(heap, &*self, Smi::new(index.0 as i64).into_value());
+                    .set(heap, &*self, FunctionDataVal::Native(*index));
                 self.constants.set(heap, &*self, empty);
                 self.flags
-                    .set(CallableFlags::new(0, 1, FunctionKind::Normal, *mode, false));
+                    .set(CallableFlags::new(0, 1, FunctionKind::Normal, *mode, false, false));
                 self.metadata.set(CallableMetadata::new(0, 0, 0));
                 self.source_span.set(CallableSourceSpan::new(0, 0));
                 self.handlers.clear(heap);
@@ -379,17 +446,27 @@ impl CallableInfoObject {
         self.flags.get().formal_min()
     }
 
+    #[inline(always)]
+    pub fn function_data<'a>(&self, heap: &'a Heap) -> FunctionDataVal<'a> {
+        self.function_data.get(heap)
+    }
+
     /// The native-registry index when this is a native function.
-    #[inline]
+    #[inline(always)]
     pub fn native_index(&self, heap: &Heap) -> Option<NativeIndex> {
-        let smi = Smi::decode(self.function_data.get(heap).raw())?;
-        usize::try_from(smi.value()).ok().map(NativeIndex)
+        match self.function_data.get(heap) {
+            FunctionDataVal::Native(index) => Some(index),
+            FunctionDataVal::Code(_) => None,
+        }
     }
 
     /// The instruction stream when this is a bytecode function.
-    #[inline]
+    #[inline(always)]
     pub fn code<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, Code>> {
-        self.function_data.get(heap).get_as::<Code>(heap)
+        match self.function_data.get(heap) {
+            FunctionDataVal::Code(code) => Some(code),
+            FunctionDataVal::Native(_) => None,
+        }
     }
 
     #[cfg(feature = "jit")]
@@ -421,8 +498,18 @@ impl CallableInfoObject {
     }
 
     #[inline(always)]
+    pub fn needs_bind_this(&self) -> bool {
+        self.flags.get().needs_bind_this()
+    }
+
+    #[inline(always)]
     pub fn function_kind(&self) -> FunctionKind {
         self.flags.get().kind()
+    }
+
+    #[inline(always)]
+    pub fn is_class_constructor(&self) -> bool {
+        self.flags.get().is_class_constructor()
     }
 
     #[inline(always)]

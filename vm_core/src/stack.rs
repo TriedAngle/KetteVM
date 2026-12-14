@@ -1,6 +1,6 @@
 use crate::{
-    BaseObject, CallableInfoObject, Code, Dynamic, EdgeVisitable, FeedbackVector, FixedArray,
-    Handle, HandleSlice, Heap, HeapRef, RawValue, Register, Smi, Value, Visitor,
+    BaseObject, CallableInfoObject, Code, ContextObject, Dynamic, EdgeVisitable, FeedbackVector,
+    FixedArray, Handle, HandleSlice, Heap, HeapRef, RawValue, Register, Smi, Value, Visitor,
 };
 use core::cell::{Cell, UnsafeCell};
 
@@ -27,10 +27,12 @@ const _: () = assert!(
 /// The pushed frame's function facts (from a `CallTarget::Bytecode`
 /// destructure or a call-IC hit); the frame facts (`register_count`,
 /// `formal_min`) decode from the info object's packed descriptor.
+#[derive(Clone, Copy)]
 pub struct Callee<'h> {
-    pub callable: Value<'h>,
+    pub callable: HeapRef<'h, BaseObject>,
     pub info: HeapRef<'h, CallableInfoObject>,
-    pub context: Value<'h>,
+    pub context: HeapRef<'h, ContextObject>,
+    pub code: HeapRef<'h, Code>,
 }
 
 /// A stamped view into a moving stack buffer. Debug builds bump the
@@ -218,13 +220,6 @@ impl FrameHeader {
         &self.callable
     }
 
-    /// The context slot, for in-place reads/writes by callers that
-    /// cannot route through [`Self::context`].
-    #[inline(always)]
-    pub fn context_slot(&self) -> &Register {
-        &self.context
-    }
-
     /// The `new.target` slot, for in-place reads/writes by callers that
     /// cannot route through [`Self::new_target`].
     #[inline(always)]
@@ -244,8 +239,21 @@ impl FrameHeader {
     }
 
     #[inline(always)]
-    pub fn context<'h>(&self, heap: &'h Heap) -> Value<'h> {
-        self.context.get(heap)
+    pub fn context<'h>(&self, heap: &'h Heap) -> HeapRef<'h, ContextObject> {
+        let raw = self.context.raw();
+        debug_assert!(raw.is_strong_ptr());
+        let ctx = unsafe {
+            HeapRef::from_non_null(core::ptr::NonNull::new_unchecked(
+                raw.raw_addr() as *mut ContextObject
+            ))
+        };
+        debug_assert!(ctx.upcast().is::<ContextObject>(heap));
+        ctx
+    }
+
+    #[inline(always)]
+    pub fn set_context(&self, context: HeapRef<'_, ContextObject>) {
+        self.context.store(context.erase());
     }
 
     #[inline(always)]
@@ -288,12 +296,13 @@ impl FrameHeader {
         Some(unsafe { HeapRef::from_non_null(ptr) })
     }
 
-    /// The suspended caller's anchor, resume pc and handler pc.
+    /// The suspended caller's anchor, encoded resume pc (negative iff the call
+    /// crossed runtimes), and handler pc.
     #[inline(always)]
-    pub fn saved(&self) -> (usize, usize, usize) {
+    pub fn saved(&self) -> (usize, i64, usize) {
         (
             self.saved_base.read_smi().value() as usize,
-            self.saved_pc.read_smi().value() as usize,
+            self.saved_pc.read_smi().value(),
             self.saved_handler_pc.read_smi().value() as usize,
         )
     }
@@ -305,6 +314,14 @@ enum Params<'h, 'b> {
 }
 
 impl Params<'_, '_> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match self {
+            Params::Window(args) => args.count,
+            Params::Values(values) => values.len(),
+        }
+    }
+
     fn to_values(&self, heap: &Heap) -> Vec<RawValue> {
         match self {
             Params::Window(args) => (0..args.count).map(|i| args.get(heap, i).raw()).collect(),
@@ -312,13 +329,30 @@ impl Params<'_, '_> {
         }
     }
 
-    fn write_to(&self, stack: &Stack, anchor: usize) {
+    #[inline(always)]
+    unsafe fn write_to(&self, slots: *mut Register, anchor: usize) {
         match self {
             Params::Window(args) => {
                 args.check();
-                stack.copy_params(anchor, args.ptr, args.count)
+                unsafe {
+                    core::ptr::copy(
+                        args.ptr.as_ptr().cast::<Register>(),
+                        slots.add(anchor),
+                        args.count,
+                    );
+                }
             }
-            Params::Values(values) => stack.write_params(anchor, values),
+            Params::Values(values) => {
+                if !values.is_empty() {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            values.as_ptr().cast::<Register>(),
+                            slots.add(anchor),
+                            values.len(),
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -521,7 +555,7 @@ impl Stack {
         proto_obj.map(heap).kind().is_constructor().then_some(proto)
     }
 
-    pub fn context<'h>(&self, heap: &'h Heap, base: usize) -> Value<'h> {
+    pub fn context<'h>(&self, heap: &'h Heap, base: usize) -> HeapRef<'h, ContextObject> {
         self.frame_header(base).context(heap)
     }
 
@@ -542,6 +576,11 @@ impl Stack {
         self.slot_unchecked(Self::slot_of(base, i)).get(heap)
     }
 
+    #[inline(always)]
+    pub fn set_reg(&self, base: usize, i: i32, value: Value<'_>) {
+        self.slot_unchecked(Self::slot_of(base, i)).store(value);
+    }
+
     #[inline]
     pub fn args(&self, base: usize, reg_base: i32, count: usize) -> Args {
         if count == 0 {
@@ -558,14 +597,38 @@ impl Stack {
         callee: Callee<'_>,
         new_target: Value<'_>,
         args: Args,
+        cross_runtime: bool,
     ) -> Option<FrameMeta> {
-        self.push_frame_with(
+        self.push_frame_with::<true>(
             heap,
             caller,
             callee,
             new_target,
-            args.count,
             Params::Window(args),
+            cross_runtime,
+        )
+    }
+
+    /// Push a frame with parameter values directly if the stack has room;
+    /// returns `None` without growing (so leaf call handlers can tail-call their
+    /// slow path without a `bl` to `push_frame_grow`).
+    #[inline(always)]
+    pub fn try_push_frame_values_fast(
+        &self,
+        heap: &Heap,
+        caller: FrameMeta,
+        callee: Callee<'_>,
+        new_target: Value<'_>,
+        values: &[Value<'_>],
+        cross_runtime: bool,
+    ) -> Option<FrameMeta> {
+        self.push_frame_with::<false>(
+            heap,
+            caller,
+            callee,
+            new_target,
+            Params::Values(values),
+            cross_runtime,
         )
     }
 
@@ -577,61 +640,154 @@ impl Stack {
         callee: Callee<'_>,
         new_target: Value<'_>,
         values: &[Value<'_>],
+        cross_runtime: bool,
     ) -> Option<FrameMeta> {
-        self.push_frame_with(
+        self.push_frame_with::<true>(
             heap,
             caller,
             callee,
             new_target,
-            values.len(),
             Params::Values(values),
+            cross_runtime,
         )
     }
 
     #[inline(always)]
-    fn push_frame_with(
+    fn push_frame_with<const GROW: bool>(
         &self,
         heap: &Heap,
         caller: FrameMeta,
         callee: Callee<'_>,
         new_target: Value<'_>,
-        count: usize,
         params: Params<'_, '_>,
+        cross_runtime: bool,
     ) -> Option<FrameMeta> {
         let (register_count, formal_min) = callee.info.frame_facts();
+        let count = params.len();
         let padded = count.max(formal_min);
         let low = self.top();
         let needed = low + register_count + HEADER_SLOTS + padded;
-        let staged = if needed > self.capacity() {
-            let staged = params.to_values(heap);
-            if !self.grow(heap, needed) {
+        if needed > self.capacity() {
+            if !GROW {
                 return None;
             }
-            Some(staged)
-        } else {
-            None
-        };
+            return self.push_frame_grow(heap, caller, callee, new_target, params, cross_runtime);
+        }
         let anchor = low + register_count + HEADER_SLOTS;
-        match &staged {
-            Some(values) => self.write_raw(anchor, values),
-            None => params.write_to(self, anchor),
-        }
-        let undefined = self.undefined.get(heap);
-        for i in count..padded {
-            self.slot_unchecked(anchor + i).store(undefined);
-        }
-        for i in 0..register_count {
-            self.slot_unchecked(low + i).store(undefined);
-        }
-        self.set_top(anchor + padded);
-        Some(self.init_frame_header(
+        let slots = self.slots_ptr();
+        unsafe { params.write_to(slots, anchor) };
+        Some(self.finish_frame_push(
             heap,
-            anchor,
-            &callee,
+            slots,
+            caller,
+            callee,
             new_target,
             count,
-            caller,
             register_count,
+            padded,
+            low,
+            anchor,
+            cross_runtime,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn finish_frame_push(
+        &self,
+        heap: &Heap,
+        slots: *mut Register,
+        caller: FrameMeta,
+        callee: Callee<'_>,
+        new_target: Value<'_>,
+        count: usize,
+        register_count: usize,
+        padded: usize,
+        low: usize,
+        anchor: usize,
+        cross_runtime: bool,
+    ) -> FrameMeta {
+        let undefined = self.undefined.get(heap);
+        // Safety: caller verified `anchor + padded <= self.capacity()` and `low + register_count <= anchor`.
+        unsafe {
+            for i in count..padded {
+                (*slots.add(anchor + i)).store(undefined);
+            }
+            for i in 0..register_count {
+                (*slots.add(low + i)).store(undefined);
+            }
+        }
+        self.set_top(anchor + padded);
+        let info = callee.info;
+        debug_assert!(info.code(heap).is_some_and(|c| c.ptr_eq(callee.code)));
+        let smi = |v: usize| Smi::new(v as i64).into_value();
+        let saved_pc = if cross_runtime {
+            Smi::new(!(caller.pc as i64)).into_value()
+        } else {
+            smi(caller.pc)
+        };
+        let header = unsafe {
+            FrameHeader {
+                regcount: Register::from_value(smi(register_count)),
+                saved_handler_pc: Register::from_value(smi(caller.handler_pc)),
+                saved_pc: Register::from_value(saved_pc),
+                saved_base: Register::from_value(smi(caller.base)),
+                feedback: Register::from_value(Value::from_raw_unchecked(info.feedback.raw())),
+                constants: Register::from_value(info.constants.get(heap).erase()),
+                code: Register::from_value(callee.code.erase()),
+                new_target: Register::from_value(new_target),
+                context: Register::from_value(callee.context.erase()),
+                argc: Register::from_value(smi(count)),
+                callable: Register::from_value(callee.callable.erase()),
+            }
+        };
+        unsafe {
+            slots
+                .add(anchor - HEADER_SLOTS)
+                .cast::<FrameHeader>()
+                .write(header)
+        };
+        FrameMeta {
+            base: anchor,
+            pc: 0,
+            handler_pc: 0,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_frame_grow(
+        &self,
+        heap: &Heap,
+        caller: FrameMeta,
+        callee: Callee<'_>,
+        new_target: Value<'_>,
+        params: Params<'_, '_>,
+        cross_runtime: bool,
+    ) -> Option<FrameMeta> {
+        let (register_count, formal_min) = callee.info.frame_facts();
+        let count = params.len();
+        let padded = count.max(formal_min);
+        let low = self.top();
+        let needed = low + register_count + HEADER_SLOTS + padded;
+        let staged = params.to_values(heap);
+        if !self.grow(heap, needed) {
+            return None;
+        }
+        let anchor = low + register_count + HEADER_SLOTS;
+        self.write_raw(anchor, &staged);
+        Some(self.finish_frame_push(
+            heap,
+            self.slots_ptr(),
+            caller,
+            callee,
+            new_target,
+            count,
+            register_count,
+            padded,
+            low,
+            anchor,
+            cross_runtime,
         ))
     }
 
@@ -656,17 +812,6 @@ impl Stack {
                 self.slot_unchecked(dst + index)
                     .store(Value::from_raw_unchecked(*value));
             }
-        }
-    }
-
-    #[inline(always)]
-    fn copy_params(&self, dst: usize, src: core::ptr::NonNull<RawValue>, count: usize) {
-        unsafe {
-            core::ptr::copy(
-                src.as_ptr().cast::<Register>(),
-                self.slots_ptr().add(dst),
-                count,
-            );
         }
     }
 
@@ -788,58 +933,32 @@ impl Stack {
         (needed > self.top()).then_some(needed)
     }
 
+    /// Pop the current frame and return `(caller_base, raw_pc, handler_pc)`
+    /// where `raw_pc < 0` marks a cross-runtime return (`!raw_pc` is the pc).
     #[inline(always)]
-    pub fn pop_frame(&self, base: usize) -> FrameMeta {
+    pub fn pop_frame_raw(&self, base: usize) -> (usize, i64, usize) {
         let header = self.frame_header(base);
         self.set_top(base - HEADER_SLOTS - header.regcount());
-        let (caller, pc, handler_pc) = header.saved();
-        FrameMeta {
-            base: caller,
-            pc,
-            register_count: self.regcount(caller),
-            handler_pc,
-        }
+        header.saved()
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    fn init_frame_header(
-        &self,
-        heap: &Heap,
-        anchor: usize,
-        callee: &Callee<'_>,
-        new_target: Value<'_>,
-        argc: usize,
-        caller: FrameMeta,
-        register_count: usize,
-    ) -> FrameMeta {
-        let info = callee.info;
-        let code = info.code(heap).expect("bytecode frame requires Code");
-        let constants = info.constants.get(heap);
-        let feedback = info.feedback.raw();
-        let smi = |v: usize| Smi::new(v as i64).into_value();
-        let header = unsafe {
-            FrameHeader {
-                regcount: Register::from_value(smi(register_count)),
-                saved_handler_pc: Register::from_value(smi(caller.handler_pc)),
-                saved_pc: Register::from_value(smi(caller.pc)),
-                saved_base: Register::from_value(smi(caller.base)),
-                feedback: Register::from_value(Value::from_raw_unchecked(feedback)),
-                constants: Register::from_value(constants.erase()),
-                code: Register::from_value(code.erase()),
-                new_target: Register::from_value(new_target),
-                context: Register::from_value(callee.context),
-                argc: Register::from_value(smi(argc)),
-                callable: Register::from_value(callee.callable),
-            }
+    pub fn pop_frame(&self, base: usize) -> (FrameMeta, bool) {
+        let (caller, raw_pc, handler_pc) = self.pop_frame_raw(base);
+        let crossed = raw_pc < 0;
+        let pc = if crossed {
+            (!raw_pc) as usize
+        } else {
+            raw_pc as usize
         };
-        unsafe { self.frame_header_ptr(anchor).write(header) };
-        FrameMeta {
-            base: anchor,
-            pc: 0,
-            register_count,
-            handler_pc: 0,
-        }
+        (
+            FrameMeta {
+                base: caller,
+                pc,
+                handler_pc,
+            },
+            crossed,
+        )
     }
 }
 
@@ -862,7 +981,6 @@ pub struct FrameMeta {
     pub base: usize,
     /// Resume pc for normal returns.
     pub pc: usize,
-    pub register_count: usize,
     /// Pc used for exception handler lookup when unwinding
     pub handler_pc: usize,
 }
@@ -873,7 +991,6 @@ impl FrameMeta {
     pub const ROOT: FrameMeta = FrameMeta {
         base: 0,
         pc: 0,
-        register_count: 0,
         handler_pc: 0,
     };
 }

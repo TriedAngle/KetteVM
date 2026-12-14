@@ -178,6 +178,9 @@ pub struct FunctionMeta {
     /// JS-visible `length`: parameters before the first default/rest/pattern.
     pub length: u32,
     pub strict: bool,
+    /// Non-strict function observing `this`: call entry must apply
+    /// OrdinaryCallBindThis (nullish -> global object, primitive -> wrapper).
+    pub needs_bind_this: bool,
     pub span: SourceSpan,
 }
 
@@ -962,7 +965,6 @@ impl FnBuilder {
 
     acc_void!(test_typeof, TestTypeof);
     acc_void!(negate, Negate);
-    acc_void!(bind_this, BindThis);
 
     // -- control flow -----------------------------------------------------------------
 
@@ -1099,6 +1101,10 @@ impl FnBuilder {
         self.emit_jump_op(Opcode::JumpIfNullish, target);
     }
 
+    pub fn jump_if_not_nullish(&mut self, target: Label) {
+        self.emit_jump_op(Opcode::JumpIfNotNullish, target);
+    }
+
     // -- exceptions ----------------------------------------------------------------------
 
     /// Return the accumulator to the caller.
@@ -1125,6 +1131,7 @@ impl FnBuilder {
                     | Opcode::JumpIfFalsy
                     | Opcode::JumpIfNotUndefined
                     | Opcode::JumpIfNullish
+                    | Opcode::JumpIfNotNullish
             ),
             "{op:?} must go through the label/jump methods"
         );
@@ -1209,6 +1216,7 @@ impl FnBuilder {
             feedback_count: self.feedback_slots,
             expected_slots: self.expected_slots,
             strict: meta.strict,
+            needs_bind_this: meta.needs_bind_this,
             tail_callable: false,
             span: meta.span,
             source: self

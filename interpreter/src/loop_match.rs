@@ -296,8 +296,8 @@ fn start<'h>(
             target,
             info,
             context,
+            code,
             kind,
-            ..
         }) => {
             if new_target.is_none() && kind.is_class_constructor() {
                 bail!(heap, state, VmError::ClassConstructorCalled);
@@ -316,16 +316,19 @@ fn start<'h>(
             if let Some(entry) = jit_entry {
                 vm.jit().note_call(heap, entry);
             }
+            let needs_bind_this = new_target.is_none() && info.needs_bind_this();
             let frame = match stack.push_frame_values(
                 heap,
                 FrameMeta::ROOT,
                 Callee {
-                    callable: target.erase(),
+                    callable: target,
                     info,
-                    context: context.erase(),
+                    context,
+                    code,
                 },
                 new_target_value,
                 args.as_values(),
+                false,
             ) {
                 Some(frame) => frame,
                 None => {
@@ -337,6 +340,9 @@ fn start<'h>(
             }
             state.set_frame_base(frame.base);
             state.set_frame_active(true);
+            if needs_bind_this {
+                utils::bind_this_on_enter(vm, heap, state, frame.base)?;
+            }
 
             let mut ctx = Ctx::new(vm, state, heap, frame.base);
             #[cfg(feature = "jit")]
@@ -356,38 +362,87 @@ fn match_dispatch<'h>(ctx: &mut Ctx<'h>) -> Result<Acc> {
 }
 
 #[cfg(not(debug_assertions))]
-fn run_dispatch<'h>(ctx: &mut Ctx<'h>, mut ip: *const u8, mut acc: Acc) -> Result<Acc> {
-    let mut regs = ctx.regs();
+#[cold]
+#[inline(never)]
+fn handle_special<'h>(
+    ctx: &mut Ctx<'h>,
+    ip: &mut *const u8,
+    regs: &mut Regs,
+    acc: &mut Acc,
+    frame_base: &mut usize,
+) -> bool {
+    if ip.is_null() {
+        return true;
+    }
+    if let Some(pc) = ctx.take_reload() {
+        *regs = ctx.regs();
+        *frame_base = ctx.frame_base();
+        *ip = offset(ctx, pc);
+        return false;
+    }
+    match unwind(ctx, ctx.throw_pc()) {
+        Unwind::Caught { pc, ex } => {
+            *acc = Acc::set(ex);
+            *frame_base = ctx.frame_base();
+            *regs = ctx.regs();
+            ctx.reload_code();
+            *ip = offset(ctx, pc);
+            false
+        }
+        Unwind::Escaped => {
+            *acc = Acc::EXCEPTION;
+            true
+        }
+    }
+}
+
+#[cfg(not(debug_assertions))]
+#[repr(C)]
+struct DispatchState {
+    ip: *const u8,
+    _pad0: u64,
+    acc: Acc,
+    _pad1: u64,
+    regs: Regs,
+    _pad2: u64,
+    frame_base: usize,
+}
+
+#[cfg(not(debug_assertions))]
+fn run_dispatch<'h>(ctx: &mut Ctx<'h>, ip: *const u8, acc: Acc) -> Result<Acc> {
+    // Keep hot dispatch locals 16-byte separated so LLVM never pairs them
+    // into a 16-byte stp/ldp that stalls store-to-load forwarding on ARM64.
+    let mut s = DispatchState {
+        ip,
+        _pad0: 0,
+        acc,
+        _pad1: 0,
+        regs: ctx.regs(),
+        _pad2: 0,
+        frame_base: ctx.frame_base(),
+    };
     let roots = RootsArg::new(ctx.vm().known());
-    let mut frame_base = ctx.frame_base();
     loop {
-        step::<1>(ctx, &mut ip, &mut regs, &mut acc, &mut frame_base, roots);
-
-        // A null successor is become's `return acc`: the execution is done.
-        if ip.is_null() {
-            return Ok(acc);
+        // Both null (return) and throw_ptr (usize::MAX) wrap into <= 1.
+        if (s.ip as usize).wrapping_add(1) <= 1
+            && handle_special(
+                ctx,
+                &mut s.ip,
+                &mut s.regs,
+                &mut s.acc,
+                &mut s.frame_base,
+            )
+        {
+            return Ok(s.acc);
         }
-
-        if ip == throw_ptr() {
-            if let Some(pc) = ctx.take_reload() {
-                regs = ctx.regs();
-                frame_base = ctx.frame_base();
-                ip = offset(ctx, pc);
-                continue;
-            }
-            match unwind(ctx, ctx.throw_pc()) {
-                Unwind::Caught { pc, ex } => {
-                    acc = Acc::set(ex);
-                    frame_base = ctx.frame_base();
-                    regs = ctx.regs();
-                    ctx.reload_code();
-                    ip = offset(ctx, pc);
-                }
-                Unwind::Escaped => {
-                    return Ok(Acc::EXCEPTION);
-                }
-            }
-        }
+        step::<1>(
+            ctx,
+            &mut s.ip,
+            &mut s.regs,
+            &mut s.acc,
+            &mut s.frame_base,
+            roots,
+        );
     }
 }
 
@@ -414,7 +469,7 @@ fn step<'h, const STRIDE: usize>(
         JumpIfFalsy => handler::match_op_jump_if_falsy::<STRIDE>,
         JumpIfNotUndefined => handler::match_op_jump_if_not_undefined::<STRIDE>,
         JumpIfNullish => handler::match_op_jump_if_nullish::<STRIDE>,
-        BindThis => handler::match_op_bind_this::<STRIDE>,
+        JumpIfNotNullish => handler::match_op_jump_if_not_nullish::<STRIDE>,
         JumpLoop => op_jump_loop::<STRIDE>,
         Return => regs step_return::<STRIDE>,
         CallNoFeedback => regs op_call_no_feedback::<STRIDE>,
@@ -532,32 +587,20 @@ pub fn call_enter<'h>(
     roots: RootsArg<'h>,
 ) -> *const u8 {
     match staged {
-        Err(e) => raise!(ctx, acc, pc, e),
-        Ok(StagedCall::Frame) => {
+        Ok(StagedCall::Frame { code_ptr, .. }) => {
             set_acc!(acc, roots.undefined.get_value(ctx.heap()));
-            ctx.code_ptr()
+            code_ptr
         }
-        #[cfg(feature = "jit")]
-        Ok(StagedCall::Jit { code }) => utils::enter_compiled(ctx, code),
-        Ok(StagedCall::Native {
-            rt,
-            callee_reg,
-            staged,
-        }) => {
-            let regs = ctx.regs();
-            let v = ctx.call_native(rt, callee_reg, staged);
-            reenter_result!(ctx, regs, acc, pc, next_pc, v)
-        }
-        Ok(StagedCall::Proxy { callee_reg, staged }) => {
-            let regs = ctx.regs();
-            let v = utils::proxy_apply_staged(ctx, callee_reg, staged);
-            reenter!(ctx, regs, acc, pc, next_pc, v)
-        }
-        Ok(StagedCall::Bound { callee_reg, staged }) => {
-            let regs = ctx.regs();
-            let v = utils::bound_apply_staged(ctx, callee_reg, staged);
-            reenter!(ctx, regs, acc, pc, next_pc, v)
-        }
+        other => match utils::finish_non_frame_call(ctx, other) {
+            utils::NonFrameOutcome::Enter { code_ptr, .. } => {
+                set_acc!(acc, roots.undefined.get_value(ctx.heap()));
+                code_ptr
+            }
+            utils::NonFrameOutcome::Return(v) => {
+                let regs = ctx.regs();
+                reenter!(ctx, regs, acc, pc, next_pc, v)
+            }
+        },
     }
 }
 
@@ -613,6 +656,7 @@ pub fn op_call<'h, const STRIDE: usize>(
     let callee = regs.get(ops.signed::<0>(), ctx.heap());
     let staged = utils::call_window_start::<STRIDE>(
         ctx,
+        regs,
         roots,
         pc,
         ops.unsigned::<3>(),
@@ -661,15 +705,16 @@ pub fn op_call_function<'h, const STRIDE: usize, const ARGC: usize>(
         0 => {
             decode!(CallFunction0, ip, ctx, ops, _next, pc, next_pc);
             let callee = regs.get(ops.signed::<0>(), ctx.heap());
+            let recv = roots.undefined.get_value(ctx.heap());
             let staged = utils::call_scatter_start::<STRIDE, false>(
                 ctx,
+                regs,
                 roots,
                 pc,
                 ops.unsigned::<1>(),
                 ops.signed::<0>(),
                 callee,
-                roots.undefined.get_value(ctx.heap()),
-                &[],
+                &[recv],
             );
             call_enter!(ctx, acc, pc, next_pc, roots, staged)
         }
@@ -677,15 +722,16 @@ pub fn op_call_function<'h, const STRIDE: usize, const ARGC: usize>(
             decode!(CallFunction1, ip, ctx, ops, _next, pc, next_pc);
             let callee = regs.get(ops.signed::<0>(), ctx.heap());
             let arg0 = regs.get(ops.signed::<1>(), ctx.heap());
+            let recv = roots.undefined.get_value(ctx.heap());
             let staged = utils::call_scatter_start::<STRIDE, false>(
                 ctx,
+                regs,
                 roots,
                 pc,
                 ops.unsigned::<2>(),
                 ops.signed::<0>(),
                 callee,
-                roots.undefined.get_value(ctx.heap()),
-                &[arg0][..1],
+                &[recv, arg0],
             );
             call_enter!(ctx, acc, pc, next_pc, roots, staged)
         }
@@ -694,15 +740,16 @@ pub fn op_call_function<'h, const STRIDE: usize, const ARGC: usize>(
             let callee = regs.get(ops.signed::<0>(), ctx.heap());
             let arg0 = regs.get(ops.signed::<1>(), ctx.heap());
             let arg1 = regs.get(ops.signed::<2>(), ctx.heap());
+            let recv = roots.undefined.get_value(ctx.heap());
             let staged = utils::call_scatter_start::<STRIDE, false>(
                 ctx,
+                regs,
                 roots,
                 pc,
                 ops.unsigned::<3>(),
                 ops.signed::<0>(),
                 callee,
-                roots.undefined.get_value(ctx.heap()),
-                &[arg0, arg1][..2],
+                &[recv, arg0, arg1],
             );
             call_enter!(ctx, acc, pc, next_pc, roots, staged)
         }
@@ -724,13 +771,13 @@ pub fn op_call_method<'h, const STRIDE: usize, const ARGC: usize>(
             let recv = regs.get(ops.signed::<1>(), ctx.heap());
             let staged = utils::call_scatter_start::<STRIDE, true>(
                 ctx,
+                regs,
                 roots,
                 pc,
                 ops.unsigned::<2>(),
                 ops.signed::<0>(),
                 callee,
-                recv,
-                &[],
+                &[recv],
             );
             call_enter!(ctx, acc, pc, next_pc, roots, staged)
         }
@@ -741,13 +788,13 @@ pub fn op_call_method<'h, const STRIDE: usize, const ARGC: usize>(
             let arg0 = regs.get(ops.signed::<2>(), ctx.heap());
             let staged = utils::call_scatter_start::<STRIDE, true>(
                 ctx,
+                regs,
                 roots,
                 pc,
                 ops.unsigned::<3>(),
                 ops.signed::<0>(),
                 callee,
-                recv,
-                &[arg0][..1],
+                &[recv, arg0],
             );
             call_enter!(ctx, acc, pc, next_pc, roots, staged)
         }
@@ -759,13 +806,13 @@ pub fn op_call_method<'h, const STRIDE: usize, const ARGC: usize>(
             let arg1 = regs.get(ops.signed::<3>(), ctx.heap());
             let staged = utils::call_scatter_start::<STRIDE, true>(
                 ctx,
+                regs,
                 roots,
                 pc,
                 ops.unsigned::<4>(),
                 ops.signed::<0>(),
                 callee,
-                recv,
-                &[arg0, arg1][..2],
+                &[recv, arg0, arg1],
             );
             call_enter!(ctx, acc, pc, next_pc, roots, staged)
         }
@@ -789,11 +836,7 @@ pub fn op_return<'h, const STRIDE: usize>(
     // A frame pushed by `Construct` carries the callee in `new.target`.
     let constructing = {
         let heap = ctx.heap();
-        let new_target = ctx
-            .stack()
-            .frame_header(ctx.frame_base())
-            .new_target_slot()
-            .get(heap);
+        let new_target = regs.frame_header().new_target_slot().get(heap);
         new_target != roots.undefined.get_value(heap)
     };
 
@@ -804,8 +847,8 @@ pub fn op_return<'h, const STRIDE: usize>(
             let this_val = regs.get(0, heap);
             if this_val == roots.the_hole.get_value(heap) {
                 // A derived constructor escaped without initializing `this`.
-                let caller = ctx.stack().pop_frame(ctx.frame_base());
-                ctx.switch_frame(caller.base);
+                let (caller, crossed) = ctx.stack().pop_frame(ctx.frame_base());
+                ctx.switch_frame_return(caller.base, crossed);
                 let _ = ctx.throw(VmError::UninitializedVariable);
                 ctx.set_throw_pc(caller.pc);
                 return throw_ptr();
@@ -816,9 +859,9 @@ pub fn op_return<'h, const STRIDE: usize>(
         }
     }
 
-    let caller = ctx.stack().pop_frame(ctx.frame_base());
-    ctx.switch_frame(caller.base);
-    offset(ctx, caller.pc)
+    let (caller, crossed) = ctx.stack().pop_frame(ctx.frame_base());
+    let (code_ptr, _regs) = ctx.switch_frame_return(caller.base, crossed);
+    dispatch!(unsafe { code_ptr.add(caller.pc) })
 }
 
 #[inline(always)]
@@ -927,14 +970,14 @@ pub fn step_binary_op<'h, const STRIDE: usize>(
         let arg = regs.get(arg_reg, heap);
         utils::call_scatter_start_sized::<STRIDE, true, false>(
             ctx,
+            regs,
             roots,
             pc,
             next_pc - pc,
             0,
             callee_reg,
             callee,
-            recv,
-            &[arg],
+            &[recv, arg],
         )
     });
     call_enter!(ctx, acc, pc, next_pc, roots, staged)
@@ -967,14 +1010,14 @@ pub fn step_unary_op<'h, const STRIDE: usize>(
         let recv = regs.get(recv_reg, heap);
         utils::call_scatter_start_sized::<STRIDE, true, false>(
             ctx,
+            regs,
             roots,
             pc,
             next_pc - pc,
             0,
             callee_reg,
             callee,
-            recv,
-            &[],
+            &[recv],
         )
     });
     call_enter!(ctx, acc, pc, next_pc, roots, staged)

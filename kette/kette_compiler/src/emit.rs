@@ -279,6 +279,7 @@ impl<'a> FunctionGen<'a> {
                 kind: CallableKind::Method,
                 length: self.frame.params.len() as u32,
                 strict: true,
+                needs_bind_this: false,
                 span,
             })
             .expect("kette function builder invariants");

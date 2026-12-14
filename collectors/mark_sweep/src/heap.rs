@@ -202,6 +202,7 @@ impl MarkSweepState {
         self.reservation.contains(addr) && self.header_of(addr).young()
     }
 
+    #[inline(always)]
     pub fn write_barrier(&self, host: Word, slot: &RawCell, value: Word) {
         let value_addr = (value & !TAG_MASK) as usize;
         let value_young =

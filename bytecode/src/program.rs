@@ -384,6 +384,8 @@ pub struct Function {
     /// body. Seeds constructor object preallocation.
     pub expected_slots: u32,
     pub strict: bool,
+    /// Whether call entry must perform OrdinaryCallBindThis on `this`.
+    pub needs_bind_this: bool,
     /// Whether a tail call to this function may reuse the current frame
     /// when the callee is the frame's own callable.
     pub tail_callable: bool,

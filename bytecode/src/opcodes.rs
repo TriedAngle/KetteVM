@@ -383,12 +383,10 @@ define_opcodes! {
     CallMethod1 { operands: [Register, Register, Register, Index], acc: writes, indices: [Unchecked, Unchecked, Unchecked, Feedback] },          // callee, receiver, arg0, fb -> acc
     CallMethod2 { operands: [Register, Register, Register, Register, Index], acc: writes, indices: [Unchecked, Unchecked, Unchecked, Unchecked, Feedback] }, // callee, receiver, arg0, arg1, fb -> acc
 
-    /// jump when acc is `undefined` or `null` (`??=` short-circuit)
+    /// jump when acc is `undefined` or `null`
     JumpIfNullish { operands: [Immediate], acc: reads, indices: [Unchecked] },
-
-    /// OrdinaryCallBindThis for a non-strict function: convert the receiver
-    /// in place (nullish -> global object, primitive -> wrapper).
-    BindThis { operands: [], indices: [] },
+    /// jump when acc is neither `undefined` nor `null`
+    JumpIfNotNullish { operands: [Immediate], acc: reads, indices: [Unchecked] },
 
     /// `receiver[name](arg)`: the receiver's operator method. The method
     /// lookup is cached on the receiver map; the call target resolves

@@ -566,7 +566,9 @@ impl Register {
 
     #[inline(always)]
     pub fn read_smi(&self) -> Smi {
-        Smi::decode(RawValue::from_bits(self.0.load())).expect("register holds a Smi")
+        let raw = RawValue::from_bits(self.0.load());
+        debug_assert!(raw.is_smi(), "register holds a Smi");
+        Smi::new((raw.to_bits() as i64) >> 1)
     }
 
     #[inline(always)]
@@ -938,8 +940,15 @@ impl Heap {
     }
 
     #[inline(always)]
+    pub fn try_new_float_in<'h>(&'h mut self, roots: &WellKnown, f: f64) -> Option<Value<'h>> {
+        self.try_allocate_raw::<Float>((Some(roots), f))
+            .map(|value| value.erase())
+    }
+
+    #[inline(always)]
     pub fn try_new_float<'h>(&'h mut self, f: f64) -> Option<Value<'h>> {
-        self.try_allocate_raw::<Float>(f).map(|value| value.erase())
+        self.try_allocate_raw::<Float>((None, f))
+            .map(|value| value.erase())
     }
 
     #[inline(always)]

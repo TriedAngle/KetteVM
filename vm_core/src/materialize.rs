@@ -209,6 +209,7 @@ fn materialize_function<'s>(
             expected_slots: function.expected_slots as usize,
             mode: mode_from_strict(function.strict),
             tail_callable: function.tail_callable,
+            needs_bind_this: function.needs_bind_this,
             source_unit: unit_id,
             source_span: function.span,
         },

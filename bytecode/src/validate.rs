@@ -129,7 +129,8 @@ pub fn validate_function(f: &Function, program_len: usize) -> Result<(), Validat
             Opcode::JumpIfTruthy
             | Opcode::JumpIfFalsy
             | Opcode::JumpIfNotUndefined
-            | Opcode::JumpIfNullish => {
+            | Opcode::JumpIfNullish
+            | Opcode::JumpIfNotNullish => {
                 jumps.push(JumpSite {
                     pc,
                     op,

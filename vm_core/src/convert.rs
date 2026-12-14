@@ -1,6 +1,7 @@
 use crate::{
-    BaseObject, DenseString, Dynamic, Float, Handle, HandleScope, Heap, Object, Result, StringData,
-    StringRef, Symbol, ThreadState, Utf8String, VM, Value, VmError, WrapperKind, bail, flatten,
+    BaseObject, DenseString, Dynamic, Float, Handle, HandleScope, Heap, HeapRef, Map, Object,
+    Result, StringData, StringRef, Symbol, ThreadState, Utf8String, VM, Value, VmError,
+    WrapperKind, bail, flatten,
 };
 
 /// ToPrimitive hint (ES 7.1.1).
@@ -14,12 +15,26 @@ pub enum Hint {
 pub struct Convert;
 
 impl<'h> Value<'h> {
-    #[inline]
-    pub fn as_number(self, heap: &Heap) -> Option<f64> {
+    /// Decode a `Smi` or `Float` using a pre-loaded `float_map` (avoids
+    /// chasing `map -> kind` on float arithmetic hot paths).
+    #[inline(always)]
+    pub fn as_number_with_map(self, heap: &Heap, float_map: HeapRef<'_, Map>) -> Option<f64> {
         if let Some(i) = self.to_i64() {
             return Some(i as f64);
         }
-        self.get_as::<Float>(heap).map(|f| f.value)
+        let obj = self.as_object()?;
+        if obj.map(heap) == float_map {
+            // Safety: `float_map` is exclusively assigned to `Float` objects.
+            let f = unsafe { obj.cast_unchecked::<Float>() };
+            Some(f.value)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_number(self, heap: &Heap) -> Option<f64> {
+        self.as_number_with_map(heap, heap.known().float_map.get(heap))
     }
 
     #[inline]

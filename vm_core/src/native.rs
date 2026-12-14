@@ -292,5 +292,5 @@ impl Default for NativeRegistry {
 pub fn frame_context_value<'h>(state: &ThreadState, heap: &'h Heap) -> Option<Value<'h>> {
     state
         .is_frame_active()
-        .then(|| state.stack.context(heap, state.frame_base()))
+        .then(|| state.stack.context(heap, state.frame_base()).erase())
 }

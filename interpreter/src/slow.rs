@@ -7,16 +7,18 @@ use handler_derive::handler_tail_call as handler;
 use vm_core::{
     AccessorInfo, AccessorPair, Args, BaseObject, CallInfo, Compare, ContextInit, ContextObject,
     Convert, DefineRequest, DenseString, Dynamic, Errors, FixedArray, GetRequest, Handle,
-    HandleScope, Heap, HeapRef, Hint, Hit, HostCtx, InlineCache, Key, LanguageMode, LoadRecord,
-    Lookup, LookupMode, MissMode, Name, ParentMode, PartialDescriptor, PropertyDescriptor,
-    Prototype, Proxy, ProxyObject, Range, Realm, SetApplied, SetRequest, Site, SlotName, Smi,
-    StoreKind, StoreOp, StoreProbe, StoreSemantics, StringRef, ThreadState, Thrown, VM, Value,
-    VmError, bail, extend_lifetime, global_lexical_get, global_lexical_get_in, global_lexical_set,
-    global_lexical_set_in, record_global_lexical,
+    HandleScope, Heap, HeapRef, Hint, Hit, HostCtx, InlineCache, Key, LanguageMode, LoadProbe,
+    LoadRecord, Lookup, LookupMode, MissMode, Name, ParentMode, PartialDescriptor,
+    PropertyDescriptor, Prototype, Proxy, ProxyObject, Range, Realm, SetApplied, SetRequest, Site,
+    SlotName, Smi, StoreKind, StoreOp, StoreProbe, StoreSemantics, StringRef, ThreadState, Thrown,
+    VM, Value, VmError, bail, extend_lifetime, global_lexical_get, global_lexical_get_in,
+    global_lexical_set, global_lexical_set_in, record_global_lexical,
 };
 
 #[cfg(not(feature = "fast"))]
 use crate::{Acc, Ctx};
+#[cfg(all(feature = "fast", feature = "star_fusion"))]
+use crate::star_lookahead;
 #[cfg(feature = "fast")]
 use crate::{Acc, Ctx, TableArg, throw_dispatch};
 #[cfg(feature = "fast")]
@@ -604,17 +606,8 @@ pub fn slow_compare_jump(frame: Frame) {
         let heap = frame.ctx().heap();
         let lhs = frame.acc();
         let other = frame.regs().get(r, heap);
-        // These two comparisons are common enough to keep out of the
-        // generic coercion path, but they belong here (cold) rather than
-        // in the interpreted Smi fast path.
         let special = if cmp == 1 {
             Some(Compare::strict_equal(heap, lhs, other))
-        } else if cmp == 0 {
-            let null = heap.known().null.get(heap).erase();
-            let undefined = heap.known().undefined.get(heap).erase();
-            let lhs_null = lhs.ptr_eq(null) || lhs.ptr_eq(undefined);
-            let other_null = other.ptr_eq(null) || other.ptr_eq(undefined);
-            (lhs_null || other_null).then_some(lhs_null && other_null)
         } else {
             None
         };
@@ -650,7 +643,11 @@ pub fn slow_compare_jump(frame: Frame) {
             }
         }
     };
-    let boolean = Convert::boolean(frame.ctx().heap(), b);
+    let boolean = if b {
+        roots.true_object.get_value(frame.ctx().heap())
+    } else {
+        roots.false_object.get_value(frame.ctx().heap())
+    };
     frame.set_acc(boolean);
     frame.ctx().reload_code();
     let code = frame.ctx().code_ptr();
@@ -676,12 +673,7 @@ pub fn slow_create_block_context(frame: Frame) {
     let state = frame.ctx().state();
     let val = state.handle_scope(|scope| {
         let heap = frame.ctx().heap_mut();
-        let outer = scope
-            .cast::<ContextObject>(
-                heap,
-                state.stack().frame_header(base).context_slot().get(heap),
-            )
-            .expect("frame context slot holds a ContextObject");
+        let outer = scope.handle(state.stack().frame_header(base).context(heap));
         let slots = if count == 0 {
             roots.empty_fixed_array.get_handle(heap, &scope)
         } else {
@@ -909,27 +901,6 @@ fn load_keyed_body<'a>(
             Err(e) => return Err(Thrown),
         };
         Ok(out.get(heap))
-    }
-}
-
-#[handler(BindThis)]
-#[cold]
-pub fn slow_bind_this(frame: Frame) {
-    let pc = frame.pc();
-    let vm = frame.ctx().vm();
-    let state = frame.ctx().state();
-    let converted = state.handle_scope(|scope| {
-        let recv = scope.handle(frame.regs().get(0, frame.ctx().heap()));
-        Convert::this_value(vm, frame.ctx().heap_mut(), state, recv)
-    });
-    match converted {
-        Ok(value) => {
-            frame.regs().set(0, value);
-            reenter!(pc)
-        }
-        Err(Thrown) => {
-            reenter!(pc, Err(Thrown))
-        }
     }
 }
 
@@ -1277,6 +1248,72 @@ macro_rules! named_load_slow {
 }
 
 named_load_slow!(LoadNamedProperty, slow_named_load);
+
+/// Cold tail for `LoadNamedProperty`: runs full IC probe (poly tail, getters,
+/// non-existent), primitive IC, and stub cache before falling back to
+/// `slow_named_load`.
+#[handler(LoadNamedProperty)]
+#[cold]
+pub fn slow_named_load_dispatch(frame: Frame) {
+    let heap = frame.ctx().heap();
+    let recv = frame.regs().get(frame.signed::<0>(), heap);
+    let fb = frame.unsigned::<2>();
+    let mut hit = match frame.regs().frame_header().feedback(heap) {
+        Some(vector) => InlineCache::probe_load(heap, Site { vector, slot: fb }, recv),
+        None => LoadProbe::Miss,
+    };
+    if matches!(hit, LoadProbe::Miss) {
+        let realm = frame.ctx().realm();
+        if (!recv.is_ptr() || realm.is_some())
+            && let Some(vector) = frame.regs().frame_header().feedback(heap)
+        {
+            hit = InlineCache::probe_primitive(heap, Site { vector, slot: fb }, recv, realm);
+        }
+        if matches!(hit, LoadProbe::Miss) {
+            let name = frame
+                .regs()
+                .frame_header()
+                .callable(heap)
+                .constant_slot_name(heap, frame.unsigned::<1>());
+            hit = InlineCache::probe_stub_load(heap, recv, name, realm);
+        }
+    }
+    match hit {
+        LoadProbe::Value(v) => {
+            frame.set_acc(v);
+            next!()
+        }
+        LoadProbe::Getter(getter) => {
+            frame.set_acc(getter);
+            tail!(slow_named_getter)
+        }
+        LoadProbe::NativeGetter(accessor) => {
+            frame.set_acc(accessor);
+            tail!(slow_named_native_getter)
+        }
+        LoadProbe::NotFound => {
+            frame.set_acc(roots.undefined.get_value(heap));
+            next!()
+        }
+        LoadProbe::Miss => {
+            tail!(slow_named_load)
+        }
+    }
+}
+
+#[handler(LoadContextSlot)]
+#[cold]
+pub fn slow_invalid_load_context_slot(frame: Frame) {
+    let _ = frame.ctx().throw(VmError::InvalidOperandType);
+    tail!(throw_dispatch)
+}
+
+#[handler(StoreContextSlot)]
+#[cold]
+pub fn slow_invalid_store_context_slot(frame: Frame) {
+    let _ = frame.ctx().throw(VmError::InvalidOperandType);
+    tail!(throw_dispatch)
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn global_load_body<'a>(

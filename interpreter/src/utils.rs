@@ -5,11 +5,11 @@ use core::ptr::NonNull;
 #[cfg(feature = "jit")]
 use vm_core::JitCode;
 use vm_core::{
-    Acc, Args, BaseObject, CallHit, CallInfo, CallProbe, CallRecord, CallTarget, Callee, Dynamic,
-    ErasedRuntimeState, Errors, FeedbackVector, FunctionKind, GetRequest, Handle, HandleScope,
-    HandleSlice, Heap, HeapRef, HostCtx, InlineCache, LoadFeedback, LoadProbe, LoadRecord,
-    MissMode, NativeIndex, Proxy, ProxyObject, Result as VmResult, Site, ThreadState, Thrown, VM,
-    Value, VmError, WellKnown, bail,
+    Acc, Args, BaseObject, CallHit, CallInfo, CallProbe, CallRecord, CallTarget, Callee, Convert,
+    Dynamic, ErasedRuntimeState, Errors, FeedbackVector, FunctionKind, GetRequest, Handle,
+    HandleScope, HandleSlice, Heap, HeapRef, HostCtx, InlineCache, LoadFeedback, LoadProbe,
+    LoadRecord, MissMode, NativeIndex, Proxy, ProxyObject, Result as VmResult, RuntimeId, Site,
+    ThreadState, Thrown, VM, Value, VmError, WellKnown, bail,
 };
 
 /// Invoke a native function object from `execute`: `args` is the call
@@ -41,7 +41,10 @@ pub fn call_native_target<'a>(
 /// The outcome of a call-site start helper.
 pub enum StagedCall {
     /// a frame was pushed and made current: enter it at pc 0
-    Frame,
+    Frame { code_ptr: *const u8, regs: Regs },
+    /// a frame was pushed and made current, but its sloppy `this` receiver is a
+    /// non-nullish primitive that must be boxed with `ToObject` before pc 0
+    BoxThis,
     /// a frame was pushed and the callee has a compiled native entry
     #[cfg(feature = "jit")]
     Jit { code: NonNull<JitCode> },
@@ -56,6 +59,66 @@ pub enum StagedCall {
     Proxy { callee_reg: i32, staged: Args },
     /// a bound function over a staged window
     Bound { callee_reg: i32, staged: Args },
+}
+
+/// Outcome of `finish_non_frame_call`: either enter the pushed callee frame at
+/// pc 0 (after boxing sloppy primitive `this`) or resume the caller with `acc`.
+pub enum NonFrameOutcome {
+    Enter {
+        code_ptr: *const u8,
+        #[cfg(feature = "fast")]
+        regs: Regs,
+    },
+    Return(Acc),
+}
+
+/// Complete a non-bytecode `StagedCall` (box-this, native, proxy, bound, JIT,
+/// or fault) out of line so bytecode call handlers stay compact.
+#[inline(never)]
+pub fn finish_non_frame_call(
+    ctx: &mut Ctx<'_>,
+    result: Result<StagedCall, CallFault>,
+) -> NonFrameOutcome {
+    match result {
+        Ok(StagedCall::Frame { .. }) => unreachable!("handled inline"),
+        Ok(StagedCall::BoxThis) => {
+            let vm = ctx.vm();
+            let state = ctx.state();
+            let base = ctx.frame_base();
+            let ok = bind_this_on_enter(vm, ctx.heap_mut(), state, base);
+            ctx.reload_code();
+            match ok {
+                Ok(()) => {
+                    #[cfg(feature = "jit")]
+                    if let Some(entry) = ctx.jit_entry()
+                        && let Some(code) = unsafe { entry.as_ref() }.code()
+                    {
+                        enter_compiled(ctx, code);
+                    }
+                    NonFrameOutcome::Enter {
+                        code_ptr: ctx.code_ptr(),
+                        #[cfg(feature = "fast")]
+                        regs: ctx.regs(),
+                    }
+                }
+                Err(Thrown) => NonFrameOutcome::Return(Acc::EXCEPTION),
+            }
+        }
+        #[cfg(feature = "jit")]
+        Ok(StagedCall::Jit { code }) => enter_compiled(ctx, code),
+        Ok(StagedCall::Native {
+            rt,
+            callee_reg,
+            staged,
+        }) => NonFrameOutcome::Return(Acc::from_result(ctx.call_native(rt, callee_reg, staged))),
+        Ok(StagedCall::Proxy { callee_reg, staged }) => {
+            NonFrameOutcome::Return(proxy_apply_staged(ctx, callee_reg, staged))
+        }
+        Ok(StagedCall::Bound { callee_reg, staged }) => {
+            NonFrameOutcome::Return(bound_apply_staged(ctx, callee_reg, staged))
+        }
+        Err(fault) => NonFrameOutcome::Return(throw_fault(ctx, fault)),
+    }
 }
 
 /// Enter a compiled native body on the live interpreter frame.
@@ -89,21 +152,41 @@ pub fn throw_fault(ctx: &mut Ctx<'_>, fault: CallFault) -> Acc {
     }
 }
 
-/// Push a callee frame (facts from a `CallTarget::Bytecode` destructure
-/// or a call-IC hit; the caller is the current frame) and switch to it.
-/// Entry is at pc 0 with the accumulator seeded undefined.
+/// Bind sloppy `this` on a newly entered root frame (`HostCtx::enter`).
+pub fn bind_this_on_enter(
+    vm: &VM,
+    heap: &mut Heap,
+    state: &ThreadState,
+    base: usize,
+) -> VmResult<()> {
+    let stack = state.stack();
+    let recv = stack.reg(heap, base, 0);
+    if recv.is_object(heap) {
+        return Ok(());
+    }
+    if recv.is_nullish(heap) {
+        stack.set_reg(base, 0, vm.known().global_object.get(heap).erase());
+        return Ok(());
+    }
+    state.handle_scope(|scope| {
+        let r = scope.handle(stack.reg(heap, base, 0));
+        let bound = Convert::this_value(vm, heap, state, r)?;
+        stack.set_reg(base, 0, bound);
+        Ok(())
+    })
+}
+
 #[inline(always)]
-pub fn push_callee_frame<'a>(
-    x: &'a Ctx<'_>,
+fn finish_callee_frame<const SAME_RUNTIME: bool>(
+    x: &Ctx<'_>,
     roots: RootsArg<'_>,
-    pc: usize,
-    size: usize,
     callee: Callee<'_>,
-    args: Args,
+    frame_base: usize,
+    cross_runtime: bool,
 ) -> Result<StagedCall, CallFault> {
-    let meta = x.caller_meta(pc + size, pc);
     let heap = x.heap();
-    let undefined = roots.undefined.get_value(heap);
+    let bytecode = callee.code;
+    let code_ptr = bytecode.as_ptr();
     #[cfg(feature = "jit")]
     let jit_entry = callee.info.jit_entry();
     // Safety: JIT entries are VM-owned and outlive every callable reference.
@@ -113,24 +196,123 @@ pub fn push_callee_frame<'a>(
     if let Some(entry) = jit_entry {
         x.vm().jit().note_call(heap, entry);
     }
-    // the pushed frame's code, straight from the callee's info:
-    // `push_frame` does not allocate, so it cannot go stale
-    let bytecode = callee.info.as_ref().code(heap).expect("bytecode callee");
-    let Some(frame) = x.stack().push_frame(heap, meta, callee, undefined, args) else {
-        return Err(CallFault::Raise(VmError::StackOverflow));
+    let regs = if SAME_RUNTIME {
+        debug_assert_eq!(bytecode.as_ref().runtime(), x.runtime_id());
+        x.switch_frame_same_runtime(frame_base, code_ptr)
+    } else {
+        x.switch_frame_code(
+            frame_base,
+            code_ptr,
+            bytecode.as_ref().runtime(),
+            cross_runtime,
+        )
     };
-    x.switch_frame_code(frame.base, bytecode.as_ptr(), bytecode.as_ref().runtime());
     #[cfg(feature = "jit")]
     x.set_jit_entry(jit_entry);
+    if callee.info.needs_bind_this() {
+        let recv = regs.get(0, heap);
+        if !recv.is_object(heap) {
+            if recv.is_nullish(heap) {
+                regs.set(0, roots.global_object.get_value(heap));
+            } else {
+                return Ok(StagedCall::BoxThis);
+            }
+        }
+    }
     #[cfg(feature = "jit")]
     if let Some(code) = jit {
         return Ok(StagedCall::Jit { code });
     }
-    Ok(StagedCall::Frame)
+    Ok(StagedCall::Frame { code_ptr, regs })
+}
+
+/// Push a callee frame (from a `CallTarget::Bytecode` destructure or a
+/// call-IC hit; the caller is the current frame) and switch to it.
+/// `SAME_RUNTIME` omits the runtime comparison when the caller already proved
+/// the callee runs in the current runtime.
+#[inline(always)]
+pub fn push_callee_frame<'a, const SAME_RUNTIME: bool>(
+    x: &'a Ctx<'_>,
+    roots: RootsArg<'_>,
+    pc: usize,
+    size: usize,
+    callee: Callee<'_>,
+    args: Args,
+) -> Result<StagedCall, CallFault> {
+    let heap = x.heap();
+    let cross_runtime = !SAME_RUNTIME && callee.code.as_ref().runtime() != x.runtime_id();
+    let Some(frame) = x.stack().push_frame(
+        heap,
+        x.caller_meta(pc + size, pc),
+        callee,
+        roots.undefined.get_value(heap),
+        args,
+        cross_runtime,
+    ) else {
+        return Err(CallFault::Raise(VmError::StackOverflow));
+    };
+    finish_callee_frame::<SAME_RUNTIME>(x, roots, callee, frame.base, cross_runtime)
+}
+
+/// Leaf-safe scattered-call fast path: monomorphic or fast megamorphic
+/// same-runtime bytecode hit with room on the current stack buffer.
+/// Returns `None` on any miss, native/proxy/bound target, JIT entry, non-object
+/// sloppy receiver, or stack growth so the caller tail-calls the slow handler.
+#[cfg(feature = "fast")]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub fn try_call_scatter_fast(
+    x: &Ctx<'_>,
+    regs: Regs,
+    roots: RootsArg<'_>,
+    pc: usize,
+    size: usize,
+    fb: usize,
+    callee: Value<'_>,
+    values: &[Value<'_>],
+) -> Option<(*const u8, Regs)> {
+    let heap = x.heap();
+    let vector = regs.frame_header().feedback(heap)?;
+    let CallProbe::Bytecode(CallHit {
+        target,
+        info,
+        context,
+        code,
+    }) = vector.probe_call(heap, fb, callee, x.runtime_id())
+    else {
+        return None;
+    };
+    #[cfg(feature = "jit")]
+    if info.jit_entry().is_some() {
+        return None;
+    }
+    if info.needs_bind_this() && !values[0].is_object(heap) {
+        return None;
+    }
+    let frame = x.stack().try_push_frame_values_fast(
+        heap,
+        x.caller_meta(pc + size, pc),
+        Callee {
+            callable: target,
+            info,
+            context,
+            code,
+        },
+        roots.undefined.get_value(heap),
+        values,
+        false,
+    )?;
+    let code_ptr = code.as_ptr();
+    debug_assert_eq!(code.as_ref().runtime(), x.runtime_id());
+    let new_regs = x.switch_frame_same_runtime(frame.base, code_ptr);
+    #[cfg(feature = "jit")]
+    x.set_jit_entry(None);
+    Some((code_ptr, new_regs))
 }
 
 /// Push with parameters as values: stored straight into the callee's
-/// parameter slots, no intermediate staging window.
+/// parameter slots, no intermediate staging window. Always same-runtime
+/// (called only after a same-runtime `CallProbe::Bytecode` hit).
 #[inline(always)]
 pub fn push_callee_frame_values<'a>(
     x: &'a Ctx<'_>,
@@ -140,33 +322,18 @@ pub fn push_callee_frame_values<'a>(
     callee: Callee<'_>,
     values: &[Value<'_>],
 ) -> Result<StagedCall, CallFault> {
-    let meta = x.caller_meta(pc + size, pc);
     let heap = x.heap();
-    let undefined = roots.undefined.get_value(heap);
-    #[cfg(feature = "jit")]
-    let jit_entry = callee.info.jit_entry();
-    // Safety: JIT entries are VM-owned and outlive every callable reference.
-    #[cfg(feature = "jit")]
-    let jit = jit_entry.and_then(|entry| unsafe { entry.as_ref() }.code());
-    #[cfg(feature = "jit")]
-    if let Some(entry) = jit_entry {
-        x.vm().jit().note_call(heap, entry);
-    }
-    let bytecode = callee.info.as_ref().code(heap).expect("bytecode callee");
-    let Some(frame) = x
-        .stack()
-        .push_frame_values(heap, meta, callee, undefined, values)
-    else {
+    let Some(frame) = x.stack().push_frame_values(
+        heap,
+        x.caller_meta(pc + size, pc),
+        callee,
+        roots.undefined.get_value(heap),
+        values,
+        false,
+    ) else {
         return Err(CallFault::Raise(VmError::StackOverflow));
     };
-    x.switch_frame_code(frame.base, bytecode.as_ptr(), bytecode.as_ref().runtime());
-    #[cfg(feature = "jit")]
-    x.set_jit_entry(jit_entry);
-    #[cfg(feature = "jit")]
-    if let Some(code) = jit {
-        return Ok(StagedCall::Jit { code });
-    }
-    Ok(StagedCall::Frame)
+    finish_callee_frame::<true>(x, roots, callee, frame.base, false)
 }
 
 /// The IC-miss resolution (cold): walk the callee's target and record
@@ -178,6 +345,7 @@ pub fn call_target_miss<'a>(
     feedback: Option<HeapRef<'a, FeedbackVector>>,
     fb: Option<usize>,
     callee: Value<'a>,
+    caller_runtime: RuntimeId,
 ) -> Option<CallTarget<'a>> {
     let target = callee.call_target(heap);
     match &target {
@@ -186,9 +354,17 @@ pub fn call_target_miss<'a>(
                 vector.record_call(heap, fb, callee, CallRecord::Native(*rt));
             }
         }
-        Some(CallTarget::Bytecode { target, info, .. }) => {
+        Some(CallTarget::Bytecode {
+            target,
+            info,
+            code,
+            kind,
+            ..
+        }) => {
             if let (Some(vector), Some(fb)) = (feedback, fb)
                 && target.erase().ptr_eq(callee)
+                && !kind.is_class_constructor()
+                && code.runtime() == caller_runtime
             {
                 vector.record_call(heap, fb, callee, CallRecord::Bytecode(*info));
             }
@@ -227,21 +403,22 @@ pub fn resolve_target<'a>(
             target,
             info,
             context,
+            code,
             kind,
-            ..
         }) => {
             if kind.is_class_constructor() {
                 return Err(CallFault::Raise(VmError::ClassConstructorCalled));
             }
-            push_callee_frame(
+            push_callee_frame::<false>(
                 x,
                 roots,
                 pc,
                 size,
                 Callee {
-                    callable: target.erase(),
+                    callable: target,
                     info,
-                    context: context.erase(),
+                    context,
+                    code,
                 },
                 staged,
             )
@@ -257,17 +434,74 @@ pub fn resolve_target<'a>(
 #[inline(always)]
 pub fn call_scatter_start<'a, const STRIDE: usize, const METHOD: bool>(
     x: &'a Ctx<'_>,
+    regs: Regs,
     roots: RootsArg<'_>,
     pc: usize,
     fb: usize,
     callee_reg: i32,
     callee: Value<'a>,
-    recv: Value<'a>,
-    args: &[Value<'a>],
+    values: &[Value<'a>],
 ) -> Result<StagedCall, CallFault> {
-    let size = (if STRIDE == 2 { 2 } else { 1 }) + STRIDE * (2 + METHOD as usize + args.len());
+    let size = (if STRIDE == 2 { 2 } else { 1 }) + STRIDE * (1 + METHOD as usize + values.len());
     call_scatter_start_sized::<STRIDE, METHOD, true>(
-        x, roots, pc, size, fb, callee_reg, callee, recv, args,
+        x, regs, roots, pc, size, fb, callee_reg, callee, values,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+fn call_scatter_miss<'a>(
+    x: &'a Ctx<'_>,
+    roots: RootsArg<'_>,
+    pc: usize,
+    size: usize,
+    fb: Option<usize>,
+    callee_reg: i32,
+    callee: Value<'a>,
+    values: &[Value<'a>],
+) -> Result<StagedCall, CallFault> {
+    let Some(staged) = x.stack().stage_slice(x.heap(), values) else {
+        return Err(CallFault::Raise(VmError::StackOverflow));
+    };
+    resolve_target(
+        x,
+        roots,
+        pc,
+        size,
+        callee_reg,
+        call_target_miss(x.heap(), x.feedback_ref(x.heap()), fb, callee, x.runtime_id()),
+        staged,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+fn call_window_miss<'a>(
+    x: &'a Ctx<'_>,
+    roots: RootsArg<'_>,
+    pc: usize,
+    size: usize,
+    fb: usize,
+    callee_reg: i32,
+    callee: Value<'a>,
+    staged: Args,
+) -> Result<StagedCall, CallFault> {
+    resolve_target(
+        x,
+        roots,
+        pc,
+        size,
+        callee_reg,
+        call_target_miss(
+            x.heap(),
+            x.feedback_ref(x.heap()),
+            Some(fb),
+            callee,
+            x.runtime_id(),
+        ),
+        staged,
     )
 }
 
@@ -278,22 +512,18 @@ pub fn call_scatter_start<'a, const STRIDE: usize, const METHOD: bool>(
 #[inline(always)]
 pub fn call_scatter_start_sized<'a, const STRIDE: usize, const METHOD: bool, const CACHE: bool>(
     x: &'a Ctx<'_>,
+    regs: Regs,
     roots: RootsArg<'_>,
     pc: usize,
     size: usize,
     fb: usize,
     callee_reg: i32,
     callee: Value<'a>,
-    recv: Value<'a>,
-    args: &[Value<'a>],
+    values: &[Value<'a>],
 ) -> Result<StagedCall, CallFault> {
-    // parameter payload: [receiver, args..]
-    let mut window = [recv; 3];
-    window[1..1 + args.len()].copy_from_slice(args);
-    let values = &window[..1 + args.len()];
     let probe = if CACHE {
-        match x.feedback_ref(x.heap()) {
-            Some(v) => v.probe_call(x.heap(), fb, callee),
+        match regs.frame_header().feedback(x.heap()) {
+            Some(v) => v.probe_call(x.heap(), fb, callee, x.runtime_id()),
             None => CallProbe::Miss,
         }
     } else {
@@ -304,24 +534,20 @@ pub fn call_scatter_start_sized<'a, const STRIDE: usize, const METHOD: bool, con
             target,
             info,
             context,
-            kind,
-        }) => {
-            if kind.is_class_constructor() {
-                return Err(CallFault::Raise(VmError::ClassConstructorCalled));
-            }
-            push_callee_frame_values(
-                x,
-                roots,
-                pc,
-                size,
-                Callee {
-                    callable: target.erase(),
-                    info,
-                    context: context.erase(),
-                },
-                values,
-            )
-        }
+            code,
+        }) => push_callee_frame_values(
+            x,
+            roots,
+            pc,
+            size,
+            Callee {
+                callable: target,
+                info,
+                context,
+                code,
+            },
+            values,
+        ),
         CallProbe::Native(rt) => {
             let Some(staged) = x.stack().stage_slice(x.heap(), values) else {
                 return Err(CallFault::Raise(VmError::StackOverflow));
@@ -332,25 +558,16 @@ pub fn call_scatter_start_sized<'a, const STRIDE: usize, const METHOD: bool, con
                 staged,
             })
         }
-        CallProbe::Miss => {
-            let Some(staged) = x.stack().stage_slice(x.heap(), values) else {
-                return Err(CallFault::Raise(VmError::StackOverflow));
-            };
-            resolve_target(
-                x,
-                roots,
-                pc,
-                size,
-                callee_reg,
-                call_target_miss(
-                    x.heap(),
-                    x.feedback_ref(x.heap()),
-                    if CACHE { Some(fb) } else { None },
-                    callee,
-                ),
-                staged,
-            )
-        }
+        CallProbe::Miss => call_scatter_miss(
+            x,
+            roots,
+            pc,
+            size,
+            if CACHE { Some(fb) } else { None },
+            callee_reg,
+            callee,
+            values,
+        ),
     }
 }
 
@@ -366,7 +583,7 @@ pub fn load_operator(
 ) -> Result<(), CallFault> {
     let heap = ctx.heap();
     let recv = regs.get(recv_reg, heap);
-    let feedback = ctx.feedback_ref(heap);
+    let feedback = regs.frame_header().feedback(heap);
     if let Some(vector) = feedback
         && let LoadProbe::Value(callee) = InlineCache::probe_load(
             heap,
@@ -547,6 +764,7 @@ fn resolve_operator(
 #[inline(always)]
 pub fn call_window_start<'a, const STRIDE: usize>(
     x: &'a Ctx<'_>,
+    regs: Regs,
     roots: RootsArg<'_>,
     pc: usize,
     fb: usize,
@@ -557,8 +775,8 @@ pub fn call_window_start<'a, const STRIDE: usize>(
 ) -> Result<StagedCall, CallFault> {
     let size = (if STRIDE == 2 { 2 } else { 1 }) + STRIDE * const { Opcode::Call.operands().len() };
     let staged = x.stack().window(x.frame_base(), base, count);
-    let probe = match x.feedback_ref(x.heap()) {
-        Some(v) => v.probe_call(x.heap(), fb, callee),
+    let probe = match regs.frame_header().feedback(x.heap()) {
+        Some(v) => v.probe_call(x.heap(), fb, callee, x.runtime_id()),
         None => CallProbe::Miss,
     };
     match probe {
@@ -566,38 +784,26 @@ pub fn call_window_start<'a, const STRIDE: usize>(
             target,
             info,
             context,
-            kind,
-        }) => {
-            if kind.is_class_constructor() {
-                return Err(CallFault::Raise(VmError::ClassConstructorCalled));
-            }
-            push_callee_frame(
-                x,
-                roots,
-                pc,
-                size,
-                Callee {
-                    callable: target.erase(),
-                    info,
-                    context: context.erase(),
-                },
-                staged,
-            )
-        }
+            code,
+        }) => push_callee_frame::<true>(
+            x,
+            roots,
+            pc,
+            size,
+            Callee {
+                callable: target,
+                info,
+                context,
+                code,
+            },
+            staged,
+        ),
         CallProbe::Native(rt) => Ok(StagedCall::Native {
             rt,
             callee_reg,
             staged,
         }),
-        CallProbe::Miss => resolve_target(
-            x,
-            roots,
-            pc,
-            size,
-            callee_reg,
-            call_target_miss(x.heap(), x.feedback_ref(x.heap()), Some(fb), callee),
-            staged,
-        ),
+        CallProbe::Miss => call_window_miss(x, roots, pc, size, fb, callee_reg, callee, staged),
     }
 }
 
@@ -810,8 +1016,8 @@ pub fn construct_start(
         target,
         info,
         context,
+        code,
         kind,
-        ..
     }) = callee_word.call_target(x.heap())
     else {
         return Ok(ConstructStart::Slow);
@@ -820,7 +1026,7 @@ pub fn construct_start(
     if !derived && kind != FunctionKind::Normal && kind != FunctionKind::BaseClassConstructor {
         return Ok(ConstructStart::Slow);
     }
-    let bytecode = info.as_ref().code(x.heap()).expect("bytecode callee");
+    let cross_runtime = code.as_ref().runtime() != x.runtime_id();
     #[cfg(feature = "jit")]
     let jit_entry = info.jit_entry();
     #[cfg(feature = "jit")]
@@ -831,16 +1037,23 @@ pub fn construct_start(
         x.heap(),
         x.caller_meta(pc + size, pc),
         Callee {
-            callable: target.erase(),
+            callable: target,
             info,
-            context: context.erase(),
+            context,
+            code,
         },
         callee_word,
         staged,
+        cross_runtime,
     ) else {
         return Err(CallFault::Raise(VmError::StackOverflow));
     };
-    x.switch_frame_code(frame.base, bytecode.as_ptr(), bytecode.as_ref().runtime());
+    x.switch_frame_code(
+        frame.base,
+        code.as_ptr(),
+        code.as_ref().runtime(),
+        cross_runtime,
+    );
     #[cfg(feature = "jit")]
     x.set_jit_entry(jit_entry);
     Ok(ConstructStart::Frame)

@@ -33,7 +33,9 @@ pub use atom::Atom;
 pub use atomic::{AtomicI64Object, AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit};
 pub use bit_array::{BitArray, BitArrayInit};
 pub use byte_array::FixedByteArray;
-pub use callable::{CallableInfoInit, CallableInfoObject, FunctionKind};
+pub use callable::{
+    CallableInfoInit, CallableInfoObject, FunctionData, FunctionDataVal, FunctionKind,
+};
 pub use cell::{Cell, CellInit};
 pub use code::{Code, CodeInit};
 pub use context::{

@@ -175,6 +175,21 @@ impl InlineCache {
         None
     }
 
+    /// Leaf-safe load IC probe for the inline fast cases (own `Field`,
+    /// `ArrayLength`, and guarded prototype `DataHandler::Field` across mono
+    /// and up to 4 polymorphic entries). Never makes an out-of-line call.
+    #[inline(always)]
+    pub fn probe_load_fast<'h>(
+        heap: &'h Heap,
+        site: Site<HeapRef<'h, FeedbackVector>>,
+        receiver: Value<'h>,
+    ) -> Option<Value<'h>> {
+        let any = receiver.as_object()?;
+        let map = any.map(heap);
+        let handler = find_load_handler_inline(heap, site, map).ok()?;
+        try_load_fast_handler(heap, any, map, handler)
+    }
+
     #[inline(always)]
     pub fn probe_load<'h>(
         heap: &'h Heap,
@@ -185,58 +200,13 @@ impl InlineCache {
             return LoadProbe::Miss;
         };
         let map = any.map(heap);
-        let state = site.vector.read_site(heap, site.slot);
-        let handler = if state.is_weak_ref_to(map) {
-            site.vector.read_site(heap, site.slot + 1)
-        } else if state.is_weak_ptr() {
-            return LoadProbe::Miss;
-        } else {
-            let Some(pairs) = state
-                .as_strong()
-                .and_then(|s| s.get_as::<WeakFixedArray>(heap))
-            else {
-                return LoadProbe::Miss;
-            };
-            let len = pairs.len();
-            if len >= 2 && pairs.get(heap, 0).is_weak_ref_to(map) {
-                pairs.get(heap, 1)
-            } else if len >= 4 && pairs.get(heap, 2).is_weak_ref_to(map) {
-                pairs.get(heap, 3)
-            } else if len > 4 {
-                return probe_load_poly_tail(heap, pairs, map, any);
-            } else {
-                return LoadProbe::Miss;
-            }
+        let handler = match find_load_handler_inline(heap, site, map) {
+            Ok(handler) => handler,
+            Err(Some(pairs)) => return probe_load_poly_tail(heap, pairs, map, any),
+            Err(None) => return LoadProbe::Miss,
         };
-        if let Some(v) = handler.to_i64() {
-            let kind = v & 0xff;
-            if kind == HandlerKind::Field as i64 {
-                debug_assert!(!map.kind().is_oddball());
-                let obj = unsafe { any.cast_unchecked::<BaseObject>() };
-                return LoadProbe::Value(obj.slot(heap, (v >> 8) as usize).get(heap));
-            }
-            if kind == HandlerKind::ArrayLength as i64 {
-                let obj = unsafe { any.cast_unchecked::<BaseObject>() };
-                return LoadProbe::Value(obj.length.get_value(heap));
-            }
-            return apply_load_handler(heap, any, handler);
-        }
-        if !handler.is_weak_ptr()
-            && let Some(dh) = handler
-                .as_strong()
-                .and_then(|s| s.get_as::<DataHandler>(heap))
-            && let v = dh.smi_handler().value()
-            && (v & 0xff) == HandlerKind::Field as i64
-        {
-            if dh.is_cell_valid(heap)
-                && let Some(holder) = dh
-                    .data(heap, 0)
-                    .as_strong()
-                    .and_then(|s| s.get_as::<BaseObject>(heap))
-            {
-                return LoadProbe::Value(holder.slot(heap, (v >> 8) as usize).get(heap));
-            }
-            return LoadProbe::Miss;
+        if let Some(value) = try_load_fast_handler(heap, any, map, handler) {
+            return LoadProbe::Value(value);
         }
         apply_load_handler(heap, any, handler)
     }
@@ -273,8 +243,7 @@ impl InlineCache {
         apply_load_handler(heap, start, handler)
     }
 
-    #[cold]
-    #[inline(never)]
+    #[inline]
     pub fn probe_stub_load<'h>(
         heap: &'h Heap,
         receiver: Value<'h>,
@@ -837,6 +806,81 @@ impl InlineCache {
     }
 }
 
+#[inline(always)]
+fn find_load_handler_inline<'h>(
+    heap: &'h Heap,
+    site: Site<HeapRef<'h, FeedbackVector>>,
+    map: HeapRef<'h, Map>,
+) -> Result<MaybeWeakVal<'h, Dynamic>, Option<HeapRef<'h, WeakFixedArray>>> {
+    let state = site.vector.read_site(heap, site.slot);
+    if state.is_weak_ref_to(map) {
+        return Ok(site.vector.read_site(heap, site.slot + 1));
+    }
+    if state.is_weak_ptr() {
+        return Err(None);
+    }
+    let Some(pairs) = state
+        .as_strong()
+        .and_then(|s| s.get_as::<WeakFixedArray>(heap))
+    else {
+        return Err(None);
+    };
+    let len = pairs.len();
+    if len >= 2 && pairs.get(heap, 0).is_weak_ref_to(map) {
+        Ok(pairs.get(heap, 1))
+    } else if len >= 4 && pairs.get(heap, 2).is_weak_ref_to(map) {
+        Ok(pairs.get(heap, 3))
+    } else if len >= 6 && pairs.get(heap, 4).is_weak_ref_to(map) {
+        Ok(pairs.get(heap, 5))
+    } else if len >= 8 && pairs.get(heap, 6).is_weak_ref_to(map) {
+        Ok(pairs.get(heap, 7))
+    } else if len > 8 {
+        Err(Some(pairs))
+    } else {
+        Err(None)
+    }
+}
+
+#[inline(always)]
+fn try_load_fast_handler<'h>(
+    heap: &'h Heap,
+    any: HeapRef<'h, Object>,
+    map: HeapRef<'h, Map>,
+    handler: MaybeWeakVal<'h, Dynamic>,
+) -> Option<Value<'h>> {
+    if let Some(v) = handler.to_i64() {
+        let kind = v & 0xff;
+        if kind == HandlerKind::Field as i64 {
+            debug_assert!(!map.kind().is_oddball());
+            let obj = unsafe { any.cast_unchecked::<BaseObject>() };
+            return Some(obj.slot(heap, (v >> 8) as usize).get(heap));
+        }
+        if kind == HandlerKind::ArrayLength as i64 {
+            let obj = unsafe { any.cast_unchecked::<BaseObject>() };
+            return Some(obj.length.get_value(heap));
+        }
+        return None;
+    }
+    if !handler.is_weak_ptr()
+        && let Some(strong) = handler.as_strong().and_then(|v| v.as_object())
+    {
+        debug_assert!(strong.is::<DataHandler>(heap));
+        // Safety: a strong non-Smi load handler is always a `DataHandler`.
+        let dh = unsafe { strong.cast_unchecked::<DataHandler>() };
+        let v = dh.smi_handler().value();
+        if (v & 0xff) == HandlerKind::Field as i64
+            && dh.is_cell_valid(heap)
+            && let Some(holder_obj) = dh.data(heap, 0).as_strong().and_then(|v| v.as_object())
+        {
+            debug_assert!(holder_obj.is::<BaseObject>(heap));
+            // Safety: `HandlerKind::Field` DataHandlers only store `BaseObject` holders.
+            let holder = unsafe { holder_obj.cast_unchecked::<BaseObject>() };
+            return Some(holder.slot(heap, (v >> 8) as usize).get(heap));
+        }
+    }
+    None
+}
+
 #[cold]
 #[inline(never)]
 fn probe_load_poly_tail<'h>(
@@ -846,7 +890,7 @@ fn probe_load_poly_tail<'h>(
     obj: HeapRef<'h, Object>,
 ) -> LoadProbe<'h> {
     let len = pairs.len();
-    let mut i = 4;
+    let mut i = 8;
     while i + 1 < len {
         if pairs.get(heap, i).is_weak_ref_to(map) {
             return apply_load_handler(heap, obj, pairs.get(heap, i + 1));

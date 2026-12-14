@@ -48,7 +48,7 @@ loop_call_table!(
     JumpIfFalsy => handler::match_op_jump_if_falsy,
     JumpIfNotUndefined => handler::match_op_jump_if_not_undefined,
     JumpIfNullish => handler::match_op_jump_if_nullish,
-    BindThis => handler::match_op_bind_this,
+    JumpIfNotNullish => handler::match_op_jump_if_not_nullish,
     JumpLoop => op_jump_loop,
     Return => step_return,
     CallNoFeedback => op_call_no_feedback,

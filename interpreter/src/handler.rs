@@ -1,7 +1,7 @@
 use super::*;
 use crate::slow::*;
 use crate::utils::*;
-use vm_core::{Atom, Compare, Float, Handle};
+use vm_core::{Atom, Compare, Float, Handle, WellKnown};
 
 #[cfg(not(feature = "fast"))]
 use handler_derive::handler_loop_match as handler;
@@ -50,7 +50,7 @@ pub fn op_load_null(frame: Frame) {
 pub fn op_load_constant(frame: Frame) {
     let heap = frame.ctx().heap();
     let idx = frame.unsigned::<0>();
-    let v = frame.ctx().constants_ref(heap).at(heap, idx);
+    let v = frame.regs().frame_header().constants(heap).at(heap, idx);
     frame.set_acc(v);
     next!()
 }
@@ -226,9 +226,8 @@ pub fn op_load_hole(frame: Frame) {
 #[handler(LoadNewTarget)]
 pub fn op_load_new_target(frame: Frame) {
     let val = frame
-        .ctx()
-        .stack()
-        .frame_header(frame.ctx().frame_base())
+        .regs()
+        .frame_header()
         .new_target_slot()
         .get(frame.ctx().heap());
     frame.set_acc(val);
@@ -238,11 +237,10 @@ pub fn op_load_new_target(frame: Frame) {
 #[handler(LoadContext)]
 pub fn op_load_context(frame: Frame) {
     let val = frame
-        .ctx()
-        .stack()
-        .frame_header(frame.ctx().frame_base())
-        .context_slot()
-        .get(frame.ctx().heap());
+        .regs()
+        .frame_header()
+        .context(frame.ctx().heap())
+        .erase();
     frame.set_acc(val);
     next!()
 }
@@ -250,9 +248,8 @@ pub fn op_load_context(frame: Frame) {
 #[handler(LoadCurrentClosure)]
 pub fn op_load_current_closure(frame: Frame) {
     let val = frame
-        .ctx()
-        .stack()
-        .frame_header(frame.ctx().frame_base())
+        .regs()
+        .frame_header()
         .callable_slot()
         .get(frame.ctx().heap());
     frame.set_acc(val);
@@ -304,7 +301,7 @@ pub fn op_load_global(frame: Frame) {
         Some(realm) => realm.global_object.get(heap),
         None => roots.global_object.get(heap),
     };
-    let feedback = frame.ctx().feedback_ref(heap);
+    let feedback = frame.regs().frame_header().feedback(heap);
     if let Some(vector) = feedback
         && let Some(v) = InlineCache::probe_own_field(heap, Site { vector, slot: fb }, global)
     {
@@ -338,7 +335,7 @@ pub fn op_load_global_no_throw(frame: Frame) {
         Some(realm) => realm.global_object.get(heap),
         None => roots.global_object.get(heap),
     };
-    let feedback = frame.ctx().feedback_ref(heap);
+    let feedback = frame.regs().frame_header().feedback(heap);
     if let Some(vector) = feedback
         && let Some(v) = InlineCache::probe_own_field(heap, Site { vector, slot: fb }, global)
     {
@@ -364,74 +361,18 @@ pub fn op_load_global_no_throw(frame: Frame) {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn load_named_cold<'a>(
-    ctx: &'a Ctx<'_>,
-    recv: Value<'a>,
-    name_idx: usize,
-    fb: usize,
-) -> LoadProbe<'a> {
-    let heap = ctx.heap();
-    let realm = ctx.realm();
-    if (!recv.is_ptr() || realm.is_some())
-        && let Some(vector) = ctx.feedback_ref(heap)
-    {
-        let hit = InlineCache::probe_primitive(heap, Site { vector, slot: fb }, recv, realm);
-        if !matches!(hit, LoadProbe::Miss) {
-            return hit;
-        }
-    }
-    let base = ctx.frame_base();
-    let name = ctx
-        .stack()
-        .callable(heap, base)
-        .constant_slot_name(heap, name_idx);
-    InlineCache::probe_stub_load(heap, recv, name, realm)
-}
-
 #[handler(LoadNamedProperty)]
 pub fn op_load_named_property(frame: Frame) {
     let heap = frame.ctx().heap();
     let recv = frame.regs().get(frame.signed::<0>(), heap);
     let fb = frame.unsigned::<2>();
-    let hit = match frame.ctx().feedback_ref(heap) {
-        Some(vector) => InlineCache::probe_load(heap, Site { vector, slot: fb }, recv),
-        None => LoadProbe::Miss,
-    };
-    let hit = match hit {
-        LoadProbe::Value(v) => {
-            frame.set_acc(v);
-            next!()
-        }
-        LoadProbe::NotFound => {
-            frame.set_acc(heap.known().undefined.get(heap).erase());
-            next!()
-        }
-        LoadProbe::Miss => load_named_cold(frame.ctx(), recv, frame.unsigned::<1>(), fb),
-        other => other,
-    };
-    match hit {
-        LoadProbe::Value(v) => {
-            frame.set_acc(v);
-            next!()
-        }
-        LoadProbe::Getter(getter) => {
-            frame.set_acc(getter);
-            tail!(slow_named_getter)
-        }
-        LoadProbe::NativeGetter(accessor) => {
-            frame.set_acc(accessor);
-            tail!(slow_named_native_getter)
-        }
-        LoadProbe::NotFound => {
-            frame.set_acc(heap.known().undefined.get(heap).erase());
-            next!()
-        }
-        LoadProbe::Miss => {
-            tail!(slow_named_load)
-        }
+    if let Some(vector) = frame.regs().frame_header().feedback(heap)
+        && let Some(v) = InlineCache::probe_load_fast(heap, Site { vector, slot: fb }, recv)
+    {
+        frame.set_acc(v);
+        next!()
     }
+    tail!(slow_named_load_dispatch)
 }
 
 #[handler(LoadKeyedProperty)]
@@ -448,7 +389,7 @@ pub fn op_load_keyed_property(frame: Frame) {
             frame.set_acc(v);
             next!()
         }
-        if let Some(vector) = frame.ctx().feedback_ref(heap)
+        if let Some(vector) = frame.regs().frame_header().feedback(heap)
             && let Some(v) =
                 InlineCache::probe_element_load(heap, Site { vector, slot: fb }, recv, idx as usize)
         {
@@ -545,7 +486,7 @@ pub fn op_load_indexed(frame: Frame) {
                 frame.set_acc(v);
                 next!()
             }
-            if let Some(vector) = frame.ctx().feedback_ref(heap)
+            if let Some(vector) = frame.regs().frame_header().feedback(heap)
                 && let Some(v) = InlineCache::probe_element_load(
                     heap,
                     Site { vector, slot: fb },
@@ -567,7 +508,7 @@ pub fn op_load_indexed(frame: Frame) {
             let heap = frame.ctx().heap();
             let recv = frame.regs().get(frame.signed::<0>(), heap);
             let key = frame.acc();
-            let vector = frame.ctx().feedback_ref(heap)?;
+            let vector = frame.regs().frame_header().feedback(heap)?;
             let method = InlineCache::probe_index_method(
                 heap,
                 Site { vector, slot: fb },
@@ -646,7 +587,7 @@ pub fn op_load_keyed_property_reg(frame: Frame) {
             frame.set_acc(v);
             next!()
         }
-        if let Some(vector) = frame.ctx().feedback_ref(heap)
+        if let Some(vector) = frame.regs().frame_header().feedback(heap)
             && let Some(v) =
                 InlineCache::probe_element_load(heap, Site { vector, slot: fb }, recv, idx as usize)
         {
@@ -669,7 +610,7 @@ pub fn op_load_element_imm(frame: Frame) {
         frame.set_acc(v);
         next!()
     }
-    if let Some(vector) = frame.ctx().feedback_ref(heap)
+    if let Some(vector) = frame.regs().frame_header().feedback(heap)
         && let Some(v) = InlineCache::probe_element_load(heap, Site { vector, slot: fb }, recv, idx)
     {
         frame.set_acc(v);
@@ -691,7 +632,7 @@ pub fn op_store_named_property(frame: Frame) {
     let heap = frame.ctx().heap();
     let recv = frame.regs().get(frame.signed::<0>(), heap);
     let fb_slot = frame.unsigned::<2>();
-    if let Some(vector) = frame.ctx().feedback_ref(heap)
+    if let Some(vector) = frame.regs().frame_header().feedback(heap)
         && InlineCache::probe_store_fast(
             heap,
             Site {
@@ -720,7 +661,7 @@ pub fn op_store_keyed_property(frame: Frame) {
         if recv.store_array_element_in_place(heap, idx, frame.acc()) {
             next!()
         }
-        if let Some(vector) = frame.ctx().feedback_ref(heap)
+        if let Some(vector) = frame.regs().frame_header().feedback(heap)
             && let Some(v) = InlineCache::probe_element_store(
                 heap,
                 Site { vector, slot: fb },
@@ -752,7 +693,7 @@ pub fn op_store_indexed(frame: Frame) {
             if recv.store_array_element_in_place(heap, idx, frame.acc()) {
                 next!()
             }
-            if let Some(vector) = frame.ctx().feedback_ref(heap)
+            if let Some(vector) = frame.regs().frame_header().feedback(heap)
                 && let Some(v) = InlineCache::probe_element_store(
                     heap,
                     Site { vector, slot: fb },
@@ -776,7 +717,7 @@ pub fn op_store_indexed(frame: Frame) {
             let recv = frame.regs().get(frame.signed::<0>(), heap);
             let key = frame.regs().get(frame.signed::<1>(), heap);
             let value = frame.acc();
-            let vector = frame.ctx().feedback_ref(heap)?;
+            let vector = frame.regs().frame_header().feedback(heap)?;
             let method = InlineCache::probe_index_method(
                 heap,
                 Site { vector, slot: fb },
@@ -813,7 +754,7 @@ pub fn op_store_keyed_property_no_shadow(frame: Frame) {
         if recv.store_array_element_in_place(heap, idx, frame.acc()) {
             next!()
         }
-        if let Some(vector) = frame.ctx().feedback_ref(heap)
+        if let Some(vector) = frame.regs().frame_header().feedback(heap)
             && let Some(v) = InlineCache::probe_element_store(
                 heap,
                 Site { vector, slot: fb },
@@ -834,7 +775,7 @@ pub fn op_store_named_property_no_shadow(frame: Frame) {
     let heap = frame.ctx().heap();
     let recv = frame.regs().get(frame.signed::<0>(), heap);
     let fb_slot = frame.unsigned::<2>();
-    if let Some(vector) = frame.ctx().feedback_ref(heap)
+    if let Some(vector) = frame.regs().frame_header().feedback(heap)
         && InlineCache::probe_store_fast(
             heap,
             Site {
@@ -860,7 +801,7 @@ pub fn op_store_global(frame: Frame) {
         None => roots.global_object.get(heap),
     }
     .erase();
-    if let Some(vector) = frame.ctx().feedback_ref(heap) {
+    if let Some(vector) = frame.regs().frame_header().feedback(heap) {
         if InlineCache::probe_store_fast(heap, Site { vector, slot: fb }, global, value) {
             frame.set_acc(value);
             next!()
@@ -885,7 +826,7 @@ pub fn op_define_named_own_property(frame: Frame) {
     let grow = {
         let heap = frame.ctx().heap();
         let recv = frame.regs().get(frame.signed::<0>(), heap);
-        match frame.ctx().feedback_ref(heap).map(|vector| {
+        match frame.regs().frame_header().feedback(heap).map(|vector| {
             InlineCache::probe_store(
                 heap,
                 Site { vector, slot: fb },
@@ -909,7 +850,7 @@ pub fn op_define_named_own_property(frame: Frame) {
             let (recv, target, offset) = {
                 let heap = frame.ctx().heap();
                 let recv_v = frame.regs().get(frame.signed::<0>(), heap);
-                let hit = frame.ctx().feedback_ref(heap).map(|vector| {
+                let hit = frame.regs().frame_header().feedback(heap).map(|vector| {
                     InlineCache::probe_store(
                         heap,
                         Site { vector, slot: fb },
@@ -947,7 +888,7 @@ pub fn op_define_keyed_own_property(frame: Frame) {
     let fb = frame.unsigned::<3>();
     if let Some(index) = key.to_i64()
         && index >= 0
-        && let Some(vector) = frame.ctx().feedback_ref(heap)
+        && let Some(vector) = frame.regs().frame_header().feedback(heap)
         && let Some(v) = InlineCache::probe_element_store(
             heap,
             Site { vector, slot: fb },
@@ -968,7 +909,7 @@ pub fn op_store_in_array_literal(frame: Frame) {
     let array = frame.regs().get(frame.signed::<0>(), heap);
     let index = frame.unsigned::<1>();
     let fb = frame.unsigned::<2>();
-    if let Some(vector) = frame.ctx().feedback_ref(heap)
+    if let Some(vector) = frame.regs().frame_header().feedback(heap)
         && let Some(v) = InlineCache::probe_element_store(
             heap,
             Site { vector, slot: fb },
@@ -985,6 +926,14 @@ pub fn op_store_in_array_literal(frame: Frame) {
 
 // --- arithmetic ---
 
+#[inline(always)]
+fn try_box_number<'h>(heap: &'h mut Heap, roots: &WellKnown, val: f64) -> Option<Value<'h>> {
+    if let Some(s) = Smi::from_f64(val) {
+        return Some(s.into_value());
+    }
+    heap.try_new_float_in(roots, val)
+}
+
 #[handler(Add)]
 pub fn op_add(frame: Frame) {
     let h = frame.ctx().heap();
@@ -995,13 +944,12 @@ pub fn op_add(frame: Frame) {
         frame.set_acc_smi(sum);
         next!()
     }
-    if let (Some(a), Some(b)) = (lhs.as_number(h), frame.acc().as_number(h)) {
+    let float_map = roots.float_map.get(h);
+    if let Some(a) = lhs.as_number_with_map(h, float_map)
+        && let Some(b) = frame.acc().as_number_with_map(h, float_map)
+    {
         let sum = a + b;
-        if let Some(s) = Smi::from_f64(sum) {
-            frame.set_acc(s.into_value());
-            next!()
-        }
-        if let Some(v) = frame.ctx().heap_mut().try_new_float(sum) {
+        if let Some(v) = try_box_number(frame.ctx().heap_mut(), &roots, sum) {
             frame.set_acc(v);
             next!()
         }
@@ -1021,13 +969,12 @@ pub fn op_sub(frame: Frame) {
         frame.set_acc_smi(diff);
         next!()
     }
-    if let (Some(a), Some(b)) = (lhs.as_number(heap), frame.acc().as_number(heap)) {
+    let float_map = roots.float_map.get(heap);
+    if let Some(a) = lhs.as_number_with_map(heap, float_map)
+        && let Some(b) = frame.acc().as_number_with_map(heap, float_map)
+    {
         let diff = a - b;
-        if let Some(s) = Smi::from_f64(diff) {
-            frame.set_acc(s.into_value());
-            next!()
-        }
-        if let Some(v) = frame.ctx().heap_mut().try_new_float(diff) {
+        if let Some(v) = try_box_number(frame.ctx().heap_mut(), &roots, diff) {
             frame.set_acc(v);
             next!()
         }
@@ -1075,13 +1022,12 @@ pub fn op_mul(frame: Frame) {
         frame.set_acc_smi(product);
         next!()
     }
-    if let (Some(a), Some(b)) = (lhs.as_number(heap), frame.acc().as_number(heap)) {
+    let float_map = roots.float_map.get(heap);
+    if let Some(a) = lhs.as_number_with_map(heap, float_map)
+        && let Some(b) = frame.acc().as_number_with_map(heap, float_map)
+    {
         let product = a * b;
-        if let Some(s) = Smi::from_f64(product) {
-            frame.set_acc(s.into_value());
-            next!()
-        }
-        if let Some(v) = frame.ctx().heap_mut().try_new_float(product) {
+        if let Some(v) = try_box_number(frame.ctx().heap_mut(), &roots, product) {
             frame.set_acc(v);
             next!()
         }
@@ -1104,13 +1050,12 @@ pub fn op_div(frame: Frame) {
         frame.set_acc_smi(encoded);
         next!()
     }
-    if let (Some(a), Some(b)) = (lhs.as_number(heap), frame.acc().as_number(heap)) {
+    let float_map = roots.float_map.get(heap);
+    if let Some(a) = lhs.as_number_with_map(heap, float_map)
+        && let Some(b) = frame.acc().as_number_with_map(heap, float_map)
+    {
         let quotient = a / b;
-        if let Some(s) = Smi::from_f64(quotient) {
-            frame.set_acc(s.into_value());
-            next!()
-        }
-        if let Some(v) = frame.ctx().heap_mut().try_new_float(quotient) {
+        if let Some(v) = try_box_number(frame.ctx().heap_mut(), &roots, quotient) {
             frame.set_acc(v);
             next!()
         }
@@ -1149,13 +1094,11 @@ pub fn op_negate(frame: Frame) {
         frame.set_acc_smi(neg);
         next!()
     }
-    if let Some(a) = frame.acc().as_number(frame.ctx().heap()) {
+    let heap = frame.ctx().heap();
+    let float_map = roots.float_map.get(heap);
+    if let Some(a) = frame.acc().as_number_with_map(heap, float_map) {
         let neg = -a;
-        if let Some(s) = Smi::from_f64(neg) {
-            frame.set_acc(s.into_value());
-            next!()
-        }
-        if let Some(v) = frame.ctx().heap_mut().try_new_float(neg) {
+        if let Some(v) = try_box_number(frame.ctx().heap_mut(), &roots, neg) {
             frame.set_acc(v);
             next!()
         }
@@ -1234,15 +1177,12 @@ pub fn op_add_loc(frame: Frame) {
         frame.set_acc(val);
         next!()
     }
-    if let (Some(a), Some(b)) = (lhs.as_number(heap), rhs.as_number(heap)) {
+    let float_map = roots.float_map.get(heap);
+    if let Some(a) = lhs.as_number_with_map(heap, float_map)
+        && let Some(b) = rhs.as_number_with_map(heap, float_map)
+    {
         let sum = a + b;
-        if let Some(s) = Smi::from_f64(sum) {
-            let val = s.into_value();
-            frame.regs().set(dst, val);
-            frame.set_acc(val);
-            next!()
-        }
-        if let Some(val) = frame.ctx().heap_mut().try_new_float(sum) {
+        if let Some(val) = try_box_number(frame.ctx().heap_mut(), &roots, sum) {
             frame.regs().set(dst, val);
             frame.set_acc(val);
             next!()
@@ -1268,15 +1208,12 @@ pub fn op_sub_loc(frame: Frame) {
         frame.set_acc(val);
         next!()
     }
-    if let (Some(a), Some(b)) = (lhs.as_number(heap), rhs.as_number(heap)) {
+    let float_map = roots.float_map.get(heap);
+    if let Some(a) = lhs.as_number_with_map(heap, float_map)
+        && let Some(b) = rhs.as_number_with_map(heap, float_map)
+    {
         let diff = a - b;
-        if let Some(s) = Smi::from_f64(diff) {
-            let val = s.into_value();
-            frame.regs().set(dst, val);
-            frame.set_acc(val);
-            next!()
-        }
-        if let Some(val) = frame.ctx().heap_mut().try_new_float(diff) {
+        if let Some(val) = try_box_number(frame.ctx().heap_mut(), &roots, diff) {
             frame.regs().set(dst, val);
             frame.set_acc(val);
             next!()
@@ -1446,19 +1383,19 @@ pub fn op_equal(frame: Frame) {
     let heap = frame.ctx().heap();
     let other = frame.regs().get(frame.signed::<0>(), heap);
     let lhs = frame.acc();
-    if let (Some(a), Some(b)) = (lhs.smi_bits(), other.smi_bits()) {
-        frame.set_acc(Convert::boolean(heap, a == b));
-        next!()
-    }
-    let null = heap.known().null.get(heap).erase();
-    let undefined = heap.known().undefined.get(heap).erase();
-    let lhs_null = lhs.ptr_eq(null) || lhs.ptr_eq(undefined);
-    let other_null = other.ptr_eq(null) || other.ptr_eq(undefined);
-    if lhs_null || other_null {
-        frame.set_acc(Convert::boolean(heap, lhs_null && other_null));
-        next!()
-    }
-    tail!(slow_equal)
+    let eq = if let (Some(a), Some(b)) = (lhs.smi_bits(), other.smi_bits()) {
+        a == b
+    } else if let Some(eq) = Compare::try_fast_eq(heap, &roots, lhs, other, false) {
+        eq
+    } else {
+        tail!(slow_equal)
+    };
+    frame.set_acc(if eq {
+        roots.true_object.get_value(heap)
+    } else {
+        roots.false_object.get_value(heap)
+    });
+    next!()
 }
 
 #[handler(LessThan)]
@@ -1509,10 +1446,19 @@ pub fn op_greater_than_or_equal(frame: Frame) {
 pub fn op_equal_strict(frame: Frame) {
     let heap = frame.ctx().heap();
     let other = frame.regs().get(frame.signed::<0>(), heap);
-    frame.set_acc(Convert::boolean(
-        heap,
-        Compare::strict_equal(heap, frame.acc(), other),
-    ));
+    let lhs = frame.acc();
+    let eq = if let (Some(a), Some(b)) = (lhs.smi_bits(), other.smi_bits()) {
+        a == b
+    } else if let Some(eq) = Compare::try_fast_eq(heap, &roots, lhs, other, true) {
+        eq
+    } else {
+        Compare::strict_equal(heap, lhs, other)
+    };
+    frame.set_acc(if eq {
+        roots.true_object.get_value(heap)
+    } else {
+        roots.false_object.get_value(heap)
+    });
     next!()
 }
 
@@ -1695,21 +1641,31 @@ pub fn op_compare_jump(frame: Frame) {
     let off = frame.signed::<2>();
     let cmp = (kind / 2) as u8;
     let falsy_jump = kind % 2 == 1;
-    if let (Some(a), Some(b)) = (frame.acc().smi_bits(), other.smi_bits()) {
-        let taken = match cmp {
+    let lhs = frame.acc();
+    let taken = if let (Some(a), Some(b)) = (lhs.smi_bits(), other.smi_bits()) {
+        match cmp {
             0 | 1 => a == b,
             2 => a < b,
             3 => a <= b,
             4 => a > b,
             _ => a >= b,
-        };
-        frame.set_acc(Convert::boolean(heap, taken));
-        if taken != falsy_jump {
-            dispatch!(frame.ip().wrapping_offset(off as isize))
         }
-        next!()
+    } else if cmp <= 1
+        && let Some(eq) = Compare::try_fast_eq(heap, &roots, lhs, other, cmp == 1)
+    {
+        eq
+    } else {
+        tail!(slow_compare_jump)
+    };
+    frame.set_acc(if taken {
+        roots.true_object.get_value(heap)
+    } else {
+        roots.false_object.get_value(heap)
+    });
+    if taken != falsy_jump {
+        dispatch!(frame.ip().wrapping_offset(off as isize))
     }
-    tail!(slow_compare_jump)
+    next!()
 }
 
 // --- locals ---
@@ -1819,12 +1775,15 @@ pub fn op_jump_if_nullish(frame: Frame) {
     next!()
 }
 
-#[handler(BindThis)]
-pub fn op_bind_this(frame: Frame) {
+#[handler(JumpIfNotNullish)]
+pub fn op_jump_if_not_nullish(frame: Frame) {
+    let off = frame.signed::<0>();
     let heap = frame.ctx().heap();
-    // Primitive receivers need `this` conversion.
-    if !frame.regs().get(0, heap).is_object(heap) {
-        tail!(slow_bind_this)
+    let null = roots.null.get_value(heap);
+    let undefined = roots.undefined.get_value(heap);
+    let value = frame.acc();
+    if value != null && value != undefined {
+        dispatch!(frame.ip().wrapping_offset(off as isize))
     }
     next!()
 }
@@ -1862,12 +1821,7 @@ pub fn op_create_closure(frame: Frame) {
         ) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
-        let context = scope
-            .cast::<ContextObject>(
-                heap,
-                state.stack().frame_header(base).context_slot().get(heap),
-            )
-            .expect("frame context slot holds a ContextObject");
+        let context = scope.handle(state.stack().frame_header(base).context(heap));
         let map = match realm {
             Some(realm) => realm.callable_map.get_handle(heap, &scope),
             None => {
@@ -2046,47 +2000,13 @@ pub fn op_create_block_context(frame: Frame) {
 pub fn op_load_context_slot(frame: Frame) {
     let slot = frame.unsigned::<0>();
     let depth = frame.unsigned::<1>();
-    let base = frame.ctx().frame_base();
     let heap = frame.ctx().heap();
-    if depth == 0 {
-        let Some(context) = frame
-            .ctx()
-            .stack()
-            .frame_header(base)
-            .context_slot()
-            .get(heap)
-            .get_as::<ContextObject>(heap)
-        else {
-            let _ = frame.ctx().throw(VmError::InvalidOperandType);
-            tail!(throw_dispatch)
-        };
-        let v = context
-            .as_ref()
-            .slots
-            .get(heap)
-            .as_ref()
-            .element_slot(slot)
-            .get(heap);
-        frame.set_acc(v);
-        next!()
-    }
-    let Some(mut context) = frame
-        .ctx()
-        .stack()
-        .frame_header(base)
-        .context_slot()
-        .get(heap)
-        .get_as::<ContextObject>(heap)
-    else {
-        let _ = frame.ctx().throw(VmError::InvalidOperandType);
-        tail!(throw_dispatch)
-    };
+    let mut context = frame.regs().frame_header().context(heap);
     for _ in 0..depth {
         context = match context.as_ref().outer.get(heap) {
             Some(context) => context,
             None => {
-                let _ = frame.ctx().throw(VmError::InvalidOperandType);
-                tail!(throw_dispatch)
+                tail!(slow_invalid_load_context_slot)
             }
         };
     }
@@ -2105,25 +2025,13 @@ pub fn op_load_context_slot(frame: Frame) {
 pub fn op_store_context_slot(frame: Frame) {
     let slot = frame.unsigned::<0>();
     let depth = frame.unsigned::<1>();
-    let base = frame.ctx().frame_base();
     let heap = frame.ctx().heap();
-    let Some(mut context) = frame
-        .ctx()
-        .stack()
-        .frame_header(base)
-        .context_slot()
-        .get(heap)
-        .get_as::<ContextObject>(heap)
-    else {
-        let _ = frame.ctx().throw(VmError::InvalidOperandType);
-        tail!(throw_dispatch)
-    };
+    let mut context = frame.regs().frame_header().context(heap);
     for _ in 0..depth {
         context = match context.as_ref().outer.get(heap) {
             Some(context) => context,
             None => {
-                let _ = frame.ctx().throw(VmError::InvalidOperandType);
-                tail!(throw_dispatch)
+                tail!(slow_invalid_store_context_slot)
             }
         };
     }
@@ -2135,47 +2043,27 @@ pub fn op_store_context_slot(frame: Frame) {
 #[handler(PushContext)]
 pub fn op_push_context(frame: Frame) {
     let r = frame.signed::<0>();
-    let base = frame.ctx().frame_base();
     let heap = frame.ctx().heap();
-    let old = frame
-        .ctx()
-        .stack()
-        .frame_header(base)
-        .context_slot()
-        .get(heap);
+    let header = frame.regs().frame_header();
+    let old = header.context(heap).erase();
     frame.regs().set(r, old);
-    if frame.acc().get_as::<ContextObject>(heap).is_none() {
+    let Some(new_ctx) = frame.acc().get_as::<ContextObject>(heap) else {
         let _ = frame.ctx().throw(VmError::InvalidOperandType);
         tail!(throw_dispatch)
-    }
-    let value = frame.acc();
-    frame
-        .ctx()
-        .stack()
-        .frame_header(base)
-        .context_slot()
-        .store(value);
+    };
+    header.set_context(new_ctx);
     next!()
 }
 
 #[handler(PopContext)]
 pub fn op_pop_context(frame: Frame) {
     let r = frame.signed::<0>();
-    let base = frame.ctx().frame_base();
-    let context = frame.regs().get(r, frame.ctx().heap());
-    if context
-        .get_as::<ContextObject>(frame.ctx().heap())
-        .is_none()
-    {
+    let heap = frame.ctx().heap();
+    let Some(context) = frame.regs().get(r, heap).get_as::<ContextObject>(heap) else {
         let _ = frame.ctx().throw(VmError::InvalidOperandType);
         tail!(throw_dispatch)
-    }
-    frame
-        .ctx()
-        .stack()
-        .frame_header(base)
-        .context_slot()
-        .store(context);
+    };
+    frame.regs().frame_header().set_context(context);
     next!()
 }
 
@@ -2190,12 +2078,7 @@ pub fn op_create_function_context(frame: Frame) {
     let state = frame.ctx().state();
     let v = state.handle_scope(|scope| {
         let heap = frame.ctx().heap_mut();
-        let outer = scope
-            .cast::<ContextObject>(
-                heap,
-                state.stack().frame_header(base).context_slot().get(heap),
-            )
-            .expect("frame context slot holds a ContextObject");
+        let outer = scope.handle(state.stack().frame_header(base).context(heap));
         let Some(scope_info) = scope.cast::<ScopeInfo>(
             heap,
             state

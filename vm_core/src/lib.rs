@@ -110,7 +110,8 @@ pub use objects::{
     DETAILS_CONFIGURABLE, DETAILS_DATA, DETAILS_ENUMERABLE, DETAILS_WRITABLE, DataHandler,
     DataHandlerInit, DenseString, ElementsKind, Encoding, ExternalString, ExternalStringInit,
     FeedbackVector, FeedbackVectorInit, FixedArray, FixedByteArray, Float, ForeignLibrary,
-    ForeignLibraryInit, FunctionKind, GlobalLexicalBinding, HandlerEntry, HandlerEntryInit,
+    ForeignLibraryInit, FunctionData, FunctionDataVal, FunctionKind, GlobalLexicalBinding,
+    HandlerEntry, HandlerEntryInit,
     HandlerTable, HandlerTableInit, Header, HeapObject, HeapObjectRaw, HoleArrayInit, INFO_GLOBAL,
     INFO_MODE_MASK, Key, MODE_CLASS, MODE_CONST, MODE_LET, MODE_VAR, Map, MapInit, MapKind,
     NameDictionary, NameDictionaryInit, NameToIndexHashTable, NameToIndexHashTableInit,
@@ -864,7 +865,7 @@ impl ThreadState {
         if !self.is_frame_active() {
             return None;
         }
-        Some(self.stack.context(heap, self.frame_base()))
+        Some(self.stack.context(heap, self.frame_base()).erase())
     }
 
     /// A handle scope over this thread's registered root slots.

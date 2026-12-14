@@ -1,5 +1,6 @@
 use crate::{
     EdgeVisitable, GcObject, Header, Heap, HeapObject, HeapObjectRaw, ObjectKind, Visitor,
+    WellKnown,
 };
 use core::alloc::Layout;
 
@@ -37,16 +38,17 @@ impl HeapObject for Float {
 }
 
 impl HeapObjectRaw for Float {
-    type RawInit<'a> = f64;
+    type RawInit<'a> = (Option<&'a WellKnown>, f64);
 
     fn layout_for_raw(_config: &Self::RawInit<'_>) -> Layout {
         Layout::new::<Self>()
     }
 
     #[inline(always)]
-    fn init_raw_fields(&mut self, heap: &Heap, value: &Self::RawInit<'_>) {
-        self.header.map.init_raw(heap.known().float_map.raw());
-        self.value = *value;
+    fn init_raw_fields(&mut self, heap: &Heap, &(roots, value): &Self::RawInit<'_>) {
+        let map = roots.unwrap_or_else(|| heap.known()).float_map.get(heap);
+        self.header.map.init_value(map);
+        self.value = value;
     }
 }
 

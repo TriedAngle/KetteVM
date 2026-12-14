@@ -8,10 +8,10 @@ use crate::JitEntry;
 #[cfg(debug_assertions)]
 use crate::stack::StackStamp;
 use crate::{
-    Args, BaseObject, CallInfo, Dynamic, Errors, FeedbackVector, FixedArray, Handle, HeapRef,
+    Args, BaseObject, CallInfo, Code, Dynamic, Errors, FeedbackVector, FixedArray, Handle, HeapRef,
     HostCtx, LanguageMode, NativeIndex, RawValue, Realm, Result, RuntimeId, STRONG_PTR,
     ThreadState, Thrown, VM, Value, VmError, Word, api::ErasedRuntimeState, heap::Heap,
-    heap::Register, stack::FrameMeta, stack::Stack,
+    heap::Register, stack::FrameHeader, stack::FrameMeta, stack::HEADER_SLOTS, stack::Stack,
 };
 use bytecode::Opcode;
 use core::cell::Cell;
@@ -84,6 +84,13 @@ impl Regs {
         unsafe {
             (*self.ptr.offset(i as isize)).store(v);
         }
+    }
+
+    #[inline(always)]
+    pub fn frame_header(&self) -> &FrameHeader {
+        self.check();
+        // Safety: `self.ptr` anchors a live frame whose header sits directly below it.
+        unsafe { &*(self.ptr.sub(HEADER_SLOTS) as *const FrameHeader) }
     }
 }
 
@@ -232,15 +239,8 @@ pub struct Ctx<'s> {
     /// Cached hotness entry of the current frame.
     #[cfg(feature = "jit")]
     jit: Cell<Option<NonNull<JitEntry>>>,
-    /// Lazily resolved realm of `runtime`; invalidated on a runtime switch.
-    realm: Cell<RealmCache<'s>>,
-}
-
-#[derive(Clone, Copy)]
-enum RealmCache<'s> {
-    Unknown,
-    None,
-    Some(&'s Realm),
+    /// Cached realm of `runtime`; updated only on an explicit runtime swap.
+    realm: Cell<Option<&'s Realm>>,
 }
 
 impl<'s> Ctx<'s> {
@@ -249,6 +249,7 @@ impl<'s> Ctx<'s> {
         let code = state.stack().frame_header(base_anchor).code(heap).as_ptr();
         let runtime_id = frame_runtime_id(state, heap, base_anchor);
         let runtime = vm.runtime_by_id(runtime_id);
+        let realm = runtime.realm();
         Ctx {
             vm,
             state,
@@ -261,8 +262,13 @@ impl<'s> Ctx<'s> {
             runtime: Cell::new((runtime_id, runtime)),
             #[cfg(feature = "jit")]
             jit: Cell::new(frame_jit_entry(state, heap, base_anchor)),
-            realm: Cell::new(RealmCache::Unknown),
+            realm: Cell::new(realm),
         }
+    }
+
+    #[inline(always)]
+    pub fn runtime_id(&self) -> RuntimeId {
+        self.runtime.get().0
     }
 
     /// The runtime whose bytecode is executing.
@@ -274,18 +280,7 @@ impl<'s> Ctx<'s> {
     /// The executing realm, when the current runtime owns one.
     #[inline(always)]
     pub fn realm(&self) -> Option<&'s Realm> {
-        match self.realm.get() {
-            RealmCache::Some(realm) => Some(realm),
-            RealmCache::None => None,
-            RealmCache::Unknown => {
-                let realm = self.runtime.get().1.realm();
-                self.realm.set(match realm {
-                    Some(realm) => RealmCache::Some(realm),
-                    None => RealmCache::None,
-                });
-                realm
-            }
-        }
+        self.realm.get()
     }
 
     #[inline(always)]
@@ -341,13 +336,19 @@ impl<'s> Ctx<'s> {
         self.base_anchor
     }
 
-    /// Re-resolve the cached runtime when a switch changes it (the common
-    /// case, same-language calls, costs one compare).
-    #[inline]
+    /// Explicit cross-language runtime swap (cold path only).
+    #[cold]
+    #[inline(never)]
+    pub fn swap_runtime(&self, id: RuntimeId) {
+        let runtime = self.vm.runtime_by_id(id);
+        self.runtime.set((id, runtime));
+        self.realm.set(runtime.realm());
+    }
+
+    #[inline(always)]
     fn set_frame_runtime(&self, id: RuntimeId) {
         if self.runtime.get().0 != id {
-            self.runtime.set((id, self.vm.runtime_by_id(id)));
-            self.realm.set(RealmCache::Unknown);
+            self.swap_runtime(id);
         }
     }
 
@@ -379,25 +380,68 @@ impl<'s> Ctx<'s> {
         self.code.set(code.as_ptr());
     }
 
-    /// Switch to the frame at `base` (pop/unwind)
+    /// Switch to the frame at `base` (resume/unwind).
     #[inline(always)]
     pub fn switch_frame(&self, base: usize) {
-        let state = self.state;
-        let code = state.stack().frame_header(base).code(self.heap());
-        self.state.set_frame_base(base);
-        self.code.set(code.as_ptr());
-        #[cfg(feature = "jit")]
-        self.jit.set(frame_jit_entry(self.state, self.heap(), base));
+        let (_, _, code) = self.switch_frame_return_raw(base);
         self.set_frame_runtime(code.as_ref().runtime());
     }
 
-    /// Switch to a freshly pushed frame, whose pc origin the caller
-    /// already read from the callee's info.
+    /// Switch to the caller frame at `base` without checking cross-runtime
+    /// state; returns `(code_ptr, regs, code)` so leaf return handlers can
+    /// tail-call cross-runtime swap only when `raw_pc < 0`.
     #[inline(always)]
-    pub fn switch_frame_code(&self, base: usize, code: *const u8, runtime: RuntimeId) {
-        self.state.set_frame_base(base);
+    pub fn switch_frame_return_raw(&self, base: usize) -> (*const u8, Regs, HeapRef<'_, Code>) {
+        let state = self.state;
+        let regs = Regs::on_stack(state.stack(), base);
+        let code = regs.frame_header().code(self.heap());
+        let code_ptr = code.as_ptr();
+        state.set_frame_base(base);
+        self.code.set(code_ptr);
+        #[cfg(feature = "jit")]
+        self.jit.set(frame_jit_entry(state, self.heap(), base));
+        (code_ptr, regs, code)
+    }
+
+    /// Return to the caller frame at `base`, swapping runtime only when the
+    /// popped frame recorded a cross-language boundary.
+    #[inline(always)]
+    pub fn switch_frame_return(&self, base: usize, crossed: bool) -> (*const u8, Regs) {
+        let (code_ptr, regs, code) = self.switch_frame_return_raw(base);
+        if crossed {
+            self.swap_runtime(code.as_ref().runtime());
+        } else {
+            debug_assert_eq!(code.as_ref().runtime(), self.runtime.get().0);
+        }
+        (code_ptr, regs)
+    }
+
+    /// Switch to a freshly pushed same-language frame and return its `Regs`.
+    #[inline(always)]
+    pub fn switch_frame_same_runtime(&self, base: usize, code: *const u8) -> Regs {
+        let state = self.state;
+        let regs = Regs::on_stack(state.stack(), base);
+        state.set_frame_base(base);
         self.code.set(code);
-        self.set_frame_runtime(runtime);
+        regs
+    }
+
+    /// Switch to a freshly pushed frame, swapping runtime only when `cross_runtime` is set.
+    #[inline(always)]
+    pub fn switch_frame_code(
+        &self,
+        base: usize,
+        code: *const u8,
+        runtime: RuntimeId,
+        cross_runtime: bool,
+    ) -> Regs {
+        let regs = self.switch_frame_same_runtime(base, code);
+        if cross_runtime {
+            self.swap_runtime(runtime);
+        } else {
+            debug_assert_eq!(runtime, self.runtime.get().0);
+        }
+        regs
     }
 
     /// The current frame's language mode, read from its callable info.
@@ -477,11 +521,9 @@ impl<'s> Ctx<'s> {
 
     #[inline(always)]
     pub fn caller_meta(&self, pc: usize, handler_pc: usize) -> FrameMeta {
-        let base = self.frame_base();
         FrameMeta {
-            base,
+            base: self.frame_base(),
             pc,
-            register_count: self.stack().regcount(base),
             handler_pc,
         }
     }
@@ -592,7 +634,7 @@ pub fn unwind<'h>(ctx: &'h Ctx<'_>, fault_pc: usize) -> Unwind<'h> {
         if base == ctx.base_anchor() {
             return Unwind::Escaped;
         }
-        let caller = ctx.stack().pop_frame(base);
+        let (caller, _crossed) = ctx.stack().pop_frame(base);
         ctx.set_frame_base(caller.base);
         pc = caller.handler_pc;
     }

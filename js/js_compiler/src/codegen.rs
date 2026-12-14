@@ -1058,11 +1058,21 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
 
     fn finish(self) -> bytecode::Function {
         let info = &self.c.facts.functions[self.fid.0 as usize];
+        // OrdinaryCallBindThis (ES 10.2.1.2): a non-strict function that
+        // observes `this` converts nullish receivers to the global object and
+        // primitives to wrapper objects at call entry.
+        let observes_this = self.c.facts.uses_this.contains(&self.fid)
+            || self.c.facts.captures_this.contains(&self.fid);
+        let needs_bind_this = observes_this
+            && info.kind != FnKind::Script
+            && info.kind != FnKind::Arrow
+            && !info.strict;
         let meta = FunctionMeta {
             name: info.name.clone().map(|n| n.into_bytes().into()),
             kind: callable_kind(info.kind),
             length: info.formal_length,
             strict: info.strict,
+            needs_bind_this,
             span: bytecode::SourceSpan::default(),
         };
         // build failures (unbalanced temps, unbound labels) are compiler
@@ -1714,9 +1724,8 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             Expression::BinaryExpression(b) => self.emit_binary(b),
             Expression::LogicalExpression(l) => self.emit_logical(l),
             Expression::ConditionalExpression(c) => {
-                self.expr(&c.test)?;
                 let else_l = self.b.new_label();
-                self.b.jump_if_falsy(else_l);
+                self.emit_branch(&c.test, false, else_l)?;
                 self.expr(&c.consequent)?;
                 let end = self.b.new_label();
                 self.b.jump(end);
@@ -1916,6 +1925,115 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                 // not a reference: side effects only, the result is true
                 self.expr(&u.argument)?;
                 self.b.load_true();
+                Ok(())
+            }
+        }
+    }
+
+    /// Emit a conditional branch on `expr`, jumping to `target` when
+    /// `ToBoolean(expr) == jump_on_true`. Avoids materializing intermediate
+    /// booleans for `!`, `!=`, `!==`, `== null`, `&&`, and `||`.
+    fn emit_branch(
+        &mut self,
+        expr: &Expression<'_>,
+        jump_on_true: bool,
+        target: Label,
+    ) -> Result<(), CompileError> {
+        match expr {
+            Expression::ParenthesizedExpression(p) => {
+                self.emit_branch(&p.expression, jump_on_true, target)
+            }
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
+                self.emit_branch(&u.argument, !jump_on_true, target)
+            }
+            Expression::LogicalExpression(l) => match (l.operator, jump_on_true) {
+                (LogicalOperator::And, false) => {
+                    self.emit_branch(&l.left, false, target)?;
+                    self.emit_branch(&l.right, false, target)
+                }
+                (LogicalOperator::Or, true) => {
+                    self.emit_branch(&l.left, true, target)?;
+                    self.emit_branch(&l.right, true, target)
+                }
+                (LogicalOperator::And, true) => {
+                    let skip = self.b.new_label();
+                    self.emit_branch(&l.left, false, skip)?;
+                    self.emit_branch(&l.right, true, target)?;
+                    self.b.bind(skip);
+                    Ok(())
+                }
+                (LogicalOperator::Or, false) => {
+                    let skip = self.b.new_label();
+                    self.emit_branch(&l.left, true, skip)?;
+                    self.emit_branch(&l.right, false, target)?;
+                    self.b.bind(skip);
+                    Ok(())
+                }
+                (LogicalOperator::Coalesce, _) => {
+                    self.expr(expr)?;
+                    if jump_on_true {
+                        self.b.jump_if_truthy(target);
+                    } else {
+                        self.b.jump_if_falsy(target);
+                    }
+                    Ok(())
+                }
+            },
+            Expression::BinaryExpression(b) => {
+                use BinaryOperator as Op;
+                if matches!(b.operator, Op::Equality | Op::Inequality) {
+                    let other = if matches!(b.right, Expression::NullLiteral(_)) {
+                        Some(&b.left)
+                    } else if matches!(b.left, Expression::NullLiteral(_)) {
+                        Some(&b.right)
+                    } else {
+                        None
+                    };
+                    if let Some(other) = other {
+                        self.expr(other)?;
+                        if (b.operator == Op::Equality) == jump_on_true {
+                            self.b.jump_if_nullish(target);
+                        } else {
+                            self.b.jump_if_not_nullish(target);
+                        }
+                        return Ok(());
+                    }
+                }
+                let cmp = match b.operator {
+                    Op::Equality => Some((Opcode::Equal, jump_on_true)),
+                    Op::Inequality => Some((Opcode::Equal, !jump_on_true)),
+                    Op::StrictEquality => Some((Opcode::EqualStrict, jump_on_true)),
+                    Op::StrictInequality => Some((Opcode::EqualStrict, !jump_on_true)),
+                    Op::LessThan => Some((Opcode::LessThan, jump_on_true)),
+                    Op::GreaterThan => Some((Opcode::GreaterThan, jump_on_true)),
+                    Op::LessEqualThan => Some((Opcode::LessThanOrEqual, jump_on_true)),
+                    Op::GreaterEqualThan => Some((Opcode::GreaterThanOrEqual, jump_on_true)),
+                    _ => None,
+                };
+                if let Some((op, on_true)) = cmp {
+                    self.binary_arith(&b.left, &b.right, op)?;
+                    if on_true {
+                        self.b.jump_if_truthy(target);
+                    } else {
+                        self.b.jump_if_falsy(target);
+                    }
+                    return Ok(());
+                }
+                self.expr(expr)?;
+                if jump_on_true {
+                    self.b.jump_if_truthy(target);
+                } else {
+                    self.b.jump_if_falsy(target);
+                }
+                Ok(())
+            }
+            _ => {
+                self.expr(expr)?;
+                if jump_on_true {
+                    self.b.jump_if_truthy(target);
+                } else {
+                    self.b.jump_if_falsy(target);
+                }
                 Ok(())
             }
         }
@@ -2139,6 +2257,20 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             self.b.raw(op, &[r.operand()]);
             return Ok(());
         }
+        // `==` and `===` are observably commutative in JS: keep `lhs` in a
+        // register and evaluate `rhs` directly into `acc` without staging `rhs`.
+        if matches!(op, Opcode::Equal | Opcode::EqualStrict) {
+            if let Some(l) = self.stable_register(lhs) {
+                self.expr(rhs)?;
+                self.b.raw(op, &[l.operand()]);
+                return Ok(());
+            }
+            self.expr(lhs)?;
+            let a = self.b.stage_acc(&temps);
+            self.expr(rhs)?;
+            self.b.raw(op, &[a.operand()]);
+            return Ok(());
+        }
         self.expr(lhs)?;
         let a = self.b.stage_acc(&temps);
         self.expr(rhs)?;
@@ -2237,12 +2369,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         match op {
             LogicalOperator::And => self.b.jump_if_falsy(short),
             LogicalOperator::Or => self.b.jump_if_truthy(short),
-            LogicalOperator::Coalesce => {
-                let evaluate = self.b.new_label();
-                self.b.jump_if_nullish(evaluate);
-                self.b.jump(short);
-                self.b.bind(evaluate);
-            }
+            LogicalOperator::Coalesce => self.b.jump_if_not_nullish(short),
         }
     }
 
@@ -4240,9 +4367,8 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                 Ok(())
             }
             Statement::IfStatement(s) => {
-                self.expr(&s.test)?;
                 let else_l = self.b.new_label();
-                self.b.jump_if_falsy(else_l);
+                self.emit_branch(&s.test, false, else_l)?;
                 self.stmt(&s.consequent)?;
                 match &s.alternate {
                     Some(e) => {
@@ -4588,7 +4714,6 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         // head: cond; JumpIfFalsy breaks; body; continues; back-edge
         let back = self.b.new_label();
         self.b.bind(back); // loop head
-        self.expr(test)?;
         let breaks = self.b.new_label();
         let continues = self.b.new_label();
         self.breakables.push(Breakable {
@@ -4597,7 +4722,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             continues: Some(continues),
             context_depth: self.contexts.len(),
         });
-        self.b.jump_if_falsy(breaks);
+        self.emit_branch(test, false, breaks)?;
         self.stmt(body)?;
         let continues = self.breakables.last().unwrap().continues.unwrap();
         self.b.bind(continues);
@@ -4629,8 +4754,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         self.stmt(body)?;
         let continues = self.breakables.last().unwrap().continues.unwrap();
         self.b.bind(continues);
-        self.expr(test)?;
-        self.b.jump_if_falsy(breaks);
+        self.emit_branch(test, false, breaks)?;
         self.b.jump_loop(back);
         let (breaks, _) = self.end_breakable();
         self.b.bind(breaks);
@@ -4707,8 +4831,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                 context_depth: g.contexts.len(),
             });
             if let Some(cond) = &s.test {
-                g.expr(cond)?;
-                g.b.jump_if_falsy(breaks);
+                g.emit_branch(cond, false, breaks)?;
             }
             g.stmt(&s.body)?;
             let continues = g.breakables.last().unwrap().continues.unwrap();
@@ -5026,22 +5149,6 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
     }
 
     fn emit_function_body(&mut self) -> Result<(), CompileError> {
-        // OrdinaryCallBindThis (ES 10.2.1.2) runs before parameter
-        // initialization: a non-strict function sees a nullish receiver as
-        // the global object and other primitives boxed. Arrows have no own
-        // `this`; the script root uses the global-object constant.
-        let function = &self.c.facts.functions[self.fid.0 as usize];
-        // conversion is unobservable when nothing reads `this` (directly,
-        // through an arrow, or through a direct eval)
-        let observes_this = self.c.facts.uses_this.contains(&self.fid)
-            || self.c.facts.captures_this.contains(&self.fid);
-        if observes_this
-            && function.kind != FnKind::Script
-            && function.kind != FnKind::Arrow
-            && !function.strict
-        {
-            self.b.bind_this();
-        }
         let layout = &self.c.layouts[self.fid.0 as usize];
         // the script (and each eval compilation) tracks its completion
         // value in a dedicated register between ctx_save and the temps

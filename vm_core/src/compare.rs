@@ -3,6 +3,33 @@ use crate::{Float, Heap, Smi, StringRef, Value, WellKnown};
 pub struct Compare;
 
 impl Compare {
+    /// Inline fast path for `==` / `===` when at least one operand is not a Smi:
+    /// handles `null`/`undefined` and JS objects without allocation or coercion.
+    #[inline(always)]
+    pub fn try_fast_eq(
+        heap: &Heap,
+        roots: &WellKnown,
+        lhs: Value<'_>,
+        rhs: Value<'_>,
+        strict: bool,
+    ) -> Option<bool> {
+        let null = roots.null.get_value(heap);
+        let undef = roots.undefined.get_value(heap);
+        let lhs_null = lhs == null || lhs == undef;
+        let rhs_null = rhs == null || rhs == undef;
+        if lhs_null || rhs_null {
+            return Some(if strict {
+                lhs == rhs
+            } else {
+                lhs_null && rhs_null
+            });
+        }
+        if lhs.is_object(heap) && (lhs == rhs || strict || rhs.is_object(heap)) {
+            return Some(lhs == rhs);
+        }
+        None
+    }
+
     pub fn is_object_operand(heap: &Heap, v: Value<'_>) -> bool {
         !v.is_primitive(heap)
     }

@@ -1,7 +1,7 @@
 use crate::{
-    AtomicGcSlot, BaseObject, CallTarget, CallableInfoObject, ContextObject, Dynamic,
-    EdgeVisitable, FunctionKind, GcObject, Header, Heap, HeapObject, HeapRef, Map, MaybeWeak,
-    MaybeWeakVal, NativeIndex, ObjectKind, RawValue, Smi, Value, Visitor, WeakFixedArray,
+    AtomicGcSlot, BaseObject, CallableInfoObject, Code, ContextObject, Dynamic, EdgeVisitable,
+    FunctionDataVal, GcObject, Header, Heap, HeapObject, HeapRef, Map, MaybeWeak, MaybeWeakVal,
+    NativeIndex, ObjectKind, RawValue, RuntimeId, Smi, Value, Visitor, WeakFixedArray,
 };
 use core::{alloc::Layout, sync::atomic::Ordering};
 use structures::seqlock::SeqLock;
@@ -10,7 +10,7 @@ pub struct CallHit<'h> {
     pub target: HeapRef<'h, BaseObject>,
     pub info: HeapRef<'h, CallableInfoObject>,
     pub context: HeapRef<'h, ContextObject>,
-    pub kind: FunctionKind,
+    pub code: HeapRef<'h, Code>,
 }
 
 pub enum CallProbe<'h> {
@@ -196,11 +196,17 @@ impl FeedbackVector {
     }
 
     #[inline(always)]
-    pub fn probe_call<'h>(&self, heap: &'h Heap, slot: usize, callee: Value<'h>) -> CallProbe<'h> {
+    pub fn probe_call<'h>(
+        &self,
+        heap: &'h Heap,
+        slot: usize,
+        callee: Value<'h>,
+        caller_runtime: RuntimeId,
+    ) -> CallProbe<'h> {
         let state = self.read_site(heap, slot);
         if !state.is_weak_ptr() {
             if state.raw() == heap.known().megamorphic_symbol.raw() {
-                return probe_call_megamorphic(heap, callee);
+                return probe_call_megamorphic(heap, callee, caller_runtime);
             }
             return CallProbe::Miss;
         }
@@ -220,40 +226,29 @@ impl FeedbackVector {
                 CallProbe::Miss
             };
         }
-        let Some(info_word) = handler.as_strong() else {
+        let Some(info_obj) = handler.as_strong().and_then(|v| v.as_object()) else {
             return CallProbe::Miss;
         };
-        let kind = target.map(heap).kind();
-        if !kind.is_callable()
-            || kind.is_bound()
-            || kind.is_proxy()
-            || kind.is_kind(ObjectKind::CValue)
-        {
+        debug_assert!(info_obj.is::<CallableInfoObject>(heap));
+        // Safety: `record_call` only caches weak `CallableInfoObject` handlers for
+        // same-runtime, non-class-constructor `BaseObject` bytecode closures.
+        let info = unsafe { info_obj.cast_unchecked::<CallableInfoObject>() };
+        debug_assert!(target.callable_info(heap).is_some_and(|i| i.ptr_eq(info)));
+        debug_assert!(!info.function_kind().is_class_constructor());
+        let Some(code) = info.code(heap) else {
             return CallProbe::Miss;
-        }
-        let slots = target.slots(heap);
-        if slots.at(heap, 0) != info_word {
+        };
+        debug_assert_eq!(code.runtime(), caller_runtime);
+        let Some(context_obj) = target.slots(heap).at(heap, 1).as_object() else {
             return CallProbe::Miss;
-        }
-        debug_assert!(info_word.get_as::<CallableInfoObject>(heap).is_some());
-        let info = unsafe {
-            HeapRef::from_non_null(core::ptr::NonNull::new_unchecked(
-                info_word.raw_addr() as *mut CallableInfoObject
-            ))
         };
-        let context_word = slots.at(heap, 1);
-        debug_assert!(context_word.get_as::<ContextObject>(heap).is_some());
-        let context = unsafe {
-            HeapRef::from_non_null(core::ptr::NonNull::new_unchecked(
-                context_word.raw_addr() as *mut ContextObject
-            ))
-        };
-        let kind = FunctionKind::decode(((info.descriptor() >> 32) & 0xf) as i64);
+        debug_assert!(context_obj.is::<ContextObject>(heap));
+        let context = unsafe { context_obj.cast_unchecked::<ContextObject>() };
         CallProbe::Bytecode(CallHit {
             target,
             info,
             context,
-            kind,
+            code,
         })
     }
 
@@ -286,23 +281,53 @@ impl FeedbackVector {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn probe_call_megamorphic<'h>(heap: &'h Heap, callee: Value<'h>) -> CallProbe<'h> {
-    match callee.call_target(heap) {
-        Some(CallTarget::Native(index)) => CallProbe::Native(index),
-        Some(CallTarget::Bytecode {
-            target,
-            info,
-            context,
-            kind,
-        }) => CallProbe::Bytecode(CallHit {
-            target,
-            info,
-            context,
-            kind,
-        }),
-        _ => CallProbe::Miss,
+/// Fast leaf megamorphic probe for plain same-runtime `BaseObject` callables.
+/// Rare cases (proxies, bound functions, callable parents, CValues, class
+/// constructors, cross-runtime callees) return `CallProbe::Miss` so cold
+/// `call_target_miss` handles them without pulling `bl` calls into hot call handlers.
+#[inline(always)]
+fn probe_call_megamorphic<'h>(
+    heap: &'h Heap,
+    callee: Value<'h>,
+    caller_runtime: RuntimeId,
+) -> CallProbe<'h> {
+    let Some(any) = callee.as_object() else {
+        return CallProbe::Miss;
+    };
+    let kind = any.map(heap).kind();
+    if !kind.is_callable()
+        || kind.is_proxy()
+        || kind.is_bound()
+        || kind.is_kind(ObjectKind::CValue)
+    {
+        return CallProbe::Miss;
+    }
+    // Safety: non-proxy, non-CValue callables are `BaseObject`-laid-out.
+    let target = unsafe { any.cast_unchecked::<BaseObject>() };
+    let slots = target.slots(heap);
+    let Some(info_obj) = slots.at(heap, 0).as_object() else {
+        return CallProbe::Miss;
+    };
+    debug_assert!(info_obj.is::<CallableInfoObject>(heap));
+    let info = unsafe { info_obj.cast_unchecked::<CallableInfoObject>() };
+    match info.function_data(heap) {
+        FunctionDataVal::Native(index) => CallProbe::Native(index),
+        FunctionDataVal::Code(code) => {
+            if info.is_class_constructor() || code.runtime() != caller_runtime {
+                return CallProbe::Miss;
+            }
+            let Some(context_obj) = slots.at(heap, 1).as_object() else {
+                return CallProbe::Miss;
+            };
+            debug_assert!(context_obj.is::<ContextObject>(heap));
+            let context = unsafe { context_obj.cast_unchecked::<ContextObject>() };
+            CallProbe::Bytecode(CallHit {
+                target,
+                info,
+                context,
+                code,
+            })
+        }
     }
 }
 
