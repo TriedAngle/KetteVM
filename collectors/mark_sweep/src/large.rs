@@ -1,104 +1,81 @@
-use crate::block::ALIGN;
+use crate::{block::ALIGN, chunk::CHUNK_SIZE};
 use core::alloc::Layout;
-use heap_api::{AllocError, CellRef, HeapPtr, HeapStats, ObjectAddr};
+use heap_api::{
+    AllocError, CellRef, HeapPtr, HeapStats, PAGE_FROM_INTERESTING, PAGE_HAS_REMEMBERED,
+    PAGE_LARGE, PAGE_LARGE_MARKED, PAGE_MARKING, PAGE_TO_INTERESTING,
+};
 use heap_utils::{Bitmap, MMapBuffer};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Objects above this size get a dedicated page instead of a chunk.
 pub const LARGE_OBJECT_THRESHOLD: usize = 128 * 1024;
+/// Leading header on every large page (aligned to `CHUNK_SIZE`); offset 0 holds
+/// `flags: AtomicU64` so the inline write barrier and marker handle large pages
+/// identically to chunks.
+pub const LARGE_HEADER_SIZE: usize = ALIGN;
 
-/// One large object in its own mapping. The mapping may be larger than the
-/// object because mmap rounds to the OS page size.
 pub struct LargePage {
     mapping: MMapBuffer,
     object_size: usize,
-    marked: AtomicBool,
     remembered: Bitmap,
 }
 
 impl LargePage {
-    fn allocate(size: usize) -> Result<Self, AllocError> {
-        let mapping = MMapBuffer::new(size)?;
-        // Commit the object pages now; the heap's reservation stays lazy.
-        let object = mapping.region(0, size);
-        let base = object.addr();
-        let remembered = Bitmap::new(base, size, 8);
-        Ok(Self {
+    fn allocate(size: usize, marking: bool) -> Result<Self, AllocError> {
+        let total = size.checked_add(LARGE_HEADER_SIZE).ok_or_else(|| {
+            AllocError::OutOfMemory(
+                Layout::from_size_align(size, ALIGN).expect("large object layout"),
+            )
+        })?;
+        let mapping = MMapBuffer::new_aligned(total, CHUNK_SIZE)?;
+        let region = mapping.region(0, total);
+        debug_assert_eq!(region.addr() & (CHUNK_SIZE - 1), 0);
+        let page = Self {
             mapping,
             object_size: size,
-            marked: AtomicBool::new(false),
-            remembered,
-        })
+            remembered: Bitmap::new(region.addr() + LARGE_HEADER_SIZE, size, 8),
+        };
+        let mut flags = PAGE_LARGE | PAGE_FROM_INTERESTING;
+        if marking {
+            flags |= PAGE_MARKING | PAGE_TO_INTERESTING;
+        }
+        page.flags().store(flags, Ordering::Release);
+        Ok(page)
+    }
+
+    #[inline(always)]
+    fn flags(&self) -> &AtomicU64 {
+        // Safety: offset 0 of every committed `LargePage` holds `flags: AtomicU64`.
+        unsafe { &*(self.mapping.start().addr() as *const AtomicU64) }
     }
 
     #[inline(always)]
     pub fn object_base(&self) -> usize {
-        self.mapping.start().addr()
+        self.mapping.start().addr() + LARGE_HEADER_SIZE
     }
 
     #[inline(always)]
     pub fn object_base_ptr(&self) -> HeapPtr<u8> {
-        self.mapping.start()
-    }
-
-    #[inline(always)]
-    pub fn object(&self) -> ObjectAddr {
-        unsafe { ObjectAddr::from_addr(self.object_base()) }
-    }
-
-    #[inline(always)]
-    pub fn object_size(&self) -> usize {
-        self.object_size
-    }
-
-    #[inline(always)]
-    pub fn mapping_size(&self) -> usize {
-        self.mapping.size()
-    }
-
-    #[inline(always)]
-    pub fn contains(&self, addr: usize) -> bool {
-        let base = self.object_base();
-        addr >= base && addr < base + self.object_size
-    }
-
-    /// Marks the page's single object; `true` when this call claimed it.
-    #[inline(always)]
-    pub fn try_mark(&self) -> bool {
-        !self.marked.swap(true, Ordering::AcqRel)
-    }
-
-    #[inline(always)]
-    pub fn is_marked(&self) -> bool {
-        self.marked.load(Ordering::Acquire)
-    }
-
-    #[inline(always)]
-    pub fn clear_mark(&self) {
-        self.marked.store(false, Ordering::Release);
+        unsafe { self.mapping.start().offset(LARGE_HEADER_SIZE) }
     }
 
     #[inline(always)]
     pub fn remember(&self, slot_addr: usize) {
         debug_assert!(
-            self.contains(slot_addr) && slot_addr & 0b111 == 0,
-            "unaligned large-page remembered slot"
+            slot_addr >= self.object_base()
+                && slot_addr < self.object_base() + self.object_size
+                && slot_addr & 0b111 == 0
         );
         self.remembered.set(slot_addr);
-    }
-
-    pub fn remembered_slots(&self) -> impl Iterator<Item = usize> + '_ {
-        self.remembered.iter_set()
-    }
-
-    #[inline(always)]
-    pub fn clear_remembered(&self) {
-        self.remembered.clear_all();
+        let flags = self.flags();
+        if flags.load(Ordering::Relaxed) & PAGE_HAS_REMEMBERED == 0 {
+            flags.fetch_or(PAGE_HAS_REMEMBERED, Ordering::Release);
+        }
     }
 }
 
-/// The set of live large pages, sorted by object address.
+/// Live large pages, sorted by object address.
 pub struct LargeSpace {
     pages: Mutex<Vec<Arc<LargePage>>>,
     bytes: AtomicUsize,
@@ -116,13 +93,13 @@ impl LargeSpace {
         }
     }
 
-    pub fn allocate(&self, size: usize) -> Result<Arc<LargePage>, AllocError> {
+    pub fn allocate(&self, size: usize, marking: bool) -> Result<Arc<LargePage>, AllocError> {
         let layout = Layout::from_size_align(size, ALIGN).expect("large object layout");
         if self.bytes.load(Ordering::Relaxed).saturating_add(size) > self.limit {
             return Err(AllocError::OutOfMemory(layout));
         }
-        let page = Arc::new(LargePage::allocate(size)?);
-        let mapped = page.mapping_size();
+        let page = Arc::new(LargePage::allocate(size, marking)?);
+        let mapped = page.mapping.size();
         let mut pages = self.pages.lock().unwrap();
         if self.bytes.load(Ordering::Relaxed).saturating_add(mapped) > self.limit {
             return Err(AllocError::OutOfMemory(layout));
@@ -134,58 +111,66 @@ impl LargeSpace {
         Ok(page)
     }
 
-    /// The page containing `addr`, if any.
     pub fn find(&self, addr: usize) -> Option<Arc<LargePage>> {
         let pages = self.pages.lock().unwrap();
         let index = pages.partition_point(|page| page.object_base() <= addr);
         let page = pages.get(index.checked_sub(1)?)?;
-        page.contains(addr).then(|| Arc::clone(page))
-    }
-
-    pub fn contains(&self, addr: usize) -> bool {
-        self.find(addr).is_some()
-    }
-
-    pub fn snapshot(&self) -> Arc<Vec<Arc<LargePage>>> {
-        Arc::new(self.pages.lock().unwrap().clone())
+        let base = page.object_base();
+        (addr >= base && addr < base + page.object_size).then(|| Arc::clone(page))
     }
 
     pub fn clear_marks(&self) {
         for page in self.pages.lock().unwrap().iter() {
-            page.clear_mark();
+            page.flags()
+                .fetch_and(!PAGE_LARGE_MARKED, Ordering::Release);
+        }
+    }
+
+    pub fn set_marking(&self, enabled: bool) {
+        let bits = PAGE_MARKING | PAGE_TO_INTERESTING;
+        for page in self.pages.lock().unwrap().iter() {
+            if enabled {
+                page.flags().fetch_or(bits, Ordering::Release);
+            } else {
+                page.flags().fetch_and(!bits, Ordering::Release);
+            }
         }
     }
 
     pub fn remembered_slots(&self) -> Vec<CellRef> {
-        let pages = self.pages.lock().unwrap();
         let mut slots = Vec::new();
-        for page in pages.iter() {
-            slots.extend(
-                page.remembered_slots()
-                    .map(|addr| unsafe { CellRef::from_addr(addr) }),
-            );
+        for page in self.pages.lock().unwrap().iter() {
+            if page.flags().load(Ordering::Acquire) & PAGE_HAS_REMEMBERED != 0 {
+                slots.extend(
+                    page.remembered
+                        .iter_set()
+                        .map(|addr| unsafe { CellRef::from_addr(addr) }),
+                );
+            }
         }
         slots
     }
 
     pub fn clear_remembered(&self) {
         for page in self.pages.lock().unwrap().iter() {
-            page.clear_remembered();
+            if page.flags().load(Ordering::Acquire) & PAGE_HAS_REMEMBERED != 0 {
+                page.remembered.clear_all();
+                page.flags()
+                    .fetch_and(!PAGE_HAS_REMEMBERED, Ordering::Release);
+            }
         }
     }
 
-    /// Free unmarked pages and clear the marks of survivors. Must run under
-    /// stop-the-world, after marking and weak settlement. Dead pages are
-    /// released immediately; there are no post-sweep pointer updates.
+    /// Free unmarked pages and clear survivor marks under stop-the-world.
     pub fn sweep(&self) -> usize {
         let mut pages = self.pages.lock().unwrap();
-        let mut bytes = 0;
-        let mut live = 0;
+        let (mut bytes, mut live) = (0, 0);
         pages.retain(|page| {
-            if page.is_marked() {
-                page.clear_mark();
-                live += page.object_size();
-                bytes += page.mapping_size();
+            let flags = page.flags();
+            if flags.load(Ordering::Acquire) & PAGE_LARGE_MARKED != 0 {
+                flags.fetch_and(!PAGE_LARGE_MARKED, Ordering::Release);
+                live += page.object_size;
+                bytes += page.mapping.size();
                 true
             } else {
                 false

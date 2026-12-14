@@ -17,7 +17,7 @@ pub const MAX_STACK_SLOTS: usize = 16 * 1024;
 pub const RUST_STACK_BUDGET: usize = 1 << 20;
 
 /// Fixed header slots between the register file and the parameter region
-pub const HEADER_SLOTS: usize = 11;
+pub const HEADER_SLOTS: usize = 7;
 
 const _: () = assert!(
     -bytecode::REGISTER_FILE_START as usize == HEADER_SLOTS + 1,
@@ -188,22 +188,27 @@ impl Args {
     }
 }
 
+/// Packed frame metadata stored as a positive Smi in `FrameHeader::meta`:
+/// `regcount (16) | saved_base (16) | argc (16) | instr_size (6) | is_construct (1)`.
+const META_MASK_16: u64 = 0xffff;
+const META_SAVED_BASE_SHIFT: u32 = 16;
+const META_ARGC_SHIFT: u32 = 32;
+const META_INSTR_SIZE_SHIFT: u32 = 48;
+const META_INSTR_SIZE_MASK: u64 = 0x3f;
+const META_IS_CONSTRUCT_BIT: u64 = 1 << 54;
+
 /// The fixed frame header: `HEADER_SLOTS` contiguous slots directly below
 /// the anchor. Fields are declared in ascending address order, so the
 /// struct starts at `anchor - HEADER_SLOTS` and `callable` lands at
 /// `anchor - 1`.
 #[repr(C)]
 pub struct FrameHeader {
-    regcount: Register,
-    saved_handler_pc: Register,
+    meta: Register,
     saved_pc: Register,
-    saved_base: Register,
     feedback: Register,
-    constants: Register,
     code: Register,
     new_target: Register,
     context: Register,
-    argc: Register,
     callable: Register,
 }
 
@@ -213,6 +218,41 @@ const _: () = assert!(
 );
 
 impl FrameHeader {
+    #[inline(always)]
+    fn pack_meta(
+        regcount: usize,
+        saved_base: usize,
+        argc: usize,
+        instr_size: usize,
+        is_construct: bool,
+    ) -> Smi {
+        debug_assert!(regcount <= u16::MAX as usize);
+        debug_assert!(saved_base <= u16::MAX as usize);
+        debug_assert!(argc <= u16::MAX as usize);
+        debug_assert!(instr_size <= META_INSTR_SIZE_MASK as usize);
+        let bits = (regcount as u64 & META_MASK_16)
+            | ((saved_base as u64 & META_MASK_16) << META_SAVED_BASE_SHIFT)
+            | ((argc as u64 & META_MASK_16) << META_ARGC_SHIFT)
+            | ((instr_size as u64 & META_INSTR_SIZE_MASK) << META_INSTR_SIZE_SHIFT)
+            | if is_construct {
+                META_IS_CONSTRUCT_BIT
+            } else {
+                0
+            };
+        Smi::new(bits as i64)
+    }
+
+    #[inline(always)]
+    fn meta_bits(&self) -> u64 {
+        self.meta.read_smi().value() as u64
+    }
+
+    /// Whether this frame was entered via `Construct` (`new.target !== undefined`).
+    #[inline(always)]
+    pub fn is_construct(&self) -> bool {
+        self.meta_bits() & META_IS_CONSTRUCT_BIT != 0
+    }
+
     /// The callable slot, for in-place reads/writes by callers that
     /// cannot route through [`Self::callable`].
     #[inline(always)]
@@ -258,12 +298,12 @@ impl FrameHeader {
 
     #[inline(always)]
     pub fn argc(&self) -> usize {
-        self.argc.read_smi().value() as usize
+        ((self.meta_bits() >> META_ARGC_SHIFT) & META_MASK_16) as usize
     }
 
     #[inline(always)]
     pub fn regcount(&self) -> usize {
-        self.regcount.read_smi().value() as usize
+        (self.meta_bits() & META_MASK_16) as usize
     }
 
     #[inline(always)]
@@ -278,14 +318,17 @@ impl FrameHeader {
     }
 
     #[inline(always)]
-    pub fn constants<'h>(&self, _heap: &'h Heap) -> HeapRef<'h, FixedArray> {
-        let raw = self.constants.raw();
-        debug_assert!(raw.is_strong_ptr());
-        unsafe {
-            HeapRef::from_non_null(core::ptr::NonNull::new_unchecked(
-                raw.raw_addr() as *mut FixedArray
-            ))
-        }
+    pub fn constants<'h>(&self, heap: &'h Heap) -> HeapRef<'h, FixedArray> {
+        let info_obj = unsafe {
+            self.callable(heap)
+                .slots(heap)
+                .at(heap, 0)
+                .as_object()
+                .unwrap_unchecked()
+        };
+        debug_assert!(info_obj.is::<CallableInfoObject>(heap));
+        let info = unsafe { info_obj.cast_unchecked::<CallableInfoObject>() };
+        info.constants.get(heap)
     }
 
     #[inline(always)]
@@ -297,14 +340,26 @@ impl FrameHeader {
     }
 
     /// The suspended caller's anchor, encoded resume pc (negative iff the call
-    /// crossed runtimes), and handler pc.
+    /// crossed runtimes), and call instruction size.
     #[inline(always)]
-    pub fn saved(&self) -> (usize, i64, usize) {
-        (
-            self.saved_base.read_smi().value() as usize,
-            self.saved_pc.read_smi().value(),
-            self.saved_handler_pc.read_smi().value() as usize,
-        )
+    pub fn saved(&self) -> (usize, i64, u8) {
+        let meta = self.meta_bits();
+        let raw_pc = self.saved_pc.read_smi().value();
+        let saved_base = ((meta >> META_SAVED_BASE_SHIFT) & META_MASK_16) as usize;
+        let instr_size = ((meta >> META_INSTR_SIZE_SHIFT) & META_INSTR_SIZE_MASK) as u8;
+        (saved_base, raw_pc, instr_size)
+    }
+
+    /// Fast return read: single pair load of `(meta, saved_pc)` returning
+    /// `(regcount, saved_base, raw_pc, is_construct)`.
+    #[inline(always)]
+    pub fn return_info(&self) -> (usize, usize, i64, bool) {
+        let meta = self.meta_bits();
+        let raw_pc = self.saved_pc.read_smi().value();
+        let regcount = (meta & META_MASK_16) as usize;
+        let saved_base = ((meta >> META_SAVED_BASE_SHIFT) & META_MASK_16) as usize;
+        let is_construct = meta & META_IS_CONSTRUCT_BIT != 0;
+        (regcount, saved_base, raw_pc, is_construct)
     }
 }
 
@@ -359,8 +414,8 @@ impl Params<'_, '_> {
 
 /// Frame layout
 /// index                     content
-/// base-HEADER-rc .. base-12 register file (r0 at base-12 = directly below
-///                           the header, r_i at base-12-i, descending)
+/// base-HEADER-rc .. base-8  register file (r0 at base-8 = directly below
+///                           the header, r_i at base-8-i, descending)
 /// base-11 .. base-1         header: new.target, context, argc, callable,
 ///                           code, constants, feedback, and the suspended
 ///                           caller's base/pc/handler pc
@@ -599,7 +654,7 @@ impl Stack {
         args: Args,
         cross_runtime: bool,
     ) -> Option<FrameMeta> {
-        self.push_frame_with::<true>(
+        self.push_frame_with(
             heap,
             caller,
             callee,
@@ -609,27 +664,47 @@ impl Stack {
         )
     }
 
-    /// Push a frame with parameter values directly if the stack has room;
-    /// returns `None` without growing (so leaf call handlers can tail-call their
-    /// slow path without a `bl` to `push_frame_grow`).
     #[inline(always)]
     pub fn try_push_frame_values_fast(
         &self,
         heap: &Heap,
         caller: FrameMeta,
         callee: Callee<'_>,
-        new_target: Value<'_>,
+        undefined: Value<'_>,
         values: &[Value<'_>],
-        cross_runtime: bool,
-    ) -> Option<FrameMeta> {
-        self.push_frame_with::<false>(
+    ) -> Option<(FrameMeta, *mut Register)> {
+        let (register_count, formal_min) = callee.info.frame_facts();
+        let count = values.len();
+        if formal_min > count {
+            return None;
+        }
+        let low = self.top();
+        let needed = low + register_count + HEADER_SLOTS + count;
+        if needed > self.capacity() {
+            return None;
+        }
+        let anchor = low + register_count + HEADER_SLOTS;
+        let slots = self.slots_ptr();
+        unsafe {
+            Params::Values(values).write_to(slots, anchor);
+            for i in 0..register_count {
+                (*slots.add(low + i)).store(undefined);
+            }
+        }
+        self.set_top(anchor + count);
+        let frame = self.write_frame_header(
             heap,
+            slots,
             caller,
             callee,
-            new_target,
-            Params::Values(values),
-            cross_runtime,
-        )
+            undefined,
+            false,
+            count,
+            register_count,
+            anchor,
+            false,
+        );
+        Some((frame, unsafe { slots.add(anchor) }))
     }
 
     #[inline(always)]
@@ -642,7 +717,7 @@ impl Stack {
         values: &[Value<'_>],
         cross_runtime: bool,
     ) -> Option<FrameMeta> {
-        self.push_frame_with::<true>(
+        self.push_frame_with(
             heap,
             caller,
             callee,
@@ -653,7 +728,7 @@ impl Stack {
     }
 
     #[inline(always)]
-    fn push_frame_with<const GROW: bool>(
+    fn push_frame_with(
         &self,
         heap: &Heap,
         caller: FrameMeta,
@@ -668,20 +743,19 @@ impl Stack {
         let low = self.top();
         let needed = low + register_count + HEADER_SLOTS + padded;
         if needed > self.capacity() {
-            if !GROW {
-                return None;
-            }
             return self.push_frame_grow(heap, caller, callee, new_target, params, cross_runtime);
         }
         let anchor = low + register_count + HEADER_SLOTS;
         let slots = self.slots_ptr();
         unsafe { params.write_to(slots, anchor) };
+        let is_construct = new_target != self.undefined.get(heap);
         Some(self.finish_frame_push(
             heap,
             slots,
             caller,
             callee,
             new_target,
+            is_construct,
             count,
             register_count,
             padded,
@@ -700,6 +774,7 @@ impl Stack {
         caller: FrameMeta,
         callee: Callee<'_>,
         new_target: Value<'_>,
+        is_construct: bool,
         count: usize,
         register_count: usize,
         padded: usize,
@@ -718,26 +793,66 @@ impl Stack {
             }
         }
         self.set_top(anchor + padded);
-        let info = callee.info;
-        debug_assert!(info.code(heap).is_some_and(|c| c.ptr_eq(callee.code)));
-        let smi = |v: usize| Smi::new(v as i64).into_value();
+        self.write_frame_header(
+            heap,
+            slots,
+            caller,
+            callee,
+            new_target,
+            is_construct,
+            count,
+            register_count,
+            anchor,
+            cross_runtime,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn write_frame_header(
+        &self,
+        heap: &Heap,
+        slots: *mut Register,
+        caller: FrameMeta,
+        callee: Callee<'_>,
+        new_target: Value<'_>,
+        is_construct: bool,
+        count: usize,
+        register_count: usize,
+        anchor: usize,
+        cross_runtime: bool,
+    ) -> FrameMeta {
+        debug_assert!(
+            callee
+                .info
+                .code(heap)
+                .is_some_and(|c| c.ptr_eq(callee.code))
+        );
+        let _ = heap;
         let saved_pc = if cross_runtime {
             Smi::new(!(caller.pc as i64)).into_value()
         } else {
-            smi(caller.pc)
+            Smi::new(caller.pc as i64).into_value()
         };
+        let meta = FrameHeader::pack_meta(
+            register_count,
+            caller.base,
+            count,
+            caller.instr_size as usize,
+            is_construct,
+        )
+        .into_value();
         let header = unsafe {
             FrameHeader {
-                regcount: Register::from_value(smi(register_count)),
-                saved_handler_pc: Register::from_value(smi(caller.handler_pc)),
+                meta: Register::from_value(meta),
                 saved_pc: Register::from_value(saved_pc),
-                saved_base: Register::from_value(smi(caller.base)),
-                feedback: Register::from_value(Value::from_raw_unchecked(info.feedback.raw())),
-                constants: Register::from_value(info.constants.get(heap).erase()),
+                feedback: Register::from_value(match callee.info.feedback(heap) {
+                    Some(fb) => fb.erase(),
+                    None => Smi::new(0).into_value(),
+                }),
                 code: Register::from_value(callee.code.erase()),
                 new_target: Register::from_value(new_target),
                 context: Register::from_value(callee.context.erase()),
-                argc: Register::from_value(smi(count)),
                 callable: Register::from_value(callee.callable.erase()),
             }
         };
@@ -750,7 +865,7 @@ impl Stack {
         FrameMeta {
             base: anchor,
             pc: 0,
-            handler_pc: 0,
+            instr_size: 0,
         }
     }
 
@@ -776,12 +891,14 @@ impl Stack {
         }
         let anchor = low + register_count + HEADER_SLOTS;
         self.write_raw(anchor, &staged);
+        let is_construct = new_target != self.undefined.get(heap);
         Some(self.finish_frame_push(
             heap,
             self.slots_ptr(),
             caller,
             callee,
             new_target,
+            is_construct,
             count,
             register_count,
             padded,
@@ -933,10 +1050,15 @@ impl Stack {
         (needed > self.top()).then_some(needed)
     }
 
-    /// Pop the current frame and return `(caller_base, raw_pc, handler_pc)`
+    #[inline(always)]
+    pub fn pop_top(&self, base: usize, regcount: usize) {
+        self.set_top(base - HEADER_SLOTS - regcount);
+    }
+
+    /// Pop the current frame and return `(caller_base, raw_pc, instr_size)`
     /// where `raw_pc < 0` marks a cross-runtime return (`!raw_pc` is the pc).
     #[inline(always)]
-    pub fn pop_frame_raw(&self, base: usize) -> (usize, i64, usize) {
+    pub fn pop_frame_raw(&self, base: usize) -> (usize, i64, u8) {
         let header = self.frame_header(base);
         self.set_top(base - HEADER_SLOTS - header.regcount());
         header.saved()
@@ -944,7 +1066,7 @@ impl Stack {
 
     #[inline(always)]
     pub fn pop_frame(&self, base: usize) -> (FrameMeta, bool) {
-        let (caller, raw_pc, handler_pc) = self.pop_frame_raw(base);
+        let (caller, raw_pc, instr_size) = self.pop_frame_raw(base);
         let crossed = raw_pc < 0;
         let pc = if crossed {
             (!raw_pc) as usize
@@ -955,7 +1077,7 @@ impl Stack {
             FrameMeta {
                 base: caller,
                 pc,
-                handler_pc,
+                instr_size,
             },
             crossed,
         )
@@ -964,12 +1086,12 @@ impl Stack {
 
 impl EdgeVisitable for Stack {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.undefined.as_raw());
+        visitor.visit_root(self.undefined.as_cell());
         // Safety: slots below `top` are initialized (frame pushes fill
         // the reserved region before advancing `top`).
         let slots = unsafe { &*self.slots.get() };
         for slot in &slots[..self.top()] {
-            visitor.visit(slot.as_raw());
+            visitor.visit_root(slot.as_cell());
         }
     }
 }
@@ -981,8 +1103,8 @@ pub struct FrameMeta {
     pub base: usize,
     /// Resume pc for normal returns.
     pub pc: usize,
-    /// Pc used for exception handler lookup when unwinding
-    pub handler_pc: usize,
+    /// Byte length of the call instruction (`handler_pc = pc - instr_size`).
+    pub instr_size: u8,
 }
 
 impl FrameMeta {
@@ -991,6 +1113,12 @@ impl FrameMeta {
     pub const ROOT: FrameMeta = FrameMeta {
         base: 0,
         pc: 0,
-        handler_pc: 0,
+        instr_size: 0,
     };
+
+    /// Pc used for exception handler lookup when unwinding.
+    #[inline(always)]
+    pub fn handler_pc(self) -> usize {
+        self.pc.saturating_sub(self.instr_size as usize)
+    }
 }

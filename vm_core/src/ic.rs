@@ -11,6 +11,7 @@ use crate::{
     AccessorPair, BaseObject, DataHandler, DataHandlerInit, DenseString, Dynamic, FeedbackVector,
     FixedArray, Handle, HandleScope, Heap, HeapRef, Key, LanguageMode, Map, MapKind, MaybeWeakVal,
     Name, NativeIndex, Object, Realm, SlotName, Smi, Value, WeakFixedArray, WeakFixedArrayInit,
+    WellKnown,
 };
 
 const MAX_POLYMORPHIC_ENTRIES: usize = 4;
@@ -181,12 +182,13 @@ impl InlineCache {
     #[inline(always)]
     pub fn probe_load_fast<'h>(
         heap: &'h Heap,
+        roots: &WellKnown,
         site: Site<HeapRef<'h, FeedbackVector>>,
         receiver: Value<'h>,
     ) -> Option<Value<'h>> {
         let any = receiver.as_object()?;
         let map = any.map(heap);
-        let handler = find_load_handler_inline(heap, site, map).ok()?;
+        let handler = find_load_handler_inline(heap, roots, site, map).ok()?;
         try_load_fast_handler(heap, any, map, handler)
     }
 
@@ -200,7 +202,7 @@ impl InlineCache {
             return LoadProbe::Miss;
         };
         let map = any.map(heap);
-        let handler = match find_load_handler_inline(heap, site, map) {
+        let handler = match find_load_handler_inline(heap, heap.known(), site, map) {
             Ok(handler) => handler,
             Err(Some(pairs)) => return probe_load_poly_tail(heap, pairs, map, any),
             Err(None) => return LoadProbe::Miss,
@@ -364,7 +366,7 @@ impl InlineCache {
         if let Some(v) = handler.to_i64() {
             if (v & 0xff) == HandlerKind::Field as i64 {
                 let recv = unsafe { any.cast_unchecked::<BaseObject>() };
-                recv.slot(heap, (v >> 8) as usize).set(heap, recv, value);
+                recv.slots(heap).set(heap, (v >> 8) as usize, value);
                 return true;
             }
             return false;
@@ -389,7 +391,7 @@ impl InlineCache {
         if let Some(v) = handler.to_i64() {
             if (v & 0xff) == HandlerKind::Field as i64 {
                 let recv = unsafe { any.cast_unchecked::<BaseObject>() };
-                recv.slot(heap, (v >> 8) as usize).set(heap, recv, value);
+                recv.slots(heap).set(heap, (v >> 8) as usize, value);
                 return StoreProbe::Done;
             }
             return StoreProbe::Miss;
@@ -809,6 +811,7 @@ impl InlineCache {
 #[inline(always)]
 fn find_load_handler_inline<'h>(
     heap: &'h Heap,
+    roots: &WellKnown,
     site: Site<HeapRef<'h, FeedbackVector>>,
     map: HeapRef<'h, Map>,
 ) -> Result<MaybeWeakVal<'h, Dynamic>, Option<HeapRef<'h, WeakFixedArray>>> {
@@ -819,12 +822,19 @@ fn find_load_handler_inline<'h>(
     if state.is_weak_ptr() {
         return Err(None);
     }
-    let Some(pairs) = state
-        .as_strong()
-        .and_then(|s| s.get_as::<WeakFixedArray>(heap))
-    else {
+    let Some(strong) = state.as_strong() else {
         return Err(None);
     };
+    let raw = strong.raw();
+    if raw == roots.the_hole.raw() || raw == roots.megamorphic_symbol.raw() {
+        return Err(None);
+    }
+    let Some(obj) = strong.as_object() else {
+        return Err(None);
+    };
+    debug_assert!(obj.is::<WeakFixedArray>(heap));
+    // Safety: a strong non-hole, non-megamorphic load-site state is always a `WeakFixedArray`.
+    let pairs = unsafe { obj.cast_unchecked::<WeakFixedArray>() };
     let len = pairs.len();
     if len >= 2 && pairs.get(heap, 0).is_weak_ref_to(map) {
         Ok(pairs.get(heap, 1))
@@ -917,7 +927,7 @@ fn probe_store_fast_poly_tail<'h>(
             if let Some(v) = handler.to_i64() {
                 if (v & 0xff) == HandlerKind::Field as i64 {
                     let recv = unsafe { any.cast_unchecked::<BaseObject>() };
-                    recv.slot(heap, (v >> 8) as usize).set(heap, recv, value);
+                    recv.slots(heap).set(heap, (v >> 8) as usize, value);
                     return true;
                 }
                 return false;

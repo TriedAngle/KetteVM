@@ -18,6 +18,13 @@ impl MMapBuffer {
         Ok(Self { mapping })
     }
 
+    pub fn new_aligned(size: usize, align: usize) -> Result<Self, AllocError> {
+        let mapping = Mapping::reserve_aligned(size, align).map_err(|_| {
+            AllocError::OutOfMemory(Layout::from_size_align(size, align).expect("mapping layout"))
+        })?;
+        Ok(Self { mapping })
+    }
+
     pub fn start(&self) -> HeapPtr<u8> {
         // Safety: the mapping owns a live page-aligned allocation.
         unsafe { HeapPtr::from_non_null(self.mapping.start()) }

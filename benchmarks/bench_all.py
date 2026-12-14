@@ -115,18 +115,21 @@ def prepare_work(work: Path, microbench_path: Path, amplify: int) -> None:
     write_if_changed(work / "mb.js", mb)
     write_if_changed(work / "mb_sm.js", "var console = { log: print };\n" + mb)
 
-    def amplify_file(src: Path, dst: Path) -> None:
+    def amplify_file(src: Path, dst: Path, driver_marker: str) -> None:
         text = src.read_text()
+        idx = text.index(driver_marker)
+        defs, driver = text[:idx], text[idx:]
         runner = (
-            "function __bench_body() {\n"
-            + text
-            + "}\n"
+            defs
+            + "\nfunction __bench_body() {\n"
+            + driver
+            + "\n}\n"
             + f"for (var __i = 0; __i < {amplify}; __i++) __bench_body();\n"
         )
         write_if_changed(dst, runner)
 
-    amplify_file(ROOT / "benchmarks/fannkuch/fannkuch.js", work / "fannkuch.js")
-    amplify_file(ROOT / "benchmarks/nbody/nbody.js", work / "nbody.js")
+    amplify_file(ROOT / "benchmarks/fannkuch/fannkuch.js", work / "fannkuch.js", "var n = 8;")
+    amplify_file(ROOT / "benchmarks/nbody/nbody.js", work / "nbody.js", "var ret = 0;")
 
     deltablue = (
         (ROOT / "benchmarks/octane/base.js").read_text()

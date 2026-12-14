@@ -367,7 +367,7 @@ pub fn op_load_named_property(frame: Frame) {
     let recv = frame.regs().get(frame.signed::<0>(), heap);
     let fb = frame.unsigned::<2>();
     if let Some(vector) = frame.regs().frame_header().feedback(heap)
-        && let Some(v) = InlineCache::probe_load_fast(heap, Site { vector, slot: fb }, recv)
+        && let Some(v) = InlineCache::probe_load_fast(heap, &roots, Site { vector, slot: fb }, recv)
     {
         frame.set_acc(v);
         next!()

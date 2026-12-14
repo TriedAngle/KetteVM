@@ -653,7 +653,7 @@ pub extern "rust-preserve-none" fn throw_dispatch<'h, const STRIDE: usize>(
         }
         let (caller, _crossed) = ctx.stack().pop_frame(base);
         ctx.switch_frame(caller.base);
-        pc = caller.handler_pc;
+        pc = caller.handler_pc();
     }
 }
 
@@ -740,13 +740,11 @@ fn op_return(frame: Frame) {
     if base == frame.ctx().base_anchor() {
         return acc;
     }
-    // A frame pushed by `Construct` carries the callee in `new.target`
-    let heap = frame.ctx().heap();
-    let new_target = frame.regs().frame_header().new_target_slot().get(heap);
-    if new_target != roots.undefined.get_value(heap) {
+    let (regcount, caller_base, raw_pc, is_construct) = frame.regs().frame_header().return_info();
+    if is_construct {
         become op_return_construct::<STRIDE>(ip, regs, acc, frame.ctx(), table, roots, float)
     }
-    let (caller_base, raw_pc, _) = frame.ctx().stack().pop_frame_raw(base);
+    frame.ctx().stack().pop_top(base, regcount);
     let (code_ptr, regs, code) = frame.ctx().switch_frame_return_raw(caller_base);
     if raw_pc < 0 {
         let p = unsafe { code_ptr.add((!raw_pc) as usize) };
@@ -827,6 +825,7 @@ macro_rules! call_method_handler {
         fn $fast(frame: Frame) {
             let pc = frame.pc();
             let heap = frame.ctx().heap();
+            let undefined = roots.undefined.get_value(heap);
             let callee = frame.regs().get(frame.signed::<0>(), heap);
             let values = [$(frame.regs().get(frame.signed::<$arg_idx>(), heap)),*];
             let size = (if STRIDE == 2 { 2 } else { 1 })
@@ -834,14 +833,14 @@ macro_rules! call_method_handler {
             if let Some((code_ptr, new_regs)) = utils::try_call_scatter_fast(
                 frame.ctx_ref(),
                 frame.regs(),
-                roots,
+                undefined,
                 pc,
                 size,
                 frame.unsigned::<$fb_idx>(),
                 callee,
                 &values,
             ) {
-                let acc = Acc::set(roots.undefined.get_value(frame.ctx().heap()));
+                let acc = Acc::set(undefined);
                 let h = table.get(unsafe { *code_ptr });
                 become h(code_ptr, new_regs, acc, frame.ctx(), table, roots, float)
             }
@@ -851,8 +850,20 @@ macro_rules! call_method_handler {
 }
 
 call_method_handler!(CallMethod0, op_call_method0, op_call_method0_slow, 2, [1]);
-call_method_handler!(CallMethod1, op_call_method1, op_call_method1_slow, 3, [1, 2]);
-call_method_handler!(CallMethod2, op_call_method2, op_call_method2_slow, 4, [1, 2, 3]);
+call_method_handler!(
+    CallMethod1,
+    op_call_method1,
+    op_call_method1_slow,
+    3,
+    [1, 2]
+);
+call_method_handler!(
+    CallMethod2,
+    op_call_method2,
+    op_call_method2_slow,
+    4,
+    [1, 2, 3]
+);
 
 #[handler_tail_call(BinaryOp)]
 fn op_binary_op(frame: Frame) {

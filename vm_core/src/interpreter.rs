@@ -53,6 +53,22 @@ impl Regs {
         }
     }
 
+    #[inline(always)]
+    pub unsafe fn from_ptr(stack: &Stack, ptr: *mut Register) -> Regs {
+        #[cfg(debug_assertions)]
+        {
+            Regs {
+                ptr,
+                stamp: Some(stack.stamp()),
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = stack;
+            Regs { ptr }
+        }
+    }
+
     /// Whether this window points into a retired stack buffer.
     #[inline(always)]
     pub fn is_stale(self, ctx: &Ctx<'_>) -> bool {
@@ -416,6 +432,21 @@ impl<'s> Ctx<'s> {
         (code_ptr, regs)
     }
 
+    /// Switch to a freshly pushed same-language frame using its already-computed
+    /// anchor pointer (avoids reloading `state` and `slots_ptr`).
+    #[inline(always)]
+    pub fn switch_frame_same_runtime_ptr(
+        &self,
+        base: usize,
+        anchor_ptr: *mut Register,
+        code: *const u8,
+    ) -> Regs {
+        let state = self.state;
+        state.set_frame_base(base);
+        self.code.set(code);
+        unsafe { Regs::from_ptr(state.stack(), anchor_ptr) }
+    }
+
     /// Switch to a freshly pushed same-language frame and return its `Regs`.
     #[inline(always)]
     pub fn switch_frame_same_runtime(&self, base: usize, code: *const u8) -> Regs {
@@ -520,11 +551,12 @@ impl<'s> Ctx<'s> {
     }
 
     #[inline(always)]
-    pub fn caller_meta(&self, pc: usize, handler_pc: usize) -> FrameMeta {
+    pub fn caller_meta(&self, pc: usize, instr_size: usize) -> FrameMeta {
+        debug_assert!(instr_size <= u8::MAX as usize);
         FrameMeta {
             base: self.frame_base(),
             pc,
-            handler_pc,
+            instr_size: instr_size as u8,
         }
     }
 
@@ -636,6 +668,6 @@ pub fn unwind<'h>(ctx: &'h Ctx<'_>, fault_pc: usize) -> Unwind<'h> {
         }
         let (caller, _crossed) = ctx.stack().pop_frame(base);
         ctx.set_frame_base(caller.base);
-        pc = caller.handler_pc;
+        pc = caller.handler_pc();
     }
 }

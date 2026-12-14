@@ -4,7 +4,8 @@ use crate::{
     FixedArray, Float, GcHost, GcObject, GcType, Handle, HandleScope, HandleSlice, HeapBackend,
     HeapObject, HeapObjectRaw, HeapRef, HoleArrayInit, IntoRoot, LocalHeap, Map, MaybeWeak,
     RawCell, RawValue, Realm, Rootable, SharedHeap, Smi, StrongPayload, ThreadState, Tlab,
-    TlabKind, Value, Visitor, WEAK_PTR, WeakFixedArray, Word, WriteHost, bootstrap::WellKnown,
+    TlabKind, Value, Visitor, WEAK_PTR, WeakFixedArray, Word, WriteBarrier, WriteHost,
+    bootstrap::WellKnown,
 };
 use core::{
     alloc::Layout, cell::Cell, marker::PhantomData, ops::FnOnce, ptr::NonNull,
@@ -130,7 +131,7 @@ impl Drop for AllocToken<'_> {
 #[repr(transparent)]
 pub struct GcSlot<T: GcType = Dynamic> {
     cell: RawCell,
-    _phantom: PhantomData<T>,
+    _phantom: PhantomData<(*mut (), T)>,
 }
 
 impl<T: GcType> GcSlot<T> {
@@ -161,8 +162,8 @@ impl<T: GcType> GcSlot<T> {
     #[inline(always)]
     pub fn set(&self, heap: &Heap, host: impl WriteHost, value: T::Anchored<'_>) {
         let raw = T::encode(value, heap);
-        if let Some(live) = T::barrier_value(raw) {
-            heap.write_barrier(host, &self.cell, live);
+        if let Some(word) = T::barrier_word(raw) {
+            heap.write_barrier_raw(host.host_word(), &self.cell, word);
         }
         self.cell.store_raw(raw.to_bits());
     }
@@ -377,8 +378,8 @@ impl<T: GcType> AtomicGcSlot<T> {
         order: Ordering,
     ) {
         let raw = T::encode(value, heap);
-        if let Some(live) = T::barrier_value(raw) {
-            heap.write_barrier(host, &self.cell, live);
+        if let Some(word) = T::barrier_word(raw) {
+            heap.write_barrier_raw(host.host_word(), &self.cell, word);
         }
         self.store_word(raw.to_bits(), order);
     }
@@ -402,11 +403,10 @@ impl<T: GcType> AtomicGcSlot<T> {
 
     pub fn swap(&self, heap: &Heap, host: impl WriteHost, value: T::Anchored<'_>) -> Word {
         let raw = T::encode(value, heap);
-        let old = self.cell.swap_atomic(raw.to_bits(), Ordering::AcqRel);
-        if let Some(live) = T::barrier_value(raw) {
-            heap.write_barrier(host, &self.cell, live);
+        if let Some(word) = T::barrier_word(raw) {
+            heap.write_barrier_raw(host.host_word(), &self.cell, word);
         }
-        old
+        self.cell.swap_atomic(raw.to_bits(), Ordering::AcqRel)
     }
 
     pub fn compare_exchange(
@@ -424,8 +424,8 @@ impl<T: GcType> AtomicGcSlot<T> {
             Ordering::Acquire,
         ) {
             Ok(old) => {
-                if let Some(live) = T::barrier_value(raw) {
-                    heap.write_barrier(host, &self.cell, live);
+                if let Some(word) = T::barrier_word(raw) {
+                    heap.write_barrier_raw(host.host_word(), &self.cell, word);
                 }
                 Ok(old)
             }
@@ -551,29 +551,29 @@ impl AtomicGcSlot<MaybeWeak<Smi>> {
 }
 
 #[repr(transparent)]
-pub struct Register(RawCell);
+pub struct Register(Cell<Word>);
 
 impl Register {
     #[inline(always)]
     pub unsafe fn from_value(v: Value<'_>) -> Self {
-        Self(unsafe { RawCell::from_word(v.raw().to_bits()) })
+        Self(Cell::new(v.raw().to_bits()))
     }
 
     #[inline(always)]
     pub fn get<'h>(&self, _heap: &'h Heap) -> Value<'h> {
-        unsafe { Value::from_raw_unchecked(RawValue::from_bits(self.0.load())) }
+        unsafe { Value::from_raw_unchecked(RawValue::from_bits(self.0.get())) }
     }
 
     #[inline(always)]
     pub fn read_smi(&self) -> Smi {
-        let raw = RawValue::from_bits(self.0.load());
+        let raw = RawValue::from_bits(self.0.get());
         debug_assert!(raw.is_smi(), "register holds a Smi");
         Smi::new((raw.to_bits() as i64) >> 1)
     }
 
     #[inline(always)]
     pub fn raw(&self) -> RawValue {
-        RawValue::from_bits(self.0.load())
+        RawValue::from_bits(self.0.get())
     }
 
     #[inline(always)]
@@ -585,11 +585,11 @@ impl Register {
     pub fn store<'h>(&self, v: impl Into<Value<'h>>) {
         let v = v.into();
         debug_assert!(!v.raw().is_weak_ptr(), "weak value stored into a register");
-        self.0.store_raw(v.raw().to_bits());
+        self.0.set(v.raw().to_bits());
     }
 
     #[inline(always)]
-    pub fn as_raw(&self) -> &RawCell {
+    pub fn as_cell(&self) -> &Cell<Word> {
         &self.0
     }
 }
@@ -606,6 +606,7 @@ impl EdgeVisitable for () {
 pub struct Heap {
     local: Option<Box<dyn LocalHeap>>,
     tlab: Tlab,
+    barrier: WriteBarrier,
     known: *const WellKnown,
     stub_cache: Arc<Mutex<StubCache>>,
     #[cfg(feature = "stress-minor-gc")]
@@ -669,8 +670,17 @@ impl Heap {
         self.write_barrier_raw(host.host_word(), slot, value.raw().to_bits())
     }
 
+    #[inline(always)]
     fn write_barrier_raw(&self, host: Word, slot: &RawCell, value: Word) {
-        self.local().write_barrier(host, slot, value)
+        if !self.barrier.try_record(host, slot, value) {
+            self.write_barrier_slow(host, slot, value);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_barrier_slow(&self, host: Word, slot: &RawCell, value: Word) {
+        self.local().write_barrier(host, slot, value);
     }
 
     pub fn is_young(&self, value: RawValue) -> bool {
@@ -1316,9 +1326,12 @@ impl GlobalHeap {
     }
 
     pub fn new_local(&self, known: &WellKnown) -> Heap {
+        let local = self.shared.new_local();
+        let barrier = local.write_barrier_config();
         Heap {
-            local: Some(self.shared.new_local()),
+            local: Some(local),
             tlab: Tlab::empty(),
+            barrier,
             known: known as *const WellKnown,
             stub_cache: Arc::clone(&self.stub_cache),
             #[cfg(feature = "stress-minor-gc")]

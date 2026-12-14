@@ -176,6 +176,11 @@ impl FeedbackVector {
             .set(heap, self, pairs.erase().as_maybe_weak());
     }
 
+    #[inline(always)]
+    pub fn is_megamorphic(&self, heap: &Heap, slot: usize) -> bool {
+        self.read_site(heap, slot).raw() == heap.known().megamorphic_symbol.raw()
+    }
+
     pub fn set_megamorphic(&self, heap: &Heap, slot: usize) {
         debug_assert!(slot < self.len());
         let symbol = heap.known().megamorphic_symbol.get(heap);
@@ -295,10 +300,7 @@ fn probe_call_megamorphic<'h>(
         return CallProbe::Miss;
     };
     let kind = any.map(heap).kind();
-    if !kind.is_callable()
-        || kind.is_proxy()
-        || kind.is_bound()
-        || kind.is_kind(ObjectKind::CValue)
+    if !kind.is_callable() || kind.is_proxy() || kind.is_bound() || kind.is_kind(ObjectKind::CValue)
     {
         return CallProbe::Miss;
     }

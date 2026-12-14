@@ -111,17 +111,17 @@ pub use objects::{
     DataHandlerInit, DenseString, ElementsKind, Encoding, ExternalString, ExternalStringInit,
     FeedbackVector, FeedbackVectorInit, FixedArray, FixedByteArray, Float, ForeignLibrary,
     ForeignLibraryInit, FunctionData, FunctionDataVal, FunctionKind, GlobalLexicalBinding,
-    HandlerEntry, HandlerEntryInit,
-    HandlerTable, HandlerTableInit, Header, HeapObject, HeapObjectRaw, HoleArrayInit, INFO_GLOBAL,
-    INFO_MODE_MASK, Key, MODE_CLASS, MODE_CONST, MODE_LET, MODE_VAR, Map, MapInit, MapKind,
-    NameDictionary, NameDictionaryInit, NameToIndexHashTable, NameToIndexHashTableInit,
-    NumberDictionary, NumberDictionaryInit, ObjectKind, PrototypeInfo, ProxyInit, ProxyObject,
-    Range, RangeInit, SCOPE_DECLARATION, SCOPE_REPL, SCOPE_SCRIPT, ScopeInfo, ScopeInfoInit,
-    ScriptContextTable, ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags, StringData,
-    StringOwn, StringRef, Symbol, ThreadKind, ThreadObject, ThreadObjectInit, ThreadStatus,
-    TransitionArray, TypeInfo, TypeInfoInit, Utf8String, WeakFixedArray, WeakFixedArrayInit,
-    WrapperKind, decode_wtf8, flatten, info_is_immutable, info_is_lexical, info_mode, key_hash,
-    object_kind, object_layout, string_content_hash, string_content_hash_units, visit_object,
+    HandlerEntry, HandlerEntryInit, HandlerTable, HandlerTableInit, Header, HeapObject,
+    HeapObjectRaw, HoleArrayInit, INFO_GLOBAL, INFO_MODE_MASK, Key, MODE_CLASS, MODE_CONST,
+    MODE_LET, MODE_VAR, Map, MapInit, MapKind, NameDictionary, NameDictionaryInit,
+    NameToIndexHashTable, NameToIndexHashTableInit, NumberDictionary, NumberDictionaryInit,
+    ObjectKind, PrototypeInfo, ProxyInit, ProxyObject, Range, RangeInit, SCOPE_DECLARATION,
+    SCOPE_REPL, SCOPE_SCRIPT, ScopeInfo, ScopeInfoInit, ScriptContextTable, ScriptContextTableInit,
+    SiteRead, SlotDescriptor, SlotFlags, StringData, StringOwn, StringRef, Symbol, ThreadKind,
+    ThreadObject, ThreadObjectInit, ThreadStatus, TransitionArray, TypeInfo, TypeInfoInit,
+    Utf8String, WeakFixedArray, WeakFixedArrayInit, WrapperKind, decode_wtf8, flatten,
+    info_is_immutable, info_is_lexical, info_mode, key_hash, object_kind, object_layout,
+    string_content_hash, string_content_hash_units, visit_object,
 };
 pub use prototype::{ChainGuard, Prototype};
 pub use proxy::Proxy;
@@ -138,7 +138,7 @@ pub use value::{
 
 pub use heap_api::{
     AllocError, CellRef, GcHost, HeapBackend, HeapPtr, HeapStats, LocalHeap, ObjectAddr, RawCell,
-    SharedHeap, Tlab, TlabKind, Visitor,
+    SharedHeap, Tlab, TlabKind, Visitor, WriteBarrier,
 };
 
 pub type Local<'scope, T> = Handle<'scope, T>;
@@ -953,10 +953,10 @@ impl EdgeVisitable for ThreadState {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
         self.handles.visit_edges(visitor);
         self.stack.visit_edges(visitor);
-        visitor.visit(self.acc.as_raw());
-        visitor.visit(self.pending_exception.as_raw());
-        visitor.visit(self.construct_cache.as_raw());
-        visitor.visit(self.thread_object.as_raw());
+        visitor.visit_root(self.acc.as_cell());
+        visitor.visit_root(self.pending_exception.as_cell());
+        visitor.visit_root(self.construct_cache.as_cell());
+        visitor.visit_root(self.thread_object.as_cell());
         for waiter in self.sync.waiters.lock().unwrap().iter() {
             visitor.visit(waiter.as_raw());
         }

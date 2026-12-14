@@ -338,11 +338,7 @@ impl BaseObject {
                         match p.location {
                             PropertyLocation::MapSlot { offset, .. } => {
                                 let offset = offset as usize;
-                                p.holder.slot(heap, offset).set(
-                                    heap,
-                                    p.holder,
-                                    req.value.get(heap),
-                                );
+                                p.holder.slots(heap).set(heap, offset, req.value.get(heap));
                                 StoreOutcome {
                                     applied: SetApplied::Done,
                                     feedback: if own {
@@ -1380,7 +1376,7 @@ fn define_own_apply<'s>(
             {
                 let obj = target.receiver.get(heap);
                 let offset = obj.map(heap).descriptor(index).offset();
-                obj.slot(heap, offset).set(heap, obj, value.get(heap));
+                obj.slots(heap).set(heap, offset, value.get(heap));
             }
             true
         }

@@ -1,17 +1,17 @@
 use crate::{
-    block::ALIGN, block::need_for, chunk::Chunk, chunk::ChunkHeader, chunk::ChunkedHeap,
-    chunk::HEADER_SIZE, chunk::Reservation, large::LARGE_OBJECT_THRESHOLD, large::LargePage,
-    large::LargeSpace,
+    block::ALIGN, block::need_for, chunk::Chunk, chunk::ChunkedHeap, chunk::HEADER_SIZE,
+    chunk::Reservation, large::LARGE_HEADER_SIZE, large::LARGE_OBJECT_THRESHOLD, large::LargeSpace,
 };
-use core::alloc::Layout;
+use core::{alloc::Layout, cell::Cell};
 use heap_api::{
-    AllocError, CLEARED, CellRef, GcHost, HeapBackend, HeapPtr, HeapStats, LocalHeap, ObjectAddr,
-    RawCell, STRONG_PTR, SharedHeap, TAG_MASK, Tlab, TlabKind, Visitor, WEAK_PTR, Word,
+    AllocError, BARRIER_CHUNK_MASK, CLEARED, CellRef, GcHost, HeapBackend, HeapPtr, HeapStats,
+    LocalHeap, ObjectAddr, PAGE_LARGE, PAGE_LARGE_MARKED, PAGE_YOUNG, RawCell, STRONG_PTR,
+    SharedHeap, TAG_MASK, Tlab, TlabKind, Visitor, WEAK_PTR, Word, WriteBarrier,
 };
 use heap_utils::{LocalNode, Safepoint};
 use std::{
     sync::Arc, sync::Condvar, sync::Mutex, sync::Weak, sync::atomic::AtomicBool,
-    sync::atomic::AtomicUsize, sync::atomic::Ordering, thread::JoinHandle,
+    sync::atomic::AtomicU64, sync::atomic::AtomicUsize, sync::atomic::Ordering, thread::JoinHandle,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -28,9 +28,17 @@ impl Default for MarkSweepConfig {
 }
 
 const FORWARD_TAG: Word = 0b10;
-
 const MIN_YOUNG_CHUNKS: usize = 8;
 const MAX_YOUNG_CHUNKS: usize = 64;
+const TLAB_MAX: usize = 32 * 1024;
+const MIN_GC_THRESHOLD: usize = 8 * 1024 * 1024;
+const ASSIST_THREADS: usize = 4;
+const PARALLEL_MARK_CHUNKS: usize = 64;
+const MARK_BATCH: usize = 32;
+const MARK_SPILL: usize = 512;
+const MARK_BUF_FLUSH: usize = 64;
+const ASSIST_SPINS: usize = 256;
+const TRANSIENT_ATTEMPTS: usize = 2;
 
 pub struct MarkSweepState {
     reservation: Reservation,
@@ -40,93 +48,96 @@ pub struct MarkSweepState {
     safepoint: Safepoint,
     host: Mutex<Option<GcHost>>,
     mark_job: Mutex<Option<Arc<MarkJob>>>,
-    mark_assists: AtomicUsize,
+    mark_buffers: Mutex<Vec<Weak<Mutex<Vec<ObjectAddr>>>>>,
+    marking: AtomicBool,
+    concurrent_drained: AtomicBool,
     cycles: AtomicUsize,
     minor_cycles: AtomicUsize,
     young_limit: AtomicUsize,
     gc_threshold: AtomicUsize,
-    /// Bytes allocated since the last threshold update.
-    gc_allocated: AtomicUsize,
-    sweep_signal: Arc<SweepSignal>,
-    /// Mark/sweep assistant threads.
+    /// Old/promoted/large bytes allocated since the last major mark.
+    old_allocated: AtomicUsize,
+    pool: Arc<AssistantPool>,
     assistants: Mutex<Vec<JoinHandle<()>>>,
 }
 
-/// Coordinates the assistant pool; marking has priority.
-struct SweepSignal {
-    state: Mutex<SweepSignalState>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PoolPhase {
+    Idle,
+    ConcurrentMark,
+    StwMark,
+    Sweeping,
+}
+
+struct PoolState {
+    phase: PoolPhase,
+    pause_depth: usize,
+    active: usize,
+    work_epoch: usize,
+    shutdown: bool,
+}
+
+struct AssistantPool {
+    state: Mutex<PoolState>,
     cond: Condvar,
     paused: AtomicBool,
 }
 
-struct SweepSignalState {
-    epoch: usize,
-    shutdown: bool,
-    /// Assistants currently sweeping.
-    active: usize,
-    /// Nested pause count.
-    depth: usize,
-    /// A mark is running; assistants join it instead of sweeping.
-    marking: bool,
+struct WorkerPause<'a> {
+    pool: &'a AssistantPool,
+    next_phase: Option<PoolPhase>,
 }
 
-struct SweepPause<'a>(&'a SweepSignal);
-
-impl Drop for SweepPause<'_> {
+impl Drop for WorkerPause<'_> {
     fn drop(&mut self) {
-        self.0.resume();
+        let mut s = self.pool.state.lock().unwrap();
+        if let Some(phase) = self.next_phase {
+            s.phase = phase;
+        }
+        s.pause_depth -= 1;
+        if s.pause_depth == 0 {
+            self.pool.paused.store(false, Ordering::Release);
+            if matches!(s.phase, PoolPhase::Sweeping | PoolPhase::ConcurrentMark) {
+                s.work_epoch = s.work_epoch.wrapping_add(1);
+            }
+            self.pool.cond.notify_all();
+        }
     }
 }
 
-impl SweepSignal {
+impl AssistantPool {
     fn new() -> Self {
         Self {
-            state: Mutex::new(SweepSignalState {
-                epoch: 0,
-                shutdown: false,
+            state: Mutex::new(PoolState {
+                phase: PoolPhase::Idle,
+                pause_depth: 0,
                 active: 0,
-                depth: 0,
-                marking: false,
+                work_epoch: 0,
+                shutdown: false,
             }),
             cond: Condvar::new(),
             paused: AtomicBool::new(false),
         }
     }
 
-    fn paused(&self) -> bool {
-        self.paused.load(Ordering::Acquire)
-    }
-
-    /// Stop assistants at the next chunk boundary.
     fn pause(&self) {
         self.paused.store(true, Ordering::Release);
-        let mut signal = self.state.lock().unwrap();
-        signal.depth += 1;
-        while signal.active > 0 {
-            signal = self.cond.wait(signal).unwrap();
+        let mut s = self.state.lock().unwrap();
+        s.pause_depth += 1;
+        while s.active > 0 {
+            s = self.cond.wait(s).unwrap();
         }
     }
 
-    /// Release a pause; the outermost resume wakes the pool.
-    fn resume(&self) {
-        let mut signal = self.state.lock().unwrap();
-        signal.depth -= 1;
-        if signal.depth == 0 {
-            self.paused.store(false, Ordering::Release);
-            signal.epoch += 1;
-            self.cond.notify_all();
-        }
-    }
-
-    fn begin_mark(&self) {
-        let mut signal = self.state.lock().unwrap();
-        signal.marking = true;
+    fn set_phase(&self, phase: PoolPhase) {
+        self.state.lock().unwrap().phase = phase;
         self.cond.notify_all();
     }
 
-    fn end_mark(&self) {
-        let mut signal = self.state.lock().unwrap();
-        signal.marking = false;
+    fn notify_concurrent_work(&self, drained: &AtomicBool) {
+        let mut s = self.state.lock().unwrap();
+        drained.store(false, Ordering::Release);
+        s.work_epoch = s.work_epoch.wrapping_add(1);
         self.cond.notify_all();
     }
 }
@@ -136,7 +147,7 @@ impl MarkSweepState {
         let heap = ChunkedHeap::new(config.heap_size)?;
         let reservation = heap.reservation();
         let large_threshold =
-            LARGE_OBJECT_THRESHOLD.min(heap.chunk_size().saturating_sub(HEADER_SIZE));
+            LARGE_OBJECT_THRESHOLD.min(heap.chunk_size.saturating_sub(HEADER_SIZE));
         let this = Arc::new(Self {
             reservation,
             heap,
@@ -145,40 +156,39 @@ impl MarkSweepState {
             safepoint: Safepoint::new(),
             host: Mutex::new(None),
             mark_job: Mutex::new(None),
-            mark_assists: AtomicUsize::new(0),
+            mark_buffers: Mutex::new(Vec::new()),
+            marking: AtomicBool::new(false),
+            concurrent_drained: AtomicBool::new(false),
             cycles: AtomicUsize::new(0),
             minor_cycles: AtomicUsize::new(0),
             young_limit: AtomicUsize::new(MIN_YOUNG_CHUNKS),
             gc_threshold: AtomicUsize::new(MIN_GC_THRESHOLD),
-            gc_allocated: AtomicUsize::new(0),
-            sweep_signal: Arc::new(SweepSignal::new()),
+            old_allocated: AtomicUsize::new(0),
+            pool: Arc::new(AssistantPool::new()),
             assistants: Mutex::new(Vec::new()),
         });
         let weak = Arc::downgrade(&this);
         this.safepoint.set_work(Arc::new({
             let weak = weak.clone();
             move || {
-                let Some(state) = weak.upgrade() else { return };
-                let Some(job) = state.mark_job.lock().unwrap().clone() else {
-                    return;
-                };
-                if !job.done.load(Ordering::Acquire) {
-                    state.mark_assists.fetch_add(1, Ordering::Relaxed);
-                    join_marking(&job, false);
+                if let Some(state) = weak.upgrade()
+                    && let Some(job) = state.mark_job.lock().unwrap().clone()
+                    && !job.done.load(Ordering::Acquire)
+                {
+                    join_marking_stw(&job, false);
                 }
             }
         }));
-        let count = ASSIST_THREADS;
         let mut assistants = this.assistants.lock().unwrap();
-        for index in 0..count {
-            let handle = std::thread::Builder::new()
+        for index in 0..ASSIST_THREADS {
+            if let Ok(handle) = std::thread::Builder::new()
                 .name(format!("mark-sweep-assist-{index}"))
                 .spawn({
                     let weak = weak.clone();
-                    let signal = Arc::clone(&this.sweep_signal);
-                    move || assistant_loop(&weak, &signal)
-                });
-            if let Ok(handle) = handle {
+                    let pool = Arc::clone(&this.pool);
+                    move || assistant_loop(&weak, &pool)
+                })
+            {
                 assistants.push(handle);
             }
         }
@@ -186,132 +196,332 @@ impl MarkSweepState {
         Ok(this)
     }
 
-    pub fn set_host(&self, host: GcHost) {
-        *self.host.lock().unwrap() = Some(host);
-    }
-
-    fn header_of(&self, addr: usize) -> &ChunkHeader {
-        self.reservation.header(addr)
-    }
-
-    pub fn large_threshold(&self) -> usize {
-        self.large_threshold
-    }
-
-    pub fn is_young_addr(&self, addr: usize) -> bool {
-        self.reservation.contains(addr) && self.header_of(addr).young()
-    }
-
     #[inline(always)]
-    pub fn write_barrier(&self, host: Word, slot: &RawCell, value: Word) {
-        let value_addr = (value & !TAG_MASK) as usize;
-        let value_young =
-            self.reservation.contains(value_addr) && self.header_of(value_addr).young();
-        if !value_young {
-            return;
-        }
+    fn is_young_addr(&self, addr: usize) -> bool {
+        self.reservation.contains(addr) && self.reservation.header(addr).young()
+    }
 
-        let slot_addr = slot as *const RawCell as usize;
+    fn claim_old_word(&self, word: Word) -> Option<ObjectAddr> {
+        claim_old_word(self.reservation, word)
+    }
+
+    fn record_remembered(&self, host: Word, slot_addr: usize) {
         if self.reservation.contains(slot_addr) {
-            let slot_header = self.header_of(slot_addr);
-            if !slot_header.young() {
-                slot_header.remember(slot_addr);
+            let hdr = self.reservation.header(slot_addr);
+            if !hdr.young() {
+                hdr.remember(slot_addr);
             }
             return;
         }
-
-        // Large pages are old; the object starts at the page base.
-        let host_addr = (host & !TAG_MASK) as usize;
-        if let Some(page) = self.large.find(host_addr) {
+        if let Some(page) = self.large.find((host & !TAG_MASK) as usize) {
             page.remember(slot_addr);
         }
     }
 
-    pub fn contains(&self, addr: usize) -> bool {
-        self.heap.in_heap(addr) || self.large.contains(addr)
-    }
-
-    pub fn stats(&self) -> HeapStats {
-        let chunks = self.heap.stats();
-        let large = self.large.stats();
-        HeapStats {
-            used: chunks.used + large.used,
-            capacity: chunks.capacity + large.capacity,
-            free: chunks.free + large.free,
+    fn flush_mark_buffer(&self, items: &mut Vec<ObjectAddr>) {
+        if items.is_empty() {
+            return;
+        }
+        let job = self.mark_job.lock().unwrap().clone();
+        if let Some(job) = job {
+            job.worklist.lock().unwrap().append(items);
+            self.pool.notify_concurrent_work(&self.concurrent_drained);
+        } else {
+            items.clear();
         }
     }
 
-    pub fn collect_now(&self) {
-        self.collect_internal(None);
+    fn drain_all_mark_buffers(&self, job: Option<&MarkJob>) {
+        let mut buffers = self.mark_buffers.lock().unwrap();
+        buffers.retain(|weak| {
+            let Some(buf) = weak.upgrade() else {
+                return false;
+            };
+            let mut items = buf.lock().unwrap();
+            if !items.is_empty() {
+                if let Some(job) = job {
+                    job.worklist.lock().unwrap().append(&mut *items);
+                } else {
+                    items.clear();
+                }
+            }
+            true
+        });
     }
 
-    pub fn should_minor_gc(&self) -> bool {
-        self.heap.young_chunk_count() >= self.young_limit.load(Ordering::Relaxed)
-    }
-
-    fn update_young_limit(&self, survivors: usize, chunk_size: usize, collected: usize) {
-        let survivor_chunks = survivors.saturating_mul(2).div_ceil(chunk_size);
-        // A low-survival evacuation is mostly garbage: grow the nursery so
-        // the next evacuation amortizes its fixed stop-the-world/root-scan
-        // cost. A high-survival one stays sized to the survivors.
-        let want = if survivors.saturating_mul(4) < collected.saturating_mul(chunk_size) {
-            survivor_chunks.max(collected.saturating_mul(2))
-        } else {
-            survivor_chunks
-        };
-        self.young_limit.store(
-            want.clamp(MIN_YOUNG_CHUNKS, MAX_YOUNG_CHUNKS),
-            Ordering::Relaxed,
-        );
-    }
-
-    fn full_collect_stw(&self, host: &GcHost) -> Option<usize> {
+    fn pause_workers(&self) -> WorkerPause<'_> {
+        self.pool.pause();
         while self.heap.any_sweeping() {
             std::thread::yield_now();
         }
-        self.mark(&self.heap, host);
-        self.large.sweep();
-        self.heap.flag_all_pending();
-        self.heap.take_completed_live()
+        WorkerPause {
+            pool: &self.pool,
+            next_phase: None,
+        }
     }
 
-    fn collect_minor_internal(&self, requester: Option<&MarkSweepLocal>) {
-        if self.heap.young_chunk_count() == 0 {
+    fn finish_pending_stw(&self, host: &GcHost) {
+        loop {
+            while let Some(chunk) = self.heap.claim_pending() {
+                let live = ChunkedHeap::sweep_claimed(&chunk, host);
+                self.heap.publish_swept(chunk, live);
+            }
+            if self.heap.pending_chunks() == 0 && !self.heap.any_sweeping() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        if let Some(live) = self.heap.take_completed_live() {
+            self.update_threshold(live);
+        }
+    }
+
+    fn update_threshold(&self, live: usize) {
+        let total = live.saturating_add(self.large.live_bytes());
+        let threshold = (total * 2)
+            .max(MIN_GC_THRESHOLD)
+            .min(self.heap.reserve_size());
+        self.gc_threshold.store(threshold, Ordering::Relaxed);
+        self.old_allocated.store(0, Ordering::Relaxed);
+    }
+
+    fn new_mark_job(&self, host: &GcHost) -> Arc<MarkJob> {
+        Arc::new(MarkJob {
+            reservation: self.reservation,
+            host: *host,
+            worklist: Mutex::new(Vec::new()),
+            weak_cells: Mutex::new(Vec::new()),
+            transition_arrays: Mutex::new(Vec::new()),
+            roots_scanned: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
+            done: AtomicBool::new(false),
+        })
+    }
+
+    fn scan_roots_into(&self, host: &GcHost, job: &MarkJob) {
+        let mut scanner = Marker {
+            job,
+            local: Vec::new(),
+        };
+        (host.visit_roots)(host.ctx, &mut scanner);
+        if !scanner.local.is_empty() {
+            job.worklist.lock().unwrap().append(&mut scanner.local);
+        }
+    }
+
+    fn abort_concurrent_mark_stw(&self) {
+        if !self.marking.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        self.concurrent_drained.store(false, Ordering::Release);
+        self.drain_all_mark_buffers(None);
+        self.heap.set_marking(false);
+        self.large.set_marking(false);
+        *self.mark_job.lock().unwrap() = None;
+    }
+
+    /// STW Start-Mark: finish any lingering sweep, empty nursery, flip
+    /// `PAGE_MARKING` on old/large pages, seed roots, and launch concurrent assistants.
+    fn start_concurrent_mark(&self, requester: Option<&MarkSweepLocal>) {
+        if self.marking.load(Ordering::Acquire) {
+            return;
+        }
+        // Without background assistants, defer to a regular full collection at hard limit.
+        if self.assistants.lock().unwrap().is_empty() {
             return;
         }
         let host = self.host();
-        // Sweep assistants do not participate in the safepoint; stop them and
-        // let any in-flight chunk finish before evacuating the nursery.
-        self.sweep_signal.pause();
-        self.wait_for_chunk_boundary();
-        // Only a fallback full collection stops the pool.
-        let mut full = false;
+        let mut pause = self.pause_workers();
+        let mut started = false;
         self.safepoint
-            .stop_the_world(requester.map(|local| &local.node), || {
-                full = self.collect_minor_stw(&host, true);
+            .stop_the_world(requester.map(|l| &l.node), || {
+                if self.marking.load(Ordering::Acquire) {
+                    return;
+                }
+                self.finish_pending_stw(&host);
+                self.collect_minor_stw(&host, false);
+                self.heap.promote_young_to_old(false);
+                self.heap.clear_marks();
+                self.large.clear_marks();
+                self.heap.set_marking(true);
+                self.large.set_marking(true);
+                self.concurrent_drained.store(false, Ordering::Release);
+                self.marking.store(true, Ordering::Release);
+
+                let job = self.new_mark_job(&host);
+                self.scan_roots_into(&host, &job);
+                let empty = job.worklist.lock().unwrap().is_empty();
+                *self.mark_job.lock().unwrap() = Some(job);
+                if empty {
+                    self.concurrent_drained.store(true, Ordering::Release);
+                }
+                started = true;
             });
-        if full {
-            self.kick_assistants(&host, requester);
-        } else {
-            self.sweep_signal.resume();
+        if started {
+            pause.next_phase = Some(PoolPhase::ConcurrentMark);
         }
     }
 
-    /// Evacuate the nursery. The world must be stopped.
-    /// `fallback_to_full` runs a full collection when promotion space is short.
+    /// STW Final-Remark: drain per-thread marking buffers, evacuate young
+    /// survivors, rescan roots, finish residual marking, settle weak refs,
+    /// clear `PAGE_MARKING`, and start concurrent sweeping.
+    fn finish_concurrent_mark(&self, requester: Option<&MarkSweepLocal>) {
+        if !self.marking.load(Ordering::Acquire) {
+            return;
+        }
+        let host = self.host();
+        let mut pause = self.pause_workers();
+        let mut finished = false;
+        self.safepoint
+            .stop_the_world(requester.map(|l| &l.node), || {
+                if !self.marking.load(Ordering::Acquire) {
+                    return;
+                }
+                finished = true;
+                self.finish_concurrent_mark_in_stw(&host, false);
+            });
+        if finished {
+            self.cycles.fetch_add(1, Ordering::Relaxed);
+            pause.next_phase = Some(PoolPhase::Sweeping);
+            drop(pause);
+            self.sweep_if_no_assistants(&host, requester);
+        }
+    }
+
+    fn finish_concurrent_mark_in_stw(&self, host: &GcHost, sweep_inline: bool) {
+        // Evacuate young survivors while `marking == true` so promoted objects
+        // are marked and pushed onto `mark_job`.
+        self.collect_minor_stw(host, false);
+        let promoted_in_place = self.heap.promote_young_to_old(true);
+        let job = self
+            .mark_job
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("active mark job during remark");
+        self.drain_all_mark_buffers(Some(&job));
+        if promoted_in_place {
+            // Minor evacuation was starved: scan remembered sets so objects in
+            // chunks promoted in-place reachable from black old objects are marked.
+            let mut scanner = Marker {
+                job: &job,
+                local: Vec::new(),
+            };
+            for chunk in &self.heap.dirty_remembered_chunks() {
+                for addr in chunk.header().remembered_iter(chunk.object_size()) {
+                    let cell = self.reservation.cell(addr);
+                    scanner.visit(unsafe { cell.as_ref() });
+                }
+            }
+            for cell in self.large.remembered_slots() {
+                scanner.visit(unsafe { cell.as_ref() });
+            }
+            if !scanner.local.is_empty() {
+                job.worklist.lock().unwrap().append(&mut scanner.local);
+            }
+            self.heap.clear_remembered_sets();
+            self.large.clear_remembered();
+        }
+        self.scan_roots_into(host, &job);
+        job.roots_scanned.store(true, Ordering::Release);
+
+        let parallel = job.worklist.lock().unwrap().len() >= MARK_SPILL;
+        if parallel {
+            self.pool.set_phase(PoolPhase::StwMark);
+            self.safepoint.publish_work();
+        }
+        join_marking_stw(&job, true);
+        if parallel {
+            self.pool.set_phase(PoolPhase::Idle);
+        }
+        job.process_weak_references();
+        let arrays = std::mem::take(&mut *job.transition_arrays.lock().unwrap());
+        (host.compact_transitions)(host.ctx, &arrays);
+
+        self.marking.store(false, Ordering::Release);
+        self.concurrent_drained.store(false, Ordering::Release);
+        self.heap.set_marking(false);
+        self.large.set_marking(false);
+        *self.mark_job.lock().unwrap() = None;
+
+        self.old_allocated.store(0, Ordering::Relaxed);
+        self.large.sweep();
+        self.heap.flag_all_pending();
+        if sweep_inline {
+            self.finish_pending_stw(host);
+        } else if let Some(live) = self.heap.take_completed_live() {
+            self.update_threshold(live);
+        }
+    }
+
+    fn major_collect_stw(&self, host: &GcHost, sweep_inline: bool) {
+        self.abort_concurrent_mark_stw();
+        while self.heap.any_sweeping() {
+            std::thread::yield_now();
+        }
+        self.heap.promote_young_to_old(false);
+        self.old_allocated.store(0, Ordering::Relaxed);
+        self.heap.clear_marks();
+        self.large.clear_marks();
+        let job = self.new_mark_job(host);
+        let parallel = self.heap.active_chunks() >= PARALLEL_MARK_CHUNKS;
+        *self.mark_job.lock().unwrap() = Some(Arc::clone(&job));
+        self.safepoint.publish_work();
+        self.scan_roots_into(host, &job);
+        job.roots_scanned.store(true, Ordering::Release);
+        if parallel {
+            self.pool.set_phase(PoolPhase::StwMark);
+            self.safepoint.publish_work();
+        }
+        join_marking_stw(&job, true);
+        if parallel {
+            self.pool.set_phase(PoolPhase::Idle);
+        }
+        job.process_weak_references();
+        let arrays = std::mem::take(&mut *job.transition_arrays.lock().unwrap());
+        (host.compact_transitions)(host.ctx, &arrays);
+        *self.mark_job.lock().unwrap() = None;
+
+        self.large.sweep();
+        self.heap.flag_all_pending();
+        if sweep_inline {
+            self.finish_pending_stw(host);
+        } else if let Some(live) = self.heap.take_completed_live() {
+            self.update_threshold(live);
+        }
+    }
+
+    fn collect_minor(&self, requester: Option<&MarkSweepLocal>) {
+        if self.heap.young_chunks.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let host = self.host();
+        let mut pause = self.pause_workers();
+        let mut full = false;
+        self.safepoint
+            .stop_the_world(requester.map(|l| &l.node), || {
+                full = self.collect_minor_stw(&host, true);
+            });
+        if full {
+            pause.next_phase = Some(PoolPhase::Sweeping);
+            drop(pause);
+            self.sweep_if_no_assistants(&host, requester);
+        }
+    }
+
+    /// Evacuate the nursery under STW; returns `true` on fallback full collection.
     fn collect_minor_stw(&self, host: &GcHost, fallback_to_full: bool) -> bool {
         let young = self.heap.young_indices();
         if young.is_empty() {
             return false;
         }
-        let starved = self.heap.available_chunks() < 2 * young.len();
-        if starved {
+        let marking = self.marking.load(Ordering::Acquire);
+        if self.heap.available_chunks() < 2 * young.len() {
             if fallback_to_full {
-                // A full collection re-flags every chunk. The caller holds the
-                // sweep pause so no assistant can race the evacuation.
-                let completed = self.full_collect_stw(host);
-                if let Some(live) = completed {
-                    self.update_threshold(live);
+                if marking {
+                    self.finish_concurrent_mark_in_stw(host, false);
+                } else {
+                    self.major_collect_stw(host, false);
                 }
                 self.cycles.fetch_add(1, Ordering::Relaxed);
                 return true;
@@ -322,48 +532,39 @@ impl MarkSweepState {
         let mut job = MinorJob {
             state: self,
             host: *host,
+            marking,
             promote: Vec::new(),
+            promoted: Vec::new(),
             worklist: Vec::new(),
-            weak_references: Vec::new(),
+            weak_cells: Vec::new(),
             survivors: 0,
         };
-        {
-            let mut scanner = MinorScanner { job: &mut job };
-            (host.visit_roots)(host.ctx, &mut scanner);
+        (host.visit_roots)(host.ctx, &mut job);
+        for chunk in &self.heap.dirty_remembered_chunks() {
+            for addr in chunk.header().remembered_iter(chunk.object_size()) {
+                let cell = self.reservation.cell(addr);
+                job.visit(unsafe { cell.as_ref() });
+            }
         }
-        let mut remembered = self.heap.remembered_slots();
-        remembered.extend(self.large.remembered_slots());
-        for cell in remembered {
-            let mut scanner = MinorScanner { job: &mut job };
-            // Safety: remembered slots live in collector memory.
-            scanner.visit(unsafe { cell.as_ref() });
+        for cell in self.large.remembered_slots() {
+            job.visit(unsafe { cell.as_ref() });
         }
-        job.drain();
-
-        // Weak young targets settle after the strong closure.
-        for WeakReference { cell, atomic } in job.weak_references {
-            // Safety: deferred weak cells are root slots owned by the heap.
+        while let Some(addr) = job.worklist.pop() {
+            (host.visit_object)(addr, &mut job);
+        }
+        for cell in job.weak_cells {
             let cell = unsafe { cell.as_ref() };
-            let word = if atomic {
-                cell.load_atomic(Ordering::Acquire)
-            } else {
-                cell.load()
-            };
+            let word = cell.load_atomic(Ordering::Acquire);
             if word & TAG_MASK == WEAK_PTR && word != CLEARED {
                 let addr = (word & !TAG_MASK) as usize;
                 if self.is_young_addr(addr) {
-                    let target = self.reservation.object(addr);
-                    let header = target.header_word();
-                    let value = if header & TAG_MASK == FORWARD_TAG {
-                        (header & !TAG_MASK) as Word | WEAK_PTR
+                    let hdr = self.reservation.object(addr).header_word();
+                    let next = if hdr & TAG_MASK == FORWARD_TAG {
+                        (hdr & !TAG_MASK) as Word | WEAK_PTR
                     } else {
                         CLEARED
                     };
-                    if atomic {
-                        cell.store_atomic(value, Ordering::Release);
-                    } else {
-                        cell.store_raw(value);
-                    }
+                    cell.store_atomic(next, Ordering::Release);
                 }
             }
         }
@@ -371,58 +572,96 @@ impl MarkSweepState {
         for (chunk, cursor) in &job.promote {
             self.heap.finish_promotion(chunk, *cursor);
         }
+        if marking && !job.promoted.is_empty() {
+            // Mark promoted survivors gray so concurrent marking traces any
+            // white old-space targets they reference.
+            if let Some(mark_job) = self.mark_job.lock().unwrap().as_ref() {
+                let mut wl = mark_job.worklist.lock().unwrap();
+                for addr in job.promoted {
+                    if self.reservation.header(addr.addr()).mark_set(addr.addr()) {
+                        wl.push(addr);
+                    }
+                }
+                self.concurrent_drained.store(false, Ordering::Release);
+            }
+        }
         self.heap.remove_chunks(&young);
         self.heap.clear_remembered_sets();
         self.large.clear_remembered();
-        let survivors = job.survivors;
-        self.update_young_limit(survivors, self.heap.chunk_size(), young.len());
+        self.old_allocated
+            .fetch_add(job.survivors, Ordering::Relaxed);
+        let chunk_size = self.heap.chunk_size;
+        let survivor_chunks = job.survivors.saturating_mul(2).div_ceil(chunk_size);
+        let want = if job.survivors.saturating_mul(4) < young.len().saturating_mul(chunk_size) {
+            survivor_chunks.max(young.len().saturating_mul(2))
+        } else {
+            survivor_chunks
+        };
+        self.young_limit.store(
+            want.clamp(MIN_YOUNG_CHUNKS, MAX_YOUNG_CHUNKS),
+            Ordering::Relaxed,
+        );
         self.minor_cycles.fetch_add(1, Ordering::Relaxed);
         false
     }
 
-    fn pause_sweeping(&self) -> SweepPause<'_> {
-        self.sweep_signal.pause();
-        self.wait_for_chunk_boundary();
-        SweepPause(&self.sweep_signal)
-    }
-
-    fn collect_internal(&self, requester: Option<&MarkSweepLocal>) {
+    fn collect(&self, requester: Option<&MarkSweepLocal>) {
         let host = self.host();
-        // Pause sweeping; the mark re-flags every chunk.
-        self.sweep_signal.pause();
-        self.wait_for_chunk_boundary();
+        let mut pause = self.pause_workers();
         self.safepoint
-            .stop_the_world(requester.map(|local| &local.node), || {
-                // Empty the nursery before marking.
+            .stop_the_world(requester.map(|l| &l.node), || {
+                self.abort_concurrent_mark_stw();
                 self.collect_minor_stw(&host, false);
-                self.mark(&self.heap, &host);
-                self.large.sweep();
-                self.heap.flag_all_pending();
-                let completed = self.heap.take_completed_live();
-                if let Some(live) = completed {
-                    self.update_threshold(live);
-                }
+                self.major_collect_stw(&host, false);
             });
         self.cycles.fetch_add(1, Ordering::Relaxed);
-        self.kick_assistants(&host, requester);
+        pause.next_phase = Some(PoolPhase::Sweeping);
+        drop(pause);
+        self.sweep_if_no_assistants(&host, requester);
     }
 
-    /// Wait for an in-flight chunk sweep.
-    fn wait_for_chunk_boundary(&self) {
-        while self.heap.any_sweeping() {
-            std::thread::yield_now();
+    fn collect_terminal(
+        &self,
+        requester: Option<&MarkSweepLocal>,
+        layout: Layout,
+    ) -> Option<Option<HeapPtr<u8>>> {
+        let host = self.host();
+        let mut pause = self.pause_workers();
+        let (mut executed, mut allocated) = (false, None);
+        self.safepoint
+            .stop_the_world(requester.map(|l| &l.node), || {
+                executed = true;
+                self.major_collect_stw(&host, true);
+                allocated = self.alloc_old(layout);
+            });
+        if executed {
+            self.cycles.fetch_add(1, Ordering::Relaxed);
+            pause.next_phase = Some(PoolPhase::Idle);
+            Some(allocated)
+        } else {
+            None
         }
     }
 
-    /// Resume the pool, or sweep inline if it failed to spawn.
-    fn kick_assistants(&self, host: &GcHost, requester: Option<&MarkSweepLocal>) {
-        self.sweep_signal.resume();
-        if self.assistants.lock().unwrap().is_empty() {
-            self.sweep_to_completion(host, requester);
+    fn sweep_if_no_assistants(&self, host: &GcHost, requester: Option<&MarkSweepLocal>) {
+        if !self.assistants.lock().unwrap().is_empty() {
+            return;
+        }
+        loop {
+            if let Some(local) = requester {
+                local.park_if_requested();
+            }
+            if let Some(chunk) = self.heap.claim_pending() {
+                let live = ChunkedHeap::sweep_claimed(&chunk, host);
+                self.publish_swept(chunk, live);
+            } else if self.heap.pending_chunks() == 0 && !self.heap.any_sweeping() {
+                return;
+            } else {
+                std::thread::yield_now();
+            }
         }
     }
 
-    /// Publish a swept chunk and update the threshold when the cycle ends.
     fn publish_swept(&self, chunk: Arc<Chunk>, live: usize) {
         self.heap.publish_swept(chunk, live);
         if let Some(live) = self.heap.take_completed_live() {
@@ -430,419 +669,191 @@ impl MarkSweepState {
         }
     }
 
-    /// Inline sweep when no assistant thread exists.
-    fn sweep_to_completion(&self, host: &GcHost, requester: Option<&MarkSweepLocal>) {
+    fn alloc_old(&self, layout: Layout) -> Option<HeapPtr<u8>> {
+        let host = *self.host.lock().unwrap();
+        let marking = self.marking.load(Ordering::Acquire);
         loop {
-            if let Some(local) = requester {
-                local.park_if_requested();
+            let allow_claim = host.is_some() && !self.pool.paused.load(Ordering::Acquire);
+            let (ptr, claimed) = self.heap.allocate_old(layout, allow_claim, marking);
+            if let Some(live) = self.heap.take_completed_live() {
+                self.update_threshold(live);
             }
-            let chunk = self.heap.claim_pending(false);
-            if let Some(chunk) = chunk {
-                let live = ChunkedHeap::sweep_claimed(&chunk, host);
-                self.publish_swept(chunk, live);
-                continue;
+            if let Some(ptr) = ptr {
+                self.old_allocated
+                    .fetch_add(layout.size(), Ordering::Relaxed);
+                return Some(ptr);
             }
-            let drained = self.heap.pending_chunks() == 0 && !self.heap.any_sweeping();
-            if drained {
-                return;
-            }
-            std::thread::yield_now();
-        }
-    }
-
-    fn drain_pending(&self) {
-        let Some(host) = self.try_host() else { return };
-        loop {
-            if self.sweep_signal.paused() {
-                return;
-            }
-            let chunk = self.heap.claim_pending(false);
-            let Some(chunk) = chunk else { return };
-            let live = ChunkedHeap::sweep_claimed(&chunk, &host);
+            let chunk = claimed?;
+            let live = ChunkedHeap::sweep_claimed(&chunk, &host.expect("host required to sweep"));
             self.publish_swept(chunk, live);
         }
     }
 
-    fn update_threshold(&self, live: usize) {
-        let live = live.saturating_add(self.large.live_bytes());
-        let threshold = (live * 2)
-            .max(MIN_GC_THRESHOLD)
-            .min(self.heap.reserve_size());
-        self.gc_threshold.store(threshold, Ordering::Relaxed);
-        self.gc_allocated.store(0, Ordering::Relaxed);
-    }
-
-    fn collect_terminal(
-        &self,
-        requester: Option<&MarkSweepLocal>,
-        layout: Layout,
-    ) -> TerminalAllocation {
-        let host = self.host();
-        self.sweep_signal.pause();
-        self.wait_for_chunk_boundary();
-        let mut executed = false;
-        let mut allocated = None;
-        self.safepoint
-            .stop_the_world(requester.map(|local| &local.node), || {
-                executed = true;
-                self.wait_for_chunk_boundary();
-                self.mark(&self.heap, &host);
-                self.large.sweep();
-                self.heap.flag_all_pending();
-                loop {
-                    self.heap.finish_pending(&host);
-                    if self.heap.pending_chunks() == 0 && !self.heap.any_sweeping() {
-                        break;
-                    }
-                    std::thread::yield_now();
-                }
-                let completed = self.heap.take_completed_live();
-                if let Some(live) = completed {
-                    self.update_threshold(live);
-                }
-                allocated = self.alloc_slow(layout, false);
-            });
-        self.sweep_signal.resume();
-        if executed {
-            self.cycles.fetch_add(1, Ordering::Relaxed);
-            TerminalAllocation::Done(allocated)
-        } else {
-            TerminalAllocation::Absorbed
-        }
-    }
-
-    fn used_exceeds_threshold(&self) -> bool {
-        self.gc_allocated.load(Ordering::Relaxed) > self.gc_threshold.load(Ordering::Relaxed)
-    }
-
-    /// Allocate any size; may claim and sweep a pending chunk.
-    fn alloc_slow(&self, layout: Layout, nursery: bool) -> Option<HeapPtr<u8>> {
-        let host = self.try_host();
-        loop {
-            let claim_host = if self.sweep_signal.paused() {
-                None
-            } else {
-                host.as_ref()
-            };
-            let (ptr, claimed) = self.heap.allocate(layout, claim_host, nursery);
-            let completed = self.heap.take_completed_live();
-            if let Some(live) = completed {
-                self.update_threshold(live);
-            }
-            let Some(ptr) = ptr else {
-                let Some(chunk) = claimed else { return None };
-                let host = host.expect("claimed pending chunk without host");
-                let live = ChunkedHeap::sweep_claimed(&chunk, &host);
-                self.publish_swept(chunk, live);
-                continue;
-            };
-            self.gc_allocated
-                .fetch_add(layout.size(), Ordering::Relaxed);
-            return Some(ptr);
-        }
-    }
-
-    fn try_host(&self) -> Option<GcHost> {
-        self.host.lock().unwrap().as_ref().copied()
-    }
-
     fn host(&self) -> GcHost {
-        self.host
-            .lock()
-            .unwrap()
-            .as_ref()
-            .copied()
-            .expect("host not registered before collection")
-    }
-
-    fn mark(&self, heap: &ChunkedHeap, host: &GcHost) {
-        self.gc_allocated.store(0, Ordering::Relaxed);
-        // Old mark bits may belong to an unfinished cycle.
-        heap.clear_marks();
-        self.large.clear_marks();
-        let job = Arc::new(MarkJob::new(heap, *host, self.large.snapshot()));
-        let parallel = heap.active_chunks() >= PARALLEL_MARK_CHUNKS;
-        *self.mark_job.lock().unwrap() = Some(Arc::clone(&job));
-        self.safepoint.publish_work();
-        {
-            let mut scanner = RootScanner {
-                job: &job,
-                local: Vec::new(),
-            };
-            (host.visit_roots)(host.ctx, &mut scanner);
-            scanner.flush();
-        }
-        job.roots_scanned.store(true, Ordering::Release);
-        if parallel {
-            self.sweep_signal.begin_mark();
-            self.safepoint.publish_work();
-        }
-        join_marking(&job, true);
-        if parallel {
-            self.sweep_signal.end_mark();
-        }
-        job.process_weak_references();
-        let arrays = std::mem::take(&mut *job.transition_arrays.lock().unwrap());
-        (host.compact_transitions)(host.ctx, &arrays);
-        *self.mark_job.lock().unwrap() = None;
-    }
-}
-
-enum AssistantJob {
-    Mark,
-    Sweep,
-}
-
-fn assistant_loop(state: &Weak<MarkSweepState>, signal: &Arc<SweepSignal>) {
-    let mut seen_epoch = 0;
-    loop {
-        let job = {
-            let mut sig = signal.state.lock().unwrap();
-            loop {
-                if sig.shutdown {
-                    return;
-                }
-                if sig.marking {
-                    break AssistantJob::Mark;
-                }
-                if !signal.paused() && sig.epoch != seen_epoch {
-                    sig.active += 1;
-                    seen_epoch = sig.epoch;
-                    break AssistantJob::Sweep;
-                }
-                sig = signal.cond.wait(sig).unwrap();
-            }
-        };
-        // Drop must be able to join the threads.
-        let upgraded = state.upgrade();
-        let Some(state) = upgraded else {
-            if matches!(job, AssistantJob::Sweep) {
-                let mut sig = signal.state.lock().unwrap();
-                sig.active -= 1;
-                signal.cond.notify_all();
-            }
-            return;
-        };
-        match job {
-            AssistantJob::Mark => {
-                if let Some(job) = state.mark_job.lock().unwrap().clone()
-                    && !job.done.load(Ordering::Acquire)
-                {
-                    join_marking(&job, false);
-                }
-                let mut sig = signal.state.lock().unwrap();
-                while sig.marking && !sig.shutdown {
-                    sig = signal.cond.wait(sig).unwrap();
-                }
-                if sig.shutdown {
-                    return;
-                }
-            }
-            AssistantJob::Sweep => {
-                state.drain_pending();
-                let mut sig = signal.state.lock().unwrap();
-                sig.active -= 1;
-                signal.cond.notify_all();
-            }
-        }
+        (*self.host.lock().unwrap()).expect("host not registered before collection")
     }
 }
 
 impl Drop for MarkSweepState {
     fn drop(&mut self) {
         {
-            let mut signal = self.sweep_signal.state.lock().unwrap();
-            signal.shutdown = true;
-            self.sweep_signal.cond.notify_all();
+            self.pool.state.lock().unwrap().shutdown = true;
+            self.pool.cond.notify_all();
         }
         let current = std::thread::current().id();
         for handle in self.assistants.get_mut().unwrap().drain(..) {
-            // An assistant can hold the last Arc; never join the current thread.
-            if handle.thread().id() == current {
-                continue;
+            if handle.thread().id() != current {
+                let _ = handle.join();
             }
-            let _ = handle.join();
         }
     }
 }
 
-/// Fixed assistant pool; all join marking and sweep when idle.
-const ASSIST_THREADS: usize = 4;
-
-/// Below this many live (old) chunks, waking the assistant pool and
-/// contending on the shared worklist costs more than parallel marking
-/// saves. Small-live-set workloads full-collect often, so keep them on the
-/// requesting thread.
-const PARALLEL_MARK_CHUNKS: usize = 64;
-
-const MARK_BATCH: usize = 32;
-const MARK_SPILL: usize = 512;
-const ASSIST_SPINS: usize = 256;
-
-struct WeakReference {
-    cell: CellRef,
-    atomic: bool,
-}
-
-/// Weak edges discovered while marking. This worklist lives only for one
-/// collection; language-level weak objects add their own worklists here.
-#[derive(Default)]
-struct WeakObjects {
-    weak_references: Mutex<Vec<WeakReference>>,
-}
-
-impl WeakObjects {
-    fn record(&self, cell: &RawCell, atomic: bool) {
-        self.weak_references.lock().unwrap().push(WeakReference {
-            cell: CellRef::from_ref(cell),
-            atomic,
-        });
-    }
-
-    fn drain(&self) -> Vec<WeakReference> {
-        self.weak_references.lock().unwrap().drain(..).collect()
+fn assistant_loop(state: &Weak<MarkSweepState>, pool: &Arc<AssistantPool>) {
+    let mut seen_epoch = 0usize;
+    loop {
+        let (phase, my_epoch) = {
+            let mut s = pool.state.lock().unwrap();
+            loop {
+                if s.shutdown {
+                    return;
+                }
+                if s.phase == PoolPhase::StwMark {
+                    break (PoolPhase::StwMark, s.work_epoch);
+                }
+                if s.pause_depth == 0
+                    && matches!(s.phase, PoolPhase::ConcurrentMark | PoolPhase::Sweeping)
+                    && s.work_epoch != seen_epoch
+                {
+                    s.active += 1;
+                    seen_epoch = s.work_epoch;
+                    break (s.phase, seen_epoch);
+                }
+                s = pool.cond.wait(s).unwrap();
+            }
+        };
+        let Some(state) = state.upgrade() else {
+            if phase != PoolPhase::StwMark {
+                pool.state.lock().unwrap().active -= 1;
+                pool.cond.notify_all();
+            }
+            return;
+        };
+        match phase {
+            PoolPhase::StwMark => {
+                if let Some(job) = state.mark_job.lock().unwrap().clone()
+                    && !job.done.load(Ordering::Acquire)
+                {
+                    join_marking_stw(&job, false);
+                }
+                let mut s = pool.state.lock().unwrap();
+                while s.phase == PoolPhase::StwMark && !s.shutdown {
+                    s = pool.cond.wait(s).unwrap();
+                }
+            }
+            PoolPhase::ConcurrentMark => {
+                let job = state.mark_job.lock().unwrap().clone();
+                if let Some(job) = &job {
+                    run_concurrent_marking(job, pool);
+                }
+                let mut s = pool.state.lock().unwrap();
+                s.active -= 1;
+                if s.active == 0
+                    && s.pause_depth == 0
+                    && s.phase == PoolPhase::ConcurrentMark
+                    && s.work_epoch == my_epoch
+                    && let Some(job) = &job
+                {
+                    if job.worklist.lock().unwrap().is_empty() {
+                        state.concurrent_drained.store(true, Ordering::Release);
+                    } else {
+                        s.work_epoch = s.work_epoch.wrapping_add(1);
+                    }
+                }
+                pool.cond.notify_all();
+            }
+            PoolPhase::Sweeping => {
+                if let Some(host) = *state.host.lock().unwrap() {
+                    while !pool.paused.load(Ordering::Acquire) {
+                        let Some(chunk) = state.heap.claim_pending() else {
+                            break;
+                        };
+                        let live = ChunkedHeap::sweep_claimed(&chunk, &host);
+                        state.publish_swept(chunk, live);
+                    }
+                }
+                pool.state.lock().unwrap().active -= 1;
+                pool.cond.notify_all();
+            }
+            PoolPhase::Idle => {}
+        }
     }
 }
 
 struct MarkJob {
     reservation: Reservation,
-    large: Arc<Vec<Arc<LargePage>>>,
     host: GcHost,
     worklist: Mutex<Vec<ObjectAddr>>,
-    /// Weak edges settled after the strong closure.
-    weak_objects: WeakObjects,
-    /// Transition tables to compact.
+    weak_cells: Mutex<Vec<CellRef>>,
     transition_arrays: Mutex<Vec<usize>>,
     roots_scanned: AtomicBool,
     active: AtomicUsize,
     done: AtomicBool,
 }
 
+#[inline(always)]
+fn claim_old_word(reservation: Reservation, word: Word) -> Option<ObjectAddr> {
+    if word & TAG_MASK != STRONG_PTR {
+        return None;
+    }
+    let addr = (word & !TAG_MASK) as usize;
+    // Safety: every chunk and large page is `CHUNK_SIZE`-aligned with `flags: AtomicU64` at offset 0.
+    let flags = unsafe { &*((addr & BARRIER_CHUNK_MASK) as *const AtomicU64) };
+    let f = flags.load(Ordering::Relaxed);
+    if f & PAGE_YOUNG != 0 {
+        return None;
+    }
+    if f & PAGE_LARGE != 0 {
+        debug_assert_eq!(addr, (addr & BARRIER_CHUNK_MASK) + LARGE_HEADER_SIZE);
+        if f & PAGE_LARGE_MARKED != 0 {
+            return None;
+        }
+        if flags.fetch_or(PAGE_LARGE_MARKED, Ordering::AcqRel) & PAGE_LARGE_MARKED != 0 {
+            return None;
+        }
+        return Some(unsafe { ObjectAddr::from_addr(addr) });
+    }
+    debug_assert!(reservation.contains(addr));
+    if !reservation.header(addr).mark_set(addr) {
+        return None;
+    }
+    Some(reservation.object(addr))
+}
+
 impl MarkJob {
-    fn new(heap: &ChunkedHeap, host: GcHost, large: Arc<Vec<Arc<LargePage>>>) -> Self {
-        Self {
-            reservation: heap.reservation(),
-            large,
-            host,
-            worklist: Mutex::new(Vec::new()),
-            weak_objects: WeakObjects::default(),
-            transition_arrays: Mutex::new(Vec::new()),
-            roots_scanned: AtomicBool::new(false),
-            active: AtomicUsize::new(0),
-            done: AtomicBool::new(false),
-        }
-    }
-
-    fn large_page(&self, addr: usize) -> Option<&LargePage> {
-        let index = self
-            .large
-            .partition_point(|page| page.object_base() <= addr);
-        let page = self.large.get(index.checked_sub(1)?)?;
-        page.contains(addr).then_some(page)
-    }
-
-    fn header_of(&self, addr: usize) -> &ChunkHeader {
-        self.reservation.header(addr)
-    }
-
     fn claim_word(&self, word: Word) -> Option<ObjectAddr> {
-        if word & TAG_MASK != STRONG_PTR {
-            return None;
-        }
-        let addr = (word & !TAG_MASK) as usize;
-        if self.reservation.contains(addr) {
-            if !self.header_of(addr).mark_set(addr) {
-                return None;
-            }
-            return Some(self.reservation.object(addr));
-        }
-        let page = self.large_page(addr)?;
-        if page.object_base() != addr || !page.try_mark() {
-            return None;
-        }
-        Some(unsafe { ObjectAddr::from_addr(addr) })
-    }
-
-    fn steal(&self, local: &mut Vec<ObjectAddr>) {
-        let mut worklist = self.worklist.lock().unwrap();
-        let take = MARK_BATCH.min(worklist.len());
-        if take > 0 {
-            let split = worklist.len() - take;
-            local.append(&mut worklist.split_off(split));
-        }
-    }
-
-    fn spill(&self, local: &mut Vec<ObjectAddr>) {
-        let mut worklist = self.worklist.lock().unwrap();
-        let split = local.len() / 2;
-        worklist.append(&mut local.split_off(split));
+        claim_old_word(self.reservation, word)
     }
 
     fn process_weak_references(&self) {
-        for WeakReference { cell, atomic } in self.weak_objects.drain() {
-            // Safety: deferred weak cells are root slots owned by the heap.
+        let cells: Vec<CellRef> = self.weak_cells.lock().unwrap().drain(..).collect();
+        for cell in cells {
             let cell = unsafe { cell.as_ref() };
-            let word = if atomic {
-                cell.load_atomic(Ordering::Acquire)
-            } else {
-                cell.load()
-            };
+            let word = cell.load_atomic(Ordering::Acquire);
             if word & TAG_MASK == WEAK_PTR && word != CLEARED {
                 let addr = (word & !TAG_MASK) as usize;
-                let marked = if self.reservation.contains(addr) {
-                    self.header_of(addr).mark_is_set(addr)
+                let flags = unsafe { &*((addr & BARRIER_CHUNK_MASK) as *const AtomicU64) };
+                let marked = if flags.load(Ordering::Acquire) & PAGE_LARGE != 0 {
+                    flags.load(Ordering::Acquire) & PAGE_LARGE_MARKED != 0
                 } else {
-                    self.large_page(addr)
-                        .is_some_and(|page| page.object_base() == addr && page.is_marked())
+                    self.reservation.contains(addr)
+                        && self.reservation.header(addr).mark_is_set(addr)
                 };
                 if !marked {
-                    if atomic {
-                        cell.store_atomic(CLEARED, Ordering::Release);
-                    } else {
-                        cell.store_raw(CLEARED);
-                    }
+                    cell.store_atomic(CLEARED, Ordering::Release);
                 }
             }
         }
-    }
-}
-
-struct RootScanner<'a> {
-    job: &'a MarkJob,
-    local: Vec<ObjectAddr>,
-}
-
-impl RootScanner<'_> {
-    fn flush(&mut self) {
-        if !self.local.is_empty() {
-            self.job.worklist.lock().unwrap().append(&mut self.local);
-        }
-    }
-
-    fn visit_word(&mut self, word: Word, cell: &RawCell, atomic: bool) {
-        let tag = word & TAG_MASK;
-        if tag == STRONG_PTR {
-            if let Some(addr) = self.job.claim_word(word) {
-                self.local.push(addr);
-                if self.local.len() >= MARK_SPILL {
-                    self.job.spill(&mut self.local);
-                }
-            }
-        } else if tag == WEAK_PTR && word != CLEARED {
-            self.job.weak_objects.record(cell, atomic);
-        }
-    }
-}
-
-impl Visitor for RootScanner<'_> {
-    fn visit(&mut self, cell: &RawCell) {
-        let word = cell.load();
-        self.visit_word(word, cell, false);
-    }
-
-    fn visit_atomic(&mut self, cell: &RawCell) {
-        let word = cell.load_atomic(Ordering::Acquire);
-        self.visit_word(word, cell, true);
     }
 }
 
@@ -852,30 +863,41 @@ struct Marker<'a> {
 }
 
 impl Marker<'_> {
-    fn visit_word(&mut self, word: Word, cell: &RawCell, atomic: bool) {
+    fn push_claimed(&mut self, addr: ObjectAddr) {
+        self.local.push(addr);
+        if self.local.len() >= MARK_SPILL {
+            let split = self.local.len() / 2;
+            self.job
+                .worklist
+                .lock()
+                .unwrap()
+                .append(&mut self.local.split_off(split));
+        }
+    }
+
+    fn visit_word(&mut self, word: Word, cell: &RawCell) {
         let tag = word & TAG_MASK;
         if tag == STRONG_PTR {
             if let Some(addr) = self.job.claim_word(word) {
-                self.local.push(addr);
-                if self.local.len() > MARK_SPILL {
-                    self.job.spill(&mut self.local);
-                }
+                self.push_claimed(addr);
             }
         } else if tag == WEAK_PTR && word != CLEARED {
-            self.job.weak_objects.record(cell, atomic);
+            self.job
+                .weak_cells
+                .lock()
+                .unwrap()
+                .push(CellRef::from_ref(cell));
         }
     }
 }
 
 impl Visitor for Marker<'_> {
     fn visit(&mut self, cell: &RawCell) {
-        let word = cell.load();
-        self.visit_word(word, cell, false);
+        self.visit_word(cell.load(), cell);
     }
 
     fn visit_atomic(&mut self, cell: &RawCell) {
-        let word = cell.load_atomic(Ordering::Acquire);
-        self.visit_word(word, cell, true);
+        self.visit_word(cell.load_atomic(Ordering::Acquire), cell);
     }
 
     fn visit_map_transitions(&mut self, cell: &RawCell) {
@@ -887,11 +909,46 @@ impl Visitor for Marker<'_> {
                 .unwrap()
                 .push((word & !TAG_MASK) as usize);
         }
-        self.visit_word(word, cell, true);
+        self.visit_word(word, cell);
+    }
+
+    fn visit_root(&mut self, slot: &Cell<Word>) {
+        let word = slot.get();
+        debug_assert!(word & TAG_MASK != WEAK_PTR, "weak pointer in root register");
+        if let Some(addr) = self.job.claim_word(word) {
+            self.push_claimed(addr);
+        }
     }
 }
 
-fn join_marking(job: &MarkJob, persistent: bool) {
+fn run_concurrent_marking(job: &MarkJob, pool: &AssistantPool) {
+    let mut marker = Marker {
+        job,
+        local: Vec::new(),
+    };
+    while !pool.paused.load(Ordering::Acquire) {
+        if marker.local.is_empty() {
+            let mut worklist = job.worklist.lock().unwrap();
+            let take = MARK_BATCH.min(worklist.len());
+            if take == 0 {
+                break;
+            }
+            let split = worklist.len() - take;
+            marker.local.append(&mut worklist.split_off(split));
+        }
+        for _ in 0..MARK_BATCH {
+            let Some(addr) = marker.local.pop() else {
+                break;
+            };
+            (job.host.visit_object)(addr, &mut marker);
+        }
+    }
+    if !marker.local.is_empty() {
+        job.worklist.lock().unwrap().append(&mut marker.local);
+    }
+}
+
+fn join_marking_stw(job: &MarkJob, persistent: bool) {
     let mut marker = Marker {
         job,
         local: Vec::new(),
@@ -903,7 +960,12 @@ fn join_marking(job: &MarkJob, persistent: bool) {
             break;
         }
         if marker.local.is_empty() {
-            job.steal(&mut marker.local);
+            let mut worklist = job.worklist.lock().unwrap();
+            let take = MARK_BATCH.min(worklist.len());
+            if take > 0 {
+                let split = worklist.len() - take;
+                marker.local.append(&mut worklist.split_off(split));
+            }
         }
         if marker.local.is_empty() {
             if job.roots_scanned.load(Ordering::Acquire)
@@ -930,36 +992,47 @@ fn join_marking(job: &MarkJob, persistent: bool) {
 struct MinorJob<'a> {
     state: &'a MarkSweepState,
     host: GcHost,
+    marking: bool,
     promote: Vec<(Arc<Chunk>, usize)>,
+    promoted: Vec<ObjectAddr>,
     worklist: Vec<ObjectAddr>,
-    weak_references: Vec<WeakReference>,
+    weak_cells: Vec<CellRef>,
     survivors: usize,
 }
 
 impl MinorJob<'_> {
-    fn is_young(&self, addr: usize) -> bool {
-        self.state.is_young_addr(addr)
-    }
-
     fn evacuate(&mut self, addr: ObjectAddr) -> ObjectAddr {
         let header = addr.header_word();
         if header & TAG_MASK == FORWARD_TAG {
             return self.state.reservation.object((header & !TAG_MASK) as usize);
         }
-        // Resolve a forwarded map before `layout_of` reads it.
         if header & TAG_MASK == STRONG_PTR {
             let map_addr = (header & !TAG_MASK) as usize;
-            let map_header = unsafe { *(map_addr as *const Word) };
-            if map_header & TAG_MASK == FORWARD_TAG {
-                let new_map = map_header & !TAG_MASK;
-                // Safety: `addr` is a live young object.
-                unsafe { addr.set_header_word(new_map | STRONG_PTR) };
+            if self.state.reservation.contains(map_addr) {
+                let map_header = self.state.reservation.object(map_addr).header_word();
+                if map_header & TAG_MASK == FORWARD_TAG {
+                    unsafe { addr.set_header_word((map_header & !TAG_MASK) | STRONG_PTR) };
+                }
             }
         }
         let layout = (self.host.layout_of)(addr);
         let size = need_for(layout);
-        let new = self.promote_alloc(size);
-        // Safety: `new` is a fresh promotion block of at least `size` bytes.
+        let new: ObjectAddr = if let Some((chunk, cursor)) = self.promote.last_mut()
+            && *cursor + size <= chunk.object_size()
+        {
+            let at = unsafe { chunk.object_base.offset(*cursor) };
+            *cursor += size;
+            at.cast()
+        } else {
+            let chunk = self
+                .state
+                .heap
+                .activate_promotion_chunk(self.marking)
+                .expect("promotion chunks guaranteed by pre-flight gate");
+            let at = chunk.object_base;
+            self.promote.push((chunk, size));
+            at.cast()
+        };
         unsafe {
             core::ptr::copy_nonoverlapping(
                 addr.as_non_null().as_ptr().cast::<u8>(),
@@ -968,65 +1041,29 @@ impl MinorJob<'_> {
             );
             addr.set_header_word(new.addr() as Word | FORWARD_TAG);
         }
-        // Evacuate a young map so the copy points at the promoted object.
         let map_word = new.header_word();
         if map_word & TAG_MASK == STRONG_PTR {
             let map_addr = (map_word & !TAG_MASK) as usize;
-            if self.is_young(map_addr) {
-                let map = self.state.reservation.object(map_addr);
-                let promoted_map = self.evacuate(map);
-                // Safety: `new` is the fresh promotion copy.
-                unsafe {
-                    new.set_header_word(promoted_map.addr() as Word | STRONG_PTR);
-                }
+            if self.state.is_young_addr(map_addr) {
+                let promoted_map = self.evacuate(self.state.reservation.object(map_addr));
+                unsafe { new.set_header_word(promoted_map.addr() as Word | STRONG_PTR) };
             }
         }
         self.survivors += size;
+        if self.marking {
+            self.promoted.push(new);
+        }
         self.worklist.push(new);
         new
     }
 
-    fn promote_alloc(&mut self, size: usize) -> ObjectAddr {
-        if let Some((chunk, cursor)) = self.promote.last_mut() {
-            let next = *cursor + size;
-            if next <= chunk.object_size() {
-                // Safety: the cursor stays inside the chunk's object region.
-                let at = unsafe { chunk.object_base_ptr().offset(*cursor) };
-                *cursor = next;
-                return at.cast();
-            }
-        }
-        let chunk = self
-            .state
-            .heap
-            .activate_promotion_chunk()
-            .expect("promotion chunks guaranteed by the pre-flight gate");
-        let at = chunk.object_base_ptr();
-        self.promote.push((chunk, size));
-        at.cast()
-    }
-
-    fn drain(&mut self) {
-        let visit_object = self.host.visit_object;
-        while let Some(addr) = self.worklist.pop() {
-            let mut scanner = MinorScanner { job: self };
-            visit_object(addr, &mut scanner);
-        }
-    }
-}
-
-struct MinorScanner<'a, 'b> {
-    job: &'a mut MinorJob<'b>,
-}
-
-impl MinorScanner<'_, '_> {
     fn visit_word(&mut self, word: Word, cell: &RawCell, atomic: bool) {
         let tag = word & TAG_MASK;
         if tag == STRONG_PTR {
             let addr = (word & !TAG_MASK) as usize;
-            if self.job.is_young(addr) {
-                let addr = self.job.state.reservation.object(addr);
-                let value = self.job.evacuate(addr).addr() as Word | STRONG_PTR;
+            if self.state.is_young_addr(addr) {
+                let value =
+                    self.evacuate(self.state.reservation.object(addr)).addr() as Word | STRONG_PTR;
                 if atomic {
                     cell.store_atomic(value, Ordering::Release);
                 } else {
@@ -1035,118 +1072,114 @@ impl MinorScanner<'_, '_> {
             }
         } else if tag == WEAK_PTR && word != CLEARED {
             let addr = (word & !TAG_MASK) as usize;
-            if self.job.is_young(addr) {
-                self.job.weak_references.push(WeakReference {
-                    cell: CellRef::from_ref(cell),
-                    atomic,
-                });
+            if self.state.is_young_addr(addr) {
+                self.weak_cells.push(CellRef::from_ref(cell));
             }
         }
     }
 }
 
-impl Visitor for MinorScanner<'_, '_> {
+impl Visitor for MinorJob<'_> {
     fn visit(&mut self, cell: &RawCell) {
-        let word = cell.load();
-        self.visit_word(word, cell, false);
+        self.visit_word(cell.load(), cell, false);
     }
 
     fn visit_atomic(&mut self, cell: &RawCell) {
-        let word = cell.load_atomic(Ordering::Acquire);
-        self.visit_word(word, cell, true);
+        self.visit_word(cell.load_atomic(Ordering::Acquire), cell, true);
+    }
+
+    fn visit_root(&mut self, slot: &Cell<Word>) {
+        let word = slot.get();
+        debug_assert!(word & TAG_MASK != WEAK_PTR, "weak pointer in root register");
+        if word & TAG_MASK == STRONG_PTR {
+            let addr = (word & !TAG_MASK) as usize;
+            if self.state.is_young_addr(addr) {
+                let value =
+                    self.evacuate(self.state.reservation.object(addr)).addr() as Word | STRONG_PTR;
+                slot.set(value);
+            }
+        }
     }
 }
 
-/// Per-thread local heap.
 pub struct MarkSweepLocal {
     state: Arc<MarkSweepState>,
     node: LocalNode,
-}
-
-const TLAB_SIZES: [usize; 2] = [32 * 1024, 8 * 1024];
-const MIN_GC_THRESHOLD: usize = 16 * 1024 * 1024;
-const TRANSIENT_ATTEMPTS: usize = 2;
-
-enum TerminalAllocation {
-    Absorbed,
-    Done(Option<HeapPtr<u8>>),
+    mark_buf: Arc<Mutex<Vec<ObjectAddr>>>,
 }
 
 impl MarkSweepLocal {
-    pub fn new(state: Arc<MarkSweepState>) -> Box<Self> {
+    fn new(state: Arc<MarkSweepState>) -> Box<Self> {
+        let mark_buf = Arc::new(Mutex::new(Vec::new()));
+        state
+            .mark_buffers
+            .lock()
+            .unwrap()
+            .push(Arc::downgrade(&mark_buf));
         let local = Box::new(Self {
             state,
             node: LocalNode::detached(),
+            mark_buf,
         });
         local.state.safepoint.attach(&local.node);
         local
     }
 
-    pub fn collect(&self) {
-        self.state.collect_internal(Some(self));
+    fn try_young_tlab(&self, min_size: usize) -> Option<Tlab> {
+        let (ptr, len) = self
+            .state
+            .heap
+            .allocate_young_tlab(min_size, min_size.max(TLAB_MAX))?;
+        Some(Tlab::with_kind(ptr, len, TlabKind::Young))
     }
 
-    pub fn collect_minor(&self) {
-        self.state.collect_minor_internal(Some(self));
+    fn maybe_collect(&self) {
+        if self.state.heap.young_chunks.load(Ordering::Relaxed)
+            >= self.state.young_limit.load(Ordering::Relaxed)
+        {
+            self.state.collect_minor(Some(self));
+        }
+        let alloc = self.state.old_allocated.load(Ordering::Relaxed);
+        let thresh = self.state.gc_threshold.load(Ordering::Relaxed);
+        if self.state.marking.load(Ordering::Acquire) {
+            if self.state.concurrent_drained.load(Ordering::Acquire) || alloc >= thresh {
+                self.state.finish_concurrent_mark(Some(self));
+            }
+        } else if alloc >= thresh / 2 {
+            self.state.start_concurrent_mark(Some(self));
+            if !self.state.marking.load(Ordering::Acquire) && alloc >= thresh {
+                self.state.collect(Some(self));
+            }
+        }
     }
 
-    /// Slow allocation; returns a TLAB of at least `min_size`.
-    pub fn allocate_slow(&self, min_size: usize) -> Result<Tlab, AllocError> {
+    fn park_if_requested(&self) -> bool {
+        (self.state.safepoint.requested() || self.node.cancelled())
+            && self.state.safepoint.park_for_collection(&self.node)
+    }
+}
+
+impl Drop for MarkSweepLocal {
+    fn drop(&mut self) {
+        {
+            let mut buf = self.mark_buf.lock().unwrap();
+            self.state.flush_mark_buffer(&mut buf);
+        }
+        self.state.safepoint.detach(&self.node);
+    }
+}
+
+impl LocalHeap for MarkSweepLocal {
+    fn allocate_slow(&self, min_size: usize) -> Result<Tlab, AllocError> {
         self.park_if_requested();
-        if min_size > self.state.large_threshold() {
-            return self.allocate_large(min_size);
-        }
         let layout = Layout::from_size_align(min_size, ALIGN).expect("allocation layout");
-        if self.state.should_minor_gc() {
-            self.collect_minor();
-        }
-        if self.state.used_exceeds_threshold() {
-            self.collect();
-        }
-        if let Some(tlab) = self.alloc_block(min_size) {
-            return Ok(tlab);
-        }
-        for _ in 0..TRANSIENT_ATTEMPTS {
-            if let Some(ptr) = self.state.alloc_slow(layout, false) {
-                return Ok(self.tlab_for(ptr, min_size));
-            }
-            if self.state.should_minor_gc() {
-                self.collect_minor();
-            }
-            self.collect();
-            if let Some(tlab) = self.alloc_block(min_size) {
-                return Ok(tlab);
-            }
-        }
-        loop {
-            if let Some(ptr) = self.state.alloc_slow(layout, false) {
-                return Ok(self.tlab_for(ptr, min_size));
-            }
-            match self.state.collect_terminal(Some(self), layout) {
-                TerminalAllocation::Done(Some(ptr)) => {
-                    return Ok(self.tlab_for(ptr, min_size));
-                }
-                TerminalAllocation::Done(None) => {
-                    return Err(AllocError::OutOfMemory(layout));
-                }
-                TerminalAllocation::Absorbed => continue,
-            }
-        }
-    }
-
-    fn allocate_large(&self, min_size: usize) -> Result<Tlab, AllocError> {
-        let layout = Layout::from_size_align(min_size, ALIGN).expect("large allocation layout");
-        if self.state.should_minor_gc() {
-            self.collect_minor();
-        }
-        if self.state.used_exceeds_threshold() {
-            self.collect();
-        }
-        for _ in 0..=TRANSIENT_ATTEMPTS {
-            match self.state.large.allocate(min_size) {
-                Ok(page) => {
+        self.maybe_collect();
+        if min_size > self.state.large_threshold {
+            for _ in 0..=TRANSIENT_ATTEMPTS {
+                let marking = self.state.marking.load(Ordering::Acquire);
+                if let Ok(page) = self.state.large.allocate(min_size, marking) {
                     self.state
-                        .gc_allocated
+                        .old_allocated
                         .fetch_add(min_size, Ordering::Relaxed);
                     return Ok(Tlab::with_kind(
                         page.object_base_ptr(),
@@ -1154,72 +1187,64 @@ impl MarkSweepLocal {
                         TlabKind::Large,
                     ));
                 }
-                Err(_) => self.collect(),
+                self.state.collect(Some(self));
+            }
+            return Err(AllocError::OutOfMemory(layout));
+        }
+        if let Some(tlab) = self.try_young_tlab(min_size) {
+            return Ok(tlab);
+        }
+        for _ in 0..TRANSIENT_ATTEMPTS {
+            if let Some(ptr) = self.state.alloc_old(layout) {
+                return Ok(Tlab::with_kind(ptr, min_size, TlabKind::Old));
+            }
+            self.maybe_collect();
+            self.state.collect(Some(self));
+            if let Some(tlab) = self.try_young_tlab(min_size) {
+                return Ok(tlab);
             }
         }
-        Err(AllocError::OutOfMemory(layout))
-    }
-
-    fn tlab_for(&self, ptr: HeapPtr<u8>, min_size: usize) -> Tlab {
-        let kind = if self.state.is_young_addr(ptr.addr()) {
-            TlabKind::Young
-        } else {
-            TlabKind::Old
-        };
-        Tlab::with_kind(ptr, min_size, kind)
-    }
-
-    fn park_if_requested(&self) -> bool {
-        if self.state.safepoint.requested() || self.node.cancelled() {
-            return self.state.safepoint.park_for_collection(&self.node);
-        }
-        false
-    }
-
-    /// Allocate a TLAB block; tries the configured sizes.
-    fn alloc_block(&self, need: usize) -> Option<Tlab> {
-        if need > *TLAB_SIZES.last().unwrap() {
-            return None;
-        }
-        for &size in &TLAB_SIZES {
-            let layout = Layout::from_size_align(size, ALIGN).unwrap();
-            if let Some(block) = self.state.alloc_slow(layout, true) {
-                return Some(self.tlab_for(block, size));
+        loop {
+            if let Some(ptr) = self.state.alloc_old(layout) {
+                return Ok(Tlab::with_kind(ptr, min_size, TlabKind::Old));
+            }
+            match self.state.collect_terminal(Some(self), layout) {
+                Some(Some(ptr)) => return Ok(Tlab::with_kind(ptr, min_size, TlabKind::Old)),
+                Some(None) => return Err(AllocError::OutOfMemory(layout)),
+                None => continue,
             }
         }
-        None
-    }
-}
-
-impl Drop for MarkSweepLocal {
-    fn drop(&mut self) {
-        self.state.safepoint.detach(&self.node);
-    }
-}
-
-pub struct MarkSweep {
-    inner: Arc<MarkSweepState>,
-}
-
-impl MarkSweep {
-    pub fn new(config: MarkSweepConfig) -> Result<Self, AllocError> {
-        Ok(Self {
-            inner: MarkSweepState::new(config)?,
-        })
     }
 
-    pub fn state(&self) -> &MarkSweepState {
-        &self.inner
-    }
-}
-
-impl LocalHeap for MarkSweepLocal {
-    fn allocate_slow(&self, min_size: usize) -> Result<Tlab, AllocError> {
-        self.allocate_slow(min_size)
+    fn write_barrier_config(&self) -> WriteBarrier {
+        WriteBarrier::chunked()
     }
 
     fn write_barrier(&self, host: Word, slot: &RawCell, value: Word) {
-        self.state.write_barrier(host, slot, value);
+        let value_addr = (value & !TAG_MASK) as usize;
+        if self.state.is_young_addr(value_addr) {
+            self.state
+                .record_remembered(host, slot as *const RawCell as usize);
+            return;
+        }
+        if !self.state.marking.load(Ordering::Acquire) {
+            return;
+        }
+        let tag = value & TAG_MASK;
+        if tag == STRONG_PTR {
+            if let Some(addr) = self.state.claim_old_word(value) {
+                let mut buf = self.mark_buf.lock().unwrap();
+                buf.push(addr);
+                if buf.len() >= MARK_BUF_FLUSH {
+                    self.state.flush_mark_buffer(&mut buf);
+                }
+            }
+        } else if tag == WEAK_PTR
+            && value != CLEARED
+            && let Some(job) = self.state.mark_job.lock().unwrap().as_ref()
+        {
+            job.weak_cells.lock().unwrap().push(CellRef::from_ref(slot));
+        }
     }
 
     fn is_young(&self, value: Word) -> bool {
@@ -1253,15 +1278,15 @@ impl LocalHeap for MarkSweepLocal {
     }
 
     fn force_collect(&self) {
-        self.collect();
+        self.state.collect(Some(self));
     }
 
     fn collect_minor(&self) {
-        self.collect_minor();
+        self.state.collect_minor(Some(self));
     }
 
     fn exclusive(&self, work: &mut dyn FnMut()) {
-        let _pause = self.state.pause_sweeping();
+        let _pause = self.state.pause_workers();
         self.state
             .safepoint
             .stop_the_world_exclusive(Some(&self.node), || work());
@@ -1272,13 +1297,25 @@ impl LocalHeap for MarkSweepLocal {
     }
 }
 
+pub struct MarkSweep {
+    inner: Arc<MarkSweepState>,
+}
+
+impl MarkSweep {
+    pub fn new(config: MarkSweepConfig) -> Result<Self, AllocError> {
+        Ok(Self {
+            inner: MarkSweepState::new(config)?,
+        })
+    }
+}
+
 impl SharedHeap for MarkSweep {
     fn new_local(&self) -> Box<dyn LocalHeap> {
         MarkSweepLocal::new(Arc::clone(&self.inner))
     }
 
     fn set_host(&self, host: GcHost) {
-        self.inner.set_host(host);
+        *self.inner.host.lock().unwrap() = Some(host);
     }
 
     fn iterate_roots(&self, _roots: &mut dyn Visitor) {}
@@ -1292,23 +1329,26 @@ impl SharedHeap for MarkSweep {
     }
 
     fn force_collect(&self) {
-        self.inner.collect_now();
+        self.inner.collect(None);
     }
 
     fn contains(&self, addr: Word) -> bool {
-        self.inner.contains(addr as usize)
+        let addr = addr as usize;
+        self.inner.heap.in_heap(addr) || self.inner.large.find(addr).is_some()
     }
 
     fn is_young(&self, value: Word) -> bool {
-        if value & TAG_MASK != STRONG_PTR {
-            return false;
-        }
-        let addr = (value & !TAG_MASK) as usize;
-        self.inner.reservation.contains(addr) && self.inner.header_of(addr).young()
+        value & TAG_MASK == STRONG_PTR && self.inner.is_young_addr((value & !TAG_MASK) as usize)
     }
 
     fn stats(&self) -> HeapStats {
-        self.inner.stats()
+        let c = self.inner.heap.stats();
+        let l = self.inner.large.stats();
+        HeapStats {
+            used: c.used + l.used,
+            capacity: c.capacity + l.capacity,
+            free: c.free + l.free,
+        }
     }
 }
 

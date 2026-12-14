@@ -243,7 +243,7 @@ pub fn push_callee_frame<'a, const SAME_RUNTIME: bool>(
     let cross_runtime = !SAME_RUNTIME && callee.code.as_ref().runtime() != x.runtime_id();
     let Some(frame) = x.stack().push_frame(
         heap,
-        x.caller_meta(pc + size, pc),
+        x.caller_meta(pc + size, size),
         callee,
         roots.undefined.get_value(heap),
         args,
@@ -264,7 +264,7 @@ pub fn push_callee_frame<'a, const SAME_RUNTIME: bool>(
 pub fn try_call_scatter_fast(
     x: &Ctx<'_>,
     regs: Regs,
-    roots: RootsArg<'_>,
+    undefined: Value<'_>,
     pc: usize,
     size: usize,
     fb: usize,
@@ -289,22 +289,21 @@ pub fn try_call_scatter_fast(
     if info.needs_bind_this() && !values[0].is_object(heap) {
         return None;
     }
-    let frame = x.stack().try_push_frame_values_fast(
+    let (frame, anchor_ptr) = x.stack().try_push_frame_values_fast(
         heap,
-        x.caller_meta(pc + size, pc),
+        x.caller_meta(pc + size, size),
         Callee {
             callable: target,
             info,
             context,
             code,
         },
-        roots.undefined.get_value(heap),
+        undefined,
         values,
-        false,
     )?;
     let code_ptr = code.as_ptr();
     debug_assert_eq!(code.as_ref().runtime(), x.runtime_id());
-    let new_regs = x.switch_frame_same_runtime(frame.base, code_ptr);
+    let new_regs = x.switch_frame_same_runtime_ptr(frame.base, anchor_ptr, code_ptr);
     #[cfg(feature = "jit")]
     x.set_jit_entry(None);
     Some((code_ptr, new_regs))
@@ -325,7 +324,7 @@ pub fn push_callee_frame_values<'a>(
     let heap = x.heap();
     let Some(frame) = x.stack().push_frame_values(
         heap,
-        x.caller_meta(pc + size, pc),
+        x.caller_meta(pc + size, size),
         callee,
         roots.undefined.get_value(heap),
         values,
@@ -470,7 +469,13 @@ fn call_scatter_miss<'a>(
         pc,
         size,
         callee_reg,
-        call_target_miss(x.heap(), x.feedback_ref(x.heap()), fb, callee, x.runtime_id()),
+        call_target_miss(
+            x.heap(),
+            x.feedback_ref(x.heap()),
+            fb,
+            callee,
+            x.runtime_id(),
+        ),
         staged,
     )
 }
@@ -612,14 +617,16 @@ pub fn load_operator(
         regs.set(callee_reg, callee);
         return Ok(());
     }
-    let base = ctx.frame_base();
-    let name = ctx
-        .stack()
-        .callable(heap, base)
-        .constant_slot_name(heap, name_idx);
-    if let LoadProbe::Value(callee) = InlineCache::probe_stub_load(heap, recv, name, realm) {
-        regs.set(callee_reg, callee);
-        return Ok(());
+    if feedback.is_none_or(|vector| vector.is_megamorphic(heap, load_fb)) {
+        let base = ctx.frame_base();
+        let name = ctx
+            .stack()
+            .callable(heap, base)
+            .constant_slot_name(heap, name_idx);
+        if let LoadProbe::Value(callee) = InlineCache::probe_stub_load(heap, recv, name, realm) {
+            regs.set(callee_reg, callee);
+            return Ok(());
+        }
     }
     resolve_operator(ctx, regs, recv_reg, name_idx, load_fb, callee_reg)
 }
@@ -1035,7 +1042,7 @@ pub fn construct_start(
     }
     let Some(frame) = x.stack().push_frame(
         x.heap(),
-        x.caller_meta(pc + size, pc),
+        x.caller_meta(pc + size, size),
         Callee {
             callable: target,
             info,

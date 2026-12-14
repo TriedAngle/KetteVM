@@ -69,6 +69,23 @@ pub fn reserve(size: usize) -> Result<NonNull<u8>, MapError> {
     NonNull::new(pointer.cast::<u8>()).ok_or(MapError::OutOfMemory { size })
 }
 
+pub fn reserve_aligned(size: usize, align: usize) -> Result<NonNull<u8>, MapError> {
+    if align <= page_size() {
+        return reserve(size);
+    }
+    let total = size.checked_add(align).ok_or(MapError::InvalidSize)?;
+    for _ in 0..16 {
+        let probe = reserve(total)?;
+        let aligned = (probe.as_ptr() as usize).next_multiple_of(align);
+        unmap(probe, total);
+        let ptr = unsafe { VirtualAlloc(aligned as *mut c_void, size, MEM_RESERVE, PAGE_NOACCESS) };
+        if let Some(nn) = NonNull::new(ptr.cast::<u8>()) {
+            return Ok(nn);
+        }
+    }
+    Err(MapError::OutOfMemory { size })
+}
+
 pub fn unmap(start: NonNull<u8>, _len: usize) {
     unsafe {
         VirtualFree(start.as_ptr().cast::<c_void>(), 0, MEM_RELEASE);

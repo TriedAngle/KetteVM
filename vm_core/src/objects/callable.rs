@@ -3,7 +3,7 @@ use crate::JitEntry;
 use crate::{
     Code, DenseString, EdgeVisitable, FeedbackVector, FixedArray, GcObject, GcSlot, GcType, Handle,
     HandlerTable, Header, Heap, HeapObject, HeapRef, LanguageMode, Name, NativeIndex, ObjectKind,
-    RawValue, Smi, StrongPayload, Value, Visitor,
+    RawValue, Smi, StrongPayload, Value, Visitor, Word,
 };
 use core::alloc::Layout;
 use core::cell::Cell;
@@ -96,7 +96,8 @@ impl CallableFlags {
 
     #[inline(always)]
     pub fn is_class_constructor(self) -> bool {
-        ((self.0 & Self::KIND_MASK) >> Self::KIND_SHIFT) >= FunctionKind::BaseClassConstructor as u64
+        ((self.0 & Self::KIND_MASK) >> Self::KIND_SHIFT)
+            >= FunctionKind::BaseClassConstructor as u64
     }
 
     #[inline(always)]
@@ -221,10 +222,10 @@ impl GcType for FunctionData {
     }
 
     #[inline(always)]
-    fn barrier_value<'h>(raw: RawValue) -> Option<Value<'h>> {
+    fn barrier_word(raw: RawValue) -> Option<Word> {
         if raw.is_ptr() {
             debug_assert!(raw.is_strong_ptr());
-            Some(unsafe { Value::from_raw_unchecked(raw) })
+            Some(raw.to_bits())
         } else {
             None
         }
@@ -397,8 +398,14 @@ impl HeapObject for CallableInfoObject {
                 self.function_data
                     .set(heap, &*self, FunctionDataVal::Native(*index));
                 self.constants.set(heap, &*self, empty);
-                self.flags
-                    .set(CallableFlags::new(0, 1, FunctionKind::Normal, *mode, false, false));
+                self.flags.set(CallableFlags::new(
+                    0,
+                    1,
+                    FunctionKind::Normal,
+                    *mode,
+                    false,
+                    false,
+                ));
                 self.metadata.set(CallableMetadata::new(0, 0, 0));
                 self.source_span.set(CallableSourceSpan::new(0, 0));
                 self.handlers.clear(heap);
@@ -595,6 +602,7 @@ impl CallableInfoObject {
         self.feedback.set(heap, self, Some(vector.get(heap)));
     }
 
+    #[inline(always)]
     pub fn feedback<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, FeedbackVector>> {
         self.feedback.get(heap)
     }

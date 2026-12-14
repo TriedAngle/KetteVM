@@ -9,6 +9,10 @@ pub fn reserve(_size: usize) -> Result<NonNull<u8>, MapError> {
     Err(MapError::OutOfMemory { size: _size })
 }
 
+pub fn reserve_aligned(_size: usize, _align: usize) -> Result<NonNull<u8>, MapError> {
+    Err(MapError::OutOfMemory { size: _size })
+}
+
 pub fn unmap(_start: NonNull<u8>, _len: usize) {}
 
 pub fn protect(_start: NonNull<u8>, _len: usize, _protection: Protection) -> Result<(), MapError> {

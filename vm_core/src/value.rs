@@ -944,14 +944,8 @@ pub trait GcType: Sized + 'static {
     fn encode<'h>(val: Self::Anchored<'h>, heap: &Heap) -> RawValue;
 
     #[inline(always)]
-    fn barrier_value<'h>(raw: RawValue) -> Option<Value<'h>> {
-        if raw.is_ptr() && !raw.is_cleared() {
-            Some(unsafe {
-                Value::from_raw_unchecked(RawValue::from_bits(raw.raw_addr() | STRONG_PTR))
-            })
-        } else {
-            None
-        }
+    fn barrier_word(raw: RawValue) -> Option<Word> {
+        (raw.is_ptr() && !raw.is_cleared()).then_some(raw.to_bits())
     }
 }
 
@@ -1021,10 +1015,10 @@ impl GcType for Dynamic {
     }
 
     #[inline(always)]
-    fn barrier_value<'h>(raw: RawValue) -> Option<Value<'h>> {
+    fn barrier_word(raw: RawValue) -> Option<Word> {
         if raw.is_ptr() {
             debug_assert!(raw.is_strong_ptr());
-            Some(unsafe { Value::from_raw_unchecked(raw) })
+            Some(raw.to_bits())
         } else {
             None
         }
@@ -1048,7 +1042,7 @@ impl GcType for Smi {
     }
 
     #[inline(always)]
-    fn barrier_value<'h>(_raw: RawValue) -> Option<Value<'h>> {
+    fn barrier_word(_raw: RawValue) -> Option<Word> {
         None
     }
 }
@@ -1069,10 +1063,10 @@ impl GcType for SlotName {
     }
 
     #[inline(always)]
-    fn barrier_value<'h>(raw: RawValue) -> Option<Value<'h>> {
+    fn barrier_word(raw: RawValue) -> Option<Word> {
         if raw.is_ptr() {
             debug_assert!(raw.is_strong_ptr());
-            Some(unsafe { Value::from_raw_unchecked(raw) })
+            Some(raw.to_bits())
         } else {
             None
         }
@@ -1101,9 +1095,9 @@ impl<T: GcObject> GcType for T {
     }
 
     #[inline(always)]
-    fn barrier_value<'h>(raw: RawValue) -> Option<Value<'h>> {
+    fn barrier_word(raw: RawValue) -> Option<Word> {
         debug_assert!(raw.is_strong_ptr());
-        Some(unsafe { Value::from_raw_unchecked(raw) })
+        Some(raw.to_bits())
     }
 }
 impl<T: GcObject> StrongPayload for T {
@@ -1138,10 +1132,10 @@ impl<T: StrongPayload> GcType for Option<T> {
     }
 
     #[inline(always)]
-    fn barrier_value<'h>(raw: RawValue) -> Option<Value<'h>> {
+    fn barrier_word(raw: RawValue) -> Option<Word> {
         if raw.is_ptr() {
             debug_assert!(raw.is_strong_ptr());
-            Some(unsafe { Value::from_raw_unchecked(raw) })
+            Some(raw.to_bits())
         } else {
             None
         }

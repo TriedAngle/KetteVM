@@ -96,7 +96,7 @@ macro_rules! acc_reg_op {
 }
 
 /// The register file's first slot
-pub const REGISTER_FILE_START: i32 = -12;
+pub const REGISTER_FILE_START: i32 = -8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Reg(i32);

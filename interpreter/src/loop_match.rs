@@ -425,13 +425,7 @@ fn run_dispatch<'h>(ctx: &mut Ctx<'h>, ip: *const u8, acc: Acc) -> Result<Acc> {
     loop {
         // Both null (return) and throw_ptr (usize::MAX) wrap into <= 1.
         if (s.ip as usize).wrapping_add(1) <= 1
-            && handle_special(
-                ctx,
-                &mut s.ip,
-                &mut s.regs,
-                &mut s.acc,
-                &mut s.frame_base,
-            )
+            && handle_special(ctx, &mut s.ip, &mut s.regs, &mut s.acc, &mut s.frame_base)
         {
             return Ok(s.acc);
         }
@@ -833,14 +827,8 @@ pub fn op_return<'h, const STRIDE: usize>(
         return core::ptr::null();
     }
 
-    // A frame pushed by `Construct` carries the callee in `new.target`.
-    let constructing = {
-        let heap = ctx.heap();
-        let new_target = regs.frame_header().new_target_slot().get(heap);
-        new_target != roots.undefined.get_value(heap)
-    };
-
-    if constructing {
+    // A frame pushed by `Construct` sets `is_construct` in its packed header meta.
+    if regs.frame_header().is_construct() {
         let heap = ctx.heap();
         let val = acc.get(heap);
         if val.is_primitive(heap) {

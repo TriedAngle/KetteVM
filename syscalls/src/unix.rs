@@ -24,6 +24,30 @@ pub fn reserve(size: usize) -> Result<NonNull<u8>, MapError> {
     Ok(unsafe { NonNull::new_unchecked(pointer.cast::<u8>()) })
 }
 
+pub fn reserve_aligned(size: usize, align: usize) -> Result<NonNull<u8>, MapError> {
+    if align <= page_size() {
+        return reserve(size);
+    }
+    let total = size.checked_add(align).ok_or(MapError::InvalidSize)?;
+    let raw = reserve(total)?;
+    let raw_addr = raw.as_ptr() as usize;
+    let aligned_addr = raw_addr.next_multiple_of(align);
+    let leading = aligned_addr - raw_addr;
+    let trailing = (raw_addr + total) - (aligned_addr + size);
+    if leading > 0 {
+        unmap(raw, leading);
+    }
+    if trailing > 0 {
+        // Safety: trailing range lies inside the mapping just created.
+        unmap(
+            unsafe { NonNull::new_unchecked((aligned_addr + size) as *mut u8) },
+            trailing,
+        );
+    }
+    // Safety: aligned_addr..aligned_addr+size remains mapped.
+    Ok(unsafe { NonNull::new_unchecked(aligned_addr as *mut u8) })
+}
+
 pub fn unmap(start: NonNull<u8>, len: usize) {
     unsafe {
         libc::munmap(start.as_ptr().cast::<c_void>(), len);

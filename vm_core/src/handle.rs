@@ -191,7 +191,7 @@ impl HandleDataImpl {
     }
 
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.fill.as_raw());
+        visitor.visit_root(self.fill.as_cell());
         let Some((active, full)) = self.blocks.split_last() else {
             return;
         };

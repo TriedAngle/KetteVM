@@ -96,7 +96,11 @@ impl BaseObject {
         let obj = heap.new_object(
             scope,
             map,
-            scope.stage(&[info.get(heap).erase(), empty_context.get(heap).erase()]),
+            scope.stage(&[
+                info.get(heap).erase(),
+                empty_context.get(heap).erase(),
+                Smi::new(0).into_value(),
+            ]),
         );
         let obj = scope.handle(obj);
         let length_name = heap.known().strings.length.get_handle(heap, scope);

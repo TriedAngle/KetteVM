@@ -66,6 +66,25 @@ impl Mapping {
         Ok(Self { start, len })
     }
 
+    /// Reserve `size` bytes of anonymous address space aligned to `align`
+    /// (must be a non-zero power of two).
+    pub fn reserve_aligned(size: usize, align: usize) -> Result<Self, MapError> {
+        if size == 0 || !align.is_power_of_two() {
+            return Err(MapError::InvalidSize);
+        }
+        let page = page_size();
+        if page == 0 {
+            return Err(MapError::InvalidSize);
+        }
+        let len = size
+            .checked_next_multiple_of(page)
+            .ok_or(MapError::InvalidSize)?;
+        let align = align.max(page);
+        let start = imp::reserve_aligned(len, align)?;
+        debug_assert_eq!(start.as_ptr() as usize & (align - 1), 0);
+        Ok(Self { start, len })
+    }
+
     /// Map `size` bytes as private read/write anonymous memory. The mapping
     /// is page-rounded and, on Unix, lazily committed by the OS.
     pub fn new(size: usize) -> Result<Self, MapError> {

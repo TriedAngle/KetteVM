@@ -1,5 +1,5 @@
-use crate::{ObjectAddr, Tlab, Word};
-use core::{alloc::Layout, cell::UnsafeCell, sync::atomic::AtomicU64, sync::atomic::Ordering};
+use crate::{ObjectAddr, Tlab, Word, WriteBarrier};
+use core::{alloc::Layout, cell::Cell, sync::atomic::AtomicU64, sync::atomic::Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AllocError {
@@ -21,38 +21,38 @@ impl core::fmt::Display for AllocError {
 
 impl std::error::Error for AllocError {}
 
-/// A single GC-traced slot: one tagged word. The VM layers typed cells
+/// A single GC-traced slot: one tagged atomic word. The VM layers typed cells
 /// (`GcSlot<T>` etc.) on top; collectors only see raw words.
 #[repr(transparent)]
 pub struct RawCell {
-    raw: UnsafeCell<Word>,
+    raw: AtomicU64,
 }
 
 impl RawCell {
     pub unsafe fn from_word(w: Word) -> Self {
         Self {
-            raw: UnsafeCell::new(w),
+            raw: AtomicU64::new(w),
         }
     }
 
     #[inline(always)]
     pub fn load(&self) -> Word {
-        unsafe { *self.raw.get() }
+        self.raw.load(Ordering::Relaxed)
     }
 
     #[inline(always)]
     pub fn store_raw(&self, w: Word) {
-        unsafe { *self.raw.get() = w };
+        self.raw.store(w, Ordering::Relaxed);
     }
 
     #[inline(always)]
     pub fn load_atomic(&self, order: Ordering) -> Word {
-        unsafe { (*self.raw.get().cast::<AtomicU64>()).load(order) }
+        self.raw.load(order)
     }
 
     #[inline(always)]
     pub fn store_atomic(&self, w: Word, order: Ordering) {
-        unsafe { (*self.raw.get().cast::<AtomicU64>()).store(w, order) }
+        self.raw.store(w, order);
     }
 
     #[inline]
@@ -63,18 +63,16 @@ impl RawCell {
         success: Ordering,
         failure: Ordering,
     ) -> Result<Word, Word> {
-        unsafe {
-            (*self.raw.get().cast::<AtomicU64>()).compare_exchange(current, new, success, failure)
-        }
+        self.raw.compare_exchange(current, new, success, failure)
     }
 
     #[inline]
     pub fn swap_atomic(&self, new: Word, order: Ordering) -> Word {
-        unsafe { (*self.raw.get().cast::<AtomicU64>()).swap(new, order) }
+        self.raw.swap(new, order)
     }
 
     pub fn as_ptr(&self) -> *mut Word {
-        self.raw.get()
+        self.raw.as_ptr()
     }
 }
 
@@ -91,11 +89,28 @@ pub trait Visitor {
     fn visit_map_transitions(&mut self, cell: &RawCell) {
         self.visit_atomic(cell);
     }
+
+    /// Visit a non-atomic STW-only strong root slot (such as a VM stack register).
+    fn visit_root(&mut self, slot: &Cell<Word>) {
+        let _ = slot;
+    }
 }
 
 impl<V: Visitor + ?Sized> Visitor for &mut V {
     fn visit(&mut self, cell: &RawCell) {
         (**self).visit(cell)
+    }
+
+    fn visit_atomic(&mut self, cell: &RawCell) {
+        (**self).visit_atomic(cell)
+    }
+
+    fn visit_map_transitions(&mut self, cell: &RawCell) {
+        (**self).visit_map_transitions(cell)
+    }
+
+    fn visit_root(&mut self, slot: &Cell<Word>) {
+        (**self).visit_root(slot)
     }
 }
 
@@ -131,6 +146,9 @@ pub trait LocalHeap: Send {
     /// bump it immediately). Large or contended allocations hand back a
     /// one-object window instead of a reusable buffer.
     fn allocate_slow(&self, min_size: usize) -> Result<Tlab, AllocError>;
+    fn write_barrier_config(&self) -> WriteBarrier {
+        WriteBarrier::disabled()
+    }
     fn write_barrier(&self, host: Word, slot: &RawCell, value: Word);
     fn collection_requested(&self) -> bool;
     fn park_for_collection(&self) -> bool;

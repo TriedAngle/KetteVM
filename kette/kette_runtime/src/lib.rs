@@ -2306,9 +2306,7 @@ fn apply_plan(heap: &Heap, plan: &TransitionPlan<'_>) {
     }
     for (target, offset, value) in &plan.writes {
         let target = target.get(heap);
-        target
-            .slot(heap, *offset)
-            .set(heap, target, value.get(heap));
+        target.slots(heap).set(heap, *offset, value.get(heap));
     }
 }
 
@@ -2364,8 +2362,8 @@ fn plan_define_in_place<'s>(
         }
         storage
             .get(heap)
-            .slot(heap, 0)
-            .set(heap, storage.get(heap), old_info.get(heap).erase());
+            .slots(heap)
+            .set(heap, 0, old_info.get(heap).erase());
     }
 
     let keys = BaseObject::own_property_keys(vm, heap, state, scope, new_object.erase()).ok()?;

@@ -5,60 +5,37 @@ use heap_api::{GcHost, HeapPtr, ObjectAddr};
 pub const ALIGN: usize = 16;
 
 pub fn need_for(layout: Layout) -> usize {
-    debug_assert!(layout.size() > 0, "zero-sized allocation");
-    debug_assert!(
-        layout.align() <= ALIGN,
-        "alignment above {ALIGN} unsupported"
-    );
+    debug_assert!(layout.size() > 0 && layout.align() <= ALIGN);
     layout.size().next_multiple_of(ALIGN)
 }
 
-/// Header of a free run
 #[derive(Clone, Copy)]
 #[repr(C)]
-pub struct FreeHeader {
+struct FreeHeader {
     size: usize,
     next: Option<HeapPtr<FreeHeader>>,
 }
 
 pub struct FreeList {
     head: Option<HeapPtr<FreeHeader>>,
-    free_bytes: usize,
-    live_bytes: usize,
+    pub free_bytes: usize,
+    pub live_bytes: usize,
 }
 
 impl FreeList {
-    fn header_at(addr: usize) -> HeapPtr<FreeHeader> {
-        // Safety: free runs live in the chunk's object region.
-        unsafe { HeapPtr::from_addr(addr) }
-    }
-
-    fn prepend(head: Option<HeapPtr<FreeHeader>>, at: HeapPtr<FreeHeader>, size: usize) -> Self {
-        // Safety: `at` starts a free run of `size` bytes.
-        unsafe { at.write(FreeHeader { size, next: head }) };
+    pub fn from_promotion(base: HeapPtr<u8>, size: usize, live_bytes: usize) -> Self {
+        let head = base.cast::<FreeHeader>();
+        // Safety: `base` starts a free run of `size` bytes inside the chunk.
+        unsafe { head.write(FreeHeader { size, next: None }) };
         Self {
-            head: Some(at),
+            head: Some(head),
             free_bytes: size,
-            live_bytes: 0,
+            live_bytes,
         }
     }
 
     pub fn covering(base: HeapPtr<u8>, size: usize) -> Self {
-        Self::prepend(None, base.cast(), size)
-    }
-
-    pub fn free_bytes(&self) -> usize {
-        self.free_bytes
-    }
-
-    pub fn live_bytes(&self) -> usize {
-        self.live_bytes
-    }
-
-    pub fn from_promotion(base: HeapPtr<u8>, size: usize, live: usize) -> Self {
-        let mut list = Self::prepend(None, base.cast(), size);
-        list.live_bytes = live;
-        list
+        Self::from_promotion(base, size, 0)
     }
 
     pub fn full(live_bytes: usize) -> Self {
@@ -69,7 +46,7 @@ impl FreeList {
         }
     }
 
-    /// First-fit
+    /// First-fit allocation.
     pub fn allocate(&mut self, layout: Layout) -> Option<HeapPtr<u8>> {
         let need = need_for(layout);
         let mut prev: Option<HeapPtr<FreeHeader>> = None;
@@ -77,48 +54,34 @@ impl FreeList {
         loop {
             // Safety: free runs stay mapped for the chunk's lifetime.
             let header = unsafe { run.read() };
-            let available = header.size;
-            if available >= need {
-                let remainder = available - need;
-                let next = header.next;
-                let given = if remainder >= 2 * ALIGN {
-                    let rest = Self::header_at(run.addr() + need);
-                    // Safety: `rest` is the unused tail of `run`.
+            if header.size >= need {
+                let remainder = header.size - need;
+                let (next_link, given) = if remainder >= 2 * ALIGN {
+                    let rest = unsafe { HeapPtr::from_addr(run.addr() + need) };
                     unsafe {
                         rest.write(FreeHeader {
                             size: remainder,
-                            next,
+                            next: header.next,
                         })
                     };
-                    Self::splice(&mut prev, Some(rest), &mut self.head);
-                    need
+                    (Some(rest), need)
                 } else {
-                    Self::splice(&mut prev, next, &mut self.head);
-                    available
+                    (header.next, header.size)
                 };
+                match prev {
+                    Some(mut p) => unsafe { p.as_mut() }.next = next_link,
+                    None => self.head = next_link,
+                }
                 self.free_bytes -= given;
                 self.live_bytes += given;
                 return Some(run.cast());
             }
-            let next = header.next?;
             prev = Some(run);
-            run = next;
+            run = header.next?;
         }
     }
 
-    fn splice(
-        prev: &mut Option<HeapPtr<FreeHeader>>,
-        new: Option<HeapPtr<FreeHeader>>,
-        head: &mut Option<HeapPtr<FreeHeader>>,
-    ) {
-        match prev {
-            // Safety: the free-list mutex is held.
-            Some(prev) => unsafe { prev.as_mut() }.next = new,
-            None => *head = new,
-        }
-    }
-
-    /// Rebuilds the free list from the chunk's mark bits
+    /// Rebuilds the free list from the chunk's mark bits.
     pub fn sweep(&mut self, header: &ChunkHeader, usable: usize, host: &GcHost) {
         let start = header.object_base();
         let end = start + usable;
@@ -128,7 +91,6 @@ impl FreeList {
         let mut tail: Option<HeapPtr<FreeHeader>> = None;
         let mut gap_start = start;
         for addr in header.mark_iter(usable) {
-            // Safety: mark bits only cover the chunk's object region.
             let object = unsafe { ObjectAddr::from_addr(addr) };
             let object_size = (host.layout_of)(object).size().next_multiple_of(ALIGN);
             let gap = addr - gap_start;
@@ -150,12 +112,10 @@ impl FreeList {
     }
 
     fn push_free(&mut self, tail: &mut Option<HeapPtr<FreeHeader>>, addr: usize, size: usize) {
-        let header = Self::header_at(addr);
-        // Safety: `addr` starts a free run of `size` bytes.
+        let header = unsafe { HeapPtr::from_addr(addr) };
         unsafe { header.write(FreeHeader { size, next: None }) };
         match *tail {
-            // Safety: the free-list mutex is held.
-            Some(mut tail) => unsafe { tail.as_mut() }.next = Some(header),
+            Some(mut t) => unsafe { t.as_mut() }.next = Some(header),
             None => self.head = Some(header),
         }
         *tail = Some(header);

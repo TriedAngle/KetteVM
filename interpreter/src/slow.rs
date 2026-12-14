@@ -15,10 +15,10 @@ use vm_core::{
     global_lexical_set, global_lexical_set_in, record_global_lexical,
 };
 
-#[cfg(not(feature = "fast"))]
-use crate::{Acc, Ctx};
 #[cfg(all(feature = "fast", feature = "star_fusion"))]
 use crate::star_lookahead;
+#[cfg(not(feature = "fast"))]
+use crate::{Acc, Ctx};
 #[cfg(feature = "fast")]
 use crate::{Acc, Ctx, TableArg, throw_dispatch};
 #[cfg(feature = "fast")]
@@ -1258,18 +1258,21 @@ pub fn slow_named_load_dispatch(frame: Frame) {
     let heap = frame.ctx().heap();
     let recv = frame.regs().get(frame.signed::<0>(), heap);
     let fb = frame.unsigned::<2>();
-    let mut hit = match frame.regs().frame_header().feedback(heap) {
+    let feedback = frame.regs().frame_header().feedback(heap);
+    let mut hit = match feedback {
         Some(vector) => InlineCache::probe_load(heap, Site { vector, slot: fb }, recv),
         None => LoadProbe::Miss,
     };
     if matches!(hit, LoadProbe::Miss) {
         let realm = frame.ctx().realm();
         if (!recv.is_ptr() || realm.is_some())
-            && let Some(vector) = frame.regs().frame_header().feedback(heap)
+            && let Some(vector) = feedback
         {
             hit = InlineCache::probe_primitive(heap, Site { vector, slot: fb }, recv, realm);
         }
-        if matches!(hit, LoadProbe::Miss) {
+        if matches!(hit, LoadProbe::Miss)
+            && feedback.is_none_or(|vector| vector.is_megamorphic(heap, fb))
+        {
             let name = frame
                 .regs()
                 .frame_header()
