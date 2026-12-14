@@ -1,8 +1,8 @@
 use crate::ffi::{FfiError, FfiResult, TypeId, TypeKind, ValueRead, callback, memory};
 use crate::{
-    AccessorInfo, Args, Atom, BaseObject, CValue, CallInfo, Errors, FixedArray, FixedByteArray,
-    ForeignLibrary, Handle, HandleScope, HandleSlice, Heap, HeapRef, HostCtx, Map, MapInit,
-    MapKind, Name, NativeFn, PropertyDescriptor, Result as VmResult, SetupError, SlotFlags, Smi,
+    AccessorInfo, Args, Atom, CValue, CallInfo, Errors, FixedArray, FixedByteArray, ForeignLibrary,
+    Handle, HandleScope, HandleSlice, Heap, HeapRef, HostCtx, Map, MapInit, MapKind, Name,
+    NativeFn, Object, PropertyDescriptor, Result as VmResult, SetupError, SlotFlags, Smi,
     StringRef, ThreadState, Thrown, TypeInfo, Utf8String, VM, Value, VmError, tools::KetteTools,
 };
 
@@ -68,18 +68,17 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             .erase();
 
         let prototype_map = heap.allocate_handle::<Map>(
-            MapInit {
-                kind: MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                value_slot_count: 0,
-                descriptors: &[],
-                prototype: object_prototype.clone(),
-            },
+            MapInit::object(
+                MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                &[],
+                object_prototype.clone(),
+            ),
             &scope,
         );
         let library_prototype =
             scope.handle(heap.new_object(&scope, prototype_map, HandleSlice::EMPTY));
-        BaseObject::install_method(thread_vm, heap, &scope, library_prototype, "fn", lib_fn, 3);
-        BaseObject::install_method(
+        Object::install_method(thread_vm, heap, &scope, library_prototype, "fn", lib_fn, 3);
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -88,7 +87,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             lib_symbol,
             2,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -97,7 +96,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             lib_close,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -113,18 +112,17 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
         }
 
         let type_prototype_map = heap.allocate_handle::<Map>(
-            MapInit {
-                kind: MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                value_slot_count: 0,
-                descriptors: &[],
-                prototype: object_prototype.clone(),
-            },
+            MapInit::object(
+                MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                &[],
+                object_prototype.clone(),
+            ),
             &scope,
         );
         let type_prototype =
             scope.handle(heap.new_object(&scope, type_prototype_map, HandleSlice::EMPTY));
-        BaseObject::install_method(thread_vm, heap, &scope, type_prototype, "new", type_new, 0);
-        BaseObject::install_method(
+        Object::install_method(thread_vm, heap, &scope, type_prototype, "new", type_new, 0);
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -133,7 +131,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             type_size,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -142,7 +140,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             type_align,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -151,7 +149,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             type_wrap,
             1,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -167,17 +165,16 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
         }
 
         let buffer_prototype_map = heap.allocate_handle::<Map>(
-            MapInit {
-                kind: MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                value_slot_count: 0,
-                descriptors: &[],
-                prototype: object_prototype.clone(),
-            },
+            MapInit::object(
+                MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                &[],
+                object_prototype.clone(),
+            ),
             &scope,
         );
         let buffer_prototype =
             scope.handle(heap.new_object(&scope, buffer_prototype_map, HandleSlice::EMPTY));
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -186,7 +183,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             value_copy,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -195,7 +192,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             buffer_get,
             1,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -204,7 +201,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             buffer_get,
             1,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -213,7 +210,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             buffer_set,
             2,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -222,7 +219,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             buffer_set,
             2,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -231,7 +228,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             value_add,
             1,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -240,7 +237,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             value_cast,
             1,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -249,7 +246,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             value_free,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -258,7 +255,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             value_dispose,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -267,7 +264,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             value_size,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -276,7 +273,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             read_bytes,
             2,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -294,7 +291,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
         for &(name, read, write) in &scalars {
             let read_name = format!("read_{name}");
             let write_name = format!("write_{name}");
-            BaseObject::install_method(
+            Object::install_method(
                 thread_vm,
                 heap,
                 &scope,
@@ -303,7 +300,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
                 read,
                 1,
             );
-            BaseObject::install_method(
+            Object::install_method(
                 thread_vm,
                 heap,
                 &scope,
@@ -315,19 +312,18 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
         }
 
         let namespace_map = heap.allocate_handle::<Map>(
-            MapInit {
-                kind: MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                value_slot_count: 0,
-                descriptors: &[],
-                prototype: object_prototype.clone(),
-            },
+            MapInit::object(
+                MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                &[],
+                object_prototype.clone(),
+            ),
             &scope,
         );
         let namespace = scope.handle(heap.new_object(&scope, namespace_map, HandleSlice::EMPTY));
-        BaseObject::install_method(thread_vm, heap, &scope, namespace, "library", library, 1);
-        BaseObject::install_method(thread_vm, heap, &scope, namespace, "cstring", cstring, 1);
-        BaseObject::install_method(thread_vm, heap, &scope, namespace, "wstring", wstring, 1);
-        BaseObject::install_method(
+        Object::install_method(thread_vm, heap, &scope, namespace, "library", library, 1);
+        Object::install_method(thread_vm, heap, &scope, namespace, "cstring", cstring, 1);
+        Object::install_method(thread_vm, heap, &scope, namespace, "wstring", wstring, 1);
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -336,9 +332,9 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             string_at,
             1,
         );
-        BaseObject::install_method(thread_vm, heap, &scope, namespace, "isNull", is_null, 1);
-        BaseObject::install_method(thread_vm, heap, &scope, namespace, "string", string, 2);
-        BaseObject::install_method(
+        Object::install_method(thread_vm, heap, &scope, namespace, "isNull", is_null, 1);
+        Object::install_method(thread_vm, heap, &scope, namespace, "string", string, 2);
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -347,13 +343,13 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             wstring_at,
             1,
         );
-        BaseObject::install_method(thread_vm, heap, &scope, namespace, "pointer", pointer, 1);
-        BaseObject::install_method(thread_vm, heap, &scope, namespace, "fn", fn_type, 2);
-        BaseObject::install_method(thread_vm, heap, &scope, namespace, "callback", callback, 3);
-        BaseObject::install_method(thread_vm, heap, &scope, namespace, "struct", struct_type, 1);
-        BaseObject::install_method(thread_vm, heap, &scope, namespace, "enum", enum_type, 2);
-        BaseObject::install_method(thread_vm, heap, &scope, namespace, "array", array_type, 2);
-        BaseObject::install_method(thread_vm, heap, &scope, namespace, "buffer", buffer, 1);
+        Object::install_method(thread_vm, heap, &scope, namespace, "pointer", pointer, 1);
+        Object::install_method(thread_vm, heap, &scope, namespace, "fn", fn_type, 2);
+        Object::install_method(thread_vm, heap, &scope, namespace, "callback", callback, 3);
+        Object::install_method(thread_vm, heap, &scope, namespace, "struct", struct_type, 1);
+        Object::install_method(thread_vm, heap, &scope, namespace, "enum", enum_type, 2);
+        Object::install_method(thread_vm, heap, &scope, namespace, "array", array_type, 2);
+        Object::install_method(thread_vm, heap, &scope, namespace, "buffer", buffer, 1);
 
         for (name, id) in [
             ("void", TypeId::VOID),
@@ -380,7 +376,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
                     .expect("C FFI builtins are installed during VM setup");
                 scope.handle(ty).erase()
             };
-            BaseObject::install_data(
+            Object::install_data(
                 thread_vm,
                 heap,
                 &scope,
@@ -398,7 +394,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             .expect("C FFI builtins are installed during VM setup");
         let char_type = scope.handle(char_type);
         let c_string = ffi.types().pointer_to(heap, &scope, &char_type);
-        BaseObject::install_data(
+        Object::install_data(
             thread_vm,
             heap,
             &scope,
@@ -410,7 +406,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
 
         let primitives = KetteTools::primitives(heap, thread_vm.interner(), &scope)
             .expect("KetteTools primitives are installed before the FFI bindings");
-        BaseObject::install_data(
+        Object::install_data(
             thread_vm,
             heap,
             &scope,
@@ -635,7 +631,7 @@ fn param_types<'s>(
         return Ok(params);
     }
     let array = value
-        .get_as::<BaseObject>(heap)
+        .get_as::<Object>(heap)
         .ok_or(FfiError::InvalidArgument("expected an array of C types"))?;
     for index in 0..array.length() {
         let ty = array
@@ -842,7 +838,7 @@ fn library_path<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
 /// Own named data slots of a shape object, in declaration order.
 fn shape_entries<'h>(
     heap: &'h Heap,
-    shape: HeapRef<'h, BaseObject>,
+    shape: HeapRef<'h, Object>,
 ) -> FfiResult<Vec<(Name<'h>, Value<'h>)>> {
     let empty = heap.known().empty_fixed_array.get(heap).erase();
     if !shape.elements(heap).ptr_eq(empty) {
@@ -872,11 +868,7 @@ fn ffi_struct<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult
     } = ctx;
     let ffi = vm.ffi();
     state.handle_scope(|scope| {
-        let Some(shape) = args
-            .get_handle(heap, 0)
-            .get(heap)
-            .get_as::<BaseObject>(heap)
-        else {
+        let Some(shape) = args.get_handle(heap, 0).get(heap).get_as::<Object>(heap) else {
             return raise_ffi(
                 vm,
                 heap,
@@ -959,7 +951,7 @@ fn ffi_enum_value<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmRes
         let receiver = scope.handle(call.receiver.get(heap));
         let key = scope.handle(atom);
         let undefined = scope.handle(heap.known().undefined.get(heap).erase());
-        let value = match BaseObject::get_property(
+        let value = match Object::get_property(
             vm,
             heap,
             state,
@@ -992,13 +984,13 @@ fn ffi_enum_from_value<'h>(
     };
     Ok(state.handle_scope(|scope| {
         let receiver = scope.handle(call.receiver.get(heap));
-        let keys = BaseObject::own_property_keys(vm, heap, state, &scope, receiver.erase())
+        let keys = Object::own_property_keys(vm, heap, state, &scope, receiver.erase())
             .unwrap_or_default();
         for key in keys {
             if key.get(heap).get_as::<Atom>(heap).is_none() {
                 continue;
             }
-            let value = BaseObject::get_property(
+            let value = Object::get_property(
                 vm,
                 heap,
                 state,
@@ -1043,7 +1035,7 @@ fn ffi_enum<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<V
         let Some((bits, signed)) = enum_underlying(width_ty.kind()) else {
             return raise_ffi(vm, heap, state, FfiError::UnsupportedType(width_ty.id()));
         };
-        let Some(shape) = variants.get_as::<BaseObject>(heap) else {
+        let Some(shape) = variants.get_as::<Object>(heap) else {
             return raise_ffi(
                 vm,
                 heap,
@@ -1101,12 +1093,11 @@ fn ffi_enum<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<V
         // `type` lives on a per-enum prototype so a variant may be named `type`.
         let object_prototype = scope.handle(heap.known().object_prototype.get(heap));
         let wrapper_map = heap.allocate_handle::<Map>(
-            MapInit {
-                kind: MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                value_slot_count: 0,
-                descriptors: &[],
-                prototype: scope.handle(object_prototype.get(heap).erase()),
-            },
+            MapInit::object(
+                MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                &[],
+                scope.handle(object_prototype.get(heap).erase()),
+            ),
             &scope,
         );
         let wrapper = scope.handle(heap.new_object(&scope, wrapper_map, HandleSlice::EMPTY));
@@ -1115,7 +1106,7 @@ fn ffi_enum<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<V
             scope.handle(name.get(heap).erase().as_name())
         };
         let width_value = scope.handle(enum_ty.get(heap).erase());
-        if !BaseObject::define_own_property_ordinary(
+        if !Object::define_own_property_ordinary(
             heap,
             &scope,
             wrapper.clone(),
@@ -1129,7 +1120,7 @@ fn ffi_enum<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<V
             scope.handle(name.get(heap).erase().as_name())
         };
         let base_value = scope.handle(width_ty.get(heap).erase());
-        if !BaseObject::define_own_property_ordinary(
+        if !Object::define_own_property_ordinary(
             heap,
             &scope,
             wrapper.clone(),
@@ -1139,8 +1130,8 @@ fn ffi_enum<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<V
             return Err(Thrown);
         }
         let enum_value = vm.ffi().enum_value();
-        BaseObject::install_method(vm, heap, &scope, wrapper.clone(), "value", enum_value, 1);
-        BaseObject::install_method(
+        Object::install_method(vm, heap, &scope, wrapper.clone(), "value", enum_value, 1);
+        Object::install_method(
             vm,
             heap,
             &scope,
@@ -1151,12 +1142,11 @@ fn ffi_enum<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<V
         );
 
         let target_map = heap.allocate_handle::<Map>(
-            MapInit {
-                kind: MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                value_slot_count: 0,
-                descriptors: &[],
-                prototype: scope.handle(wrapper.get(heap).erase()),
-            },
+            MapInit::object(
+                MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                &[],
+                scope.handle(wrapper.get(heap).erase()),
+            ),
             &scope,
         );
         let target = scope.handle(heap.new_object(&scope, target_map, HandleSlice::EMPTY));
@@ -1166,7 +1156,7 @@ fn ffi_enum<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<V
                 let name = vm.interner().intern_str(heap, &scope, name);
                 scope.handle(name.get(heap).erase().as_name())
             };
-            if !BaseObject::define_own_property_ordinary(
+            if !Object::define_own_property_ordinary(
                 heap,
                 &scope,
                 target.clone(),
@@ -1182,7 +1172,7 @@ fn ffi_enum<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<V
             }
             let atom_key = scope.handle(atom.get(heap).erase().as_name());
             let raw = scope.handle(Smi::new(*value).into_value());
-            if !BaseObject::define_own_property_ordinary(
+            if !Object::define_own_property_ordinary(
                 heap,
                 &scope,
                 target.clone(),

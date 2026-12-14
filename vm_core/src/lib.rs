@@ -25,13 +25,11 @@ pub mod interpreter;
 pub mod intrinsics;
 #[cfg(feature = "jit")]
 pub mod jit;
-pub mod json;
 pub mod language;
 pub mod lookup;
 pub mod materialize;
 pub mod native;
 pub mod objects;
-pub mod poller;
 pub mod prototype;
 pub mod proxy;
 pub mod realm;
@@ -65,7 +63,7 @@ pub use bootstrap::{
     smi_slot,
 };
 pub use compare::Compare;
-pub use convert::{Convert, Hint};
+pub use convert::{Convert, Hint, WrapperKind};
 pub use errors::{ErrorKind, Errors, VmError};
 pub use handle::{AtomicHandle, Handle, HandleData, HandleScope, HandleSlice, WeakHandle};
 
@@ -103,25 +101,24 @@ pub use lookup::{
 pub use native::{CallInfo, HostCtx, NativeFn, NativeIndex, NativeRegistry, frame_context_value};
 pub use objects::{
     AccessorInfo, AccessorInfoInit, AccessorPair, ArgumentsCreate, Atom, AtomicI64Object,
-    AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit, BaseObject, BaseObjectInit,
-    BaseObjectRawInit, BaseObjectSlotsInit, BitArray, BitArrayInit, CValue, CValueFlags,
-    CValueInit, CallHit, CallProbe, CallRecord, CallTarget, CallableInfoInit, CallableInfoObject,
-    Cell, CellInit, Code, CodeInit, ContextInit, ContextObject, DETAILS_ACCESSOR,
-    DETAILS_CONFIGURABLE, DETAILS_DATA, DETAILS_ENUMERABLE, DETAILS_WRITABLE, DataHandler,
-    DataHandlerInit, DenseString, ElementsKind, Encoding, ExternalString, ExternalStringInit,
-    FeedbackVector, FeedbackVectorInit, FixedArray, FixedByteArray, Float, ForeignLibrary,
-    ForeignLibraryInit, FunctionData, FunctionDataVal, FunctionKind, GlobalLexicalBinding,
-    HandlerEntry, HandlerEntryInit, HandlerTable, HandlerTableInit, Header, HeapObject,
-    HeapObjectRaw, HoleArrayInit, INFO_GLOBAL, INFO_MODE_MASK, Key, MODE_CLASS, MODE_CONST,
-    MODE_LET, MODE_VAR, Map, MapInit, MapKind, NameDictionary, NameDictionaryInit,
-    NameToIndexHashTable, NameToIndexHashTableInit, NumberDictionary, NumberDictionaryInit,
-    ObjectKind, PrototypeInfo, ProxyInit, ProxyObject, Range, RangeInit, SCOPE_DECLARATION,
-    SCOPE_REPL, SCOPE_SCRIPT, ScopeInfo, ScopeInfoInit, ScriptContextTable, ScriptContextTableInit,
-    SiteRead, SlotDescriptor, SlotFlags, StringData, StringOwn, StringRef, Symbol, ThreadKind,
-    ThreadObject, ThreadObjectInit, ThreadStatus, TransitionArray, TypeInfo, TypeInfoInit,
-    Utf8String, WeakFixedArray, WeakFixedArrayInit, WrapperKind, decode_wtf8, flatten,
-    info_is_immutable, info_is_lexical, info_mode, key_hash, object_kind, object_layout,
-    string_content_hash, string_content_hash_units, visit_object,
+    AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit, BitArray, BitArrayInit, CValue,
+    CValueFlags, CValueInit, CallHit, CallProbe, CallRecord, CallTarget, CallableInfoInit,
+    CallableInfoObject, Cell, CellInit, Code, CodeInit, ContextInit, ContextObject,
+    DETAILS_ACCESSOR, DETAILS_CONFIGURABLE, DETAILS_DATA, DETAILS_ENUMERABLE, DETAILS_WRITABLE,
+    DataHandler, DataHandlerInit, DenseString, ElementsKind, Encoding, ExternalString,
+    ExternalStringInit, FeedbackVector, FeedbackVectorInit, FixedArray, FixedByteArray, Float,
+    ForeignLibrary, ForeignLibraryInit, FunctionData, FunctionDataVal, FunctionKind, GcAlloc,
+    GcAllocRaw, GlobalLexicalBinding, HandlerEntry, HandlerEntryInit, HandlerTable,
+    HandlerTableInit, Header, HoleArrayInit, INFO_GLOBAL, INFO_MODE_MASK, Key, MODE_CLASS,
+    MODE_CONST, MODE_LET, MODE_VAR, Map, MapInit, MapKind, NameDictionary, NameDictionaryInit,
+    NameToIndexHashTable, NameToIndexHashTableInit, NumberDictionary, NumberDictionaryInit, Object,
+    ObjectInit, ObjectRawInit, ObjectSlotsInit, ObjectVtable, PrototypeInfo, ProxyInit,
+    ProxyObject, Range, RangeInit, SCOPE_DECLARATION, SCOPE_REPL, SCOPE_SCRIPT, ScopeInfo,
+    ScopeInfoInit, ScriptContextTable, ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags,
+    StringData, StringOwn, StringRef, Symbol, ThreadKind, ThreadObject, ThreadObjectInit,
+    ThreadStatus, TransitionArray, TypeInfo, TypeInfoInit, Utf8String, WeakFixedArray,
+    WeakFixedArrayInit, decode_wtf8, flatten, info_is_immutable, info_is_lexical, info_mode,
+    key_hash, string_content_hash, string_content_hash_units,
 };
 pub use prototype::{ChainGuard, Prototype};
 pub use proxy::Proxy;
@@ -131,9 +128,9 @@ pub use stack::{Args, Callee, FrameMeta, MAX_STACK_SLOTS, RUST_STACK_BUDGET, Sta
 pub use tools::{KetteTools, Termination, request_shutdown};
 pub use transition::{Edit, Resolved, Row, Slots, Transition};
 pub use value::{
-    Dynamic, GcObject, GcType, HeapRef, IntoRoot, MaybeWeak, MaybeWeakVal, Name, Object, PTR_BIT,
-    RawValue, Rootable, STRONG_PTR, SlotName, Smi, StrongPayload, TAG_MASK, TAG_SMI, Value,
-    WEAK_BIT, WEAK_PTR, Word, WriteHost,
+    Dynamic, GcObject, GcType, HeapObject, HeapRef, IntoRoot, MaybeWeak, MaybeWeakVal, Name,
+    PTR_BIT, RawValue, Rootable, STRONG_PTR, SlotName, Smi, StrongPayload, TAG_MASK, TAG_SMI,
+    Value, WEAK_BIT, WEAK_PTR, Word, WriteHost,
 };
 
 pub use heap_api::{
@@ -142,34 +139,6 @@ pub use heap_api::{
 };
 
 pub type Local<'scope, T> = Handle<'scope, T>;
-
-/// A bytecode frontend, selectable by type at the call site
-/// (`vm.eval::<JavascriptCompiler>(..)`).
-pub trait Compiler {
-    /// Parse and lower `source` for `vm`: the native-function ids the code
-    /// emits (`CallNative`) come from the VM's native registry.
-    fn compile(
-        vm: &VM,
-        source: &str,
-        mode: bytecode::SourceMode,
-        source_info: bytecode::SourceInfo,
-    ) -> Result<bytecode::Program, bytecode::FrontendError>;
-
-    /// The runtime this front end's programs belong to.
-    const RUNTIME: RuntimeId;
-}
-
-/// A source language registered for indirect eval via `KetteTools.eval`.
-pub struct EvalLanguage {
-    pub name: &'static str,
-    pub compile: fn(
-        &VM,
-        &str,
-        bytecode::SourceMode,
-        bytecode::SourceInfo,
-    ) -> Result<bytecode::Program, bytecode::FrontendError>,
-    pub runtime: RuntimeId,
-}
 
 /// Number of slots per handle block.
 pub const HANDLE_BLOCK_SIZE: usize = 1024;
@@ -181,7 +150,7 @@ const _: () = {
     use core::mem::size_of;
     assert!(size_of::<RawValue>() == size_of::<Word>());
     assert!(size_of::<Value<'static>>() == size_of::<Word>());
-    assert!(size_of::<HeapRef<'static, Object>>() == size_of::<Word>());
+    assert!(size_of::<HeapRef<'static, HeapObject>>() == size_of::<Word>());
     assert!(size_of::<HeapRef<'static, DenseString>>() == size_of::<Word>());
     assert!(size_of::<Name<'static>>() == size_of::<Word>());
     assert!(size_of::<MaybeWeakVal<'static>>() == size_of::<Word>());
@@ -207,7 +176,24 @@ impl ErasedRuntimeState for UninstalledRuntime {
         self
     }
 
+    fn id(&self) -> RuntimeId {
+        RuntimeId(u16::MAX)
+    }
+
+    fn language(&self) -> Option<&'static str> {
+        None
+    }
+
     fn realm(&self) -> Option<&Realm> {
+        None
+    }
+
+    fn compile(
+        &self,
+        _source: &str,
+        _mode: bytecode::SourceMode,
+        _source_info: bytecode::SourceInfo,
+    ) -> Option<Result<bytecode::Program, bytecode::FrontendError>> {
         None
     }
 }
@@ -226,8 +212,6 @@ pub struct SharedVM {
     installed: [bool; RUNTIME_SLOTS],
     #[cfg(feature = "jit")]
     jit: JitState,
-    /// Source languages available to `KetteTools.eval`.
-    eval_languages: Vec<EvalLanguage>,
     /// Strong and weak handles owned by the VM.
     roots: RootRegistry,
     /// Source information policy for newly compiled units.
@@ -698,7 +682,7 @@ impl ThreadState {
     pub fn construct_initial_map<'h>(
         &self,
         heap: &'h Heap,
-        closure: HeapRef<'_, BaseObject>,
+        closure: HeapRef<'_, Object>,
     ) -> Option<HeapRef<'h, Map>> {
         let word = self.construct_cache.get(heap);
         if word.raw() == heap.known().the_hole.raw() {
@@ -751,7 +735,7 @@ impl ThreadState {
     pub fn construct_cache_insert(
         &self,
         heap: &Heap,
-        closure: HeapRef<'_, BaseObject>,
+        closure: HeapRef<'_, Object>,
         proto: Value<'_>,
         proto_slot: usize,
         initial_map: HeapRef<'_, Map>,
@@ -824,12 +808,12 @@ impl ThreadState {
         self.callback_threw.replace(false)
     }
 
-    pub fn thread_object<'h>(&self, heap: &'h Heap) -> Option<HeapRef<'h, BaseObject>> {
+    pub fn thread_object<'h>(&self, heap: &'h Heap) -> Option<HeapRef<'h, Object>> {
         let word = self.thread_object.get(heap);
         (word.raw() != heap.known().the_hole.raw()).then(|| unsafe {
-            word.as_object()
+            word.as_heap_object()
                 .unwrap_unchecked()
-                .cast_unchecked::<BaseObject>()
+                .cast_unchecked::<Object>()
         })
     }
 
@@ -937,11 +921,13 @@ fn host_visit_roots(ctx: *const (), visitor: &mut dyn Visitor) {
 }
 
 fn host_layout_of(addr: ObjectAddr) -> core::alloc::Layout {
-    unsafe { object_layout(addr) }
+    let obj = unsafe { HeapRef::<HeapObject>::from_non_null(addr.cast().as_non_null()) };
+    obj.layout()
 }
 
 fn host_visit_object(addr: ObjectAddr, visitor: &mut dyn Visitor) {
-    unsafe { visit_object(addr, visitor) }
+    let obj = unsafe { HeapRef::<HeapObject>::from_non_null(addr.cast().as_non_null()) };
+    obj.visit_edges(visitor)
 }
 
 fn host_compact_transitions(ctx: *const (), arrays: &[usize]) {
@@ -999,7 +985,7 @@ impl Thread {
 
     pub fn execute(
         &mut self,
-        callable: Handle<'_, BaseObject>,
+        callable: Handle<'_, Object>,
         args: &[RawValue],
         runtime: RuntimeId,
     ) -> Result<RawValue, Thrown> {
@@ -1109,37 +1095,30 @@ impl Thread {
         self.execute(closure, &[], runtime).map_err(ScriptError::Vm)
     }
 
-    pub fn eval<C: Compiler>(&mut self, src: &str) -> Result<RawValue, ScriptError> {
-        let program = C::compile(
-            self.vm(),
-            src,
-            bytecode::SourceMode::Script,
-            self.vm().source_info(),
-        )
-        .map_err(ScriptError::from_frontend)?;
-        self.run_program(program, C::RUNTIME)
+    fn eval_mode<R: Runtime>(
+        &mut self,
+        src: &str,
+        mode: bytecode::SourceMode,
+    ) -> Result<RawValue, ScriptError> {
+        let program = self
+            .vm()
+            .runtime::<R>()
+            .compile(src, mode, self.vm().source_info())
+            .expect("runtime does not provide a compiler")
+            .map_err(ScriptError::from_frontend)?;
+        self.run_program(program, R::ID)
     }
 
-    pub fn eval_file<C: Compiler>(&mut self, src: &str) -> Result<RawValue, ScriptError> {
-        let program = C::compile(
-            self.vm(),
-            src,
-            bytecode::SourceMode::File,
-            self.vm().source_info(),
-        )
-        .map_err(ScriptError::from_frontend)?;
-        self.run_program(program, C::RUNTIME)
+    pub fn eval<R: Runtime>(&mut self, src: &str) -> Result<RawValue, ScriptError> {
+        self.eval_mode::<R>(src, bytecode::SourceMode::Script)
     }
 
-    pub fn eval_repl<C: Compiler>(&mut self, src: &str) -> Result<RawValue, ScriptError> {
-        let program = C::compile(
-            self.vm(),
-            src,
-            bytecode::SourceMode::Repl,
-            self.vm().source_info(),
-        )
-        .map_err(ScriptError::from_frontend)?;
-        self.run_program(program, C::RUNTIME)
+    pub fn eval_file<R: Runtime>(&mut self, src: &str) -> Result<RawValue, ScriptError> {
+        self.eval_mode::<R>(src, bytecode::SourceMode::File)
+    }
+
+    pub fn eval_repl<R: Runtime>(&mut self, src: &str) -> Result<RawValue, ScriptError> {
+        self.eval_mode::<R>(src, bytecode::SourceMode::Repl)
     }
 }
 
@@ -1197,7 +1176,6 @@ impl VM {
             installed: [false; RUNTIME_SLOTS],
             #[cfg(feature = "jit")]
             jit: JitState::default(),
-            eval_languages: Vec::new(),
             roots: RootRegistry::default(),
             source_info: AtomicU8::new(bytecode::SourceInfo::Lazy.as_u8()),
             units: Mutex::new(Vec::new()),
@@ -1340,7 +1318,7 @@ impl VM {
         runtime: &'h dyn ErasedRuntimeState,
         heap: &'h mut Heap,
         state: &'h ThreadState,
-        callable: Handle<'_, BaseObject>,
+        callable: Handle<'_, Object>,
         args: HandleSlice<'_>,
         new_target: Option<Handle<'_, Dynamic>>,
     ) -> Result<Value<'h>> {
@@ -1473,25 +1451,22 @@ impl VM {
         Ok(self)
     }
 
-    /// Register `C`'s front end under `name` for indirect `KetteTools.eval`.
-    pub fn add_eval<C: Compiler>(mut self, name: &'static str) -> Self {
-        Arc::get_mut(&mut self.shared)
-            .expect("cannot register eval languages on a shared VM")
-            .eval_languages
-            .push(EvalLanguage {
-                name,
-                compile: C::compile,
-                runtime: C::RUNTIME,
-            });
-        self
+    /// Run a host-module installer (such as `core_std::install`) before sharing the VM.
+    pub fn with(
+        mut self,
+        install: impl FnOnce(&mut Self) -> Result<(), SetupError>,
+    ) -> Result<Self, SetupError> {
+        install(&mut self)?;
+        Ok(self)
     }
 
-    /// Look up a registered eval language.
-    pub fn eval_language(&self, name: &str) -> Option<&EvalLanguage> {
+    /// Look up an installed runtime by its `Runtime::LANGUAGE` name.
+    pub fn runtime_by_language(&self, name: &str) -> Option<&dyn ErasedRuntimeState> {
         self.shared
-            .eval_languages
+            .runtimes
             .iter()
-            .find(|language| language.name == name)
+            .zip(self.shared.installed)
+            .find_map(|(rt, installed)| (installed && rt.language() == Some(name)).then_some(&**rt))
     }
 
     /// Whether `R` was installed on this VM.

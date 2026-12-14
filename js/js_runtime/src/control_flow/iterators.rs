@@ -2,7 +2,7 @@
 //! IteratorComplete and IteratorValue.
 use crate::JSRuntime;
 use js_compiler::native::NativeIds;
-use vm_core::{Args, BaseObject, CallInfo, Convert, HostCtx, Value, VmError, bail};
+use vm_core::{Args, CallInfo, Convert, HostCtx, Object, Value, VmError, bail};
 
 register_natives! {
     NativeIds;
@@ -25,7 +25,7 @@ pub fn get_iterator<'a>(
     state.handle_scope(|scope| {
         let obj = scope.handle(args.get(heap, 0));
         let symbol = known.iterator_symbol.get_handle(heap, &scope).erase();
-        let method = scope.handle(BaseObject::get_property(
+        let method = scope.handle(Object::get_property(
             vm,
             heap,
             state,
@@ -67,7 +67,7 @@ pub fn iterator_next<'a>(
     state.handle_scope(|scope| {
         let iter = scope.handle(args.get(heap, 0));
         let next_name = vm.known().strings.next.get_handle(heap, &scope).erase();
-        let next = scope.handle(BaseObject::get_property(
+        let next = scope.handle(Object::get_property(
             vm,
             heap,
             state,
@@ -106,7 +106,7 @@ pub fn iterator_done<'a>(
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let result = scope.handle(args.get(heap, 0));
         let done_name = known.strings.done.get_handle(heap, &scope).erase();
-        let v = scope.handle(BaseObject::get_property(
+        let v = scope.handle(Object::get_property(
             vm,
             heap,
             state,
@@ -129,7 +129,7 @@ pub fn iterator_value<'a>(
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let result = scope.handle(args.get(heap, 0));
         let value_name = vm.known().strings.value.get_handle(heap, &scope).erase();
-        let v = scope.handle(BaseObject::get_property(
+        let v = scope.handle(Object::get_property(
             vm,
             heap,
             state,

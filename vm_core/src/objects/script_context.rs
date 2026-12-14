@@ -1,7 +1,7 @@
 use crate::{
-    ContextInit, ContextObject, DenseString, Dynamic, EdgeVisitable, FeedbackVector, GcObject,
-    GcSlot, Handle, HandleScope, HandleSlice, Header, Heap, HeapObject, HeapRef, INFO_GLOBAL,
-    MaybeWeakVal, ObjectKind, Result, SCOPE_DECLARATION, SCOPE_SCRIPT, ScopeInfo, ScopeInfoInit,
+    ContextInit, ContextObject, DenseString, Dynamic, EdgeVisitable, FeedbackVector, GcAlloc,
+    GcObject, GcSlot, Handle, HandleScope, HandleSlice, Header, Heap, HeapRef, INFO_GLOBAL, Map,
+    MaybeWeakVal, ObjectVtable, Result, SCOPE_DECLARATION, SCOPE_SCRIPT, ScopeInfo, ScopeInfoInit,
     Smi, VM, Value, Visitor, VmError, WriteHost, info_is_immutable, info_is_lexical,
 };
 use core::alloc::Layout;
@@ -100,17 +100,23 @@ impl NameToIndexHashTable {
     }
 }
 
+static NAME_TO_INDEX_VTABLE: ObjectVtable =
+    ObjectVtable::new::<NameToIndexHashTable>("NameToIndexHashTable", None);
+
 unsafe impl GcObject for NameToIndexHashTable {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::NameToIndexHashTable as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &NAME_TO_INDEX_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for NameToIndexHashTable {
-    const KIND: ObjectKind = ObjectKind::NameToIndexHashTable;
+impl GcAlloc for NameToIndexHashTable {
     type Init<'a> = NameToIndexHashTableInit;
+    const VTABLE: &'static ObjectVtable = &NAME_TO_INDEX_VTABLE;
 
     fn layout_for(config: &Self::Init<'_>) -> Layout {
         Self::layout_for(config.capacity)
@@ -302,17 +308,23 @@ impl ScriptContextTable {
     }
 }
 
+static SCRIPT_CONTEXT_TABLE_VTABLE: ObjectVtable =
+    ObjectVtable::new::<ScriptContextTable>("ScriptContextTable", None);
+
 unsafe impl GcObject for ScriptContextTable {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::ScriptContextTable as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &SCRIPT_CONTEXT_TABLE_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for ScriptContextTable {
-    const KIND: ObjectKind = ObjectKind::ScriptContextTable;
+impl GcAlloc for ScriptContextTable {
     type Init<'a> = ScriptContextTableInit<'a>;
+    const VTABLE: &'static ObjectVtable = &SCRIPT_CONTEXT_TABLE_VTABLE;
 
     fn layout_for(config: &Self::Init<'_>) -> Layout {
         Self::layout_for(config.capacity)

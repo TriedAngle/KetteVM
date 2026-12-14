@@ -1,8 +1,8 @@
 use crate::{
-    Atom, AtomicGcSlot, Cell, Dynamic, EdgeVisitable, FixedArray, GcObject, GcSlot, Handle, Header,
-    Heap, HeapObject, HeapRef, MaybeWeak, MaybeWeakVal, Name, NativeIndex, ObjectKind,
-    PrototypeInfo, SlotName, Smi, StringRef, Symbol, TransitionArray, Value, Visitor,
-    WeakFixedArray, Word,
+    Atom, AtomicGcSlot, Cell, DenseString, Dynamic, EdgeVisitable, ExternalString, FixedArray,
+    GcAlloc, GcObject, GcSlot, Handle, Header, Heap, HeapObject, HeapRef, MaybeWeak, MaybeWeakVal,
+    Name, NativeIndex, Object, ObjectVtable, PrototypeInfo, SlotName, Smi, StringRef, Symbol,
+    TransitionArray, Utf8String, Value, Visitor, WeakFixedArray, Word,
 };
 use core::alloc::Layout;
 use core::sync::atomic::Ordering;
@@ -10,20 +10,22 @@ use core::sync::atomic::Ordering;
 #[repr(C)]
 pub struct Map {
     pub header: Header,
-    pub value_slot_count: Smi,
-    pub descriptor_count: Smi,
-    /// Object kind tag, capability flags, and atomic dynamic flags.
+    /// Object capability flags and atomic dynamic flags.
     pub flags: AtomicGcSlot<Smi>,
+    pub vtable: &'static ObjectVtable,
+    descriptor_count: u16,
+    value_slot_count: u16,
+    internal_slot_count: u16,
     /// The prototype(s) for property lookup:
     /// - an object: single parent (JS `[[Prototype]]`)
     /// - a `FixedArray` of objects: multiple parents in priority order
     /// - the hole: no parents (null-proto root)
     pub prototype: AtomicGcSlot<Dynamic>,
-    pub pred: AtomicGcSlot<Option<Map>>,
+    pub prototype_validity_cell: AtomicGcSlot<MaybeWeak<Cell>>,
     /// Shared transition-tree edges: `[name, target]` pairs (RCU-published).
     pub transitions: AtomicGcSlot<Option<WeakFixedArray>>,
+    pub pred: AtomicGcSlot<Option<Map>>,
     pub prototype_info: AtomicGcSlot<Option<PrototypeInfo>>,
-    pub prototype_validity_cell: AtomicGcSlot<MaybeWeak<Cell>>,
     pub descriptors: [SlotDescriptor; 0],
 }
 
@@ -48,13 +50,28 @@ impl Map {
     }
 
     #[inline(always)]
+    pub fn vtable(&self) -> &'static ObjectVtable {
+        self.vtable
+    }
+
+    #[inline(always)]
+    pub fn is_type<T: GcAlloc>(&self) -> bool {
+        core::ptr::eq(self.vtable, T::VTABLE)
+    }
+
+    #[inline(always)]
     pub fn value_slot_count(&self) -> usize {
-        self.value_slot_count.value() as usize
+        self.value_slot_count as usize
     }
 
     #[inline(always)]
     pub fn descriptor_count(&self) -> usize {
-        self.descriptor_count.value() as usize
+        self.descriptor_count as usize
+    }
+
+    #[inline(always)]
+    pub fn internal_slot_count(&self) -> usize {
+        self.internal_slot_count as usize
     }
 
     #[inline(always)]
@@ -195,7 +212,7 @@ fn list_parent_flags(heap: &Heap, pairs: HeapRef<'_, FixedArray>) -> MapKind {
         if value.is_strong_ptr() {
             if let Some(nested) = value.get_as::<FixedArray>(heap) {
                 flags = flags.union(list_parent_flags(heap, nested));
-            } else if let Some(parent) = value.as_object() {
+            } else if let Some(parent) = value.as_heap_object() {
                 let map = parent.map(heap);
                 if map.kind().is_callable() || map.has_callable_parent() {
                     flags = flags.union(MapKind::CALLABLE_PARENT);
@@ -211,24 +228,67 @@ fn list_parent_flags(heap: &Heap, pairs: HeapRef<'_, FixedArray>) -> MapKind {
 }
 
 pub struct MapInit<'a> {
+    pub vtable: &'static ObjectVtable,
     pub kind: MapKind,
-    pub value_slot_count: usize,
+    /// Hidden VM slots reserved at `Object::slots[0..internal_slots]` before
+    /// descriptor-backed data properties.
+    pub internal_slots: usize,
     pub descriptors: &'a [(Handle<'a, SlotName>, SlotFlags, Handle<'a, Dynamic>)],
     /// the hole = no prototype (null-proto for JS maps).
     pub prototype: Handle<'a, Dynamic>,
 }
 
+impl<'a> MapInit<'a> {
+    pub fn object(
+        kind: MapKind,
+        descriptors: &'a [(Handle<'a, SlotName>, SlotFlags, Handle<'a, Dynamic>)],
+        prototype: Handle<'a, Dynamic>,
+    ) -> Self {
+        Self {
+            vtable: Object::VTABLE,
+            kind,
+            internal_slots: 0,
+            descriptors,
+            prototype,
+        }
+    }
+
+    pub fn for_type<T: GcAlloc>(
+        kind: MapKind,
+        descriptors: &'a [(Handle<'a, SlotName>, SlotFlags, Handle<'a, Dynamic>)],
+        prototype: Handle<'a, Dynamic>,
+    ) -> Self {
+        Self {
+            vtable: T::VTABLE,
+            kind,
+            internal_slots: 0,
+            descriptors,
+            prototype,
+        }
+    }
+
+    pub fn with_internal_slots(mut self, internal_slots: usize) -> Self {
+        self.internal_slots = internal_slots;
+        self
+    }
+}
+
+static MAP_VTABLE: ObjectVtable = ObjectVtable::new::<Map>("Map", None);
+
 unsafe impl GcObject for Map {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::Map as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable, &MAP_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for Map {
-    const KIND: ObjectKind = ObjectKind::Map;
+impl GcAlloc for Map {
     type Init<'a> = MapInit<'a>;
+    const VTABLE: &'static ObjectVtable = &MAP_VTABLE;
 
     fn layout_for(config: &Self::Init<'_>) -> Layout {
         Self::layout_for(config.descriptors.len())
@@ -237,8 +297,18 @@ impl HeapObject for Map {
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
         // Use raw word so bootstrap can allocate `map_map` before wiring it to itself.
         self.header.map.init_raw(heap.known().map_map.raw());
-        self.value_slot_count = Smi::new(config.value_slot_count as i64);
-        self.descriptor_count = Smi::new(config.descriptors.len() as i64);
+        self.vtable = config.vtable;
+        let data_slots = config
+            .descriptors
+            .iter()
+            .filter(|(_, flags, _)| !flags.is_accessor())
+            .count();
+        self.descriptor_count =
+            u16::try_from(config.descriptors.len()).expect("descriptor_count fits u16");
+        self.internal_slot_count =
+            u16::try_from(config.internal_slots).expect("internal_slot_count fits u16");
+        self.value_slot_count =
+            u16::try_from(config.internal_slots + data_slots).expect("value_slot_count fits u16");
         let prototype = config.prototype.get(heap);
         debug_assert_eq!(
             prototype.get_as::<FixedArray>(heap).is_some(),
@@ -343,8 +413,33 @@ impl ElementsKind {
 pub struct MapKind(u64);
 
 impl MapKind {
-    pub const KIND_MASK: u64 = 0xff;
     pub const NONE: MapKind = MapKind(0);
+
+    // Core layout and receiver capability bits (0..7).
+    const BIT_RECEIVER: u64 = 1 << 0;
+    const BIT_OBJECT_LAYOUT: u64 = 1 << 1;
+    const BIT_ARRAY: u64 = 1 << 2;
+    const BIT_PROXY: u64 = 1 << 3;
+    const BIT_ODDBALL: u64 = 1 << 4;
+    const BIT_CUSTOM_CALLABLE: u64 = 1 << 5;
+    const BIT_SUBTYPE: u64 = 1 << 6;
+
+    /// Receiver with non-`Object` Rust layout (e.g. `AtomicI64Object`, `AtomicRefObject`).
+    pub const RECEIVER: MapKind = MapKind(Self::BIT_RECEIVER);
+    /// Ordinary JS/Kette `Object` receiver.
+    pub const OBJECT: MapKind = MapKind(Self::BIT_RECEIVER | Self::BIT_OBJECT_LAYOUT);
+    /// ECMAScript Array exotic object (`Object` layout + array length semantics).
+    pub const ARRAY: MapKind =
+        MapKind(Self::BIT_RECEIVER | Self::BIT_OBJECT_LAYOUT | Self::BIT_ARRAY);
+    /// ECMAScript Proxy exotic object (`ProxyObject` layout).
+    pub const PROXY: MapKind = MapKind(Self::BIT_RECEIVER | Self::BIT_PROXY);
+    /// Sentinel / oddball heap value (`undefined`, `null`, booleans, the hole; `Object` layout, not a receiver).
+    pub const ODDBALL: MapKind = MapKind(Self::BIT_OBJECT_LAYOUT | Self::BIT_ODDBALL);
+    /// Subtype with `Object` prefix layout plus extra trailing Rust fields (e.g. `CValue`, `ThreadObject`).
+    pub const OBJECT_SUBTYPE: MapKind =
+        MapKind(Self::BIT_RECEIVER | Self::BIT_OBJECT_LAYOUT | Self::BIT_SUBTYPE);
+    /// Callable that dispatches via `ObjectVtable::call_target` / `callable_info`.
+    pub const CUSTOM_CALLABLE: MapKind = MapKind(Self::BIT_CUSTOM_CALLABLE);
 
     pub const EXTENDABLE: MapKind = MapKind(1 << 8);
     pub const CALLABLE: MapKind = MapKind(1 << 9);
@@ -385,56 +480,12 @@ impl MapKind {
     /// normal keyed access [] is overriden
     pub const INDEXABLE: MapKind = MapKind(1 << 32);
 
-    pub const MAP: MapKind = MapKind(ObjectKind::Map as u64);
-    pub const FIXED_ARRAY: MapKind = MapKind(ObjectKind::FixedArray as u64);
-    pub const FIXED_BYTE_ARRAY: MapKind = MapKind(ObjectKind::FixedByteArray as u64);
-    pub const DENSE_STRING: MapKind = MapKind(ObjectKind::DenseString as u64);
-    pub const UTF8_STRING: MapKind = MapKind(ObjectKind::Utf8String as u64);
-    pub const EXTERNAL_STRING: MapKind = MapKind(ObjectKind::ExternalString as u64);
-    pub const ACCESSOR_PAIR: MapKind = MapKind(ObjectKind::AccessorPair as u64);
-    pub const ACCESSOR_INFO: MapKind = MapKind(ObjectKind::AccessorInfo as u64);
-    pub const CALLABLE_INFO: MapKind = MapKind(ObjectKind::CallableInfo as u64);
-    pub const FLOAT: MapKind = MapKind(ObjectKind::Float as u64);
-    pub const SYMBOL: MapKind = MapKind(ObjectKind::Symbol as u64);
-    pub const ATOM: MapKind = MapKind(ObjectKind::Atom as u64);
-    pub const HANDLER_TABLE: MapKind = MapKind(ObjectKind::HandlerTable as u64);
-    pub const CONTEXT: MapKind = MapKind(ObjectKind::ContextObject as u64);
-    pub const SCOPE_INFO: MapKind = MapKind(ObjectKind::ScopeInfo as u64);
-    pub const FEEDBACK_VECTOR: MapKind = MapKind(ObjectKind::FeedbackVector as u64);
-    pub const OBJECT: MapKind = MapKind(ObjectKind::Object as u64);
-    pub const ARRAY: MapKind = MapKind(ObjectKind::Array as u64);
-    pub const BYTE_ARRAY: MapKind = MapKind(ObjectKind::ByteArray as u64);
-    pub const STRING: MapKind = MapKind(ObjectKind::String as u64);
-    pub const PROXY: MapKind = MapKind(ObjectKind::Proxy as u64);
-    pub const ODDBALL: MapKind = MapKind(ObjectKind::Oddball as u64);
-    pub const CELL: MapKind = MapKind(ObjectKind::Cell as u64);
-    pub const PROTOTYPE_INFO: MapKind = MapKind(ObjectKind::PrototypeInfo as u64);
-    pub const DATA_HANDLER: MapKind = MapKind(ObjectKind::DataHandler as u64);
-    pub const NUMBER_DICTIONARY: MapKind = MapKind(ObjectKind::NumberDictionary as u64);
-    pub const NAME_DICTIONARY: MapKind = MapKind(ObjectKind::NameDictionary as u64);
-    pub const CODE: MapKind = MapKind(ObjectKind::Code as u64);
-    pub const SCRIPT_CONTEXT_TABLE: MapKind = MapKind(ObjectKind::ScriptContextTable as u64);
-    pub const NAME_INDEX_TABLE: MapKind = MapKind(ObjectKind::NameToIndexHashTable as u64);
-    pub const FOREIGN_LIBRARY: MapKind = MapKind(ObjectKind::ForeignLibrary as u64);
-    pub const C_VALUE: MapKind = MapKind(ObjectKind::CValue as u64);
-    pub const C_TYPE: MapKind = MapKind(ObjectKind::TypeInfo as u64);
-    pub const THREAD_OBJECT: MapKind = MapKind(ObjectKind::ThreadObject as u64);
-    pub const ATOMIC_I64: MapKind = MapKind(ObjectKind::AtomicI64Object as u64);
-    pub const ATOMIC_REF: MapKind = MapKind(ObjectKind::AtomicRefObject as u64);
-    pub const BIT_ARRAY: MapKind = MapKind(ObjectKind::BitArray as u64);
-    pub const RANGE: MapKind = MapKind(ObjectKind::Range as u64);
-
     pub const fn new(bits: u64) -> Self {
         Self(bits)
     }
 
     pub const fn bits(self) -> u64 {
         self.0
-    }
-
-    #[inline(always)]
-    pub const fn raw_kind(self) -> u64 {
-        self.0 & Self::KIND_MASK
     }
 
     pub const fn union(self, other: Self) -> Self {
@@ -449,91 +500,73 @@ impl MapKind {
         self.0 & flags.0 == flags.0
     }
 
-    // TODO: consider transmute with debug assert
-    #[inline(always)]
-    pub const fn kind(self) -> ObjectKind {
-        match Self(self.0 & Self::KIND_MASK) {
-            Self::MAP => ObjectKind::Map,
-            Self::FIXED_ARRAY => ObjectKind::FixedArray,
-            Self::FIXED_BYTE_ARRAY => ObjectKind::FixedByteArray,
-            Self::DENSE_STRING => ObjectKind::DenseString,
-            Self::UTF8_STRING => ObjectKind::Utf8String,
-            Self::EXTERNAL_STRING => ObjectKind::ExternalString,
-            Self::ACCESSOR_PAIR => ObjectKind::AccessorPair,
-            Self::ACCESSOR_INFO => ObjectKind::AccessorInfo,
-            Self::CALLABLE_INFO => ObjectKind::CallableInfo,
-            Self::FLOAT => ObjectKind::Float,
-            Self::SYMBOL => ObjectKind::Symbol,
-            Self::ATOM => ObjectKind::Atom,
-            Self::HANDLER_TABLE => ObjectKind::HandlerTable,
-            Self::CONTEXT => ObjectKind::ContextObject,
-            Self::SCOPE_INFO => ObjectKind::ScopeInfo,
-            Self::FEEDBACK_VECTOR => ObjectKind::FeedbackVector,
-            Self::OBJECT => ObjectKind::Object,
-            Self::ARRAY => ObjectKind::Array,
-            Self::BYTE_ARRAY => ObjectKind::ByteArray,
-            Self::STRING => ObjectKind::String,
-            Self::PROXY => ObjectKind::Proxy,
-            Self::ODDBALL => ObjectKind::Oddball,
-            Self::CELL => ObjectKind::Cell,
-            Self::PROTOTYPE_INFO => ObjectKind::PrototypeInfo,
-            Self::DATA_HANDLER => ObjectKind::DataHandler,
-            Self::NUMBER_DICTIONARY => ObjectKind::NumberDictionary,
-            Self::NAME_DICTIONARY => ObjectKind::NameDictionary,
-            Self::CODE => ObjectKind::Code,
-            Self::SCRIPT_CONTEXT_TABLE => ObjectKind::ScriptContextTable,
-            Self::NAME_INDEX_TABLE => ObjectKind::NameToIndexHashTable,
-            Self::FOREIGN_LIBRARY => ObjectKind::ForeignLibrary,
-            Self::C_VALUE => ObjectKind::CValue,
-            Self::C_TYPE => ObjectKind::TypeInfo,
-            Self::THREAD_OBJECT => ObjectKind::ThreadObject,
-            Self::ATOMIC_I64 => ObjectKind::AtomicI64Object,
-            Self::ATOMIC_REF => ObjectKind::AtomicRefObject,
-            Self::BIT_ARRAY => ObjectKind::BitArray,
-            Self::RANGE => ObjectKind::Range,
-            _ => panic!("invalid object kind"),
-        }
-    }
-
     #[inline(always)]
     pub const fn is_extendable(self) -> bool {
         self.0 & Self::EXTENDABLE.0 != 0
     }
 
-    pub const fn is_array(self) -> bool {
-        self.0 & Self::KIND_MASK == ObjectKind::Array as u64
+    #[inline(always)]
+    pub const fn has_object_layout(self) -> bool {
+        self.0 & Self::BIT_OBJECT_LAYOUT != 0
     }
 
-    const EXOTIC_MASK: u64 = Self::KIND_MASK | Self::ARGUMENTS.0 | Self::PRIMITIVE_WRAPPER.0;
+    #[inline(always)]
+    pub const fn is_array(self) -> bool {
+        self.0 & Self::BIT_ARRAY != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_subtype(self) -> bool {
+        self.0 & Self::BIT_SUBTYPE != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_custom_callable(self) -> bool {
+        self.0 & Self::BIT_CUSTOM_CALLABLE != 0
+    }
+
+    const PLAIN_MASK: u64 = Self::BIT_RECEIVER
+        | Self::BIT_OBJECT_LAYOUT
+        | Self::BIT_ARRAY
+        | Self::BIT_PROXY
+        | Self::BIT_ODDBALL
+        | Self::BIT_SUBTYPE;
+
+    const EXOTIC_MASK: u64 = Self::PLAIN_MASK | Self::ARGUMENTS.0 | Self::PRIMITIVE_WRAPPER.0;
+
+    /// Plain `Object` map (exact `Object` struct, not an Array or subtype).
+    #[inline(always)]
+    pub const fn is_plain_object(self) -> bool {
+        self.0 & Self::PLAIN_MASK == Self::OBJECT.0
+    }
+
+    /// Plain `Object` or `Array` map (exact `Object` struct, not a subtype/Proxy/Oddball).
+    #[inline(always)]
+    pub const fn is_plain_object_or_array(self) -> bool {
+        (self.0 & (Self::PLAIN_MASK & !Self::BIT_ARRAY)) == Self::OBJECT.0
+    }
 
     /// Fast check for plain `Object` maps with no exotic MOP hooks.
     #[inline(always)]
     pub const fn is_ordinary_object(self) -> bool {
-        self.0 & Self::EXOTIC_MASK == ObjectKind::Object as u64
+        self.0 & Self::EXOTIC_MASK == Self::OBJECT.0
     }
 
     /// Whether values with this map participate in property lookup.
     #[inline(always)]
     pub const fn is_receiver(self) -> bool {
-        let k = self.0 & Self::KIND_MASK;
-        k >= ObjectKind::Object as u64 && k < ObjectKind::ReceiverEnd as u64
-    }
-
-    /// Whether this map's `ObjectKind` matches `kind` without decoding all variants.
-    #[inline(always)]
-    pub const fn is_kind(self, kind: ObjectKind) -> bool {
-        self.0 & Self::KIND_MASK == kind as u64
+        self.0 & Self::BIT_RECEIVER != 0
     }
 
     #[inline(always)]
     pub const fn is_oddball(self) -> bool {
-        self.is_kind(ObjectKind::Oddball)
+        self.0 & Self::BIT_ODDBALL != 0
     }
 
     /// Whether this map is a Proxy.
     #[inline(always)]
     pub const fn is_proxy(self) -> bool {
-        self.is_kind(ObjectKind::Proxy)
+        self.0 & Self::BIT_PROXY != 0
     }
 
     /// The indexed-elements storage kind.
@@ -712,22 +745,49 @@ impl<'a> Value<'a> {
             }
             return None;
         }
-        if let Some(s) = StringRef::try_from(heap, self) {
-            if let Some(i) = s.canonical_index(heap)
+        let obj = self.as_heap_object()?;
+        let vtable = obj.map(heap).vtable();
+        if core::ptr::eq(vtable, DenseString::VTABLE) {
+            let flat = unsafe { obj.cast_unchecked::<DenseString>() };
+            if let Some(i) = StringRef::Flat(flat).canonical_index(heap)
                 && i < u32::MAX as usize
             {
                 return Some(Key::Element(i));
             }
-            return s.flat().map(|flat| Key::Name(flat.into()));
+            return Some(Key::Name(flat.into()));
         }
-        if let Some(s) = self.get_as::<Symbol>(heap) {
-            return Some(Key::Name(s.into()));
-        }
-        if let Some(atom) = self.get_as::<Atom>(heap) {
-            return Some(Key::Name(atom.into()));
-        }
-        None
+        classify_non_dense_key(heap, obj, vtable)
     }
+}
+
+#[cold]
+#[inline(never)]
+fn classify_non_dense_key<'a>(
+    heap: &'a Heap,
+    obj: HeapRef<'a, HeapObject>,
+    vtable: &'static ObjectVtable,
+) -> Option<Key<'a>> {
+    if core::ptr::eq(vtable, Symbol::VTABLE) {
+        let s = unsafe { obj.cast_unchecked::<Symbol>() };
+        return Some(Key::Name(s.into()));
+    }
+    if core::ptr::eq(vtable, Atom::VTABLE) {
+        let atom = unsafe { obj.cast_unchecked::<Atom>() };
+        return Some(Key::Name(atom.into()));
+    }
+    let s = if core::ptr::eq(vtable, Utf8String::VTABLE) {
+        StringRef::Utf8(unsafe { obj.cast_unchecked::<Utf8String>() })
+    } else if core::ptr::eq(vtable, ExternalString::VTABLE) {
+        StringRef::External(unsafe { obj.cast_unchecked::<ExternalString>() })
+    } else {
+        return None;
+    };
+    if let Some(i) = s.canonical_index(heap)
+        && i < u32::MAX as usize
+    {
+        return Some(Key::Element(i));
+    }
+    None
 }
 
 #[repr(C)]
@@ -737,17 +797,23 @@ pub struct AccessorPair {
     pub set: GcSlot,
 }
 
+static ACCESSOR_PAIR_VTABLE: ObjectVtable =
+    ObjectVtable::new::<AccessorPair>("AccessorPair", Some(Layout::new::<AccessorPair>()));
+
 unsafe impl GcObject for AccessorPair {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::AccessorPair as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable, &ACCESSOR_PAIR_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for AccessorPair {
-    const KIND: ObjectKind = ObjectKind::AccessorPair;
+impl GcAlloc for AccessorPair {
     type Init<'a> = (Handle<'a, Dynamic>, Handle<'a, Dynamic>);
+    const VTABLE: &'static ObjectVtable = &ACCESSOR_PAIR_VTABLE;
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
         Layout::new::<Self>()
@@ -824,17 +890,23 @@ impl AccessorInfo {
     }
 }
 
+static ACCESSOR_INFO_VTABLE: ObjectVtable =
+    ObjectVtable::new::<AccessorInfo>("AccessorInfo", Some(Layout::new::<AccessorInfo>()));
+
 unsafe impl GcObject for AccessorInfo {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::AccessorInfo as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable, &ACCESSOR_INFO_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for AccessorInfo {
-    const KIND: ObjectKind = ObjectKind::AccessorInfo;
+impl GcAlloc for AccessorInfo {
     type Init<'a> = AccessorInfoInit<'a>;
+    const VTABLE: &'static ObjectVtable = &ACCESSOR_INFO_VTABLE;
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
         Layout::new::<Self>()

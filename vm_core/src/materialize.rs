@@ -11,11 +11,11 @@
 use crate::SourceUnit;
 
 use crate::{
-    Atom, BaseObject, CallableInfoInit, CallableInfoObject, Code, CodeInit, ContextObject,
-    DenseString, Dynamic, FeedbackVector, FeedbackVectorInit, FixedArray, FixedByteArray,
-    FunctionKind, Handle, HandleScope, HandleSlice, HandlerEntryInit, HandlerTable,
-    HandlerTableInit, Heap, RuntimeId, ScopeInfo, ScopeInfoInit, Smi, StringData, ThreadState,
-    Utf8String, VM, decode_wtf8, mode_from_strict,
+    Atom, CallableInfoInit, CallableInfoObject, Code, CodeInit, ContextObject, DenseString,
+    Dynamic, FeedbackVector, FeedbackVectorInit, FixedArray, FixedByteArray, FunctionKind, Handle,
+    HandleScope, HandleSlice, HandlerEntryInit, HandlerTable, HandlerTableInit, Heap, Object,
+    RuntimeId, ScopeInfo, ScopeInfoInit, Smi, StringData, ThreadState, Utf8String, VM, decode_wtf8,
+    mode_from_strict,
 };
 use bytecode::{AtomSwitchTable, CallableKind, Constant, FunctionId, Program};
 
@@ -31,7 +31,7 @@ impl Materialize {
         runtime: RuntimeId,
         context: Handle<'s, ContextObject>,
         unit: Option<&SourceUnit>,
-    ) -> (Handle<'s, BaseObject>, Option<Handle<'s, FixedArray>>) {
+    ) -> (Handle<'s, Object>, Option<Handle<'s, FixedArray>>) {
         let _span = trace::info_span!("vm::materialize").entered();
         let unit_id = unit.map_or(0, |unit| unit.id);
         let mut infos: Vec<Option<Handle<'s, CallableInfoObject>>> =

@@ -15,8 +15,8 @@ pub use ty::{Abi, TypeError, TypeId, TypeKind, TypeRegistry};
 
 use crate::objects::FLAG_VARIADIC;
 use crate::{
-    AccessorInfo, AccessorInfoInit, BaseObject, DenseString, EdgeVisitable, FixedArray, GcSlot,
-    Handle, HandleScope, Heap, HeapRef, Map, MapInit, MapKind, NativeIndex, SharedVM, SlotFlags,
+    AccessorInfo, AccessorInfoInit, CValue, DenseString, EdgeVisitable, FixedArray, GcSlot, Handle,
+    HandleScope, Heap, HeapRef, Map, MapInit, MapKind, NativeIndex, Object, SharedVM, SlotFlags,
     Smi, TypeInfo, TypeInfoInit, VM, Visitor,
 };
 use libffi::middle::{Cif, Type};
@@ -60,7 +60,7 @@ pub struct ClosureEntry {
     pub result: GcSlot<TypeInfo>,
     /// Result bytes to zero before the guest runs; 0 for `void`.
     pub result_size: usize,
-    pub callback: GcSlot<BaseObject>,
+    pub callback: GcSlot<Object>,
 }
 
 /// The `userdata` libffi hands to the trampoline.
@@ -259,12 +259,11 @@ impl FfiState {
             scope.handle(map.prototype.get(heap))
         };
         let map = heap.allocate_handle::<Map>(
-            MapInit {
-                kind: MapKind::C_VALUE.union(MapKind::EXTENDABLE),
-                value_slot_count: 0,
-                descriptors: &descriptors,
+            MapInit::for_type::<CValue>(
+                MapKind::OBJECT_SUBTYPE.union(MapKind::EXTENDABLE),
+                &descriptors,
                 prototype,
-            },
+            ),
             scope,
         );
         ty.get(heap).set_value_map(heap, map.get(heap));

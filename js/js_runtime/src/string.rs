@@ -1,6 +1,6 @@
 use crate::symbol::descriptive_string;
 use vm_core::{
-    Args, BaseObject, CallInfo, HostCtx, Symbol, Value, VmError, WrapperKind, bail, extend_lifetime,
+    Args, CallInfo, HostCtx, Object, Symbol, Value, VmError, WrapperKind, bail, extend_lifetime,
 };
 
 use crate::register_natives;
@@ -35,19 +35,14 @@ fn string_constructor<'a>(
             let sym = scope.handle(sym);
             return Ok(descriptive_string(heap, &scope, sym).get(heap).erase());
         }
-        let s = scope.handle(BaseObject::to_string(vm, heap, state, arg)?);
+        let s = scope.handle(Object::to_string(vm, heap, state, arg)?);
         let Some(new_target) = call.new_target else {
             return Ok(s.get(heap));
         };
-        let obj = scope.handle(BaseObject::create_wrapper_from_constructor(
-            vm,
-            heap,
-            state,
-            new_target,
-            WrapperKind::String,
-            s.erase(),
-        )?);
-        Ok(obj.get(heap))
+        let map = vm.known().string_wrapper_map.get_handle(heap, &scope);
+        let slots = scope.stage(&[s.get(heap)]);
+        let obj = Object::create_from_constructor(vm, heap, state, &scope, new_target, map, slots)?;
+        Ok(obj.get(heap).erase())
     })
 }
 

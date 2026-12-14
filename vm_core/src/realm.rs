@@ -1,27 +1,27 @@
 use crate::{
-    BaseObject, EdgeVisitable, Float, GcSlot, Heap, HeapRef, Map, ScriptContextTable, StringRef,
-    Value, Visitor, bootstrap::smi_slot,
+    EdgeVisitable, Float, GcSlot, Heap, HeapRef, Map, Object, ScriptContextTable, StringRef, Value,
+    Visitor, bootstrap::smi_slot,
 };
 
 /// Per-language roots: the global object, object/array prototypes, literal
 /// maps, and primitive trait objects.
 pub struct Realm {
-    pub global_object: GcSlot<BaseObject>,
-    pub object_prototype: GcSlot<BaseObject>,
-    pub array_prototype: GcSlot<BaseObject>,
-    pub callable_traits: GcSlot<BaseObject>,
+    pub global_object: GcSlot<Object>,
+    pub object_prototype: GcSlot<Object>,
+    pub array_prototype: GcSlot<Object>,
+    pub callable_traits: GcSlot<Object>,
     pub callable_map: GcSlot<Map>,
     pub object_initial_map: GcSlot<Map>,
     pub array_map: GcSlot<Map>,
     pub holey_array_map: GcSlot<Map>,
     pub script_context_table: GcSlot<ScriptContextTable>,
 
-    pub smi_traits: GcSlot<BaseObject>,
-    pub integer_traits: GcSlot<BaseObject>,
-    pub float_traits: GcSlot<BaseObject>,
-    pub number_traits: GcSlot<BaseObject>,
-    pub string_traits: GcSlot<BaseObject>,
-    pub bool_traits: GcSlot<BaseObject>,
+    pub smi_traits: GcSlot<Object>,
+    pub integer_traits: GcSlot<Object>,
+    pub float_traits: GcSlot<Object>,
+    pub number_traits: GcSlot<Object>,
+    pub string_traits: GcSlot<Object>,
+    pub bool_traits: GcSlot<Object>,
 
     pub smi_identity_map: GcSlot<Map>,
     pub float_identity_map: GcSlot<Map>,

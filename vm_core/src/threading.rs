@@ -1,7 +1,7 @@
 use crate::{
     Args, AtomicGcSlot, AtomicI64Object, AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit,
-    BaseObject, CallInfo, Convert, DenseString, Dynamic, EdgeVisitable, Float, Handle, HandleScope,
-    HandleSlice, Heap, HeapRef, HostCtx, KetteTools, Map, MapInit, MapKind, Name,
+    CallInfo, Convert, DenseString, Dynamic, EdgeVisitable, Float, Handle, HandleScope,
+    HandleSlice, Heap, HeapRef, HostCtx, KetteTools, Map, MapInit, MapKind, Name, Object,
     PropertyDescriptor, RawCell, Result as VmResult, RuntimeId, SetupError, SlotFlags, Smi,
     Termination, ThreadKind, ThreadObject, ThreadObjectInit, ThreadState, ThreadStatus, Thrown, VM,
     Value, Visitor, VmError, bail, extend_lifetime,
@@ -107,19 +107,18 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             .erase();
         let make_prototype = |heap: &mut Heap| {
             let map = heap.allocate_handle::<Map>(
-                MapInit {
-                    kind: MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                    value_slot_count: 0,
-                    descriptors: &[],
-                    prototype: object_prototype,
-                },
+                MapInit::object(
+                    MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                    &[],
+                    object_prototype,
+                ),
                 &scope,
             );
             scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY))
         };
 
         let thread_prototype = make_prototype(heap);
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -128,7 +127,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_start_index,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -137,7 +136,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_join_index,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -146,7 +145,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_is_alive_index,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -155,7 +154,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_name_index,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -164,7 +163,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_id_index,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -173,7 +172,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_new_platform_index,
             2,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -182,7 +181,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_new_platform_index,
             2,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -191,7 +190,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_new_virtual_index,
             2,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -200,7 +199,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_current_index,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -209,7 +208,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_mount_index,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -218,7 +217,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_park_index,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -227,7 +226,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_park_index,
             1,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -236,7 +235,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_unpark_index,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -245,7 +244,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_nano_time_index,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -254,7 +253,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_is_ready_index,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -263,7 +262,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_interrupt_index,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -272,7 +271,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_is_interrupted_index,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -281,7 +280,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_sleep_index,
             1,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -290,7 +289,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_yield_index,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -299,7 +298,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_available_processors_index,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -314,7 +313,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
         m.prototype.set(heap, m, thread_prototype.get(heap).erase());
 
         let atomic_prototype = make_prototype(heap);
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -323,7 +322,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             atomic_i64_load_index,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -332,7 +331,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             atomic_i64_store_index,
             1,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -341,7 +340,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             atomic_i64_swap_index,
             1,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -350,7 +349,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             atomic_i64_compare_exchange_index,
             2,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -365,7 +364,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
         m.prototype.set(heap, m, atomic_prototype.get(heap).erase());
 
         let atomic_ref_prototype = make_prototype(heap);
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -374,7 +373,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             atomic_ref_load_index,
             0,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -383,7 +382,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             atomic_ref_store_index,
             1,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -392,7 +391,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             atomic_ref_swap_index,
             1,
         );
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -421,9 +420,9 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
         );
         init_thread_fields(heap, thread_vm, &scope, main);
         let main_object = scope
-            .cast::<BaseObject>(heap, main.get(heap).erase())
+            .cast::<Object>(heap, main.get(heap).erase())
             .expect("main thread object");
-        BaseObject::install_data(
+        Object::install_data(
             thread_vm,
             heap,
             &scope,
@@ -432,7 +431,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             thread_prototype.erase(),
             SlotFlags::DATA,
         );
-        BaseObject::install_data(
+        Object::install_data(
             thread_vm,
             heap,
             &scope,
@@ -444,7 +443,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
         let main = main.get(heap);
         state.set_thread_object(main);
         let atomic_i64 = make_prototype(heap);
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -453,7 +452,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             atomic_i64_new_index,
             1,
         );
-        BaseObject::install_data(
+        Object::install_data(
             thread_vm,
             heap,
             &scope,
@@ -463,7 +462,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             SlotFlags::DATA,
         );
         let atomic_ref = make_prototype(heap);
-        BaseObject::install_method(
+        Object::install_method(
             thread_vm,
             heap,
             &scope,
@@ -472,7 +471,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             atomic_ref_new_index,
             1,
         );
-        BaseObject::install_data(
+        Object::install_data(
             thread_vm,
             heap,
             &scope,
@@ -482,7 +481,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             SlotFlags::DATA,
         );
         let atomic_namespace = make_prototype(heap);
-        BaseObject::install_data(
+        Object::install_data(
             thread_vm,
             heap,
             &scope,
@@ -491,7 +490,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             atomic_i64.erase(),
             SlotFlags::DATA,
         );
-        BaseObject::install_data(
+        Object::install_data(
             thread_vm,
             heap,
             &scope,
@@ -506,7 +505,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             ("thread", main_object.erase()),
             ("atomic", atomic_namespace.erase()),
         ] {
-            BaseObject::install_data(
+            Object::install_data(
                 thread_vm,
                 heap,
                 &scope,
@@ -607,12 +606,12 @@ fn init_thread_fields(
     thread: Handle<'_, ThreadObject>,
 ) {
     let thread = scope
-        .cast::<BaseObject>(heap, thread.get(heap).erase())
+        .cast::<Object>(heap, thread.get(heap).erase())
         .expect("thread object");
     let null = heap.known().null.get_handle(heap, scope).erase();
     for name in ["scheduler", "queued", "waiter"] {
         let name = vm.interner().intern_str(heap, scope, name);
-        BaseObject::define_own_property_ordinary(
+        Object::define_own_property_ordinary(
             heap,
             scope,
             thread,
@@ -784,7 +783,7 @@ fn run_thread(vm: VM, task_state: Arc<ThreadState>, runtime: RuntimeId) {
                 .and_then(|object| object.erase().get_as::<ThreadObject>(heap))
                 .and_then(|object| {
                     let target = object.as_ref().target(heap);
-                    scope.cast::<BaseObject>(heap, target)
+                    scope.cast::<Object>(heap, target)
                 })
         };
         if let Some(callable) = callable
@@ -1071,7 +1070,7 @@ fn thread_mount<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
             let runtime = vm.runtime_by_id(runtime_id);
             target_state.handle_scope(|scope| {
                 let value = target.get(heap).target(heap);
-                let Some(callable) = scope.cast::<BaseObject>(heap, value) else {
+                let Some(callable) = scope.cast::<Object>(heap, value) else {
                     return Err(Thrown);
                 };
                 vm.execute(

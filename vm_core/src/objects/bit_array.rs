@@ -1,6 +1,8 @@
+use crate::objects::CustomHash;
+use crate::objects::hash::mix;
 use crate::{
-    Dynamic, EdgeVisitable, GcObject, GcSlot, Handle, Header, Heap, HeapObject, HeapRef,
-    ObjectKind, Smi, Visitor,
+    Dynamic, EdgeVisitable, GcAlloc, GcObject, GcSlot, Handle, Header, Heap, HeapRef, Map,
+    ObjectVtable, Smi, Visitor,
 };
 use core::alloc::Layout;
 
@@ -117,17 +119,38 @@ impl<'a> HeapRef<'a, BitArray> {
     }
 }
 
+impl CustomHash for BitArray {
+    fn custom_hash(&self, heap: &Heap) -> u32 {
+        let len = self.bit_len();
+        let mut hash = mix(len as u64 ^ 0x51ed_270b) as u64;
+        let mut index = 0;
+        while index < len {
+            let take = (len - index).min(63);
+            let chunk = self.read_bits(heap, index, take);
+            hash = mix(hash ^ chunk ^ index as u64) as u64;
+            index += take;
+        }
+        mix(hash)
+    }
+}
+
+static BIT_ARRAY_VTABLE: ObjectVtable =
+    ObjectVtable::new::<BitArray>("BitArray", None).with_hash::<BitArray>();
+
 unsafe impl GcObject for BitArray {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::BitArray as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &BIT_ARRAY_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for BitArray {
-    const KIND: ObjectKind = ObjectKind::BitArray;
+impl GcAlloc for BitArray {
     type Init<'a> = BitArrayInit<'a>;
+    const VTABLE: &'static ObjectVtable = &BIT_ARRAY_VTABLE;
 
     fn layout_for(config: &Self::Init<'_>) -> Layout {
         match config {

@@ -2,18 +2,18 @@
 //! and the ToUint32/ToNumber pair ArraySetLength needs.
 
 use crate::{
-    BaseObject, Convert, Dynamic, Handle, HandleScope, Heap, ProxyObject, Result, StringRef,
+    Convert, Dynamic, Handle, HandleScope, Heap, Object, ProxyObject, Result, StringRef,
     ThreadState, VM, Value, VmError, bail,
 };
 
-impl BaseObject {
+impl Object {
     /// `IsArray ( argument )`
     /// [ES 7.2.2](https://tc39.es/ecma262/#sec-isarray)
     /// Follows proxy targets; a revoked proxy yields `None`.
     pub fn is_array(heap: &Heap, value: Value<'_>) -> Option<bool> {
         let mut value = value;
         loop {
-            let Some(object) = value.as_object() else {
+            let Some(object) = value.as_heap_object() else {
                 return Some(false);
             };
             let kind = object.map(heap).kind();
@@ -42,7 +42,7 @@ impl BaseObject {
         scope: &HandleScope<'_>,
         obj: Handle<'_, Dynamic>,
     ) -> Result<u64> {
-        if let Some(o) = obj.get(heap).get_as::<BaseObject>(heap)
+        if let Some(o) = obj.get(heap).get_as::<Object>(heap)
             && o.is_array_exotic(heap)
         {
             return Ok(o.length() as u64);

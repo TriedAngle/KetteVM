@@ -15,7 +15,6 @@ pub mod feedback;
 pub mod ffi_objects;
 pub mod float;
 pub mod hash;
-mod helpers;
 mod js_array;
 pub mod map;
 pub mod object;
@@ -57,14 +56,11 @@ pub use ffi_objects::{
 };
 pub use float::Float;
 pub use hash::key_hash;
-pub use helpers::WrapperKind;
 pub use map::{
     AccessorInfo, AccessorInfoInit, AccessorPair, ElementsKind, Key, Map, MapInit, MapKind,
     SlotDescriptor, SlotFlags,
 };
-pub use object::{
-    ArgumentsCreate, BaseObject, BaseObjectInit, BaseObjectRawInit, BaseObjectSlotsInit, CallTarget,
-};
+pub use object::{ArgumentsCreate, CallTarget, Object, ObjectInit, ObjectRawInit, ObjectSlotsInit};
 pub use prototype_info::PrototypeInfo;
 pub use proxy::{ProxyInit, ProxyObject};
 pub use range::{Range, RangeInit};
@@ -82,14 +78,159 @@ pub use thread::{ThreadKind, ThreadObject, ThreadObjectInit, ThreadStatus};
 pub use transition_array::TransitionArray;
 
 use crate::{
-    AtomicGcSlot, EdgeVisitable, GcObject, Heap, HeapRef, ObjectAddr, RawValue, Visitor, WriteHost,
+    AtomicGcSlot, EdgeVisitable, GcObject, Heap, HeapObject, HeapRef, RawValue, Visitor, WriteHost,
 };
 use core::alloc::Layout;
-use std::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU8, Ordering};
+
+type LayoutFn = unsafe fn(HeapRef<'_, HeapObject>) -> Layout;
+type VisitFn = unsafe fn(HeapRef<'_, HeapObject>, &mut dyn Visitor);
+type IdentityHashFn = unsafe fn(HeapRef<'_, HeapObject>, &Heap) -> u32;
+type CallTargetFn = for<'h> unsafe fn(HeapRef<'h, HeapObject>, &'h Heap) -> Option<CallTarget<'h>>;
+type CallableInfoFn =
+    for<'h> unsafe fn(HeapRef<'h, HeapObject>, &'h Heap) -> Option<HeapRef<'h, CallableInfoObject>>;
+
+/// Per-type runtime descriptor attached to every [`Map`].
+///
+/// Replaces any central object-kind enum for GC sizing/tracing, type-safe
+/// downcasting, and extensible hooks (`identity_hash`, `call_target`).
+/// All raw erased function pointers are private; callers invoke them safely
+/// through [`HeapRef<'_, HeapObject>`], whose header map witnesses the type.
+#[repr(C)]
+pub struct ObjectVtable {
+    /// When `None`, the object has no GC edges beyond `header.map` (leaf object:
+    /// `visit_edges` visits `header.map` inline with no indirect call).
+    visit: Option<VisitFn>,
+    /// When `Some`, every instance has this fixed layout (skips the indirect
+    /// `layout` call during GC).
+    fixed_layout: Option<Layout>,
+    layout: LayoutFn,
+    pub name: &'static str,
+    identity_hash: Option<IdentityHashFn>,
+    call_target: Option<CallTargetFn>,
+    callable_info: Option<CallableInfoFn>,
+    /// Interior-mutable marker so distinct static vtables cannot be merged by
+    /// the linker/ICF and retain unique pointer identity.
+    _unique: AtomicU8,
+}
+
+/// Custom hash hook for non-`Object` heap types (attached via [`ObjectVtable::with_hash`]).
+pub trait CustomHash: GcAlloc {
+    fn custom_hash(&self, heap: &Heap) -> u32;
+}
+
+/// Custom callable hook for `MapKind::CUSTOM_CALLABLE` types (attached via
+/// [`ObjectVtable::with_custom_callable`]).
+pub trait CustomCallable: GcAlloc + Sized {
+    fn call_target<'h>(this: HeapRef<'h, Self>, heap: &'h Heap) -> Option<CallTarget<'h>>;
+
+    fn callable_info<'h>(
+        this: HeapRef<'h, Self>,
+        heap: &'h Heap,
+    ) -> Option<HeapRef<'h, CallableInfoObject>>;
+}
+
+impl ObjectVtable {
+    pub const fn new<T: GcAlloc>(name: &'static str, fixed_layout: Option<Layout>) -> Self {
+        unsafe fn layout_fn<T: GcAlloc>(obj: HeapRef<'_, HeapObject>) -> Layout {
+            unsafe { obj.cast_unchecked::<T>() }.layout()
+        }
+        unsafe fn visit_fn<T: GcAlloc>(obj: HeapRef<'_, HeapObject>, visitor: &mut dyn Visitor) {
+            unsafe { obj.cast_unchecked::<T>() }.visit_edges(visitor)
+        }
+        Self {
+            visit: Some(visit_fn::<T>),
+            fixed_layout,
+            layout: layout_fn::<T>,
+            name,
+            identity_hash: None,
+            call_target: None,
+            callable_info: None,
+            _unique: AtomicU8::new(0),
+        }
+    }
+
+    /// Descriptor for a leaf object whose only GC edge is `header.map`.
+    pub const fn leaf<T: GcAlloc>(name: &'static str, fixed_layout: Option<Layout>) -> Self {
+        let mut vt = Self::new::<T>(name, fixed_layout);
+        vt.visit = None;
+        vt
+    }
+
+    pub const fn with_hash<T: CustomHash>(mut self) -> Self {
+        unsafe fn hash_fn<T: CustomHash>(obj: HeapRef<'_, HeapObject>, heap: &Heap) -> u32 {
+            unsafe { obj.cast_unchecked::<T>() }.custom_hash(heap)
+        }
+        self.identity_hash = Some(hash_fn::<T>);
+        self
+    }
+
+    pub const fn with_custom_callable<T: CustomCallable>(mut self) -> Self {
+        unsafe fn call_target_fn<'h, T: CustomCallable>(
+            obj: HeapRef<'h, HeapObject>,
+            heap: &'h Heap,
+        ) -> Option<CallTarget<'h>> {
+            T::call_target(unsafe { obj.cast_unchecked::<T>() }, heap)
+        }
+        unsafe fn callable_info_fn<'h, T: CustomCallable>(
+            obj: HeapRef<'h, HeapObject>,
+            heap: &'h Heap,
+        ) -> Option<HeapRef<'h, CallableInfoObject>> {
+            T::callable_info(unsafe { obj.cast_unchecked::<T>() }, heap)
+        }
+        self.call_target = Some(call_target_fn::<T>);
+        self.callable_info = Some(callable_info_fn::<T>);
+        self
+    }
+}
+
+impl<'h> HeapRef<'h, HeapObject> {
+    #[inline(always)]
+    fn vtable_no_heap(self) -> &'static ObjectVtable {
+        let map_word = RawValue::from_bits(self.header.map.as_raw().load_atomic(Ordering::Acquire));
+        let map = unsafe { &*(map_word.raw_addr() as *const Map) };
+        map.vtable()
+    }
+
+    #[inline(always)]
+    pub fn layout(self) -> Layout {
+        let vtable = self.vtable_no_heap();
+        match vtable.fixed_layout {
+            Some(layout) => layout,
+            None => unsafe { (vtable.layout)(self) },
+        }
+    }
+
+    #[inline(always)]
+    pub fn visit_edges(self, visitor: &mut dyn Visitor) {
+        match self.vtable_no_heap().visit {
+            Some(visit) => unsafe { visit(self, visitor) },
+            None => visitor.visit_atomic(self.header.map.as_raw()),
+        }
+    }
+
+    #[inline(always)]
+    pub fn custom_hash(self, heap: &Heap) -> Option<u32> {
+        let hash_fn = self.map(heap).vtable().identity_hash?;
+        Some(unsafe { hash_fn(self, heap) })
+    }
+
+    #[inline(always)]
+    pub fn custom_call_target(self, heap: &'h Heap) -> Option<CallTarget<'h>> {
+        let f = self.map(heap).vtable().call_target?;
+        unsafe { f(self, heap) }
+    }
+
+    #[inline(always)]
+    pub fn custom_callable_info(self, heap: &'h Heap) -> Option<HeapRef<'h, CallableInfoObject>> {
+        let f = self.map(heap).vtable().callable_info?;
+        unsafe { f(self, heap) }
+    }
+}
 
 /// A second initialization config whose slots are already anchored, so the
 /// young bump paths need no handle scope.
-pub trait HeapObjectRaw: HeapObject {
+pub trait GcAllocRaw: GcAlloc {
     type RawInit<'a>;
 
     fn layout_for_raw(config: &Self::RawInit<'_>) -> Layout;
@@ -97,10 +238,10 @@ pub trait HeapObjectRaw: HeapObject {
     fn init_raw_fields(&mut self, heap: &Heap, config: &Self::RawInit<'_>);
 }
 
-pub trait HeapObject: GcObject {
+pub trait GcAlloc: GcObject + EdgeVisitable {
     type Init<'a>;
 
-    const KIND: ObjectKind;
+    const VTABLE: &'static ObjectVtable;
 
     fn layout_for(config: &Self::Init<'_>) -> Layout;
 
@@ -129,238 +270,5 @@ impl Header {
     #[inline(always)]
     pub fn set_map(&self, heap: &Heap, host: impl WriteHost, map: HeapRef<'_, Map>) {
         self.map.set(heap, host, map);
-    }
-}
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-#[repr(u64)]
-pub enum ObjectKind {
-    BuiltinStart = 0,
-    Map = 1,
-    FixedArray = 2,
-    FixedByteArray = 3,
-    DenseString = 4,
-    AccessorPair = 5,
-    CallableInfo = 6,
-    Float = 7,
-    Symbol = 8,
-    HandlerTable = 9,
-    ContextObject = 10,
-    ScopeInfo = 11,
-    FeedbackVector = 12,
-    BuiltinEnd = 13,
-
-    // Internal values and primitives are never property receivers and stay
-    // below the receiver range so `is_receiver` matches the spec Object test.
-    Cell = 14,
-    PrototypeInfo = 15,
-    DataHandler = 16,
-    /// Sparse-array elements backing store (internal, never a receiver)
-    NumberDictionary = 17,
-    /// Sparse named-property backing store (internal, never a receiver)
-    NameDictionary = 18,
-    /// Compiled code: the instruction bytes.
-    Code = 19,
-    /// Native accessor backing: registry indices for a native getter/setter.
-    AccessorInfo = 20,
-    /// One loaded script's lexical context and its name index.
-    ScriptContextTable = 21,
-    /// Internal name -> script-context-index hash table.
-    NameToIndexHashTable = 22,
-    /// A loaded foreign library: dynamic-loader handle and path.
-    ForeignLibrary = 23,
-    /// A C type descriptor: kind, layout, related types, call plan.
-    TypeInfo = 24,
-    /// A Valid UTF-8 string with inline bytes (non-ECma representation).
-    Utf8String = 25,
-    /// A string whose payload lives in host memory, kept alive by `owner`.
-    ExternalString = 26,
-    /// A globally interned symbolic name (Kette atom).
-    Atom = 27,
-    /// An immutable bit string (inline bytes or a view into a root).
-    BitArray = 28,
-    /// An integer range with an iteration cursor.
-    Range = 29,
-    /// Sentinel and odd heap values (`undefined`, `null`, booleans, the hole).
-    /// Not ECMAScript Objects.
-    Oddball = 30,
-
-    // Property receivers. Every kind in this range must either start with the
-    // `Object` layout prefix or have an explicitly guarded lookup path.
-    /// `elements` points to the well-known `empty_fixed_array`, `len` is 0
-    Object = 31,
-    /// `elements` points to a `FixedArray`
-    Array = 32,
-    /// `elements` points to a `FixedByteArray`.
-    ByteArray = 33,
-    /// `elements` points to a `DenseString`.
-    String = 34,
-    /// A Proxy exotic object (`ProxyObject`): no own properties, all
-    /// internal methods dispatch through handler traps.
-    Proxy = 35,
-    /// Storage for a C aggregate value (struct, union, array).
-    CValue = 36,
-    /// A guest `Thread` object; host execution state lives in `VmCore`.
-    ThreadObject = 37,
-    /// A shared 64-bit atomic cell.
-    AtomicI64Object = 38,
-    /// A shared atomic reference cell.
-    AtomicRefObject = 39,
-    ReceiverEnd = 40,
-}
-
-impl ObjectKind {
-    pub const RECEIVER_START: u64 = ObjectKind::Object as u64;
-    pub const RECEIVER_END: u64 = ObjectKind::ReceiverEnd as u64;
-    /// First kind discriminant reserved for runtime/user-defined builtin types.
-    pub const USER_START: u64 = 64;
-
-    /// Whether values of this kind participate in property lookup.
-    #[inline(always)]
-    pub const fn is_receiver(self) -> bool {
-        (self as u64) >= Self::RECEIVER_START && (self as u64) < Self::RECEIVER_END
-    }
-}
-
-pub unsafe fn object_kind(addr: ObjectAddr) -> ObjectKind {
-    let header = unsafe { &*addr.cast::<Header>().as_ptr() };
-    let map_word = RawValue::from_bits(header.map.as_raw().load_atomic(Ordering::Acquire));
-    let map = unsafe { &*(map_word.raw_addr() as *const Map) };
-    map.kind().kind()
-}
-
-pub unsafe fn object_layout(addr: ObjectAddr) -> Layout {
-    let kind = unsafe { object_kind(addr) };
-    unsafe {
-        match kind {
-            ObjectKind::Map => (*addr.cast::<Map>().as_ptr()).layout(),
-            ObjectKind::FixedArray => (*addr.cast::<FixedArray>().as_ptr()).layout(),
-            ObjectKind::FixedByteArray => (*addr.cast::<FixedByteArray>().as_ptr()).layout(),
-            ObjectKind::DenseString => (*addr.cast::<DenseString>().as_ptr()).layout(),
-            ObjectKind::Utf8String => (*addr.cast::<Utf8String>().as_ptr()).layout(),
-            ObjectKind::ExternalString => (*addr.cast::<ExternalString>().as_ptr()).layout(),
-            ObjectKind::AccessorPair => (*addr.cast::<AccessorPair>().as_ptr()).layout(),
-            ObjectKind::CallableInfo => (*addr.cast::<CallableInfoObject>().as_ptr()).layout(),
-            ObjectKind::Float => (*addr.cast::<Float>().as_ptr()).layout(),
-            ObjectKind::Symbol => (*addr.cast::<Symbol>().as_ptr()).layout(),
-            ObjectKind::Atom => (*addr.cast::<Atom>().as_ptr()).layout(),
-            ObjectKind::BitArray => (*addr.cast::<BitArray>().as_ptr()).layout(),
-            ObjectKind::Range => (*addr.cast::<Range>().as_ptr()).layout(),
-            ObjectKind::HandlerTable => (*addr.cast::<HandlerTable>().as_ptr()).layout(),
-            ObjectKind::ContextObject => (*addr.cast::<ContextObject>().as_ptr()).layout(),
-            ObjectKind::ScopeInfo => (*addr.cast::<ScopeInfo>().as_ptr()).layout(),
-            ObjectKind::FeedbackVector => (*addr.cast::<FeedbackVector>().as_ptr()).layout(),
-            ObjectKind::Cell => (*addr.cast::<Cell>().as_ptr()).layout(),
-            ObjectKind::PrototypeInfo => (*addr.cast::<PrototypeInfo>().as_ptr()).layout(),
-            ObjectKind::DataHandler => (*addr.cast::<DataHandler>().as_ptr()).layout(),
-            ObjectKind::NumberDictionary => (*addr.cast::<NumberDictionary>().as_ptr()).layout(),
-            ObjectKind::NameDictionary => (*addr.cast::<NameDictionary>().as_ptr()).layout(),
-            ObjectKind::Code => (*addr.cast::<Code>().as_ptr()).layout(),
-            ObjectKind::AccessorInfo => (*addr.cast::<AccessorInfo>().as_ptr()).layout(),
-            ObjectKind::ScriptContextTable => {
-                (*addr.cast::<ScriptContextTable>().as_ptr()).layout()
-            }
-            ObjectKind::NameToIndexHashTable => {
-                (*addr.cast::<NameToIndexHashTable>().as_ptr()).layout()
-            }
-            ObjectKind::ForeignLibrary => (*addr.cast::<ForeignLibrary>().as_ptr()).layout(),
-            ObjectKind::CValue => (*addr.cast::<CValue>().as_ptr()).layout(),
-            ObjectKind::TypeInfo => (*addr.cast::<TypeInfo>().as_ptr()).layout(),
-            ObjectKind::ThreadObject => (*addr.cast::<ThreadObject>().as_ptr()).layout(),
-            ObjectKind::AtomicI64Object => (*addr.cast::<AtomicI64Object>().as_ptr()).layout(),
-            ObjectKind::AtomicRefObject => (*addr.cast::<AtomicRefObject>().as_ptr()).layout(),
-            ObjectKind::Object
-            | ObjectKind::Array
-            | ObjectKind::ByteArray
-            | ObjectKind::String
-            | ObjectKind::Oddball => (*addr.cast::<BaseObject>().as_ptr()).layout(),
-            ObjectKind::Proxy => (*addr.cast::<ProxyObject>().as_ptr()).layout(),
-            ObjectKind::BuiltinStart | ObjectKind::BuiltinEnd | ObjectKind::ReceiverEnd => {
-                unreachable!("sentinel kind in object header")
-            }
-        }
-    }
-}
-
-pub unsafe fn visit_object(addr: ObjectAddr, visitor: &mut dyn Visitor) {
-    let kind = unsafe { object_kind(addr) };
-    unsafe {
-        match kind {
-            ObjectKind::Map => (*addr.cast::<Map>().as_ptr()).visit_edges(visitor),
-            ObjectKind::FixedArray => (*addr.cast::<FixedArray>().as_ptr()).visit_edges(visitor),
-            ObjectKind::FixedByteArray => {
-                (*addr.cast::<FixedByteArray>().as_ptr()).visit_edges(visitor)
-            }
-            ObjectKind::DenseString => (*addr.cast::<DenseString>().as_ptr()).visit_edges(visitor),
-            ObjectKind::Utf8String => (*addr.cast::<Utf8String>().as_ptr()).visit_edges(visitor),
-            ObjectKind::ExternalString => {
-                (*addr.cast::<ExternalString>().as_ptr()).visit_edges(visitor)
-            }
-            ObjectKind::AccessorPair => {
-                (*addr.cast::<AccessorPair>().as_ptr()).visit_edges(visitor)
-            }
-            ObjectKind::CallableInfo => {
-                (*addr.cast::<CallableInfoObject>().as_ptr()).visit_edges(visitor)
-            }
-            ObjectKind::Float => (*addr.cast::<Float>().as_ptr()).visit_edges(visitor),
-            ObjectKind::Symbol => (*addr.cast::<Symbol>().as_ptr()).visit_edges(visitor),
-            ObjectKind::Atom => (*addr.cast::<Atom>().as_ptr()).visit_edges(visitor),
-            ObjectKind::BitArray => (*addr.cast::<BitArray>().as_ptr()).visit_edges(visitor),
-            ObjectKind::Range => (*addr.cast::<Range>().as_ptr()).visit_edges(visitor),
-            ObjectKind::HandlerTable => {
-                (*addr.cast::<HandlerTable>().as_ptr()).visit_edges(visitor)
-            }
-            ObjectKind::ContextObject => {
-                (*addr.cast::<ContextObject>().as_ptr()).visit_edges(visitor)
-            }
-            ObjectKind::ScopeInfo => (*addr.cast::<ScopeInfo>().as_ptr()).visit_edges(visitor),
-            ObjectKind::FeedbackVector => {
-                (*addr.cast::<FeedbackVector>().as_ptr()).visit_edges(visitor)
-            }
-            ObjectKind::Cell => (*addr.cast::<Cell>().as_ptr()).visit_edges(visitor),
-            ObjectKind::PrototypeInfo => {
-                (*addr.cast::<PrototypeInfo>().as_ptr()).visit_edges(visitor)
-            }
-            ObjectKind::DataHandler => (*addr.cast::<DataHandler>().as_ptr()).visit_edges(visitor),
-            ObjectKind::NumberDictionary => {
-                (*addr.cast::<NumberDictionary>().as_ptr()).visit_edges(visitor)
-            }
-            ObjectKind::NameDictionary => {
-                (*addr.cast::<NameDictionary>().as_ptr()).visit_edges(visitor)
-            }
-            ObjectKind::Code => (*addr.cast::<Code>().as_ptr()).visit_edges(visitor),
-            ObjectKind::AccessorInfo => {
-                (*addr.cast::<AccessorInfo>().as_ptr()).visit_edges(visitor)
-            }
-            ObjectKind::ScriptContextTable => {
-                (*addr.cast::<ScriptContextTable>().as_ptr()).visit_edges(visitor)
-            }
-            ObjectKind::NameToIndexHashTable => {
-                (*addr.cast::<NameToIndexHashTable>().as_ptr()).visit_edges(visitor)
-            }
-            ObjectKind::ForeignLibrary => {
-                (*addr.cast::<ForeignLibrary>().as_ptr()).visit_edges(visitor)
-            }
-            ObjectKind::CValue => (*addr.cast::<CValue>().as_ptr()).visit_edges(visitor),
-            ObjectKind::TypeInfo => (*addr.cast::<TypeInfo>().as_ptr()).visit_edges(visitor),
-            ObjectKind::ThreadObject => {
-                (*addr.cast::<ThreadObject>().as_ptr()).visit_edges(visitor)
-            }
-            ObjectKind::AtomicI64Object => {
-                (*addr.cast::<AtomicI64Object>().as_ptr()).visit_edges(visitor)
-            }
-            ObjectKind::AtomicRefObject => {
-                (*addr.cast::<AtomicRefObject>().as_ptr()).visit_edges(visitor)
-            }
-            ObjectKind::Object
-            | ObjectKind::Array
-            | ObjectKind::ByteArray
-            | ObjectKind::String
-            | ObjectKind::Oddball => (*addr.cast::<BaseObject>().as_ptr()).visit_edges(visitor),
-            ObjectKind::Proxy => (*addr.cast::<ProxyObject>().as_ptr()).visit_edges(visitor),
-            ObjectKind::BuiltinStart | ObjectKind::BuiltinEnd | ObjectKind::ReceiverEnd => {
-                unreachable!("sentinel kind in object header")
-            }
-        }
     }
 }

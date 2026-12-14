@@ -1,6 +1,6 @@
 use crate::{
-    BaseObject, DenseString, Dynamic, EdgeVisitable, FixedArray, GcObject, GcSlot, Handle,
-    HandleSlice, Header, Heap, HeapObject, HeapRef, ObjectKind, Smi, Value, Visitor,
+    DenseString, Dynamic, EdgeVisitable, FixedArray, GcAlloc, GcObject, GcSlot, Handle,
+    HandleSlice, Header, Heap, HeapRef, Map, Object, ObjectVtable, Smi, Value, Visitor,
 };
 use core::alloc::Layout;
 
@@ -122,17 +122,22 @@ impl ScopeInfo {
     }
 }
 
+static SCOPE_INFO_VTABLE: ObjectVtable = ObjectVtable::new::<ScopeInfo>("ScopeInfo", None);
+
 unsafe impl GcObject for ScopeInfo {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::ScopeInfo as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &SCOPE_INFO_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for ScopeInfo {
-    const KIND: ObjectKind = ObjectKind::ScopeInfo;
+impl GcAlloc for ScopeInfo {
     type Init<'a> = ScopeInfoInit<'a>;
+    const VTABLE: &'static ObjectVtable = &SCOPE_INFO_VTABLE;
 
     fn layout_for(config: &Self::Init<'_>) -> Layout {
         Self::layout_for(config.names.len())
@@ -174,7 +179,7 @@ pub struct ContextObject {
     pub slots: GcSlot<FixedArray>,
     pub scope_info: GcSlot<ScopeInfo>,
     /// Lazily created context-extension object for dynamically declared bindings.
-    pub extension: GcSlot<Option<BaseObject>>,
+    pub extension: GcSlot<Option<Object>>,
 }
 
 pub struct ContextInit<'a> {
@@ -183,17 +188,23 @@ pub struct ContextInit<'a> {
     pub scope_info: Handle<'a, ScopeInfo>,
 }
 
+static CONTEXT_OBJECT_VTABLE: ObjectVtable =
+    ObjectVtable::new::<ContextObject>("ContextObject", Some(Layout::new::<ContextObject>()));
+
 unsafe impl GcObject for ContextObject {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::ContextObject as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &CONTEXT_OBJECT_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for ContextObject {
-    const KIND: ObjectKind = ObjectKind::ContextObject;
+impl GcAlloc for ContextObject {
     type Init<'a> = ContextInit<'a>;
+    const VTABLE: &'static ObjectVtable = &CONTEXT_OBJECT_VTABLE;
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
         Layout::new::<Self>()
@@ -309,17 +320,23 @@ impl HandlerTable {
     }
 }
 
+static HANDLER_TABLE_VTABLE: ObjectVtable =
+    ObjectVtable::leaf::<HandlerTable>("HandlerTable", None);
+
 unsafe impl GcObject for HandlerTable {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::HandlerTable as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &HANDLER_TABLE_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for HandlerTable {
-    const KIND: ObjectKind = ObjectKind::HandlerTable;
+impl GcAlloc for HandlerTable {
     type Init<'a> = HandlerTableInit<'a>;
+    const VTABLE: &'static ObjectVtable = &HANDLER_TABLE_VTABLE;
 
     fn layout_for(config: &Self::Init<'_>) -> Layout {
         Self::layout_for(config.entries.len())

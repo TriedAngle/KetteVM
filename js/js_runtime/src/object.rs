@@ -1,8 +1,8 @@
 //! ES 20.1: the Object constructor, statics, and prototype methods.
 use crate::JSRuntime;
 use vm_core::{
-    Args, BaseObject, CallInfo, Compare, Convert, DenseString, Dynamic, Errors, Handle,
-    HandleScope, HandleSlice, Heap, HostCtx, NativeIndex, PartialDescriptor, Result, Symbol,
+    Args, CallInfo, Compare, Convert, DenseString, Dynamic, Errors, Handle, HandleScope,
+    HandleSlice, Heap, HostCtx, NativeIndex, Object, PartialDescriptor, Result, Symbol,
     ThreadState, VM, Value, VmError, bail,
 };
 
@@ -69,11 +69,11 @@ fn object_to_string<'a>(
         } else {
             receiver
         };
-        let Some(default_tag) = BaseObject::builtin_tag(heap, object.get(heap)) else {
+        let Some(default_tag) = Object::builtin_tag(heap, object.get(heap)) else {
             bail!(heap, state, VmError::RevokedProxy);
         };
         let symbol = known.to_string_tag_symbol.get_handle(heap, &scope).erase();
-        let tag = scope.handle(BaseObject::get_property(
+        let tag = scope.handle(Object::get_property(
             vm,
             heap,
             state,
@@ -106,7 +106,7 @@ fn object_constructor<'a>(
             && !is_native_function(heap, new_target.get(heap), object_index)
         {
             let map = vm.known().object_initial_map.get_handle(heap, &scope);
-            let object = BaseObject::create_from_constructor(
+            let object = Object::create_from_constructor(
                 vm,
                 heap,
                 state,
@@ -137,7 +137,7 @@ fn object_constructor<'a>(
 
 fn is_native_function(heap: &Heap, value: Value<'_>, index: NativeIndex) -> bool {
     value
-        .as_base_object(heap)
+        .as_object(heap)
         .and_then(|object| object.callable_info(heap))
         .and_then(|info| info.native_index(heap))
         == Some(index)
@@ -156,7 +156,7 @@ fn object_get_prototype_of<'a>(
     } = ctx;
     let value = args.get_handle(heap, 0);
     state.handle_scope(|scope| {
-        let proto = BaseObject::get_prototype_of(vm, heap, state, &scope, value)?;
+        let proto = Object::get_prototype_of(vm, heap, state, &scope, value)?;
         Ok(proto.get(heap))
     })
 }
@@ -174,7 +174,7 @@ fn object_proto_get<'a>(
     } = ctx;
     let value = call.receiver;
     state.handle_scope(|scope| {
-        let proto = BaseObject::get_prototype_of(vm, heap, state, &scope, value)?;
+        let proto = Object::get_prototype_of(vm, heap, state, &scope, value)?;
         Ok(proto.get(heap))
     })
 }
@@ -205,7 +205,7 @@ fn object_proto_set<'a>(
     if receiver.get(heap).is_primitive(heap) {
         return Ok(vm.known().undefined.get(heap).erase());
     }
-    let status = BaseObject::set_prototype_of(vm, heap, state, receiver, proto)?;
+    let status = Object::set_prototype_of(vm, heap, state, receiver, proto)?;
     if !status {
         bail!(heap, state, VmError::ProxySetPrototypeOfFalse);
     }
@@ -235,7 +235,7 @@ fn object_create<'a>(
         let obj = heap
             .new_object(&scope, map, HandleSlice::EMPTY)
             .as_handle(&scope);
-        if let Err(err) = BaseObject::set_prototype_ordinary(heap, &scope, obj, proto) {
+        if let Err(err) = Object::set_prototype_ordinary(heap, &scope, obj, proto) {
             bail!(heap, state, err);
         }
         let properties = args.get_handle(heap, 1);
@@ -263,12 +263,12 @@ fn object_has_own_property<'a>(
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         // ToPropertyKey precedes ToObject (ES 20.1.3.2 steps 1-2)
         let raw_key = args.get_handle(heap, 0);
-        let key = BaseObject::to_property_key(vm, heap, state, raw_key)?;
+        let key = Object::to_property_key(vm, heap, state, raw_key)?;
         let key = scope.handle(key).erase();
         let receiver = call.receiver;
         let receiver = Convert::to_object(vm, heap, state, &scope, receiver)?;
         let found =
-            BaseObject::get_own_property(vm, heap, state, &scope, receiver.erase(), key)?.is_some();
+            Object::get_own_property(vm, heap, state, &scope, receiver.erase(), key)?.is_some();
         Ok(Convert::boolean(heap, found))
     })
 }
@@ -287,12 +287,12 @@ fn object_property_is_enumerable<'a>(
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         // ToPropertyKey precedes ToObject (ES 20.1.3.4 steps 1-2)
         let raw_key = args.get_handle(heap, 0);
-        let key = BaseObject::to_property_key(vm, heap, state, raw_key)?;
+        let key = Object::to_property_key(vm, heap, state, raw_key)?;
         let key = scope.handle(key).erase();
         let receiver = call.receiver;
         let receiver = Convert::to_object(vm, heap, state, &scope, receiver)?;
         let enumerable =
-            match BaseObject::get_own_property(vm, heap, state, &scope, receiver.erase(), key)? {
+            match Object::get_own_property(vm, heap, state, &scope, receiver.erase(), key)? {
                 Some(own) => own.is_enumerable(),
                 None => false,
             };
@@ -316,7 +316,7 @@ fn object_get_own_property_names<'a>(
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         // GetOwnPropertyKeys starts with ToObject (ES 20.1.2.11.1)
         let target = Convert::to_object(vm, heap, state, &scope, value)?;
-        let keys = BaseObject::own_property_keys(vm, heap, state, &scope, target.erase())?;
+        let keys = Object::own_property_keys(vm, heap, state, &scope, target.erase())?;
         let mut names: Vec<Handle<'_, Dynamic>> = Vec::with_capacity(keys.len());
         for key in keys {
             let value = key.get(heap);
@@ -352,14 +352,14 @@ fn object_get_own_property_descriptor<'a>(
         let raw_target = args.get_handle(heap, 0);
         let target = Convert::to_object(vm, heap, state, &scope, raw_target)?;
         let raw_key = args.get_handle(heap, 1);
-        let key = BaseObject::to_property_key(vm, heap, state, raw_key)?;
+        let key = Object::to_property_key(vm, heap, state, raw_key)?;
         let key = scope.handle(key).erase();
-        let Some(own) = BaseObject::get_own_property(vm, heap, state, &scope, target.erase(), key)?
+        let Some(own) = Object::get_own_property(vm, heap, state, &scope, target.erase(), key)?
         else {
             return Ok(vm.known().undefined.get(heap).erase());
         };
         let partial = PartialDescriptor::from(&own);
-        Ok(BaseObject::from_property_descriptor(heap, &scope, &partial)?.get(heap))
+        Ok(Object::from_property_descriptor(heap, &scope, &partial)?.get(heap))
     })
 }
 
@@ -371,15 +371,15 @@ fn define_properties<'s>(
     heap: &mut Heap,
     state: &ThreadState,
     scope: &'s HandleScope<'_>,
-    obj: Handle<'_, BaseObject>,
+    obj: Handle<'_, Object>,
     properties: Handle<'_, Dynamic>,
 ) -> Result<()> {
     let properties = Convert::to_object(vm, heap, state, scope, properties)?.erase();
-    let keys = BaseObject::own_property_keys(vm, heap, state, scope, properties)?;
+    let keys = Object::own_property_keys(vm, heap, state, scope, properties)?;
     let mut descriptors: Vec<(Handle<'s, Dynamic>, PartialDescriptor<'s>)> =
         Vec::with_capacity(keys.len());
     for key in keys {
-        let Some(current) = BaseObject::get_own_property(vm, heap, state, scope, properties, key)?
+        let Some(current) = Object::get_own_property(vm, heap, state, scope, properties, key)?
         else {
             continue;
         };
@@ -387,14 +387,14 @@ fn define_properties<'s>(
             continue;
         }
         let desc_obj =
-            BaseObject::get_property(vm, heap, state, vm_core::GetRequest::new(properties, key))?;
+            Object::get_property(vm, heap, state, vm_core::GetRequest::new(properties, key))?;
         let desc_obj = scope.handle(desc_obj);
-        let partial = BaseObject::to_property_descriptor(vm, heap, state, scope, desc_obj)?;
+        let partial = Object::to_property_descriptor(vm, heap, state, scope, desc_obj)?;
         descriptors.push((key, partial));
     }
     let obj = scope.handle(obj.get(heap).erase());
     for (key, partial) in descriptors {
-        BaseObject::define_property_or_throw(
+        Object::define_property_or_throw(
             vm,
             heap,
             state,
@@ -426,7 +426,7 @@ fn object_define_properties<'a>(
             bail!(heap, state, VmError::CannotDefineOnPrimitive);
         }
         let obj = scope
-            .cast::<BaseObject>(heap, obj.get(heap))
+            .cast::<Object>(heap, obj.get(heap))
             .expect("checked to be an object");
         let properties = args.get_handle(heap, 1);
         define_properties(vm, heap, state, &scope, obj, properties)?;
@@ -435,7 +435,7 @@ fn object_define_properties<'a>(
 }
 
 // TODO: implement Reflect.defineProperty (ES 28.1.3.3) on top of
-// BaseObject::define_property.
+// Object::define_property.
 /// `Object.defineProperty ( obj, key, attrs )`
 /// [ES 20.1.2.4](https://tc39.es/ecma262/#sec-object.defineproperty)
 /// ToPropertyDescriptor + [[DefineOwnProperty]] through the
@@ -455,9 +455,9 @@ fn object_define_property<'a>(
         if target.get(heap).is_primitive(heap) {
             bail!(heap, state, VmError::CannotDefineOnPrimitive);
         }
-        let key = scope.handle(BaseObject::to_property_key(vm, heap, state, key)?);
-        let descriptor = BaseObject::to_property_descriptor(vm, heap, state, &scope, attrs)?;
-        BaseObject::define_property_or_throw(
+        let key = scope.handle(Object::to_property_key(vm, heap, state, key)?);
+        let descriptor = Object::to_property_descriptor(vm, heap, state, &scope, attrs)?;
+        Object::define_property_or_throw(
             vm,
             heap,
             state,
@@ -501,7 +501,7 @@ fn object_set_prototype_of<'a>(
             return Ok(obj.get(heap));
         }
 
-        let status = BaseObject::set_prototype_of(vm, heap, state, obj, proto)?;
+        let status = Object::set_prototype_of(vm, heap, state, obj, proto)?;
         if !status {
             bail!(heap, state, VmError::ProxySetPrototypeOfFalse);
         }
@@ -528,7 +528,7 @@ fn object_prevent_extensions<'a>(
         if !target.get(heap).is_object(heap) {
             return Ok(target.get(heap)); // primitives returned unchanged
         }
-        let v = BaseObject::prevent_extensions(vm, heap, state, target)?;
+        let v = Object::prevent_extensions(vm, heap, state, target)?;
         if !v {
             Err(Errors::throw(heap, state, VmError::NotExtensible))
         } else {
@@ -567,7 +567,7 @@ fn object_is_extensible<'a>(
     if !obj.get(heap).is_object(heap) {
         return Ok(Convert::boolean(heap, false));
     }
-    let extensible = BaseObject::is_extendable(vm, heap, state, obj)?;
+    let extensible = Object::is_extendable(vm, heap, state, obj)?;
     Ok(Convert::boolean(heap, extensible))
 }
 
@@ -585,15 +585,14 @@ fn set_integrity_level(
     target: Handle<'_, Dynamic>,
     frozen: bool,
 ) -> Result<bool> {
-    let status = BaseObject::prevent_extensions(vm, heap, state, target)?;
+    let status = Object::prevent_extensions(vm, heap, state, target)?;
     if !status {
         return Ok(false);
     }
     let target = scope.handle(target.get(heap));
-    let keys = BaseObject::own_property_keys(vm, heap, state, scope, target)?;
+    let keys = Object::own_property_keys(vm, heap, state, scope, target)?;
     for key in keys {
-        let Some(current) = BaseObject::get_own_property(vm, heap, state, scope, target, key)?
-        else {
+        let Some(current) = Object::get_own_property(vm, heap, state, scope, target, key)? else {
             continue;
         };
         let partial = if frozen && current.is_data_descriptor() {
@@ -608,7 +607,7 @@ fn set_integrity_level(
                 ..PartialDescriptor::default()
             }
         };
-        BaseObject::define_property_or_throw(
+        Object::define_property_or_throw(
             vm,
             heap,
             state,
@@ -633,13 +632,12 @@ fn test_integrity_level(
     target: Handle<'_, Dynamic>,
     frozen: bool,
 ) -> Result<bool> {
-    if BaseObject::is_extendable(vm, heap, state, target)? {
+    if Object::is_extendable(vm, heap, state, target)? {
         return Ok(false);
     }
-    let keys = BaseObject::own_property_keys(vm, heap, state, scope, target)?;
+    let keys = Object::own_property_keys(vm, heap, state, scope, target)?;
     for key in keys {
-        let Some(current) = BaseObject::get_own_property(vm, heap, state, scope, target, key)?
-        else {
+        let Some(current) = Object::get_own_property(vm, heap, state, scope, target, key)? else {
             continue;
         };
         if current.is_configurable() {

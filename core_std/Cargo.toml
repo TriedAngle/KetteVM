@@ -1,0 +1,8 @@
+[package]
+name = "core_std"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+libc = { workspace = true }
+vm_core = { path = "../vm_core" }

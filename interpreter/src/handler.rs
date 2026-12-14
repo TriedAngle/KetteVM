@@ -89,12 +89,12 @@ pub fn op_test_type(frame: Frame) {
             let heap = frame.ctx().heap_mut();
             let value = frame.regs().get(frame.signed::<0>(), heap);
             if value
-                .as_base_object(heap)
+                .as_object(heap)
                 .is_some_and(|object| object.is_array_exotic(heap))
             {
                 return true;
             }
-            let Some(object) = value.as_object() else {
+            let Some(object) = value.as_heap_object() else {
                 return false;
             };
             let object = scope.handle(object);
@@ -104,7 +104,7 @@ pub fn op_test_type(frame: Frame) {
                 .into_array
                 .get_handle(heap, &scope)
                 .erase();
-            BaseObject::has_property(vm, heap, state, object.erase(), name).unwrap_or(false)
+            Object::has_property(vm, heap, state, object.erase(), name).unwrap_or(false)
         });
         frame.set_acc(if same {
             roots.true_object.get_value(frame.ctx().heap())
@@ -118,7 +118,7 @@ pub fn op_test_type(frame: Frame) {
     let ty = frame.regs().get(frame.signed::<1>(), heap);
     let kind = frame.unsigned::<2>();
     let same = if kind == TestTypeKind::Object as usize {
-        value.as_object().is_some()
+        value.as_heap_object().is_some()
             && StringRef::try_from(heap, value).is_none()
             && value != roots.null.get_value(heap)
             && value != roots.undefined.get_value(heap)
@@ -126,7 +126,7 @@ pub fn op_test_type(frame: Frame) {
             && value != roots.false_object.get_value(heap)
     } else if kind == TestTypeKind::Array as usize {
         value
-            .as_base_object(heap)
+            .as_object(heap)
             .is_some_and(|object| object.is_array_exotic(heap))
     } else if kind == TestTypeKind::String as usize {
         StringRef::try_from(heap, value).is_some()
@@ -141,7 +141,7 @@ pub fn op_test_type(frame: Frame) {
     } else if kind == TestTypeKind::Function as usize {
         value.is_callable(heap)
     } else if kind == TestTypeKind::User as usize {
-        match (value.as_object(), ty.as_object()) {
+        match (value.as_heap_object(), ty.as_heap_object()) {
             (Some(value), Some(ty)) => value.map(heap).ptr_eq(ty.map(heap)),
             _ => false,
         }
@@ -169,32 +169,22 @@ pub fn op_load_length(frame: Frame) {
         if let Some(string) = StringRef::try_from(heap, value) {
             return Ok(Smi::new(string.len() as i64).into_value());
         }
-        let Some(object) = value.as_object() else {
+        let Some(object) = value.as_heap_object() else {
             return Ok(roots.undefined.get_value(heap));
         };
         let object = scope.handle(object);
-        if let Some(base) = object.get(heap).cast::<BaseObject>(heap)
+        if let Some(base) = object.get(heap).cast::<Object>(heap)
             && base.is_array_exotic(heap)
         {
             return Ok(Smi::new(base.length() as i64).into_value());
         }
         let length = heap.known().strings.length.get_handle(heap, &scope).erase();
-        if BaseObject::has_property(vm, heap, state, object.erase(), length)? {
-            return BaseObject::get_property(
-                vm,
-                heap,
-                state,
-                GetRequest::new(object.erase(), length),
-            );
+        if Object::has_property(vm, heap, state, object.erase(), length)? {
+            return Object::get_property(vm, heap, state, GetRequest::new(object.erase(), length));
         }
         let size = vm.interner().intern_str(heap, &scope, "size").erase();
-        if BaseObject::has_property(vm, heap, state, object.erase(), size)? {
-            return BaseObject::get_property(
-                vm,
-                heap,
-                state,
-                GetRequest::new(object.erase(), size),
-            );
+        if Object::has_property(vm, heap, state, object.erase(), size)? {
+            return Object::get_property(vm, heap, state, GetRequest::new(object.erase(), size));
         }
         Ok(roots.undefined.get_value(heap))
     });
@@ -269,7 +259,7 @@ fn global_load_slow<'a>(
     heap: &'a Heap,
     vector: Option<HeapRef<'a, FeedbackVector>>,
     fb_slot: usize,
-    global: HeapRef<'a, BaseObject>,
+    global: HeapRef<'a, Object>,
 ) -> GlobalLoadFast<'a> {
     let Some(vector) = vector else {
         return GlobalLoadFast::Miss;
@@ -383,7 +373,7 @@ pub fn op_load_keyed_property(frame: Frame) {
     if let Some(idx) = frame.acc().to_i64()
         && idx >= 0
     {
-        if let Some(obj) = recv.as_object()
+        if let Some(obj) = recv.as_heap_object()
             && let Some(v) = obj.element_value_array(heap, idx as usize)
         {
             frame.set_acc(v);
@@ -408,7 +398,7 @@ pub fn op_load_own_slot_or_hole(frame: Frame) {
     let name = frame.ctx().constants_ref(heap).at(heap, name_idx).as_name();
     let hole = heap.known().the_hole.get(heap).erase();
     let mut result = hole;
-    if let Some(object) = value.as_base_object(heap) {
+    if let Some(object) = value.as_object(heap) {
         if let Some(dict) = object.property_dictionary(heap) {
             if let Some(entry) = dict.find(heap, name) {
                 let details = dict.details_at(heap, entry);
@@ -438,7 +428,7 @@ pub fn op_own_slot_count(frame: Frame) {
     let heap = frame.ctx().heap();
     let value = frame.regs().get(frame.signed::<0>(), heap);
     let count = value
-        .as_base_object(heap)
+        .as_object(heap)
         .map(|object| {
             if let Some(dict) = object.property_dictionary(heap) {
                 let mut count = 0;
@@ -480,7 +470,7 @@ pub fn op_load_indexed(frame: Frame) {
             && idx >= 0
         {
             element_index = Some(idx as usize);
-            if let Some(obj) = recv.as_object()
+            if let Some(obj) = recv.as_heap_object()
                 && let Some(v) = obj.element_value_array(heap, idx as usize)
             {
                 frame.set_acc(v);
@@ -537,7 +527,7 @@ pub fn op_load_indexed_or_hole(frame: Frame) {
     let key = frame.acc();
     let result = if let Some(index) = key.to_i64()
         && index >= 0
-        && let Some(object) = recv.as_base_object(heap)
+        && let Some(object) = recv.as_object(heap)
     {
         if let Some(value) = object.element_value(heap, index as usize) {
             value
@@ -581,7 +571,7 @@ pub fn op_load_keyed_property_reg(frame: Frame) {
     if let Some(idx) = key.to_i64()
         && idx >= 0
     {
-        if let Some(obj) = recv.as_object()
+        if let Some(obj) = recv.as_heap_object()
             && let Some(v) = obj.element_value_array(heap, idx as usize)
         {
             frame.set_acc(v);
@@ -604,7 +594,7 @@ pub fn op_load_element_imm(frame: Frame) {
     let recv = frame.regs().get(frame.signed::<0>(), heap);
     let idx = frame.unsigned::<1>();
     let fb = frame.unsigned::<2>();
-    if let Some(obj) = recv.as_object()
+    if let Some(obj) = recv.as_heap_object()
         && let Some(v) = obj.element_value_array(heap, idx)
     {
         frame.set_acc(v);
@@ -1473,7 +1463,7 @@ pub fn op_test_reference_equal(frame: Frame) {
 #[handler(TestTypeof)]
 pub fn op_test_typeof(frame: Frame) {
     let heap = frame.ctx().heap();
-    frame.set_acc(BaseObject::type_of(heap, frame.acc()));
+    frame.set_acc(Object::type_of(heap, frame.acc()));
     next!()
 }
 
@@ -1491,7 +1481,7 @@ pub fn op_array_slice(frame: Frame) {
     let result = state.handle_scope(|scope| {
         let heap = frame.ctx().heap_mut();
         let value = frame.regs().get(frame.signed::<0>(), heap);
-        let Some(object) = value.as_base_object(heap) else {
+        let Some(object) = value.as_object(heap) else {
             return heap.known().the_hole.get(heap).erase();
         };
         if !object.is_array_exotic(heap) {
@@ -1514,11 +1504,11 @@ pub fn op_array_slice(frame: Frame) {
             return heap.new_array(&scope, values).erase();
         }
         let result = scope.handle(heap.new_array_with_capacity(&scope, count));
-        BaseObject::set_array_length(heap, &scope, &result, count);
+        Object::set_array_length(heap, &scope, &result, count);
         for index in 0..count {
             if let Some(value) = source.get(heap).as_ref().element_value(heap, from + index) {
                 let value = scope.handle(value);
-                BaseObject::store_array_element(heap, &scope, &result, index, &value);
+                Object::store_array_element(heap, &scope, &result, index, &value);
             }
         }
         result.get(heap).erase()
@@ -1836,7 +1826,7 @@ pub fn op_create_closure(frame: Frame) {
                 }
             }
         };
-        let closure = BaseObject::create_closure_with_map(heap, &scope, info, context, map);
+        let closure = Object::create_closure_with_map(heap, &scope, info, context, map);
         Ok(closure.erase())
     });
     reenter!(pc, v)
@@ -1975,7 +1965,7 @@ pub fn op_finalize_object_literal(frame: Frame) {
     let state = frame.ctx().state();
     let heap = frame.ctx().heap();
     if let Some(vector) = state.stack().feedback_handle(heap, base)
-        && let Some(obj) = frame.regs().get(obj_reg, heap).as_object()
+        && let Some(obj) = frame.regs().get(obj_reg, heap).as_heap_object()
     {
         let vector = vector.get(heap);
         let map = obj.map(heap);

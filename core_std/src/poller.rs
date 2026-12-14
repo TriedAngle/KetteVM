@@ -1,8 +1,8 @@
-use crate::{
-    Args, BaseObject, CallInfo, Errors, HandleSlice, Heap, HostCtx, KetteTools, Map, MapInit,
-    MapKind, Result as VmResult, SetupError, SlotFlags, Smi, VM, Value, VmError, bail,
-};
 use std::io;
+use vm_core::{
+    Args, CallInfo, Errors, HandleSlice, Heap, HostCtx, KetteTools, Map, MapInit, MapKind, Object,
+    Result as VmResult, SetupError, SlotFlags, Smi, VM, Value, VmError, bail,
+};
 
 pub const OP_ADD: i64 = 1;
 pub const OP_DEL: i64 = 2;
@@ -31,12 +31,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             .get_handle(heap, &scope)
             .erase();
         let map = heap.allocate_handle::<Map>(
-            MapInit {
-                kind: MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                value_slot_count: 0,
-                descriptors: &[],
-                prototype,
-            },
+            MapInit::object(MapKind::OBJECT.union(MapKind::EXTENDABLE), &[], prototype),
             &scope,
         );
         let namespace = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
@@ -50,7 +45,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             ("setNonBlocking", nonblocking, 1),
         ];
         for (name, index, arity) in methods {
-            BaseObject::install_method(vm, heap, &scope, namespace, name, index, arity);
+            Object::install_method(vm, heap, &scope, namespace, name, index, arity);
         }
 
         let constants = [
@@ -64,10 +59,10 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
         ];
         for (name, value) in constants {
             let value = scope.handle(Smi::new(value).into_value());
-            BaseObject::install_data(vm, heap, &scope, namespace, name, value, SlotFlags::DATA);
+            Object::install_data(vm, heap, &scope, namespace, name, value, SlotFlags::DATA);
         }
 
-        BaseObject::install_data(
+        Object::install_data(
             vm,
             heap,
             &scope,

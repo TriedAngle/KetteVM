@@ -1,14 +1,15 @@
 use crate::{
-    AccessorPair, Atom, AtomicGcSlot, CValue, CallableInfoObject, Code, ContextObject, Convert,
-    DETAILS_ACCESSOR, DETAILS_CONFIGURABLE, DETAILS_DATA, DETAILS_ENUMERABLE, DETAILS_WRITABLE,
-    DenseString, Dynamic, EdgeVisitable, ElementsKind, FixedArray, Float, FunctionDataVal,
-    FunctionKind, GcObject, GcSlot, Handle, HandleScope, HandleSlice, Header, Heap, HeapObject,
-    HeapObjectRaw, HeapRef, Hint, HostCtx, Key, Map, MapInit, MapKind, Name, NameDictionary,
-    NativeIndex, NumberDictionary, NumberDictionaryInit, Object, ObjectKind, PropertyDescriptor,
-    Prototype, RawValue, Result, SlotName, Smi, StringRef, Symbol, ThreadState, VM, Value, Visitor,
-    VmError, WrapperKind, bail, errors::Errors,
+    AccessorPair, Atom, AtomicGcSlot, CallableInfoInit, CallableInfoObject, Code, ContextObject,
+    Convert, DETAILS_ACCESSOR, DETAILS_CONFIGURABLE, DETAILS_DATA, DETAILS_ENUMERABLE,
+    DETAILS_WRITABLE, DenseString, Dynamic, EdgeVisitable, ElementsKind, FixedArray, Float,
+    FunctionDataVal, FunctionKind, GcAlloc, GcAllocRaw, GcObject, GcSlot, Handle, HandleScope,
+    HandleSlice, Header, Heap, HeapObject, HeapRef, Hint, HostCtx, Key, Map, MapInit, MapKind,
+    Name, NameDictionary, NativeIndex, NumberDictionary, NumberDictionaryInit, ObjectVtable,
+    PropertyDescriptor, Prototype, RawValue, Result, SlotFlags, SlotName, Smi, StringRef, Symbol,
+    ThreadState, VM, Value, Visitor, VmError, WrapperKind, bail, errors::Errors, mode_from_strict,
 };
 use core::alloc::Layout;
+use core::ptr::NonNull;
 
 macro_rules! build_closure {
     ($heap:expr, $scope:expr, $info:expr, $context:expr, $map:expr) => {{
@@ -39,7 +40,7 @@ macro_rules! build_closure {
         let length_key = heap.known().strings.length.get_handle(heap, scope);
         let name_key = heap.known().strings.name.get_handle(heap, scope);
         assert!(
-            BaseObject::define_own_property_ordinary(
+            Object::define_own_property_ordinary(
                 heap,
                 scope,
                 function,
@@ -54,7 +55,7 @@ macro_rules! build_closure {
             "fresh closure accepts length"
         );
         assert!(
-            BaseObject::define_own_property_ordinary(
+            Object::define_own_property_ordinary(
                 heap,
                 scope,
                 function,
@@ -77,7 +78,7 @@ macro_rules! build_closure {
             let constructor = heap.known().strings.constructor.get_handle(heap, scope);
             let prototype = heap.known().strings.prototype.get_handle(heap, scope);
             assert!(
-                BaseObject::define_own_property_ordinary(
+                Object::define_own_property_ordinary(
                     heap,
                     scope,
                     proto,
@@ -92,7 +93,7 @@ macro_rules! build_closure {
                 "fresh prototype accepts constructor"
             );
             assert!(
-                BaseObject::define_own_property_ordinary(
+                Object::define_own_property_ordinary(
                     heap,
                     scope,
                     function,
@@ -121,7 +122,7 @@ pub enum SetApplied {
 }
 
 #[repr(C)]
-pub struct BaseObject {
+pub struct Object {
     pub header: Header,
     pub slots: GcSlot<FixedArray>,
     /// Dense elements are a `FixedArray`; dictionary elements are a
@@ -132,19 +133,19 @@ pub struct BaseObject {
     pub identity_hash: AtomicGcSlot<Smi>,
 }
 
-impl Object {
+impl HeapObject {
     #[inline(always)]
     pub fn element_value_array<'h>(&self, heap: &'h Heap, i: usize) -> Option<Value<'h>> {
         let kind = self.map(heap).kind();
-        if !kind.is_array() {
+        if !kind.is_array() || !kind.is_dense_elements() {
             return None;
         }
-        // Safety: `MapKind::ARRAY` is exclusively used by `BaseObject`.
-        let obj = unsafe { &*(self as *const Object as *const BaseObject) };
+        // Safety: `MapKind::ARRAY` is exclusively used by `Object`.
+        let obj = unsafe { &*(self as *const HeapObject as *const Object) };
         if i >= obj.length() {
             return None;
         }
-        let elements = obj.elements_array_with_kind(heap, kind)?;
+        let elements = obj.dense_elements_unchecked(heap);
         if i >= elements.len() {
             return None;
         }
@@ -156,21 +157,23 @@ impl Object {
     }
 }
 
-impl BaseObject {
+impl Object {
+    pub const VTABLE: &'static ObjectVtable = &OBJECT_VTABLE;
+
     pub fn layout_for() -> Layout {
         Layout::new::<Self>()
     }
 
     #[inline(always)]
     pub fn callable_info<'h>(&self, heap: &'h Heap) -> Option<HeapRef<'h, CallableInfoObject>> {
-        let kind = self.map(heap).kind();
+        let map = self.map(heap);
+        let kind = map.kind();
         if !kind.is_callable() || kind.is_bound() || kind.is_proxy() {
             return None;
         }
-        if kind.is_kind(ObjectKind::CValue) {
-            // Safety: the map kind is the type witness.
-            let value = unsafe { &*(self as *const BaseObject as *const CValue) };
-            return value.callable(heap);
+        if kind.is_custom_callable() {
+            let ptr = NonNull::from(self).cast::<HeapObject>();
+            return unsafe { HeapRef::from_non_null(ptr) }.custom_callable_info(heap);
         }
         self.slots(heap)
             .at(heap, 0)
@@ -232,21 +235,26 @@ impl BaseObject {
     }
 
     #[inline(always)]
+    fn dense_elements_unchecked<'h>(&self, heap: &'h Heap) -> HeapRef<'h, FixedArray> {
+        let raw = self.elements.get(heap);
+        debug_assert!(raw.get_as::<FixedArray>(heap).is_some());
+        unsafe {
+            raw.as_heap_object()
+                .unwrap_unchecked()
+                .cast_unchecked::<FixedArray>()
+        }
+    }
+
+    #[inline(always)]
     pub fn elements_array_with_kind<'h>(
         &self,
         heap: &'h Heap,
         kind: MapKind,
     ) -> Option<HeapRef<'h, FixedArray>> {
-        if !kind.is_receiver() || kind.is_proxy() || !kind.is_dense_elements() {
+        if !kind.is_receiver() || !kind.is_dense_elements() {
             return None;
         }
-        let raw = self.elements.get(heap);
-        debug_assert!(raw.get_as::<FixedArray>(heap).is_some());
-        Some(unsafe {
-            raw.as_object()
-                .unwrap_unchecked()
-                .cast_unchecked::<FixedArray>()
-        })
+        Some(self.dense_elements_unchecked(heap))
     }
 
     #[inline(always)]
@@ -257,22 +265,18 @@ impl BaseObject {
     #[inline(always)]
     pub fn element_dictionary<'h>(&self, heap: &'h Heap) -> Option<HeapRef<'h, NumberDictionary>> {
         let kind = self.map(heap).kind();
-        if !kind.is_receiver() || kind.is_proxy() || !kind.is_dictionary_elements() {
+        if !kind.is_receiver() || !kind.is_dictionary_elements() {
             return None;
         }
         let raw = self.elements.get(heap);
         Some(unsafe {
-            raw.as_object()
+            raw.as_heap_object()
                 .unwrap_unchecked()
                 .cast_unchecked::<NumberDictionary>()
         })
     }
 
-    pub fn promote_holey(
-        heap: &mut Heap,
-        scope: &HandleScope<'_>,
-        receiver: &Handle<'_, BaseObject>,
-    ) {
+    pub fn promote_holey(heap: &mut Heap, scope: &HandleScope<'_>, receiver: &Handle<'_, Object>) {
         let obj = receiver.get(heap);
         if obj.map(heap).kind().elements() != ElementsKind::Packed {
             return;
@@ -390,14 +394,14 @@ impl BaseObject {
 
 pub enum CallTarget<'h> {
     Bytecode {
-        target: HeapRef<'h, BaseObject>,
+        target: HeapRef<'h, Object>,
         info: HeapRef<'h, CallableInfoObject>,
         context: HeapRef<'h, ContextObject>,
         code: HeapRef<'h, Code>,
         kind: FunctionKind,
     },
     Native(NativeIndex),
-    Proxy(HeapRef<'h, Object>),
+    Proxy(HeapRef<'h, HeapObject>),
     Bound {
         target: Value<'h>,
         bound_this: Value<'h>,
@@ -408,14 +412,14 @@ pub enum CallTarget<'h> {
 impl<'h> Value<'h> {
     #[inline]
     pub fn is_callable(self, heap: &Heap) -> bool {
-        let Some(obj) = self.as_object() else {
+        let Some(obj) = self.as_heap_object() else {
             return false;
         };
         obj.map(heap).kind().is_callable()
     }
 
     pub fn private_find(self, heap: &'h Heap, key: Value<'h>) -> Option<&'h GcSlot> {
-        let o = self.get_as::<BaseObject>(heap)?;
+        let o = self.get_as::<Object>(heap)?;
         if let Some(dict) = o.property_dictionary(heap) {
             let entry = dict.find(heap, key.as_name())?;
             if dict.is_accessor_at(heap, entry) {
@@ -433,7 +437,7 @@ impl<'h> Value<'h> {
     }
 
     pub fn private_set(self, heap: &'h Heap, key: Value<'h>, value: Value<'h>) -> bool {
-        let Some(o) = self.get_as::<BaseObject>(heap) else {
+        let Some(o) = self.get_as::<Object>(heap) else {
             return false;
         };
         if let Some(dict) = o.property_dictionary(heap) {
@@ -458,21 +462,19 @@ impl<'h> Value<'h> {
 
     #[inline(always)]
     pub fn store_array_element_in_place(self, heap: &Heap, i: usize, value: Value<'_>) -> bool {
-        let Some(any) = self.as_object() else {
+        let Some(any) = self.as_heap_object() else {
             return false;
         };
         let kind = any.map(heap).kind();
         if !kind.is_array() || !kind.is_dense_elements() {
             return false;
         }
-        // Safety: `MapKind::ARRAY` is exclusively used by `BaseObject`.
-        let obj = unsafe { any.cast_unchecked::<BaseObject>() };
+        // Safety: `MapKind::ARRAY` is exclusively used by `Object`.
+        let obj = unsafe { any.cast_unchecked::<Object>() };
         if i >= obj.length() {
             return false;
         }
-        let Some(elements) = obj.elements_array_with_kind(heap, kind) else {
-            return false;
-        };
+        let elements = obj.dense_elements_unchecked(heap);
         if i >= elements.len() {
             return false;
         }
@@ -486,7 +488,7 @@ impl<'h> Value<'h> {
 
     #[inline(always)]
     pub fn call_target(self, heap: &'h Heap) -> Option<CallTarget<'h>> {
-        let any = self.as_object()?;
+        let any = self.as_heap_object()?;
         let map = any.map(heap);
         let kind = map.kind();
         if kind.is_proxy() {
@@ -499,15 +501,11 @@ impl<'h> Value<'h> {
             let parent = any.callable_parent(heap)?;
             return parent.erase().call_target(heap);
         }
-        if kind.is_kind(ObjectKind::CValue) {
-            let value = unsafe { any.cast_unchecked::<CValue>() };
-            return value
-                .callable(heap)
-                .and_then(|info| info.native_index(heap))
-                .map(CallTarget::Native);
+        if kind.is_custom_callable() {
+            return any.custom_call_target(heap);
         }
-        // Safety: non-proxy, non-CValue callables are BaseObject-laid-out.
-        let obj = unsafe { any.cast_unchecked::<BaseObject>() };
+        // Safety: non-proxy, non-custom callables are Object-laid-out.
+        let obj = unsafe { any.cast_unchecked::<Object>() };
         if kind.is_bound() {
             let slots = obj.slots(heap);
             return Some(CallTarget::Bound {
@@ -517,14 +515,14 @@ impl<'h> Value<'h> {
             });
         }
         let slots = obj.slots(heap);
-        let info_obj = slots.at(heap, 0).as_object()?;
+        let info_obj = slots.at(heap, 0).as_heap_object()?;
         debug_assert!(info_obj.is::<CallableInfoObject>(heap));
         let info = unsafe { info_obj.cast_unchecked::<CallableInfoObject>() };
         let code = match info.function_data(heap) {
             FunctionDataVal::Native(index) => return Some(CallTarget::Native(index)),
             FunctionDataVal::Code(code) => code,
         };
-        let context_obj = slots.at(heap, 1).as_object()?;
+        let context_obj = slots.at(heap, 1).as_heap_object()?;
         debug_assert!(context_obj.is::<ContextObject>(heap));
         let context = unsafe { context_obj.cast_unchecked::<ContextObject>() };
         let kind = info.function_kind();
@@ -538,11 +536,11 @@ impl<'h> Value<'h> {
     }
 }
 
-impl BaseObject {
+impl Object {
     pub fn store_array_element(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
-        receiver: &Handle<'_, BaseObject>,
+        receiver: &Handle<'_, Object>,
         i: usize,
         value: &Handle<'_, Dynamic>,
     ) {
@@ -600,7 +598,7 @@ impl BaseObject {
     fn grow_elements(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
-        receiver: &Handle<'_, BaseObject>,
+        receiver: &Handle<'_, Object>,
         i: usize,
         value: &Handle<'_, Dynamic>,
         new_len: usize,
@@ -664,7 +662,7 @@ impl BaseObject {
     fn store_dictionary_element(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
-        receiver: &Handle<'_, BaseObject>,
+        receiver: &Handle<'_, Object>,
         i: usize,
         value: &Handle<'_, Dynamic>,
     ) {
@@ -715,7 +713,7 @@ impl BaseObject {
     pub fn element_own_descriptor<'s>(
         heap: &Heap,
         scope: &'s HandleScope<'_>,
-        receiver: HeapRef<'_, BaseObject>,
+        receiver: HeapRef<'_, Object>,
         i: usize,
     ) -> Option<PropertyDescriptor<'s>> {
         if let Some(v) = receiver.element_value_dense(heap, i) {
@@ -753,7 +751,7 @@ impl BaseObject {
     pub fn define_element(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
-        receiver: Handle<BaseObject>,
+        receiver: Handle<Object>,
         i: usize,
         desc: PropertyDescriptor<'_>,
         existing: Option<&PropertyDescriptor<'_>>,
@@ -835,7 +833,7 @@ impl BaseObject {
     pub fn set_array_length(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
-        receiver: &Handle<'_, BaseObject>,
+        receiver: &Handle<'_, Object>,
         new_len: usize,
     ) -> bool {
         if !receiver.get(heap).is_array_exotic(heap) {
@@ -893,7 +891,7 @@ impl BaseObject {
     pub fn normalize_elements(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
-        receiver: &Handle<'_, BaseObject>,
+        receiver: &Handle<'_, Object>,
     ) {
         let obj = receiver.get(heap);
         if obj.map(heap).kind().is_dictionary_elements() {
@@ -925,7 +923,7 @@ impl BaseObject {
     fn densify_elements(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
-        receiver: &Handle<'_, BaseObject>,
+        receiver: &Handle<'_, Object>,
         capacity: usize,
     ) {
         let obj = receiver.get(heap);
@@ -959,7 +957,7 @@ fn parent_list_callable<'h>(
     heap: &'h Heap,
     list: Value<'h>,
     visited: &mut Vec<usize>,
-) -> Option<HeapRef<'h, Object>> {
+) -> Option<HeapRef<'h, HeapObject>> {
     let pairs = list.get_as::<FixedArray>(heap)?;
     let mut i = 1;
     while i < pairs.len() {
@@ -976,14 +974,14 @@ fn callable_value<'h>(
     heap: &'h Heap,
     value: Value<'h>,
     visited: &mut Vec<usize>,
-) -> Option<HeapRef<'h, Object>> {
+) -> Option<HeapRef<'h, HeapObject>> {
     if !value.is_strong_ptr() {
         return None;
     }
     if value.get_as::<FixedArray>(heap).is_some() {
         return parent_list_callable(heap, value, visited);
     }
-    let parent = value.as_object()?;
+    let parent = value.as_heap_object()?;
     let id = parent.raw_addr() as usize;
     if visited.contains(&id) {
         return None;
@@ -999,9 +997,9 @@ fn callable_value<'h>(
     None
 }
 
-impl<'h> HeapRef<'h, Object> {
+impl<'h> HeapRef<'h, HeapObject> {
     /// First callable object reachable through parent slots, in lookup order.
-    pub fn callable_parent(self, heap: &'h Heap) -> Option<HeapRef<'h, Object>> {
+    pub fn callable_parent(self, heap: &'h Heap) -> Option<HeapRef<'h, HeapObject>> {
         let mut visited = vec![self.raw_addr() as usize];
         self.callable_parent_in(heap, &mut visited)
     }
@@ -1010,7 +1008,7 @@ impl<'h> HeapRef<'h, Object> {
         self,
         heap: &'h Heap,
         visited: &mut Vec<usize>,
-    ) -> Option<HeapRef<'h, Object>> {
+    ) -> Option<HeapRef<'h, HeapObject>> {
         let map = self.map(heap);
         let proto = map.prototype.get(heap);
         if map.is_multi_parent() {
@@ -1036,7 +1034,7 @@ fn clone_fixed_array<'s>(
     clone
 }
 
-pub struct BaseObjectInit<'a> {
+pub struct ObjectInit<'a> {
     pub map: Handle<'a, Map>,
     pub slots: Handle<'a, FixedArray>,
     pub elements: Handle<'a, FixedArray>,
@@ -1053,25 +1051,25 @@ pub struct ArgumentsCreate<'a> {
     pub throw_type_error: Handle<'a, Dynamic>,
 }
 
-pub struct BaseObjectSlotsInit<'m, 'v> {
+pub struct ObjectSlotsInit<'m, 'v> {
     pub map: Handle<'m, Map>,
     pub values: HandleSlice<'v>,
     pub elements: Handle<'m, FixedArray>,
     pub length: usize,
 }
 
-pub struct BaseObjectRawInit<'h> {
+pub struct ObjectRawInit<'h> {
     pub map: HeapRef<'h, Map>,
     pub slots: HeapRef<'h, FixedArray>,
     pub elements: HeapRef<'h, FixedArray>,
     pub length: usize,
 }
 
-impl HeapObjectRaw for BaseObject {
-    type RawInit<'h> = BaseObjectRawInit<'h>;
+impl GcAllocRaw for Object {
+    type RawInit<'h> = ObjectRawInit<'h>;
 
     fn layout_for_raw(_config: &Self::RawInit<'_>) -> Layout {
-        BaseObject::layout_for()
+        Object::layout_for()
     }
 
     #[inline(always)]
@@ -1090,7 +1088,7 @@ impl HeapObjectRaw for BaseObject {
     }
 }
 
-impl BaseObject {
+impl Object {
     #[inline]
     pub fn init_raw(
         &mut self,
@@ -1137,23 +1135,23 @@ impl BaseObject {
     }
 }
 
-unsafe impl GcObject for BaseObject {
-    const KIND_MASK: u64 = (1u64 << ObjectKind::Object as u64)
-        | (1u64 << ObjectKind::Array as u64)
-        | (1u64 << ObjectKind::ByteArray as u64)
-        | (1u64 << ObjectKind::String as u64)
-        | (1u64 << ObjectKind::Oddball as u64)
-        | (1u64 << ObjectKind::CValue as u64)
-        | (1u64 << ObjectKind::ThreadObject as u64);
+static OBJECT_VTABLE: ObjectVtable =
+    ObjectVtable::new::<Object>("Object", Some(Layout::new::<Object>()));
+
+unsafe impl GcObject for Object {
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        map.kind().has_object_layout()
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for BaseObject {
-    const KIND: ObjectKind = ObjectKind::Object;
-    type Init<'a> = BaseObjectInit<'a>;
+impl GcAlloc for Object {
+    type Init<'a> = ObjectInit<'a>;
+    const VTABLE: &'static ObjectVtable = &OBJECT_VTABLE;
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
         Self::layout_for()
@@ -1175,7 +1173,7 @@ impl HeapObject for BaseObject {
     }
 }
 
-impl EdgeVisitable for BaseObject {
+impl EdgeVisitable for Object {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
         visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit(self.slots.as_raw());
@@ -1183,18 +1181,18 @@ impl EdgeVisitable for BaseObject {
     }
 }
 
-impl BaseObject {
+impl Object {
     pub fn clone_shallow<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
         receiver: Handle<'_, Dynamic>,
-    ) -> Option<Handle<'s, BaseObject>> {
-        let source = scope.handle(receiver.get(heap).get_as::<BaseObject>(heap)?);
+    ) -> Option<Handle<'s, Object>> {
+        let source = scope.handle(receiver.get(heap).get_as::<Object>(heap)?);
         let kind = source.get(heap).map(heap).kind();
         if kind.is_proxy()
             || kind.is_bound()
             || kind.is_arguments()
-            || !matches!(kind.kind(), ObjectKind::Object | ObjectKind::Array)
+            || !kind.is_plain_object_or_array()
         {
             return None;
         }
@@ -1202,8 +1200,8 @@ impl BaseObject {
         let slots = clone_fixed_array(heap, scope, scope.handle(source.get(heap).slots(heap)));
         let length = source.get(heap).length();
         let empty = scope.handle(heap.known().empty_fixed_array.get(heap));
-        let clone = heap.allocate_handle::<BaseObject>(
-            BaseObjectInit {
+        let clone = heap.allocate_handle::<Object>(
+            ObjectInit {
                 map,
                 slots,
                 elements: empty,
@@ -1242,7 +1240,7 @@ impl BaseObject {
         scope: &HandleScope<'_>,
         info: Handle<'_, CallableInfoObject>,
         context: Handle<'_, ContextObject>,
-    ) -> HeapRef<'h, BaseObject> {
+    ) -> HeapRef<'h, Object> {
         let info_ref = info.get(heap);
         let kind = info_ref.function_kind();
         let map = scope.handle(if kind.is_class_constructor() {
@@ -1262,7 +1260,7 @@ impl BaseObject {
         info: Handle<'_, CallableInfoObject>,
         context: Handle<'_, ContextObject>,
         map: Handle<'_, Map>,
-    ) -> HeapRef<'h, BaseObject> {
+    ) -> HeapRef<'h, Object> {
         build_closure!(heap, scope, info, context, map)
     }
 
@@ -1270,14 +1268,15 @@ impl BaseObject {
         heap: &'h mut Heap,
         scope: &HandleScope<'_>,
         init: ArgumentsCreate<'_>,
-    ) -> HeapRef<'h, BaseObject> {
+    ) -> HeapRef<'h, Object> {
         let kind = MapKind::OBJECT
             .union(MapKind::EXTENDABLE)
             .union(MapKind::ARGUMENTS);
         let map = heap.allocate_handle::<Map>(
             MapInit {
+                vtable: Object::VTABLE,
                 kind,
-                value_slot_count: 1,
+                internal_slots: 1,
                 descriptors: &[],
                 prototype: heap
                     .known()
@@ -1298,7 +1297,7 @@ impl BaseObject {
         };
         let obj = scope.handle(heap.allocate_object(
             scope,
-            BaseObjectSlotsInit {
+            ObjectSlotsInit {
                 map,
                 values: scope.stage(&[parameter_map]),
                 elements,
@@ -1308,7 +1307,7 @@ impl BaseObject {
 
         let length_key = heap.known().strings.length.get_handle(heap, scope);
         assert!(
-            BaseObject::define_own_property_ordinary(
+            Object::define_own_property_ordinary(
                 heap,
                 scope,
                 obj,
@@ -1338,11 +1337,11 @@ impl BaseObject {
             },
         };
         assert!(
-            BaseObject::define_own_property_ordinary(heap, scope, obj, callee_key, callee),
+            Object::define_own_property_ordinary(heap, scope, obj, callee_key, callee),
             "fresh arguments object accepts callee"
         );
         assert!(
-            BaseObject::define_own_property_ordinary(
+            Object::define_own_property_ordinary(
                 heap,
                 scope,
                 obj,
@@ -1376,7 +1375,7 @@ impl BaseObject {
                 .to_primitive_symbol
                 .get_handle(heap, &scope)
                 .erase();
-            let exotic = scope.handle(BaseObject::get_property(
+            let exotic = scope.handle(Object::get_property(
                 vm,
                 heap,
                 state,
@@ -1420,7 +1419,7 @@ impl BaseObject {
                 }
             };
             for name in method_names {
-                let method = scope.handle(BaseObject::get_property(
+                let method = scope.handle(Object::get_property(
                     vm,
                     heap,
                     state,
@@ -1573,7 +1572,7 @@ impl BaseObject {
                 .prototype
                 .get_handle(heap, &scope)
                 .erase();
-            let proto = scope.handle(BaseObject::get_property(
+            let proto = scope.handle(Object::get_property(
                 vm,
                 heap,
                 state,
@@ -1591,7 +1590,7 @@ impl BaseObject {
     }
 
     pub fn has_proto_in_chain<'h>(heap: &'h Heap, object: Value<'h>, target: Value<'h>) -> bool {
-        let Some(obj) = object.as_object() else {
+        let Some(obj) = object.as_heap_object() else {
             return false;
         };
         let proto = obj.map(heap).prototype.get(heap);
@@ -1620,22 +1619,22 @@ impl BaseObject {
         new_target: Handle<'_, Dynamic>,
         map: Handle<'_, Map>,
         slots: HandleSlice<'_>,
-    ) -> Result<Handle<'s, BaseObject>> {
+    ) -> Result<Handle<'s, Object>> {
         let proto_name = heap
             .known()
             .strings
             .prototype
             .get_handle(heap, scope)
             .erase();
-        let proto = scope.handle(BaseObject::get_property(
+        let proto = scope.handle(Object::get_property(
             vm,
             heap,
             state,
             crate::GetRequest::new(new_target, proto_name),
         )?);
         let obj = scope.handle(heap.new_object(scope, map, slots));
-        if let Some(proto) = scope.cast::<BaseObject>(heap, proto.get(heap))
-            && let Err(err) = BaseObject::set_prototype_ordinary(heap, scope, obj, proto.erase())
+        if let Some(proto) = scope.cast::<Object>(heap, proto.get(heap))
+            && let Err(err) = Object::set_prototype_ordinary(heap, scope, obj, proto.erase())
         {
             bail!(heap, state, err);
         }
@@ -1653,7 +1652,7 @@ impl BaseObject {
         let runtime = state.runtime(vm, heap);
         let is_bound = target
             .get(heap)
-            .as_object()
+            .as_heap_object()
             .is_some_and(|function| function.map(heap).kind().is_bound());
         if is_bound {
             return HostCtx::enter_bound(vm, runtime, heap, state, target, args, Some(new_target));
@@ -1661,7 +1660,7 @@ impl BaseObject {
         state.handle_scope(|scope| {
             let derived = target
                 .get(heap)
-                .get_as::<BaseObject>(heap)
+                .get_as::<Object>(heap)
                 .filter(|obj| obj.map(heap).kind().is_class_constructor())
                 .and_then(|obj| obj.callable_info(heap))
                 .is_some_and(|info| info.function_kind().is_derived_class_constructor());
@@ -1717,7 +1716,7 @@ impl BaseObject {
     }
 
     pub fn builtin_tag(heap: &Heap, value: Value<'_>) -> Option<&'static str> {
-        let Some(object) = value.as_object() else {
+        let Some(object) = value.as_heap_object() else {
             return Some("Object");
         };
         let kind = object.map(heap).kind();
@@ -1737,7 +1736,7 @@ impl BaseObject {
             return Some("Error");
         }
         if kind.contains(MapKind::PRIMITIVE_WRAPPER) {
-            let base = unsafe { object.cast_unchecked::<BaseObject>() };
+            let base = unsafe { object.cast_unchecked::<Object>() };
             let value = base.slots(heap).at(heap, 0);
             return Some(match WrapperKind::classify(heap, heap.known(), value) {
                 Some(WrapperKind::Boolean) => "Boolean",
@@ -1751,5 +1750,106 @@ impl BaseObject {
         }
         // TODO: step 13 ("RegExp") once RegExp objects exist.
         Some("Object")
+    }
+
+    /// Create a native function object with `map`, `length`, and optional `name`.
+    pub fn native_function<'s>(
+        vm: &VM,
+        heap: &mut Heap,
+        scope: &'s HandleScope<'_>,
+        index: NativeIndex,
+        length: u32,
+        name: Option<&str>,
+        map: Handle<'_, Map>,
+    ) -> Handle<'s, Object> {
+        let name_str = name.map(|n| vm.interner().intern_str(heap, scope, n));
+        let info = heap.allocate_handle::<CallableInfoObject>(
+            CallableInfoInit::Native {
+                index,
+                mode: mode_from_strict(true),
+            },
+            scope,
+        );
+        info.get(heap).set_metadata_full(
+            heap,
+            name_str.map(|s| s.get(heap).erase()),
+            0,
+            length as usize,
+            FunctionKind::Normal,
+        );
+        let empty_context = heap.known().empty_context.get_handle(heap, scope);
+        let obj = scope.handle(heap.new_object(
+            scope,
+            map,
+            scope.stage(&[
+                info.get(heap).erase(),
+                empty_context.get(heap).erase(),
+                Smi::new(0).into_value(),
+            ]),
+        ));
+        let length_name = heap.known().strings.length.get_handle(heap, scope);
+        Object::define_own_property_ordinary(
+            heap,
+            scope,
+            obj,
+            length_name,
+            PropertyDescriptor::non_enumerable(scope.handle(Smi::new(length as i64).into_value())),
+        );
+        if let Some(name_str) = name_str {
+            let name_key = heap.known().strings.name.get_handle(heap, scope);
+            Object::define_own_property_ordinary(
+                heap,
+                scope,
+                obj,
+                name_key,
+                PropertyDescriptor::non_enumerable(name_str.erase()),
+            );
+        }
+        obj
+    }
+
+    pub fn install_method(
+        vm: &VM,
+        heap: &mut Heap,
+        scope: &HandleScope<'_>,
+        receiver: Handle<'_, Object>,
+        name: &str,
+        index: NativeIndex,
+        length: u32,
+    ) {
+        let map = heap
+            .known()
+            .non_constructor_function_map
+            .get_handle(heap, scope);
+        let method = Self::native_function(vm, heap, scope, index, length, Some(name), map);
+        Self::install_data(
+            vm,
+            heap,
+            scope,
+            receiver,
+            name,
+            method.erase(),
+            SlotFlags::METHOD,
+        );
+    }
+
+    pub fn install_data(
+        vm: &VM,
+        heap: &mut Heap,
+        scope: &HandleScope<'_>,
+        receiver: Handle<'_, Object>,
+        name: &str,
+        value: Handle<'_, Dynamic>,
+        flags: SlotFlags,
+    ) {
+        let key = vm.interner().intern_str(heap, scope, name);
+        let key = scope.handle(Name::from(key.get(heap)));
+        Object::define_own_property_ordinary(
+            heap,
+            scope,
+            receiver,
+            key,
+            PropertyDescriptor::from_flags(value, flags),
+        );
     }
 }

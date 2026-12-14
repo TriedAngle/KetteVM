@@ -9,11 +9,11 @@ use crate::prototype::Prototype;
 use crate::proxy::Proxy;
 use crate::transition::{Edit, Resolved, Row, Slots, Transition};
 use crate::{
-    AccessorInfo, AccessorPair, Args, BaseObject, CallInfo, DETAILS_CONFIGURABLE, DenseString,
-    Dynamic, ElementsKind, FixedArray, Handle, HandleScope, Heap, HeapRef, HostCtx, Key,
-    LanguageMode, Map, MapKind, Name, NameDictionary, NativeIndex, ObjectKind, PartialDescriptor,
-    PropertyDescriptor, Realm, Result, SetApplied, SlotFlags, SlotName, Smi, Symbol, ThreadState,
-    VM, Value, VmError, bail,
+    AccessorInfo, AccessorPair, Args, CallInfo, DETAILS_CONFIGURABLE, DenseString, Dynamic,
+    ElementsKind, FixedArray, Handle, HandleScope, Heap, HeapRef, HostCtx, Key, LanguageMode, Map,
+    MapKind, Name, NameDictionary, NativeIndex, Object, PartialDescriptor, PropertyDescriptor,
+    Realm, Result, SetApplied, SlotFlags, SlotName, Smi, Symbol, ThreadState, VM, Value, VmError,
+    bail,
 };
 
 pub const MAX_FAST_PROPERTIES: usize = 1024;
@@ -109,12 +109,12 @@ pub enum AddOwnOutcome<'s> {
 }
 
 struct DefineTarget<'s> {
-    receiver: Handle<'s, BaseObject>,
+    receiver: Handle<'s, Object>,
     name: Handle<'s, SlotName>,
     current: Option<OwnProperty<'s>>,
 }
 
-impl BaseObject {
+impl Object {
     /// `[[Get]] ( propertyKey, receiver )`
     /// [ES 10.1.8](https://tc39.es/ecma262/#sec-ordinary-object-internal-methods-and-internal-slots-get-p-receiver)
     /// Single-walk property read returning both value and IC feedback.
@@ -371,9 +371,7 @@ impl BaseObject {
                                 }
                                 let holder = scope.handle(p.holder);
                                 let value = scope.handle(req.value.get(heap));
-                                BaseObject::store_array_element(
-                                    heap, scope, &holder, index, &value,
-                                );
+                                Object::store_array_element(heap, scope, &holder, index, &value);
                                 slow(SetApplied::Done)
                             }
                         }
@@ -511,7 +509,7 @@ impl BaseObject {
     pub fn add_own_property<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
-        receiver: Handle<'_, BaseObject>,
+        receiver: Handle<'_, Object>,
         name: Handle<'s, SlotName>,
         desc: PropertyDescriptor<'s>,
     ) -> AddOwnOutcome<'s> {
@@ -546,7 +544,7 @@ impl BaseObject {
         let map = obj.map(heap);
         let should_migrate = !obj.is_slow_properties(heap)
             && map.descriptor_count() >= MAX_FAST_PROPERTIES
-            && map.kind().is_kind(ObjectKind::Object)
+            && map.kind().is_plain_object()
             && !map.kind().has_internal_slots()
             && map.descriptors().iter().all(|d| {
                 !(d.flags().is_accessor()
@@ -633,7 +631,7 @@ impl BaseObject {
     pub fn define_own_property_ordinary<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
-        receiver: Handle<'_, BaseObject>,
+        receiver: Handle<'_, Object>,
         name: Handle<'s, SlotName>,
         desc: PropertyDescriptor<'s>,
     ) -> bool {
@@ -677,7 +675,7 @@ impl BaseObject {
         heap: &mut Heap,
         state: &ThreadState,
         scope: &HandleScope<'_>,
-        receiver: Handle<'_, BaseObject>,
+        receiver: Handle<'_, Object>,
         key: Handle<'_, Dynamic>,
     ) -> Result<bool> {
         let Some(classified) = key.get(heap).classify_key(heap) else {
@@ -779,7 +777,7 @@ impl BaseObject {
     pub fn prevent_extensions_ordinary(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
-        receiver: Handle<'_, BaseObject>,
+        receiver: Handle<'_, Object>,
     ) {
         if receiver.get(heap).map(heap).kind().is_extendable() {
             Transition::apply_edit(
@@ -796,7 +794,7 @@ impl BaseObject {
     pub fn promote_elements(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
-        receiver: Handle<'_, BaseObject>,
+        receiver: Handle<'_, Object>,
         elements: ElementsKind,
     ) {
         if receiver.get(heap).map(heap).kind().elements() == elements {
@@ -853,7 +851,7 @@ impl BaseObject {
     pub fn set_prototype_ordinary(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
-        receiver: Handle<'_, BaseObject>,
+        receiver: Handle<'_, Object>,
         proto: Handle<'_, Dynamic>,
     ) -> core::result::Result<(), VmError> {
         set_prototype_checked(heap, scope, receiver, proto, true)
@@ -864,7 +862,7 @@ impl BaseObject {
         vm: &VM,
         heap: &mut Heap,
         state: &ThreadState,
-        receiver: Handle<'_, BaseObject>,
+        receiver: Handle<'_, Object>,
         name: Handle<'_, SlotName>,
         value: Handle<'_, Dynamic>,
         mode: ParentMode,
@@ -910,7 +908,7 @@ impl BaseObject {
                     }
                     i += 2;
                 }
-            } else if preserve_existing && base.get(heap).as_object().is_some() {
+            } else if preserve_existing && base.get(heap).as_heap_object().is_some() {
                 let label = vm.interner().intern_str(heap, &scope, "[[Prototype]]");
                 pairs.push(label.erase());
                 pairs.push(base);
@@ -1025,7 +1023,7 @@ pub fn ordinary_get_own_property<'s>(
     obj: Handle<'_, Dynamic>,
     key: Handle<'_, Dynamic>,
 ) -> Result<Option<PropertyDescriptor<'s>>> {
-    Ok(BaseObject::get_own_property_ordinary(heap, scope, obj, key))
+    Ok(Object::get_own_property_ordinary(heap, scope, obj, key))
 }
 
 pub fn ordinary_define_own_property<'s>(
@@ -1036,7 +1034,7 @@ pub fn ordinary_define_own_property<'s>(
     req: DefineRequest<'s>,
 ) -> Result<bool> {
     let raw = req.target.get(heap);
-    let Some(receiver) = scope.cast::<BaseObject>(heap, raw) else {
+    let Some(receiver) = scope.cast::<Object>(heap, raw) else {
         if raw.is_primitive(heap) {
             bail!(heap, state, VmError::CannotDefineOnPrimitive);
         }
@@ -1064,10 +1062,10 @@ pub fn ordinary_delete_property(
     target: Handle<'_, Dynamic>,
     key: Handle<'_, Dynamic>,
 ) -> Result<bool> {
-    let Some(receiver) = scope.cast::<BaseObject>(heap, target.get(heap)) else {
+    let Some(receiver) = scope.cast::<Object>(heap, target.get(heap)) else {
         return Ok(true);
     };
-    BaseObject::delete_own_property(vm, heap, state, scope, receiver, key)
+    Object::delete_own_property(vm, heap, state, scope, receiver, key)
 }
 
 pub fn ordinary_own_property_keys<'s>(
@@ -1078,7 +1076,7 @@ pub fn ordinary_own_property_keys<'s>(
     target: Handle<'_, Dynamic>,
 ) -> Result<Vec<Handle<'s, Dynamic>>> {
     let mut keys = Vec::new();
-    let Some(object) = target.get(heap).get_as::<BaseObject>(heap) else {
+    let Some(object) = target.get(heap).get_as::<Object>(heap) else {
         return Ok(keys);
     };
     for index in object.element_keys(heap) {
@@ -1091,7 +1089,7 @@ pub fn ordinary_own_property_keys<'s>(
 pub fn collect_ordinary_named_keys<'s>(
     heap: &Heap,
     scope: &'s HandleScope<'_>,
-    object: HeapRef<'_, BaseObject>,
+    object: HeapRef<'_, Object>,
     skip_length: bool,
     keys: &mut Vec<Handle<'s, Dynamic>>,
 ) {
@@ -1136,7 +1134,7 @@ pub fn ordinary_is_extendable(
 ) -> Result<bool> {
     Ok(target
         .get(heap)
-        .as_object()
+        .as_heap_object()
         .is_some_and(|o| o.map(heap).kind().is_extendable()))
 }
 
@@ -1148,11 +1146,11 @@ pub fn ordinary_prevent_extensions(
     target: Handle<'_, Dynamic>,
 ) -> Result<bool> {
     let raw = target.get(heap);
-    if let Some(receiver) = scope.cast::<BaseObject>(heap, raw) {
-        BaseObject::prevent_extensions_ordinary(heap, scope, receiver);
+    if let Some(receiver) = scope.cast::<Object>(heap, raw) {
+        Object::prevent_extensions_ordinary(heap, scope, receiver);
         return Ok(true);
     }
-    let Some(obj) = raw.as_object() else {
+    let Some(obj) = raw.as_heap_object() else {
         bail!(heap, state, VmError::PreventExtensionsTargetNotObject);
     };
     Ok(!obj.map(heap).kind().is_extendable())
@@ -1167,7 +1165,7 @@ pub fn ordinary_get_prototype_of<'s>(
 ) -> Result<Handle<'s, Dynamic>> {
     let receiver = value
         .get(heap)
-        .as_object()
+        .as_heap_object()
         .expect("[[GetPrototypeOf]] receiver is an object");
     let map = receiver.map(heap);
     let proto = if map.is_multi_parent() {
@@ -1191,7 +1189,7 @@ pub fn ordinary_set_prototype_of(
     target: Handle<'_, Dynamic>,
     proto: Handle<'_, Dynamic>,
 ) -> Result<bool> {
-    let Some(receiver) = scope.cast::<BaseObject>(heap, target.get(heap)) else {
+    let Some(receiver) = scope.cast::<Object>(heap, target.get(heap)) else {
         bail!(heap, state, VmError::PrototypeReceiverNotObject);
     };
     Ok(set_prototype_checked(heap, scope, receiver, proto, true).is_ok())
@@ -1200,7 +1198,7 @@ pub fn ordinary_set_prototype_of(
 fn set_prototype_checked(
     heap: &mut Heap,
     scope: &HandleScope<'_>,
-    receiver: Handle<'_, BaseObject>,
+    receiver: Handle<'_, Object>,
     proto: Handle<'_, Dynamic>,
     cache_transition: bool,
 ) -> core::result::Result<(), VmError> {
@@ -1257,12 +1255,11 @@ fn define_missing<'s>(
     let mut feedback = StoreFeedback::Slow;
     let applied = if same_origin
         && let Some(Key::Name(name)) = req.key.get(heap).classify_key(heap)
-        && let Some(obj) = scope.cast::<BaseObject>(heap, req.receiver.get(heap))
+        && let Some(obj) = scope.cast::<Object>(heap, req.receiver.get(heap))
     {
         let name = scope.handle(name);
         let value = scope.handle(req.value.get(heap));
-        match BaseObject::add_own_property(heap, scope, obj, name, PropertyDescriptor::data(value))
-        {
+        match Object::add_own_property(heap, scope, obj, name, PropertyDescriptor::data(value)) {
             AddOwnOutcome::Rejected => SetApplied::Rejected,
             AddOwnOutcome::AddedSlowOrElement => SetApplied::Transition,
             AddOwnOutcome::Transition(resolved) => {
@@ -1279,7 +1276,7 @@ fn define_missing<'s>(
         let target = scope.handle(req.receiver.get(heap));
         let key = scope.handle(req.key.get(heap));
         let value = scope.handle(req.value.get(heap));
-        let current = BaseObject::get_own_property(vm, heap, state, scope, target, key)?;
+        let current = Object::get_own_property(vm, heap, state, scope, target, key)?;
         let partial = match current {
             Some(d) if !d.is_data_descriptor() || !d.is_writable() => {
                 return Ok(StoreOutcome {
@@ -1290,7 +1287,7 @@ fn define_missing<'s>(
             Some(_) => PartialDescriptor::value(value),
             None => PartialDescriptor::data(value),
         };
-        let ok = BaseObject::define_own_property(
+        let ok = Object::define_own_property(
             vm,
             heap,
             state,
@@ -1333,7 +1330,7 @@ fn define_own_apply<'s>(
     let Some(current) = target.current else {
         let full = partial.complete_against(undefined, None);
         return !matches!(
-            BaseObject::add_own_property(heap, scope, target.receiver, target.name, full),
+            Object::add_own_property(heap, scope, target.receiver, target.name, full),
             AddOwnOutcome::Rejected
         );
     };
@@ -1359,10 +1356,10 @@ fn define_own_apply<'s>(
     match current.location {
         None => true,
         Some(OwnPropertyLocation::Parent) => !matches!(
-            BaseObject::add_own_property(heap, scope, target.receiver, target.name, full),
+            Object::add_own_property(heap, scope, target.receiver, target.name, full),
             AddOwnOutcome::Rejected
         ),
-        Some(OwnPropertyLocation::Element(index)) => BaseObject::define_element(
+        Some(OwnPropertyLocation::Element(index)) => Object::define_element(
             heap,
             scope,
             target.receiver,

@@ -1,4 +1,4 @@
-use crate::{EdgeVisitable, GcObject, Header, Heap, HeapObject, ObjectKind, Smi, Visitor};
+use crate::{EdgeVisitable, GcAlloc, GcObject, Header, Heap, Map, ObjectVtable, Smi, Visitor};
 use core::{alloc::Layout, cell::UnsafeCell};
 
 #[repr(C)]
@@ -56,17 +56,23 @@ impl FixedByteArray {
     }
 }
 
+static FIXED_BYTE_ARRAY_VTABLE: ObjectVtable =
+    ObjectVtable::leaf::<FixedByteArray>("FixedByteArray", None);
+
 unsafe impl GcObject for FixedByteArray {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::FixedByteArray as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &FIXED_BYTE_ARRAY_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for FixedByteArray {
-    const KIND: ObjectKind = ObjectKind::FixedByteArray;
+impl GcAlloc for FixedByteArray {
     type Init<'a> = &'a [u8];
+    const VTABLE: &'static ObjectVtable = &FIXED_BYTE_ARRAY_VTABLE;
 
     fn layout_for(config: &Self::Init<'_>) -> Layout {
         Self::layout_for(config.len())

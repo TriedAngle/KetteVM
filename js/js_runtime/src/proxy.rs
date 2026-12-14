@@ -2,8 +2,8 @@
 
 use crate::JSRuntime;
 use vm_core::{
-    Args, BaseObject, CallInfo, HandleSlice, HostCtx, PropertyDescriptor, Smi, Value, VmError,
-    bail, proxy::Proxy,
+    Args, CallInfo, HandleSlice, HostCtx, Object, PropertyDescriptor, Smi, Value, VmError, bail,
+    proxy::Proxy,
 };
 
 use crate::register_natives;
@@ -64,7 +64,11 @@ fn proxy_revocable<'a>(
         // built-in function with [[RevocableProxy]]; the revocation itself
         // is idempotent, so no done-flag is needed). A bound function has
         // no `prototype` own property, like a built-in.
-        let target = BaseObject::native_function(heap, &scope, idx.proxy_revoke, 0);
+        let fn_map = vm
+            .known()
+            .non_constructor_function_map
+            .get_handle(heap, &scope);
+        let target = Object::native_function(vm, heap, &scope, idx.proxy_revoke, 0, None, fn_map);
         let bound_args =
             scope.handle(heap.new_array(&scope, scope.stage(&[proxy.get(heap).erase()])));
         let map = vm.known().bound_function_map.get_handle(heap, &scope);
@@ -79,7 +83,7 @@ fn proxy_revocable<'a>(
             .function_prototype
             .get_handle(heap, &scope)
             .erase();
-        if let Err(err) = BaseObject::set_prototype_ordinary(heap, &scope, bound, prototype) {
+        if let Err(err) = Object::set_prototype_ordinary(heap, &scope, bound, prototype) {
             bail!(heap, state, err);
         }
         // Built-in function properties: length 0 first, then name "".
@@ -91,8 +95,7 @@ fn proxy_revocable<'a>(
             enumerable: false,
             configurable: true,
         };
-        let _ =
-            BaseObject::define_own_property_ordinary(heap, &scope, bound, length_key, length_attrs);
+        let _ = Object::define_own_property_ordinary(heap, &scope, bound, length_key, length_attrs);
         let name_key = vm.known().strings.name.get_handle(heap, &scope);
         let name_value = heap.known().strings.empty.get_handle(heap, &scope).erase();
         let builtin_attrs = PropertyDescriptor::Data {
@@ -101,8 +104,7 @@ fn proxy_revocable<'a>(
             enumerable: false,
             configurable: true,
         };
-        let _ =
-            BaseObject::define_own_property_ordinary(heap, &scope, bound, name_key, builtin_attrs);
+        let _ = Object::define_own_property_ordinary(heap, &scope, bound, name_key, builtin_attrs);
         let revoke = bound.get(heap).erase();
         let revoke = scope.handle(revoke);
         let map = vm.known().object_initial_map.get_handle(heap, &scope);
@@ -110,7 +112,7 @@ fn proxy_revocable<'a>(
             .new_object(&scope, map, HandleSlice::EMPTY)
             .as_handle(&scope);
         let proxy_name = known.strings.proxy.get_handle(heap, &scope);
-        let _ = BaseObject::define_own_property_ordinary(
+        let _ = Object::define_own_property_ordinary(
             heap,
             &scope,
             obj,
@@ -118,7 +120,7 @@ fn proxy_revocable<'a>(
             PropertyDescriptor::data(proxy.erase()),
         );
         let revoke_name = known.strings.revoke.get_handle(heap, &scope);
-        let _ = BaseObject::define_own_property_ordinary(
+        let _ = Object::define_own_property_ordinary(
             heap,
             &scope,
             obj,

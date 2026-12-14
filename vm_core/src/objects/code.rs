@@ -1,5 +1,5 @@
 use crate::{
-    EdgeVisitable, GcObject, Header, Heap, HeapObject, ObjectKind, RuntimeId, Smi, Visitor,
+    EdgeVisitable, GcAlloc, GcObject, Header, Heap, Map, ObjectVtable, RuntimeId, Smi, Visitor,
 };
 use core::alloc::Layout;
 
@@ -52,17 +52,22 @@ impl Code {
     }
 }
 
+static CODE_VTABLE: ObjectVtable = ObjectVtable::leaf::<Code>("Code", None);
+
 unsafe impl GcObject for Code {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::Code as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &CODE_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for Code {
-    const KIND: ObjectKind = ObjectKind::Code;
+impl GcAlloc for Code {
     type Init<'a> = CodeInit<'a>;
+    const VTABLE: &'static ObjectVtable = &CODE_VTABLE;
 
     fn layout_for(config: &Self::Init<'_>) -> Layout {
         Self::layout_for(config.bytes.len())

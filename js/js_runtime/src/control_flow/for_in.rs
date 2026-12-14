@@ -1,8 +1,8 @@
 use crate::JSRuntime;
 use js_compiler::native::NativeIds;
 use vm_core::{
-    Args, BaseObject, CallInfo, DenseString, Dynamic, FixedArray, Handle, HandleScope, Heap,
-    HostCtx, Result, Smi, StringRef, Symbol, ThreadState, VM, Value, VmError, bail, proxy::Proxy,
+    Args, CallInfo, DenseString, Dynamic, FixedArray, Handle, HandleScope, Heap, HostCtx, Object,
+    Result, Smi, StringRef, Symbol, ThreadState, VM, Value, VmError, bail, proxy::Proxy,
 };
 
 register_natives! {
@@ -77,7 +77,7 @@ fn for_in_level_keys<'s>(
     scope: &'s HandleScope<'_>,
     level: Handle<'_, Dynamic>,
 ) -> Result<Vec<Handle<'s, Dynamic>>> {
-    let own = BaseObject::own_property_keys(vm, heap, state, scope, level)?;
+    let own = Object::own_property_keys(vm, heap, state, scope, level)?;
     let mut keys: Vec<Handle<'s, Dynamic>> = Vec::with_capacity(own.len());
     for key in own {
         let key = key.get(heap);
@@ -117,7 +117,7 @@ pub fn for_in_next<'a>(
         if enumerator.get(heap) == vm.known().undefined.get(heap) {
             return Ok(vm.known().undefined.get(heap).erase());
         }
-        let Some(enumerator) = scope.cast::<BaseObject>(heap, enumerator.get(heap)) else {
+        let Some(enumerator) = scope.cast::<Object>(heap, enumerator.get(heap)) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         loop {
@@ -167,8 +167,7 @@ pub fn for_in_next<'a>(
                 continue;
             }
 
-            let Some(own) = BaseObject::get_own_property(vm, heap, state, &scope, level, key)?
-            else {
+            let Some(own) = Object::get_own_property(vm, heap, state, &scope, level, key)? else {
                 continue;
             };
             // register yielded and shadowing keys, each at most once
@@ -204,7 +203,7 @@ fn for_in_advance(
     heap: &mut Heap,
     state: &ThreadState,
     scope: &HandleScope<'_>,
-    enumerator: Handle<'_, BaseObject>,
+    enumerator: Handle<'_, Object>,
 ) -> Result<bool> {
     let level = scope.handle(enumerator.get(heap).slots(heap).at(heap, FOR_IN_LEVEL));
     let Some(proto) = for_in_next_level(vm, heap, state, level)? else {
@@ -247,7 +246,7 @@ fn for_in_next_level<'a>(
             Ok((proto.raw() != null).then_some(proto))
         });
     }
-    let Some(object) = level.get(heap).as_base_object(heap) else {
+    let Some(object) = level.get(heap).as_object(heap) else {
         return Ok(None);
     };
     let proto = object.prototype(heap);

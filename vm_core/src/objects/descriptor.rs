@@ -2,8 +2,8 @@
 //! `ToPropertyDescriptor` / `FromPropertyDescriptor`).
 
 use crate::{
-    BaseObject, Convert, Dynamic, Handle, HandleScope, HandleSlice, Heap, Result, SlotFlags,
-    SlotName, ThreadState, VM, VmError, bail,
+    Convert, Dynamic, Handle, HandleScope, HandleSlice, Heap, Object, Result, SlotFlags, SlotName,
+    ThreadState, VM, VmError, bail,
 };
 
 #[derive(Debug, Copy, Clone)]
@@ -242,7 +242,7 @@ impl<'s> From<&PropertyDescriptor<'s>> for PartialDescriptor<'s> {
     }
 }
 
-impl BaseObject {
+impl Object {
     pub fn to_property_descriptor<'s>(
         vm: &VM,
         heap: &mut Heap,
@@ -303,10 +303,10 @@ fn descriptor_field<'s>(
     attrs: Handle<'_, Dynamic>,
     name: Handle<'_, Dynamic>,
 ) -> Result<Option<Handle<'s, Dynamic>>> {
-    if !BaseObject::has_property(vm, heap, state, attrs, name)? {
+    if !Object::has_property(vm, heap, state, attrs, name)? {
         return Ok(None);
     }
-    let value = scope.handle(BaseObject::get_property(
+    let value = scope.handle(Object::get_property(
         vm,
         heap,
         state,
@@ -315,7 +315,7 @@ fn descriptor_field<'s>(
     Ok(Some(value))
 }
 
-impl BaseObject {
+impl Object {
     /// FromPropertyDescriptor (ES 6.2.6.4): descriptor object with present fields.
     pub fn from_property_descriptor<'s>(
         heap: &mut Heap,
@@ -355,7 +355,7 @@ impl BaseObject {
             fields.push((names[5], scope.handle(Convert::boolean(heap, b))));
         }
         for (name, value) in fields {
-            BaseObject::define_own_property_ordinary(
+            Object::define_own_property_ordinary(
                 heap,
                 scope,
                 obj,

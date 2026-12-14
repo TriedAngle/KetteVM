@@ -1,7 +1,7 @@
 //! ES 19: function properties of the global object (eval, isNaN).
 use crate::JSRuntime;
 use vm_core::{
-    Args, BaseObject, CallInfo, Convert, DenseString, Dynamic, Handle, HandleSlice, Heap, HostCtx,
+    Args, CallInfo, Convert, DenseString, Dynamic, Handle, HandleSlice, Heap, HostCtx, Object,
     Result, Runtime, Smi, StringRef, ThreadState, VM, Value, VmError, WellKnown, bail,
     eval_global_context, materialize::Materialize,
 };
@@ -77,7 +77,7 @@ fn is_nan<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Res
     } = ctx;
     let n = state.handle_scope(|scope| {
         let arg = scope.handle(args.get(heap, 0));
-        BaseObject::to_numeric(vm, heap, state, arg)
+        Object::to_numeric(vm, heap, state, arg)
     })?;
     Ok(Convert::boolean(heap, n.is_nan()))
 }
@@ -91,7 +91,7 @@ fn is_finite<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::
     } = ctx;
     let n = state.handle_scope(|scope| {
         let arg = scope.handle(args.get(heap, 0));
-        BaseObject::to_numeric(vm, heap, state, arg)
+        Object::to_numeric(vm, heap, state, arg)
     })?;
     Ok(Convert::boolean(heap, n.is_finite()))
 }
@@ -109,7 +109,7 @@ fn parse_float<'a>(
     } = ctx;
     let input = args.get_handle(heap, 0);
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
-        let s = scope.handle(BaseObject::to_string(vm, heap, state, input)?);
+        let s = scope.handle(Object::to_string(vm, heap, state, input)?);
         let dense = s
             .get(heap)
             .get_as::<DenseString>(heap)
@@ -141,10 +141,10 @@ fn parse_int<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::
     let radix_arg = args.get_handle(heap, 1);
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         // ToString first: step order is observable through `valueOf`.
-        let s = scope.handle(BaseObject::to_string(vm, heap, state, input)?);
+        let s = scope.handle(Object::to_string(vm, heap, state, input)?);
         // The radix coercion runs user code, so the string's payload is only
         // borrowed afterwards (trimming and the sign scan are pure).
-        let radix = Convert::number_to_int32(BaseObject::to_numeric(vm, heap, state, radix_arg)?);
+        let radix = Convert::number_to_int32(Object::to_numeric(vm, heap, state, radix_arg)?);
         let dense = s
             .get(heap)
             .get_as::<DenseString>(heap)
@@ -210,7 +210,7 @@ fn print<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Resu
     }
     let arg = args.get_handle(heap, 0);
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
-        let s = scope.handle(BaseObject::to_string(vm, heap, state, arg)?);
+        let s = scope.handle(Object::to_string(vm, heap, state, arg)?);
         let text = s
             .get(heap)
             .get_as::<DenseString>(heap)
@@ -255,7 +255,7 @@ fn console_arg_cold(
     arg: Handle<'_, Dynamic>,
 ) -> Result<String> {
     state.handle_scope(|scope| {
-        let s = scope.handle(BaseObject::to_string(vm, heap, state, arg)?);
+        let s = scope.handle(Object::to_string(vm, heap, state, arg)?);
         let text = s
             .get(heap)
             .get_as::<DenseString>(heap)

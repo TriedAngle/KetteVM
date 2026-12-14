@@ -4,10 +4,10 @@
 //! strings are copied through `to_rust_string`, which keeps one parser for all
 //! Kette and JS string representations.
 
-use crate::{
-    Args, Atom, BaseObject, CallInfo, DenseString, Dynamic, Errors, Float, Handle, HandleScope,
-    HandleSlice, Heap, HostCtx, Map, MapInit, MapKind, NativeIndex, PropertyDescriptor, Result,
-    Smi, StringInterner, StringRef, Symbol, ThreadState, VM, Value, VmError, bail,
+use vm_core::{
+    Args, Atom, CallInfo, DenseString, Dynamic, Errors, Float, GetRequest, Handle, HandleScope,
+    HandleSlice, Heap, HostCtx, Map, MapInit, MapKind, Object, PropertyDescriptor, Result,
+    SetupError, SlotFlags, Smi, StringRef, Symbol, ThreadState, VM, Value, VmError, bail,
 };
 
 type ParseResult<T> = std::result::Result<T, String>;
@@ -175,9 +175,9 @@ impl<'i, 'h, 's, 'd> Parser<'i, 'h, 's, 'd> {
             let key = self.scope.handle(key.get(self.heap).erase().as_name());
             let object_value = self
                 .scope
-                .cast::<BaseObject>(self.heap, object.get(self.heap))
-                .expect("JSON object is a BaseObject");
-            if !BaseObject::define_own_property_ordinary(
+                .cast::<Object>(self.heap, object.get(self.heap))
+                .expect("JSON object is a Object");
+            if !Object::define_own_property_ordinary(
                 self.heap,
                 self.scope,
                 object_value,
@@ -393,12 +393,11 @@ impl<'i, 'h, 's, 'd> Parser<'i, 'h, 's, 'd> {
             .object_prototype
             .get_handle(self.heap, self.scope);
         let map = self.heap.allocate_handle::<Map>(
-            MapInit {
-                kind: MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                value_slot_count: 0,
-                descriptors: &[],
-                prototype: prototype.erase(),
-            },
+            MapInit::object(
+                MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                &[],
+                prototype.erase(),
+            ),
             self.scope,
         );
         let object = self.heap.new_object(self.scope, map, HandleSlice::EMPTY);
@@ -460,14 +459,14 @@ fn stringify_value<'s, 'd>(
         let units = string.to_units(heap);
         return Ok(Some(quote_units(&units)));
     }
-    if BaseObject::is_array(heap, raw) == Some(true) {
+    if Object::is_array(heap, raw) == Some(true) {
         if stack.iter().any(|open| open.get(heap).ptr_eq(raw)) {
             return Err("circular structure".to_string());
         }
         stack.push(value);
-        let length = match raw.get_as::<BaseObject>(heap) {
+        let length = match raw.get_as::<Object>(heap) {
             Some(object) => object.length() as u64,
-            None => BaseObject::length_of_array_like(vm, heap, state, scope, value)
+            None => Object::length_of_array_like(vm, heap, state, scope, value)
                 .map_err(|error| format!("cannot read array length: {error:?}"))?,
         };
         let mut out = String::from("[");
@@ -476,9 +475,8 @@ fn stringify_value<'s, 'd>(
                 out.push(',');
             }
             let key = scope.handle(Smi::new(index as i64).into_value());
-            let child =
-                BaseObject::get_property(vm, heap, state, crate::GetRequest::new(value, key))
-                    .map_err(|error| format!("cannot read array element: {error:?}"))?;
+            let child = Object::get_property(vm, heap, state, GetRequest::new(value, key))
+                .map_err(|error| format!("cannot read array element: {error:?}"))?;
             let child = scope.handle(child);
             match stringify_value(vm, heap, state, scope, child, stack, depth + 1)? {
                 Some(text) => out.push_str(&text),
@@ -492,12 +490,12 @@ fn stringify_value<'s, 'd>(
     if raw.is_callable(heap) {
         return Ok(None);
     }
-    if raw.as_object().is_some() {
+    if raw.as_heap_object().is_some() {
         if stack.iter().any(|open| open.get(heap).ptr_eq(raw)) {
             return Err("circular structure".to_string());
         }
         stack.push(value);
-        let keys = BaseObject::own_property_keys(vm, heap, state, scope, value)
+        let keys = Object::own_property_keys(vm, heap, state, scope, value)
             .map_err(|error| format!("cannot enumerate properties: {error:?}"))?;
         let mut members = Vec::new();
         for key in keys {
@@ -516,14 +514,13 @@ fn stringify_value<'s, 'd>(
             } else {
                 continue;
             };
-            let own = BaseObject::get_own_property(vm, heap, state, scope, value, key)
+            let own = Object::get_own_property(vm, heap, state, scope, value, key)
                 .map_err(|error| format!("cannot read property: {error:?}"))?;
             if !own.is_some_and(|property| property.is_enumerable()) {
                 continue;
             }
-            let child =
-                BaseObject::get_property(vm, heap, state, crate::GetRequest::new(value, key))
-                    .map_err(|error| format!("cannot read property: {error:?}"))?;
+            let child = Object::get_property(vm, heap, state, GetRequest::new(value, key))
+                .map_err(|error| format!("cannot read property: {error:?}"))?;
             let child = scope.handle(child);
             if let Some(text) = stringify_value(vm, heap, state, scope, child, stack, depth + 1)? {
                 members.push(format!("{}:{}", quote(&key_text), text));
@@ -535,51 +532,36 @@ fn stringify_value<'s, 'd>(
     Ok(None)
 }
 
-pub fn install(
-    heap: &mut Heap,
-    scope: &HandleScope<'_>,
-    interner: &StringInterner,
-    parse: NativeIndex,
-    stringify: NativeIndex,
-) {
-    let prototype = heap.known().object_prototype.get_handle(heap, scope);
-    let map = heap.allocate_handle::<Map>(
-        MapInit {
-            kind: MapKind::OBJECT.union(MapKind::EXTENDABLE),
-            value_slot_count: 0,
-            descriptors: &[],
-            prototype: prototype.erase(),
-        },
-        scope,
-    );
-    let json = scope.handle(heap.new_object(scope, map, HandleSlice::EMPTY));
-    for (name, index, length) in [("parse", parse, 2u32), ("stringify", stringify, 3)] {
-        let function = BaseObject::native_function(heap, scope, index, length);
-        let key = interner.intern_str(heap, scope, name);
-        let key = scope.handle(key.get(heap).erase().as_name());
-        BaseObject::define_own_property_ordinary(
-            heap,
-            scope,
-            json,
-            key,
-            PropertyDescriptor::method(function.erase()),
+pub fn install(vm: &mut VM) -> std::result::Result<(), SetupError> {
+    let parse = vm.register_native(parse_native);
+    let stringify = vm.register_native(stringify_native);
+    let mut thread = vm.attach();
+    thread.handle_scope(|vm, heap, _, scope| {
+        let prototype = heap.known().object_prototype.get_handle(heap, &scope);
+        let map = heap.allocate_handle::<Map>(
+            MapInit::object(
+                MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                &[],
+                prototype.erase(),
+            ),
+            &scope,
         );
-    }
-    let global = heap.known().global_object.get_handle(heap, scope);
-    let key = interner.intern_str(heap, scope, "JSON");
-    let key = scope.handle(key.get(heap).erase().as_name());
-    BaseObject::define_own_property_ordinary(
-        heap,
-        scope,
-        global,
-        key,
-        PropertyDescriptor::Data {
-            value: json.erase(),
-            writable: true,
-            enumerable: false,
-            configurable: true,
-        },
-    );
+        let json = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
+        for (name, index, length) in [("parse", parse, 2u32), ("stringify", stringify, 3)] {
+            Object::install_method(vm, heap, &scope, json, name, index, length);
+        }
+        let global = heap.known().global_object.get_handle(heap, &scope);
+        Object::install_data(
+            vm,
+            heap,
+            &scope,
+            global,
+            "JSON",
+            json.erase(),
+            SlotFlags::METHOD,
+        );
+    });
+    Ok(())
 }
 
 fn quote(text: &str) -> String {

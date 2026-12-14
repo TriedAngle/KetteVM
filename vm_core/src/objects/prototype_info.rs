@@ -1,5 +1,5 @@
 use crate::{
-    AtomicGcSlot, EdgeVisitable, GcObject, Header, Heap, HeapObject, HeapRef, ObjectKind, Smi,
+    AtomicGcSlot, EdgeVisitable, GcAlloc, GcObject, Header, Heap, HeapRef, Map, ObjectVtable, Smi,
     Visitor, WeakFixedArray,
 };
 use core::alloc::Layout;
@@ -43,17 +43,23 @@ impl PrototypeInfo {
     }
 }
 
+static PROTOTYPE_INFO_VTABLE: ObjectVtable =
+    ObjectVtable::new::<PrototypeInfo>("PrototypeInfo", Some(Layout::new::<PrototypeInfo>()));
+
 unsafe impl GcObject for PrototypeInfo {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::PrototypeInfo as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &PROTOTYPE_INFO_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for PrototypeInfo {
-    const KIND: ObjectKind = ObjectKind::PrototypeInfo;
+impl GcAlloc for PrototypeInfo {
     type Init<'a> = ();
+    const VTABLE: &'static ObjectVtable = &PROTOTYPE_INFO_VTABLE;
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
         Layout::new::<Self>()

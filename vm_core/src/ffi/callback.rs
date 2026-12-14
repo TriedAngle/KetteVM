@@ -5,8 +5,8 @@ use crate::ffi::{
 };
 
 use crate::{
-    BaseObject, CValue, CValueFlags, CValueInit, CallTarget, Dynamic, ErasedRuntimeState, GcSlot,
-    Handle, HandleScope, Heap, RuntimeId, ThreadState, TypeInfo, VM,
+    CValue, CValueFlags, CValueInit, CallTarget, Dynamic, ErasedRuntimeState, GcSlot, Handle,
+    HandleScope, Heap, Object, RuntimeId, ThreadState, TypeInfo, VM,
 };
 use core::cell::Cell;
 use libffi::middle::Closure;
@@ -106,7 +106,7 @@ pub fn callback<'s>(
     let result = info.result(heap).ok_or(FfiError::NotAFunction(info.id()))?;
     let callback = guest
         .get(heap)
-        .get_as::<BaseObject>(heap)
+        .get_as::<Object>(heap)
         .ok_or(FfiError::NotCallable)?;
     if callback.map(heap).kind().is_bound() {
         return Err(FfiError::InvalidArgument(

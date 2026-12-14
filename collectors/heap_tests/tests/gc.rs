@@ -107,8 +107,8 @@ where
         heap.collect();
 
         let code = code.get(heap);
-        assert_eq!(code.header.map(heap).kind(), vm::MapKind::CODE);
-        assert_eq!(code.header.map(heap).kind().kind(), vm::ObjectKind::Code);
+        assert_eq!(code.header.map(heap).kind(), vm::MapKind::NONE);
+        assert!(code.header.map(heap).is_type::<vm::Code>());
         assert_eq!(code.len(), bytes.len());
         assert_eq!(code.as_slice(), &bytes);
     });
@@ -159,7 +159,7 @@ where
         let vm2 = vm.clone();
         workers.push(std::thread::spawn(move || {
             let mut thread = vm2.attach();
-            let result = thread.eval::<vm::JavascriptCompiler>(script);
+            let result = thread.eval::<vm::JSRuntime>(script);
             result.map(|v| v.to_i64().expect("smi result"))
         }));
     }

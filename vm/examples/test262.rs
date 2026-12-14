@@ -149,11 +149,11 @@ fn exception_name(thread: &mut vm::Thread) -> String {
         let Some(ex) = state.take_pending_exception_value(heap) else {
             return "exception".into();
         };
-        let Some(o) = ex.as_object() else {
+        let Some(o) = ex.as_heap_object() else {
             return "exception".into();
         };
         // exception categorization must not run getters
-        let value = vm::BaseObject::get_data_property(heap, o.erase(), name_key.get(heap).erase());
+        let value = vm::Object::get_data_property(heap, o.erase(), name_key.get(heap).erase());
         value
             .get_as::<vm::DenseString>(heap)
             .map(|s| s.to_rust_string(heap))
@@ -249,11 +249,13 @@ fn run_test_inner(
         .expect("vm")
         .add::<vm::VmCore>()
         .expect("vm core")
+        .with(vm::core_std::json::install)
+        .expect("json")
         .add::<vm::JSRuntime>()
         .expect("vm");
     vm.arm_gc_stress();
     let mut thread = vm.attach();
-    match thread.eval::<vm::JavascriptCompiler>(&code) {
+    match thread.eval::<vm::JSRuntime>(&code) {
         Err(ScriptError::Vm(_)) => {
             let name = exception_name(&mut thread);
             stats

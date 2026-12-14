@@ -1,11 +1,10 @@
 use crate::stub_cache::StubCache;
 use crate::{
-    AllocError, BaseObject, BaseObjectInit, BaseObjectSlotsInit, Dynamic, FeedbackVector,
-    FixedArray, Float, GcHost, GcObject, GcType, Handle, HandleScope, HandleSlice, HeapBackend,
-    HeapObject, HeapObjectRaw, HeapRef, HoleArrayInit, IntoRoot, LocalHeap, Map, MaybeWeak,
-    RawCell, RawValue, Realm, Rootable, SharedHeap, Smi, StrongPayload, ThreadState, Tlab,
-    TlabKind, Value, Visitor, WEAK_PTR, WeakFixedArray, Word, WriteBarrier, WriteHost,
-    bootstrap::WellKnown,
+    AllocError, Dynamic, FeedbackVector, FixedArray, Float, GcAlloc, GcAllocRaw, GcHost, GcObject,
+    GcType, Handle, HandleScope, HandleSlice, HeapBackend, HeapRef, HoleArrayInit, IntoRoot,
+    LocalHeap, Map, MaybeWeak, Object, ObjectInit, ObjectSlotsInit, RawCell, RawValue, Realm,
+    Rootable, SharedHeap, Smi, StrongPayload, ThreadState, Tlab, TlabKind, Value, Visitor,
+    WEAK_PTR, WeakFixedArray, Word, WriteBarrier, WriteHost, bootstrap::WellKnown,
 };
 use core::{
     alloc::Layout, cell::Cell, marker::PhantomData, ops::FnOnce, ptr::NonNull,
@@ -52,14 +51,14 @@ impl<'heap> AllocToken<'heap> {
         Layout::from_size_align(end, 16).expect("token layout")
     }
 
-    pub fn allocate<T: HeapObject>(&self, config: T::Init<'_>) -> HeapRef<'heap, T> {
+    pub fn allocate<T: GcAlloc>(&self, config: T::Init<'_>) -> HeapRef<'heap, T> {
         self.allocate_typed(T::layout_for(&config), |object: &mut T, heap: &Heap| {
             object.init(heap, &config)
         })
     }
 
     #[inline]
-    pub fn allocate_handle<'s, T: HeapObject>(
+    pub fn allocate_handle<'s, T: GcAlloc>(
         &self,
         config: T::Init<'_>,
         handles: &'s HandleScope<'_>,
@@ -73,14 +72,14 @@ impl<'heap> AllocToken<'heap> {
     }
 
     #[inline(always)]
-    pub fn allocate_raw<T: HeapObjectRaw>(&self, config: T::RawInit<'_>) -> HeapRef<'heap, T> {
+    pub fn allocate_raw<T: GcAllocRaw>(&self, config: T::RawInit<'_>) -> HeapRef<'heap, T> {
         self.allocate_typed(T::layout_for_raw(&config), |object: &mut T, heap: &Heap| {
             object.init_raw_fields(heap, &config)
         })
     }
 
     #[inline(always)]
-    fn allocate_typed<T: HeapObject>(
+    fn allocate_typed<T: GcAlloc>(
         &self,
         layout: Layout,
         init: impl FnOnce(&mut T, &Heap),
@@ -624,9 +623,7 @@ impl Heap {
         let elements = FixedArray::<Dynamic>::layout_for(capacity)
             .size()
             .next_multiple_of(Tlab::ALIGN);
-        let object = BaseObject::layout_for()
-            .size()
-            .next_multiple_of(Tlab::ALIGN);
+        let object = Object::layout_for().size().next_multiple_of(Tlab::ALIGN);
         self.tlab.kind() == TlabKind::Young && self.tlab.remaining() >= elements + object
     }
 
@@ -758,7 +755,7 @@ impl Heap {
     }
 
     #[inline(always)]
-    fn init_object_metadata<T: HeapObject>(&self, object: HeapRef<'_, T>, kind: TlabKind) {
+    fn init_object_metadata<T: GcAlloc>(&self, object: HeapRef<'_, T>, kind: TlabKind) {
         if kind == TlabKind::Young {
             return;
         }
@@ -773,7 +770,7 @@ impl Heap {
     }
 
     #[inline]
-    pub fn allocate<'h, T: HeapObject>(&'h mut self, config: T::Init<'_>) -> HeapRef<'h, T> {
+    pub fn allocate<'h, T: GcAlloc>(&'h mut self, config: T::Init<'_>) -> HeapRef<'h, T> {
         #[cfg(feature = "stress-minor-gc")]
         if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
             self.collect_minor();
@@ -789,7 +786,7 @@ impl Heap {
     }
 
     #[inline]
-    pub fn allocate_handle<'s, T: HeapObject>(
+    pub fn allocate_handle<'s, T: GcAlloc>(
         &mut self,
         config: T::Init<'_>,
         handles: &'s HandleScope<'_>,
@@ -833,7 +830,7 @@ impl Heap {
         let fill = self.known().the_hole.raw();
         let mut ptr = raw.cast::<WeakFixedArray>();
         let obj = unsafe { ptr.as_mut() };
-        obj.header.map.init_raw(self.known().array_map.raw());
+        obj.header.map.init_raw(self.known().weak_array_map.raw());
         obj.size = Smi::new(len as i64);
         for i in 0..len {
             obj.element_slot(i).init_raw(fill);
@@ -847,14 +844,14 @@ impl Heap {
     pub fn allocate_object<'a>(
         &mut self,
         handles: &'a HandleScope<'_>,
-        config: BaseObjectSlotsInit<'a, '_>,
-    ) -> HeapRef<'_, BaseObject> {
+        config: ObjectSlotsInit<'a, '_>,
+    ) -> HeapRef<'_, Object> {
         let slots: Handle<'a, FixedArray> = if config.values.is_empty() {
             handles.handle(self.known().empty_fixed_array.get(self))
         } else {
             self.allocate_handle::<FixedArray>(config.values, handles)
         };
-        self.allocate::<BaseObject>(BaseObjectInit {
+        self.allocate::<Object>(ObjectInit {
             map: config.map,
             slots,
             elements: config.elements,
@@ -868,11 +865,11 @@ impl Heap {
         handles: &'a HandleScope<'_>,
         map: Handle<'a, Map>,
         values: HandleSlice<'a>,
-    ) -> HeapRef<'_, BaseObject> {
+    ) -> HeapRef<'_, Object> {
         let elements = handles.handle(self.known().empty_fixed_array.get(self));
         self.allocate_object(
             handles,
-            BaseObjectSlotsInit {
+            ObjectSlotsInit {
                 map,
                 values,
                 elements,
@@ -887,7 +884,7 @@ impl Heap {
         handles: &'a HandleScope<'_>,
         map: Handle<'a, Map>,
         capacity: usize,
-    ) -> HeapRef<'_, BaseObject> {
+    ) -> HeapRef<'_, Object> {
         let capacity = capacity.max(map.get(self).value_slot_count());
         let slots: Handle<'a, FixedArray> = if capacity == 0 {
             handles.handle(self.known().empty_fixed_array.get(self))
@@ -895,7 +892,7 @@ impl Heap {
             self.allocate_hole_array(capacity).as_handle(handles)
         };
         let elements = handles.handle(self.known().empty_fixed_array.get(self));
-        self.allocate::<BaseObject>(BaseObjectInit {
+        self.allocate::<Object>(ObjectInit {
             map,
             slots,
             elements,
@@ -908,7 +905,7 @@ impl Heap {
         &'h mut self,
         state: &ThreadState,
         callee: Handle<'_, Dynamic>,
-    ) -> Option<HeapRef<'h, BaseObject>> {
+    ) -> Option<HeapRef<'h, Object>> {
         if self.tlab.kind() != TlabKind::Young {
             return None;
         }
@@ -916,7 +913,7 @@ impl Heap {
         if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
-        let callee_obj = callee.get(self).get_as::<BaseObject>(self)?;
+        let callee_obj = callee.get(self).get_as::<Object>(self)?;
         let capacity = callee_obj
             .callable_info(self)
             .map_or(0, |info| info.expected_slots());
@@ -927,11 +924,11 @@ impl Heap {
         let map_raw = map.raw();
         let empty_raw = self.known().empty_fixed_array.raw();
         let total = if capacity == 0 {
-            AllocToken::total_for(&[BaseObject::layout_for()])
+            AllocToken::total_for(&[Object::layout_for()])
         } else {
             AllocToken::total_for(&[
                 FixedArray::<Dynamic>::layout_for(capacity),
-                BaseObject::layout_for(),
+                Object::layout_for(),
             ])
         };
         let token = self.try_allocate_token(total)?;
@@ -943,7 +940,7 @@ impl Heap {
                 .raw()
         };
         Some(
-            token.allocate_typed(BaseObject::layout_for(), |obj: &mut BaseObject, _| {
+            token.allocate_typed(Object::layout_for(), |obj: &mut Object, _| {
                 obj.init_raw_young_words(map_raw, slots_raw, empty_raw, 0)
             }),
         )
@@ -965,7 +962,7 @@ impl Heap {
     pub fn try_new_array_literal_with_realm<'h>(
         &'h mut self,
         realm: Option<&Realm>,
-    ) -> Option<HeapRef<'h, BaseObject>> {
+    ) -> Option<HeapRef<'h, Object>> {
         if self.tlab.kind() != TlabKind::Young {
             return None;
         }
@@ -973,16 +970,14 @@ impl Heap {
         if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
-        let size = BaseObject::layout_for()
-            .size()
-            .next_multiple_of(Tlab::ALIGN);
+        let size = Object::layout_for().size().next_multiple_of(Tlab::ALIGN);
         let raw = self.tlab.try_alloc(size)?.as_non_null();
         let map = match realm {
             Some(realm) => realm.array_map.raw(),
             None => self.known().js_array_map.raw(),
         };
         let empty = self.known().empty_fixed_array.raw();
-        let mut ptr = raw.cast::<BaseObject>();
+        let mut ptr = raw.cast::<Object>();
         unsafe { ptr.as_mut() }.init_raw_young_words(map, empty, empty, 0);
         let object = unsafe { HeapRef::from_non_null(ptr) };
         self.init_object_metadata(object, TlabKind::Young);
@@ -994,7 +989,7 @@ impl Heap {
         &'h mut self,
         vector: Handle<'_, FeedbackVector>,
         slot: usize,
-    ) -> Option<HeapRef<'h, BaseObject>> {
+    ) -> Option<HeapRef<'h, Object>> {
         if self.tlab.kind() != TlabKind::Young {
             return None;
         }
@@ -1007,11 +1002,11 @@ impl Heap {
         let map_raw = map.raw();
         let empty_raw = self.known().empty_fixed_array.raw();
         let total = if capacity == 0 {
-            AllocToken::total_for(&[BaseObject::layout_for()])
+            AllocToken::total_for(&[Object::layout_for()])
         } else {
             AllocToken::total_for(&[
                 FixedArray::<Dynamic>::layout_for(capacity),
-                BaseObject::layout_for(),
+                Object::layout_for(),
             ])
         };
         let token = self.try_allocate_token(total)?;
@@ -1023,7 +1018,7 @@ impl Heap {
                 .raw()
         };
         Some(
-            token.allocate_typed(BaseObject::layout_for(), |obj: &mut BaseObject, _| {
+            token.allocate_typed(Object::layout_for(), |obj: &mut Object, _| {
                 obj.init_raw_young_words(map_raw, slots_raw, empty_raw, 0)
             }),
         )
@@ -1033,7 +1028,7 @@ impl Heap {
     pub fn try_new_empty_object_with_realm<'h>(
         &'h mut self,
         realm: Option<&Realm>,
-    ) -> Option<HeapRef<'h, BaseObject>> {
+    ) -> Option<HeapRef<'h, Object>> {
         if self.tlab.kind() != TlabKind::Young {
             return None;
         }
@@ -1041,16 +1036,14 @@ impl Heap {
         if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
-        let size = BaseObject::layout_for()
-            .size()
-            .next_multiple_of(Tlab::ALIGN);
+        let size = Object::layout_for().size().next_multiple_of(Tlab::ALIGN);
         let raw = self.tlab.try_alloc(size)?.as_non_null();
         let map = match realm {
             Some(realm) => realm.object_initial_map.raw(),
             None => self.known().object_initial_map.raw(),
         };
         let empty = self.known().empty_fixed_array.raw();
-        let mut ptr = raw.cast::<BaseObject>();
+        let mut ptr = raw.cast::<Object>();
         unsafe { ptr.as_mut() }.init_raw_young_words(map, empty, empty, 0);
         let object = unsafe { HeapRef::from_non_null(ptr) };
         self.init_object_metadata(object, TlabKind::Young);
@@ -1069,7 +1062,7 @@ impl Heap {
         &mut self,
         scope: &HandleScope<'_>,
         values: HandleSlice<'_>,
-    ) -> HeapRef<'_, BaseObject> {
+    ) -> HeapRef<'_, Object> {
         let map = scope.handle(self.known().js_array_map.get(self));
         self.new_array_with_map(scope, values, map)
     }
@@ -1079,7 +1072,7 @@ impl Heap {
         scope: &HandleScope<'_>,
         values: HandleSlice<'_>,
         map: Handle<'_, Map>,
-    ) -> HeapRef<'_, BaseObject> {
+    ) -> HeapRef<'_, Object> {
         let elements = if values.is_empty() {
             self.known().empty_fixed_array.get_handle(self, scope)
         } else {
@@ -1087,7 +1080,7 @@ impl Heap {
         };
         self.allocate_object(
             scope,
-            BaseObjectSlotsInit {
+            ObjectSlotsInit {
                 map,
                 values: HandleSlice::EMPTY,
                 elements,
@@ -1100,7 +1093,7 @@ impl Heap {
         &mut self,
         scope: &HandleScope<'_>,
         capacity: usize,
-    ) -> HeapRef<'_, BaseObject> {
+    ) -> HeapRef<'_, Object> {
         let map = scope.handle(self.known().js_array_map.get(self));
         self.new_array_with_capacity_and_map(scope, capacity, map)
     }
@@ -1110,11 +1103,11 @@ impl Heap {
         scope: &HandleScope<'_>,
         capacity: usize,
         map: Handle<'_, Map>,
-    ) -> HeapRef<'_, BaseObject> {
+    ) -> HeapRef<'_, Object> {
         let elements = self.allocate_hole_array(capacity).as_handle(scope);
         self.allocate_object(
             scope,
-            BaseObjectSlotsInit {
+            ObjectSlotsInit {
                 map,
                 values: HandleSlice::EMPTY,
                 elements,
@@ -1128,7 +1121,7 @@ impl Heap {
         &'h mut self,
         capacity: usize,
         realm: Option<&Realm>,
-    ) -> Option<HeapRef<'h, BaseObject>> {
+    ) -> Option<HeapRef<'h, Object>> {
         self.try_new_array_with_capacity_and_length_with_realm(capacity, 0, realm)
     }
 
@@ -1138,7 +1131,7 @@ impl Heap {
         capacity: usize,
         length: usize,
         realm: Option<&Realm>,
-    ) -> Option<HeapRef<'h, BaseObject>> {
+    ) -> Option<HeapRef<'h, Object>> {
         if self.tlab.kind() != TlabKind::Young {
             return None;
         }
@@ -1164,11 +1157,11 @@ impl Heap {
             }
         };
         let total = if capacity == 0 {
-            AllocToken::total_for(&[BaseObject::layout_for()])
+            AllocToken::total_for(&[Object::layout_for()])
         } else {
             AllocToken::total_for(&[
                 FixedArray::<Dynamic>::layout_for(capacity),
-                BaseObject::layout_for(),
+                Object::layout_for(),
             ])
         };
         let token = self.try_allocate_token(total)?;
@@ -1180,7 +1173,7 @@ impl Heap {
                 .raw()
         };
         Some(
-            token.allocate_typed(BaseObject::layout_for(), |obj: &mut BaseObject, _| {
+            token.allocate_typed(Object::layout_for(), |obj: &mut Object, _| {
                 obj.init_raw_young_words(map_raw, empty_raw, elements_raw, length)
             }),
         )
@@ -1191,7 +1184,7 @@ impl Heap {
         scope: &HandleScope<'_>,
         values: HandleSlice<'_>,
         realm: Option<&Realm>,
-    ) -> HeapRef<'_, BaseObject> {
+    ) -> HeapRef<'_, Object> {
         let elements = if values.is_empty() {
             self.known().empty_fixed_array.get_handle(self, scope)
         } else {
@@ -1203,7 +1196,7 @@ impl Heap {
         };
         self.allocate_object(
             scope,
-            BaseObjectSlotsInit {
+            ObjectSlotsInit {
                 map,
                 values: HandleSlice::EMPTY,
                 elements,
@@ -1217,7 +1210,7 @@ impl Heap {
         scope: &HandleScope<'_>,
         capacity: usize,
         realm: Option<&Realm>,
-    ) -> HeapRef<'_, BaseObject> {
+    ) -> HeapRef<'_, Object> {
         let elements = self.allocate_hole_array(capacity).as_handle(scope);
         let map = match realm {
             Some(realm) => realm.array_map.get_handle(self, scope),
@@ -1225,7 +1218,7 @@ impl Heap {
         };
         self.allocate_object(
             scope,
-            BaseObjectSlotsInit {
+            ObjectSlotsInit {
                 map,
                 values: HandleSlice::EMPTY,
                 elements,
@@ -1248,7 +1241,7 @@ impl Heap {
         Some(unsafe { AllocToken::new(self, raw, total, TlabKind::Young) })
     }
 
-    pub fn try_allocate_raw<'h, T: HeapObjectRaw>(
+    pub fn try_allocate_raw<'h, T: GcAllocRaw>(
         &'h mut self,
         config: T::RawInit<'_>,
     ) -> Option<HeapRef<'h, T>> {

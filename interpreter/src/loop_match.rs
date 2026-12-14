@@ -7,9 +7,9 @@ use crate::utils::{CallFault, ConstructStart, StagedCall};
 use bytecode::Opcode;
 use handler_derive::match_step;
 use vm_core::{
-    Acc, BaseObject, CallTarget, Callee, Ctx, Dynamic, EntryFn, ErasedRuntimeState, Errors,
-    FrameMeta, Handle, HandleSlice, Heap, Interpreter, Ops, Regs, Result, Termination, ThreadState,
-    Thrown, Unwind, VM, Value, VmError, bail, interpreter::base, interpreter::unwind,
+    Acc, CallTarget, Callee, Ctx, Dynamic, EntryFn, ErasedRuntimeState, Errors, FrameMeta, Handle,
+    HandleSlice, Heap, Interpreter, Object, Ops, Regs, Result, Termination, ThreadState, Thrown,
+    Unwind, VM, Value, VmError, bail, interpreter::base, interpreter::unwind,
 };
 
 /// A dispatcher entry for the shared frame setup.
@@ -172,7 +172,7 @@ pub fn execute<'h>(
     runtime: &dyn ErasedRuntimeState,
     heap: &'h mut Heap,
     state: &ThreadState,
-    callable: Handle<'_, BaseObject>,
+    callable: Handle<'_, Object>,
     args: HandleSlice<'_>,
     new_target: Option<Handle<'_, Dynamic>>,
 ) -> Result<Value<'h>> {
@@ -225,7 +225,7 @@ pub fn execute_with<'h>(
     runtime: &dyn ErasedRuntimeState,
     heap: &'h mut Heap,
     state: &ThreadState,
-    callable: Handle<'_, BaseObject>,
+    callable: Handle<'_, Object>,
     args: HandleSlice<'_>,
     new_target: Option<Handle<'_, Dynamic>>,
     dispatch: DispatchFn,
@@ -271,7 +271,7 @@ fn start<'h>(
     runtime: &dyn ErasedRuntimeState,
     heap: &'h mut Heap,
     state: &'h ThreadState,
-    callable: Handle<'_, BaseObject>,
+    callable: Handle<'_, Object>,
     args: HandleSlice<'_>,
     new_target: Option<Handle<'h, Dynamic>>,
     dispatch: DispatchFn,

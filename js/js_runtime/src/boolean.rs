@@ -1,6 +1,5 @@
 use vm_core::{
-    Args, BaseObject, CallInfo, Convert, HostCtx, Value, VmError, WrapperKind, bail,
-    extend_lifetime,
+    Args, CallInfo, Convert, HostCtx, Object, Value, VmError, WrapperKind, bail, extend_lifetime,
 };
 
 use crate::register_natives;
@@ -28,16 +27,10 @@ fn boolean_constructor<'a>(
     };
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let arg = args.get(heap, 0);
-        let value = scope.handle(Convert::boolean(heap, arg.is_truthy(heap)));
-        let obj = scope.handle(BaseObject::create_wrapper_from_constructor(
-            vm,
-            heap,
-            state,
-            new_target,
-            WrapperKind::Boolean,
-            value,
-        )?);
-        Ok(obj.get(heap))
+        let map = vm.known().boolean_wrapper_map.get_handle(heap, &scope);
+        let slots = scope.stage(&[Convert::boolean(heap, arg.is_truthy(heap))]);
+        let obj = Object::create_from_constructor(vm, heap, state, &scope, new_target, map, slots)?;
+        Ok(obj.get(heap).erase())
     })
 }
 

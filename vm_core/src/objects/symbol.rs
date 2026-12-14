@@ -1,6 +1,6 @@
 use crate::{
-    AtomicGcSlot, DenseString, Dynamic, EdgeVisitable, GcObject, GcSlot, Handle, HandleScope,
-    Header, Heap, HeapObject, ObjectKind, Smi, Value, Visitor,
+    AtomicGcSlot, DenseString, Dynamic, EdgeVisitable, GcAlloc, GcObject, GcSlot, Handle,
+    HandleScope, Header, Heap, Map, ObjectVtable, Smi, Value, Visitor,
 };
 use core::alloc::Layout;
 
@@ -31,17 +31,23 @@ impl Symbol {
     }
 }
 
+static SYMBOL_VTABLE: ObjectVtable =
+    ObjectVtable::new::<Symbol>("Symbol", Some(Layout::new::<Symbol>())).with_hash::<Symbol>();
+
 unsafe impl GcObject for Symbol {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::Symbol as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &SYMBOL_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for Symbol {
-    const KIND: ObjectKind = ObjectKind::Symbol;
+impl GcAlloc for Symbol {
     type Init<'a> = Handle<'a, Dynamic>;
+    const VTABLE: &'static ObjectVtable = &SYMBOL_VTABLE;
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
         Layout::new::<Self>()

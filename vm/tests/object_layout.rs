@@ -6,12 +6,12 @@ use vm::{
     ContextObject, DataHandler, DataHandlerInit, DefaultInterpreter, DenseString, Dynamic,
     Encoding, ExternalString, ExternalStringInit, FeedbackVector, FeedbackVectorInit, FixedArray,
     FixedByteArray, Float, ForeignLibrary, ForeignLibraryInit, Handle, HandleSlice,
-    HandlerEntryInit, HandlerTable, HandlerTableInit, HeapPtr, Map, MapInit, MapKind, MaybeWeakVal,
-    NameToIndexHashTable, NameToIndexHashTableInit, NativeIndex, NumberDictionary,
-    NumberDictionaryInit, PrototypeInfo, ProxyInit, ProxyObject, RawCell, RawValue, RuntimeId,
-    ScopeInfo, ScopeInfoInit, ScriptContextTable, ScriptContextTableInit, Smi, Symbol, ThreadKind,
-    ThreadObject, ThreadObjectInit, ThreadStatus, TypeInfo, TypeInfoInit, Utf8String, VM, Value,
-    Visitor, VmCore, WEAK_PTR, WeakFixedArray, WeakFixedArrayInit, object_layout, visit_object,
+    HandlerEntryInit, HandlerTable, HandlerTableInit, HeapObject, HeapPtr, HeapRef, Map, MapInit,
+    MapKind, MaybeWeakVal, NameToIndexHashTable, NameToIndexHashTableInit, NativeIndex,
+    NumberDictionary, NumberDictionaryInit, PrototypeInfo, ProxyInit, ProxyObject, RawCell,
+    RawValue, RuntimeId, ScopeInfo, ScopeInfoInit, ScriptContextTable, ScriptContextTableInit, Smi,
+    Symbol, ThreadKind, ThreadObject, ThreadObjectInit, ThreadStatus, TypeInfo, TypeInfoInit,
+    Utf8String, VM, Value, Visitor, VmCore, WEAK_PTR, WeakFixedArray, WeakFixedArrayInit,
 };
 
 struct Visited(Vec<usize>);
@@ -35,11 +35,11 @@ fn strong(value: Handle<'_, Dynamic>) -> Value<'static> {
 macro_rules! assert_edges {
     ($label:expr, $raw:expr, [$($cell:expr),* $(,)?]) => {{
         let raw = $raw;
-        let object = HeapPtr::from_ref(raw).cast::<()>();
-        let start = object.addr();
-        let size = unsafe { object_layout(object) }.size();
+        let object = unsafe { HeapRef::<HeapObject>::from_non_null(HeapPtr::from_ref(raw).cast().as_non_null()) };
+        let start = object.raw_addr() as usize;
+        let size = object.layout().size();
         let mut visitor = Visited(Vec::new());
-        unsafe { visit_object(object, &mut visitor) };
+        object.visit_edges(&mut visitor);
         let mut actual = visitor.0;
         actual.sort_unstable();
         let mut expected = vec![$($cell.as_raw() as *const RawCell as usize),*];
@@ -95,9 +95,9 @@ fn every_object_kind_visits_its_entire_layout() {
                 "ThreadObject",
                 raw,
                 [
-                    raw.header.map,
-                    raw.slots,
-                    raw.elements,
+                    raw.base.header.map,
+                    raw.base.slots,
+                    raw.base.elements,
                     raw.target,
                     raw.name,
                     raw.exception,
@@ -296,11 +296,11 @@ fn every_object_kind_visits_its_entire_layout() {
         {
             let raw = dictionary.get(heap).as_ref();
             let mut expected = vec![raw.header.map.as_raw() as *const RawCell as usize];
-            let object = HeapPtr::from_ref(raw).cast::<()>();
-            let start = object.addr();
-            let size = unsafe { object_layout(object) }.size();
+            let object = dictionary.get(heap).upcast();
+            let start = object.raw_addr() as usize;
+            let size = object.layout().size();
             let mut visitor = Visited(Vec::new());
-            unsafe { visit_object(object, &mut visitor) };
+            object.visit_edges(&mut visitor);
             let mut actual = visitor.0;
             actual.sort_unstable();
             for i in 0..raw.capacity() * 3 {
@@ -373,11 +373,11 @@ fn every_object_kind_visits_its_entire_layout() {
         );
         {
             let raw = name_index.get(heap).as_ref();
-            let object = HeapPtr::from_ref(raw).cast::<()>();
-            let start = object.addr();
-            let size = unsafe { object_layout(object) }.size();
+            let object = name_index.get(heap).upcast();
+            let start = object.raw_addr() as usize;
+            let size = object.layout().size();
             let mut visitor = Visited(Vec::new());
-            unsafe { visit_object(object, &mut visitor) };
+            object.visit_edges(&mut visitor);
             let mut actual = visitor.0;
             actual.sort_unstable();
             let mut expected = vec![raw.header.map.as_raw() as *const RawCell as usize];
@@ -403,11 +403,11 @@ fn every_object_kind_visits_its_entire_layout() {
         );
         {
             let raw = script_context.get(heap).as_ref();
-            let object = HeapPtr::from_ref(raw).cast::<()>();
-            let start = object.addr();
-            let size = unsafe { object_layout(object) }.size();
+            let object = script_context.get(heap).upcast();
+            let start = object.raw_addr() as usize;
+            let size = object.layout().size();
             let mut visitor = Visited(Vec::new());
-            unsafe { visit_object(object, &mut visitor) };
+            object.visit_edges(&mut visitor);
             let mut actual = visitor.0;
             actual.sort_unstable();
             let mut expected = vec![
@@ -446,12 +446,7 @@ fn every_object_kind_visits_its_entire_layout() {
         }
 
         let map = heap.allocate_handle::<Map>(
-            MapInit {
-                kind: MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                value_slot_count: 0,
-                descriptors: &[],
-                prototype: null,
-            },
+            MapInit::object(MapKind::OBJECT.union(MapKind::EXTENDABLE), &[], null),
             &scope,
         );
         {
@@ -578,9 +573,9 @@ fn every_object_kind_visits_its_entire_layout() {
                 "CValue",
                 raw,
                 [
-                    raw.header.map,
-                    raw.slots,
-                    raw.elements,
+                    raw.base.header.map,
+                    raw.base.slots,
+                    raw.base.elements,
                     raw.ty,
                     raw.storage,
                     raw.library,

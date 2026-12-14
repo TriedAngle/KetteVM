@@ -2,8 +2,8 @@ use kette_runtime::process::split_arguments;
 use mark_sweep::{MarkSweep, MarkSweepConfig};
 use std::{io::Write, path::Path};
 use vm::{
-    BaseObject, Compiler, DefaultInterpreter, Float, Heap, JSRuntime, JavascriptCompiler,
-    KetteCompiler, KetteRuntime, Name, RawValue, ScriptError, Smi, Thread, VM, Value, VmCore,
+    DefaultInterpreter, Float, Heap, JSRuntime, KetteRuntime, Name, Object, RawValue, Runtime,
+    ScriptError, Smi, Thread, VM, Value, VmCore, core_std,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,12 +84,12 @@ fn main() {
         .expect("failed to create heap")
         .add::<VmCore>()
         .expect("failed to install the VM core")
+        .with(core_std::install)
+        .expect("failed to install core std")
         .add::<JSRuntime>()
         .expect("failed to install js runtime")
         .add::<KetteRuntime>()
-        .expect("failed to install kette runtime")
-        .add_eval::<JavascriptCompiler>("js")
-        .add_eval::<KetteCompiler>("kette");
+        .expect("failed to install kette runtime");
 
     vm.arm_gc_stress();
     let mut thread = vm.attach();
@@ -151,14 +151,14 @@ fn run_batch(thread: &mut Thread, language: Language, paths: &[String]) {
         format!("{} (+{} files)", paths[0], paths.len() - 1)
     };
     match language {
-        Language::Kette => run_with::<KetteCompiler>(thread, &src, &label),
-        Language::Javascript => run_with::<JavascriptCompiler>(thread, &src, &label),
+        Language::Kette => run_with::<KetteRuntime>(thread, &src, &label),
+        Language::Javascript => run_with::<JSRuntime>(thread, &src, &label),
         Language::Infer => unreachable!("concrete language expected"),
     }
 }
 
-fn run_with<C: Compiler>(thread: &mut Thread, src: &str, path: &str) {
-    match thread.eval_file::<C>(src) {
+fn run_with<R: Runtime>(thread: &mut Thread, src: &str, path: &str) {
+    match thread.eval_file::<R>(src) {
         Ok(_) => {
             if thread.vm().is_shutdown() {
                 return;
@@ -208,8 +208,8 @@ fn repl(thread: &mut Thread, language: Language) {
             break;
         }
         let result = match language {
-            Language::Javascript => thread.eval_repl::<JavascriptCompiler>(line),
-            Language::Kette => thread.eval_repl::<KetteCompiler>(line),
+            Language::Javascript => thread.eval_repl::<JSRuntime>(line),
+            Language::Kette => thread.eval_repl::<KetteRuntime>(line),
             Language::Infer => unreachable!("infer is resolved before the REPL starts"),
         };
         match result {
@@ -272,7 +272,7 @@ fn show_value(thread: &mut Thread, v: RawValue) -> String {
 }
 
 fn error_text(heap: &Heap, scope: &vm::HandleScope<'_>, v: Value<'_>) -> Option<String> {
-    v.as_object()?;
+    v.as_heap_object()?;
     let known = heap.known();
     let name = error_property(heap, scope, v, known.strings.name.get(heap));
     let message = error_property(heap, scope, v, known.strings.message.get(heap));
@@ -291,6 +291,6 @@ fn error_property<'h>(
     name: Name<'h>,
 ) -> Option<String> {
     // error formatting must not run getters or traps
-    let value = BaseObject::get_data_property(heap, v, name.erase());
+    let value = Object::get_data_property(heap, v, name.erase());
     vm::StringRef::try_from(heap, value).map(|s| s.to_rust_string(heap))
 }

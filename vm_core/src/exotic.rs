@@ -5,18 +5,18 @@ use crate::lookup::Hit;
 use crate::proxy::Proxy;
 use crate::transition::Transition;
 use crate::{
-    BaseObject, ContextObject, DenseString, Dynamic, FixedArray, Handle, HandleScope, Heap,
+    ContextObject, DenseString, Dynamic, FixedArray, Handle, HandleScope, Heap, HeapObject,
     HeapRef, Key, MapKind, Name, Object, PartialDescriptor, PropertyDescriptor, ProxyObject,
     Result, Smi, StringOwn, StringRef, ThreadState, VM, Value, VmError, bail,
 };
 
 pub type ProbeOwnFn = for<'h> fn(&'h Heap, Value<'h>, &Key<'h>) -> Option<Hit<'h>>;
-pub type ReadElementFn = for<'h> fn(&'h Heap, HeapRef<'h, BaseObject>, usize) -> Option<Value<'h>>;
-pub type ElementSetFn = fn(&Heap, HeapRef<'_, BaseObject>, usize, Value<'_>);
-pub type ElementDeleteFn = fn(&Heap, HeapRef<'_, BaseObject>, usize);
-pub type CanAddElementFn = fn(&Heap, HeapRef<'_, BaseObject>, usize) -> bool;
+pub type ReadElementFn = for<'h> fn(&'h Heap, HeapRef<'h, Object>, usize) -> Option<Value<'h>>;
+pub type ElementSetFn = fn(&Heap, HeapRef<'_, Object>, usize, Value<'_>);
+pub type ElementDeleteFn = fn(&Heap, HeapRef<'_, Object>, usize);
+pub type CanAddElementFn = fn(&Heap, HeapRef<'_, Object>, usize) -> bool;
 pub type ReadNativeValueFn =
-    for<'h> fn(&'h Heap, HeapRef<'h, BaseObject>, Name<'h>) -> Option<Value<'h>>;
+    for<'h> fn(&'h Heap, HeapRef<'h, Object>, Name<'h>) -> Option<Value<'h>>;
 
 pub type GetOwnPropertyFn = for<'s> fn(
     &VM,
@@ -89,14 +89,14 @@ pub struct ExoticOps {
 impl ExoticOps {
     #[inline(always)]
     pub fn for_value(heap: &Heap, value: Value<'_>) -> &'static Self {
-        let Some(obj) = value.as_object() else {
+        let Some(obj) = value.as_heap_object() else {
             return &ORDINARY;
         };
         Self::for_object(heap, obj)
     }
 
     #[inline(always)]
-    pub fn for_object(heap: &Heap, obj: HeapRef<'_, Object>) -> &'static Self {
+    pub fn for_object(heap: &Heap, obj: HeapRef<'_, HeapObject>) -> &'static Self {
         let kind = obj.map(heap).kind();
         if kind.is_ordinary_object() {
             return &ORDINARY;
@@ -107,7 +107,7 @@ impl ExoticOps {
     #[inline]
     pub fn for_exotic_object(
         heap: &Heap,
-        obj: HeapRef<'_, Object>,
+        obj: HeapRef<'_, HeapObject>,
         kind: MapKind,
     ) -> &'static Self {
         if kind.is_array() {
@@ -179,13 +179,13 @@ pub const PROXY: ExoticOps = ExoticOps {
 
 // -- Array exotic object (ES 10.4.2) --
 
-fn array_can_add_element(heap: &Heap, obj: HeapRef<'_, BaseObject>, index: usize) -> bool {
+fn array_can_add_element(heap: &Heap, obj: HeapRef<'_, Object>, index: usize) -> bool {
     !(index >= obj.length() && !obj.map(heap).length_writable(heap))
 }
 
 fn array_read_length<'h>(
     heap: &'h Heap,
-    obj: HeapRef<'h, BaseObject>,
+    obj: HeapRef<'h, Object>,
     name: Name<'h>,
 ) -> Option<Value<'h>> {
     (name == heap.known().strings.length.get(heap)).then(|| obj.length.get(heap).into_value())
@@ -200,8 +200,8 @@ fn array_define_own_property<'s>(
 ) -> Result<bool> {
     if req.key.get(heap).as_name() == heap.known().strings.length.get(heap) {
         let receiver = scope
-            .cast::<BaseObject>(heap, req.target.get(heap))
-            .expect("array exotic target is a BaseObject");
+            .cast::<Object>(heap, req.target.get(heap))
+            .expect("array exotic target is a Object");
         return array_set_length(vm, heap, state, scope, receiver, req.descriptor);
     }
     access::ordinary_define_own_property(vm, heap, state, scope, req)
@@ -212,7 +212,7 @@ fn array_set_length<'s>(
     heap: &mut Heap,
     state: &ThreadState,
     scope: &'s HandleScope<'_>,
-    array: Handle<'_, BaseObject>,
+    array: Handle<'_, Object>,
     partial: PartialDescriptor<'s>,
 ) -> Result<bool> {
     if partial.is_accessor_descriptor()
@@ -236,14 +236,14 @@ fn array_set_length<'s>(
             },
         );
     };
-    let new_len = BaseObject::anything_to_array_length(vm, heap, state, value)? as usize;
+    let new_len = Object::anything_to_array_length(vm, heap, state, value)? as usize;
     let old_len = array.get(heap).length();
     let writable = array.get(heap).map(heap).length_writable(heap);
     if !writable {
         return Ok(new_len == old_len && partial.writable != Some(true));
     }
     let applied = if new_len != old_len {
-        BaseObject::set_array_length(heap, scope, &array, new_len)
+        Object::set_array_length(heap, scope, &array, new_len)
     } else {
         true
     };
@@ -271,14 +271,14 @@ fn array_set_length<'s>(
 
 fn arguments_parameter_map<'h>(
     heap: &'h Heap,
-    obj: HeapRef<'h, BaseObject>,
+    obj: HeapRef<'h, Object>,
 ) -> Option<HeapRef<'h, FixedArray>> {
     obj.slots(heap).at(heap, 0).get_as::<FixedArray>(heap)
 }
 
 fn arguments_mapping<'h>(
     heap: &'h Heap,
-    obj: HeapRef<'h, BaseObject>,
+    obj: HeapRef<'h, Object>,
     index: usize,
 ) -> Option<(HeapRef<'h, ContextObject>, usize)> {
     let map = arguments_parameter_map(heap, obj)?;
@@ -299,7 +299,7 @@ fn arguments_mapping<'h>(
 
 fn arguments_mapped_value<'h>(
     heap: &'h Heap,
-    obj: HeapRef<'h, BaseObject>,
+    obj: HeapRef<'h, Object>,
     index: usize,
 ) -> Option<Value<'h>> {
     let (context, slot) = arguments_mapping(heap, obj, index)?;
@@ -307,7 +307,7 @@ fn arguments_mapped_value<'h>(
     (slot < slots.len()).then(|| slots.at(heap, slot))
 }
 
-fn arguments_mapped_set(heap: &Heap, obj: HeapRef<'_, BaseObject>, index: usize, value: Value<'_>) {
+fn arguments_mapped_set(heap: &Heap, obj: HeapRef<'_, Object>, index: usize, value: Value<'_>) {
     let Some((context, slot)) = arguments_mapping(heap, obj, index) else {
         return;
     };
@@ -317,7 +317,7 @@ fn arguments_mapped_set(heap: &Heap, obj: HeapRef<'_, BaseObject>, index: usize,
     }
 }
 
-fn arguments_remove_mapping(heap: &Heap, obj: HeapRef<'_, BaseObject>, index: usize) {
+fn arguments_remove_mapping(heap: &Heap, obj: HeapRef<'_, Object>, index: usize) {
     let Some(map) = arguments_parameter_map(heap, obj) else {
         return;
     };
@@ -340,8 +340,8 @@ fn arguments_define_own_property<'s>(
     req: DefineRequest<'s>,
 ) -> Result<bool> {
     let receiver = scope
-        .cast::<BaseObject>(heap, req.target.get(heap))
-        .expect("arguments exotic target is a BaseObject");
+        .cast::<Object>(heap, req.target.get(heap))
+        .expect("arguments exotic target is a Object");
     let mut mapped_index = None;
     let mut effective = req.descriptor;
     if let Some(Key::Element(i)) = req.key.get(heap).classify_key(heap)
@@ -437,7 +437,7 @@ fn string_define_own_property<'s>(
     scope: &'s HandleScope<'_>,
     req: DefineRequest<'s>,
 ) -> Result<bool> {
-    let Some(receiver) = scope.cast::<BaseObject>(heap, req.target.get(heap)) else {
+    let Some(receiver) = scope.cast::<Object>(heap, req.target.get(heap)) else {
         bail!(heap, state, VmError::CannotDefineOnPrimitive);
     };
     let own = StringRef::from_receiver(heap, req.target.get(heap))
@@ -487,7 +487,7 @@ fn string_own_property_keys<'s>(
     for index in 0..len {
         keys.push(scope.handle(Smi::new(index as i64).into_value()));
     }
-    let Some(object) = scope.cast::<BaseObject>(heap, raw) else {
+    let Some(object) = scope.cast::<Object>(heap, raw) else {
         keys.push(heap.known().strings.length.get_handle(heap, scope).erase());
         return Ok(keys);
     };

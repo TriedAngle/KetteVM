@@ -6,33 +6,33 @@
 //! and is rooted through its `EdgeVisitable` impl.
 
 use vm_core::{
-    BaseObject, DenseString, EdgeVisitable, GcSlot, HandleScope, HandleSlice, Heap, Map, MapInit,
-    MapKind, Name, SlotName, StringInterner, Symbol, Visitor, smi_slot,
+    DenseString, EdgeVisitable, GcSlot, HandleScope, HandleSlice, Heap, Map, MapInit, MapKind,
+    Name, Object, SlotName, StringInterner, Symbol, Visitor, smi_slot,
 };
 
 pub struct JsKnown {
     pub strings: JsStrings,
     /// The intrinsic `eval` function, recognized by direct-eval calls.
-    pub eval_function: GcSlot<BaseObject>,
+    pub eval_function: GcSlot<Object>,
     /// The intrinsic `Array` constructor (its `.prototype` is non-writable,
     /// so identity proves the instance map's prototype).
-    pub array_constructor: GcSlot<BaseObject>,
+    pub array_constructor: GcSlot<Object>,
     /// `%Object.prototype.toString%`, kept even if the property is replaced.
-    pub object_to_string: GcSlot<BaseObject>,
+    pub object_to_string: GcSlot<Object>,
     /// `%Array.prototype.values%`, the arguments object's `@@iterator`.
-    pub array_values: GcSlot<BaseObject>,
+    pub array_values: GcSlot<Object>,
     /// `@@iterator`
     pub iterator_symbol: GcSlot<Symbol>,
     /// `@@toStringTag`
     pub to_string_tag_symbol: GcSlot<Symbol>,
     /// `%Date.prototype%`
-    pub date_prototype: GcSlot<BaseObject>,
+    pub date_prototype: GcSlot<Object>,
     /// Map of Date instances: one value slot holding epoch milliseconds.
     pub date_instance_map: GcSlot<Map>,
     /// Map of array-iterator objects (slots: [iterated array, next index])
     pub array_iterator_map: GcSlot<Map>,
     /// `%ArrayIteratorPrototype%` (holds `next`)
-    pub array_iterator_prototype: GcSlot<BaseObject>,
+    pub array_iterator_prototype: GcSlot<Object>,
     /// Map of iterator-result objects `{ value, done }` (w+, e+, c+)
     pub iterator_result_map: GcSlot<Map>,
     /// Hidden for-in enumerator: slots [level, keys, index, visited]
@@ -59,12 +59,11 @@ impl JsKnown {
             .get_handle(heap, scope)
             .erase();
         let date_prototype_map = heap.allocate_handle::<Map>(
-            MapInit {
-                kind: MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                value_slot_count: 0,
-                descriptors: &[],
-                prototype: object_prototype,
-            },
+            MapInit::object(
+                MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                &[],
+                object_prototype,
+            ),
             scope,
         );
         let date_prototype =
@@ -72,14 +71,14 @@ impl JsKnown {
         self.date_prototype.init_value(date_prototype.get(heap));
         let date_prototype_value = scope.handle(date_prototype.get(heap).erase());
         let date_instance_map = heap.allocate_handle::<Map>(
-            MapInit {
-                kind: MapKind::OBJECT
+            MapInit::object(
+                MapKind::OBJECT
                     .union(MapKind::EXTENDABLE)
                     .union(MapKind::DATE),
-                value_slot_count: 1,
-                descriptors: &[],
-                prototype: date_prototype_value,
-            },
+                &[],
+                date_prototype_value,
+            )
+            .with_internal_slots(1),
             scope,
         );
         self.date_instance_map

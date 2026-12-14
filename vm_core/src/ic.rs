@@ -8,8 +8,8 @@ use crate::prototype::{ChainGuard, Prototype};
 use crate::stub_cache::StubCache;
 use crate::transition::{Resolved, Slots, Transition};
 use crate::{
-    AccessorPair, BaseObject, DataHandler, DataHandlerInit, DenseString, Dynamic, FeedbackVector,
-    FixedArray, Handle, HandleScope, Heap, HeapRef, Key, LanguageMode, Map, MapKind, MaybeWeakVal,
+    AccessorPair, DataHandler, DataHandlerInit, DenseString, Dynamic, FeedbackVector, FixedArray,
+    Handle, HandleScope, Heap, HeapObject, HeapRef, Key, LanguageMode, Map, MapKind, MaybeWeakVal,
     Name, NativeIndex, Object, Realm, SlotName, Smi, Value, WeakFixedArray, WeakFixedArrayInit,
     WellKnown,
 };
@@ -150,15 +150,15 @@ impl InlineCache {
         heap: &'h Heap,
         receiver: Value<'h>,
         realm: Option<&'h Realm>,
-    ) -> Option<(HeapRef<'h, Map>, HeapRef<'h, Object>)> {
+    ) -> Option<(HeapRef<'h, Map>, HeapRef<'h, HeapObject>)> {
         if let Some(realm) = realm
             && let Some(kind) = receiver.primitive_kind(heap)
         {
             let identity = realm.primitive_identity_map(heap, kind);
-            let origin = realm.primitive_prototype(heap, kind)?.as_object()?;
+            let origin = realm.primitive_prototype(heap, kind)?.as_heap_object()?;
             return Some((identity, origin));
         }
-        if let Some(obj) = receiver.as_object() {
+        if let Some(obj) = receiver.as_heap_object() {
             let map = obj.map(heap);
             let kind = map.kind();
             if kind.is_proxy() {
@@ -170,7 +170,7 @@ impl InlineCache {
             return Some((map, obj));
         }
         if receiver.is_smi() {
-            let origin = receiver.primitive_prototype(heap)?.as_object()?;
+            let origin = receiver.primitive_prototype(heap)?.as_heap_object()?;
             return Some((heap.known().smi_map.get(heap), origin));
         }
         None
@@ -186,7 +186,7 @@ impl InlineCache {
         site: Site<HeapRef<'h, FeedbackVector>>,
         receiver: Value<'h>,
     ) -> Option<Value<'h>> {
-        let any = receiver.as_object()?;
+        let any = receiver.as_heap_object()?;
         let map = any.map(heap);
         let handler = find_load_handler_inline(heap, roots, site, map).ok()?;
         try_load_fast_handler(heap, any, map, handler)
@@ -198,7 +198,7 @@ impl InlineCache {
         site: Site<HeapRef<'h, FeedbackVector>>,
         receiver: Value<'h>,
     ) -> LoadProbe<'h> {
-        let Some(any) = receiver.as_object() else {
+        let Some(any) = receiver.as_heap_object() else {
             return LoadProbe::Miss;
         };
         let map = any.map(heap);
@@ -217,7 +217,7 @@ impl InlineCache {
     pub fn probe_own_field<'h>(
         heap: &'h Heap,
         site: Site<HeapRef<'h, FeedbackVector>>,
-        obj: HeapRef<'h, BaseObject>,
+        obj: HeapRef<'h, Object>,
     ) -> Option<Value<'h>> {
         let state = site.vector.read_site(heap, site.slot);
         if !state.is_weak_ref_to(obj.map(heap)) {
@@ -336,7 +336,7 @@ impl InlineCache {
         receiver: Value<'h>,
         value: Value<'h>,
     ) -> bool {
-        let Some(any) = receiver.as_object() else {
+        let Some(any) = receiver.as_heap_object() else {
             return false;
         };
         let map = any.map(heap);
@@ -365,7 +365,7 @@ impl InlineCache {
         };
         if let Some(v) = handler.to_i64() {
             if (v & 0xff) == HandlerKind::Field as i64 {
-                let recv = unsafe { any.cast_unchecked::<BaseObject>() };
+                let recv = unsafe { any.cast_unchecked::<Object>() };
                 recv.slots(heap).set(heap, (v >> 8) as usize, value);
                 return true;
             }
@@ -382,7 +382,7 @@ impl InlineCache {
         mode: LanguageMode,
         op: StoreOp<'h>,
     ) -> StoreProbe<'h> {
-        let Some(any) = receiver.as_object() else {
+        let Some(any) = receiver.as_heap_object() else {
             return StoreProbe::Miss;
         };
         let Some(handler) = site.vector.probe_handler(heap, site.slot, any.map(heap)) else {
@@ -390,7 +390,7 @@ impl InlineCache {
         };
         if let Some(v) = handler.to_i64() {
             if (v & 0xff) == HandlerKind::Field as i64 {
-                let recv = unsafe { any.cast_unchecked::<BaseObject>() };
+                let recv = unsafe { any.cast_unchecked::<Object>() };
                 recv.slots(heap).set(heap, (v >> 8) as usize, value);
                 return StoreProbe::Done;
             }
@@ -421,7 +421,7 @@ impl InlineCache {
                     target,
                     slots: Slots::Store { offset },
                 };
-                let recv = unsafe { any.cast_unchecked::<BaseObject>() };
+                let recv = unsafe { any.cast_unchecked::<Object>() };
                 return if resolved.try_apply(heap, recv, Some(value), MapKind::NONE) {
                     StoreProbe::Done
                 } else {
@@ -489,8 +489,8 @@ impl InlineCache {
         let obj = scope.handle(
             receiver
                 .get(heap)
-                .get_as::<BaseObject>(heap)
-                .expect("transition receiver is a BaseObject"),
+                .get_as::<Object>(heap)
+                .expect("transition receiver is a Object"),
         );
         Transition::apply(
             heap,
@@ -513,7 +513,7 @@ impl InlineCache {
         name: Handle<'_, SlotName>,
         prev_map: Handle<'_, Map>,
     ) {
-        let feedback = if let Some(obj) = receiver.get(heap).as_object() {
+        let feedback = if let Some(obj) = receiver.get(heap).as_heap_object() {
             let cur_map = obj.map(heap);
             if !cur_map.ptr_eq(prev_map.get(heap)) {
                 if let Some(offset) = cur_map.value_slot_count().checked_sub(1)
@@ -560,7 +560,7 @@ impl InlineCache {
         receiver: Value<'h>,
         index: usize,
     ) -> Option<Value<'h>> {
-        let any = receiver.as_object()?;
+        let any = receiver.as_heap_object()?;
         let map = any.map(heap);
         let handler = site.vector.probe_handler(heap, site.slot, map)?;
         let (kind, payload) = HandlerKind::decode(handler)?;
@@ -568,7 +568,7 @@ impl InlineCache {
         let holey = payload & ELEM_HOLEY != 0;
         match kind {
             HandlerKind::Element => {
-                let obj = unsafe { any.cast_unchecked::<BaseObject>() };
+                let obj = unsafe { any.cast_unchecked::<Object>() };
                 if index < obj.length()
                     && let Some(elements) = obj.elements_array(heap)
                 {
@@ -604,7 +604,7 @@ impl InlineCache {
         index: usize,
     ) {
         let recv = receiver.get(heap);
-        let Some(any) = recv.as_object() else {
+        let Some(any) = recv.as_heap_object() else {
             return;
         };
         let map = scope.handle(any.map(heap));
@@ -633,7 +633,7 @@ impl InlineCache {
                 }
             }
             Handler::Smi(HandlerKind::IndexedString.encode(payload))
-        } else if let Some(obj) = any.cast::<BaseObject>(heap)
+        } else if let Some(obj) = any.cast::<Object>(heap)
             && obj.is_array_exotic(heap)
             && map.get(heap).kind().is_dense_elements()
         {
@@ -662,14 +662,14 @@ impl InlineCache {
         index: usize,
         value: Value<'h>,
     ) -> Option<Value<'h>> {
-        let any = receiver.as_object()?;
+        let any = receiver.as_heap_object()?;
         let map = any.map(heap);
         let handler = site.vector.probe_handler(heap, site.slot, map)?;
         let encoded = handler.to_i64()?;
         if (encoded & 0xff) != HandlerKind::ElementStore as i64 {
             return None;
         }
-        let obj = unsafe { any.cast_unchecked::<BaseObject>() };
+        let obj = unsafe { any.cast_unchecked::<Object>() };
         let payload = encoded >> 8;
         let elements = obj.elements_array(heap)?;
         if index > obj.length() || index >= elements.len() {
@@ -705,7 +705,7 @@ impl InlineCache {
         receiver: Handle<'_, Dynamic>,
         grew: bool,
     ) {
-        let Some(obj) = receiver.get(heap).get_as::<BaseObject>(heap) else {
+        let Some(obj) = receiver.get(heap).get_as::<Object>(heap) else {
             return;
         };
         if !obj.is_array_exotic(heap) || !obj.map(heap).kind().is_dense_elements() {
@@ -730,8 +730,8 @@ impl InlineCache {
         index: usize,
         is_store: bool,
     ) -> Option<Value<'h>> {
-        let any = receiver.as_object()?;
-        if let Some(obj) = any.cast::<BaseObject>(heap)
+        let any = receiver.as_heap_object()?;
+        if let Some(obj) = any.cast::<Object>(heap)
             && obj.element_value(heap, index).is_some()
         {
             return None;
@@ -753,7 +753,7 @@ impl InlineCache {
         if kind != expected {
             return None;
         }
-        let holder = dh.data(heap, 0).as_strong()?.get_as::<BaseObject>(heap)?;
+        let holder = dh.data(heap, 0).as_strong()?.get_as::<Object>(heap)?;
         Some(holder.slot(heap, offset as usize).get(heap))
     }
 
@@ -765,7 +765,7 @@ impl InlineCache {
         index: usize,
     ) {
         let recv = receiver.get(heap);
-        let Some(any) = recv.as_object() else {
+        let Some(any) = recv.as_heap_object() else {
             return;
         };
         if recv.get_as::<DenseString>(heap).is_some() || any.map(heap).kind().is_array() {
@@ -782,7 +782,7 @@ impl InlineCache {
         site: Site<Handle<'_, FeedbackVector>>,
         receiver: Handle<'_, Dynamic>,
     ) {
-        let Some(any) = receiver.get(heap).as_object() else {
+        let Some(any) = receiver.get(heap).as_heap_object() else {
             return;
         };
         if any.map(heap).kind().is_array() {
@@ -829,7 +829,7 @@ fn find_load_handler_inline<'h>(
     if raw == roots.the_hole.raw() || raw == roots.megamorphic_symbol.raw() {
         return Err(None);
     }
-    let Some(obj) = strong.as_object() else {
+    let Some(obj) = strong.as_heap_object() else {
         return Err(None);
     };
     debug_assert!(obj.is::<WeakFixedArray>(heap));
@@ -854,7 +854,7 @@ fn find_load_handler_inline<'h>(
 #[inline(always)]
 fn try_load_fast_handler<'h>(
     heap: &'h Heap,
-    any: HeapRef<'h, Object>,
+    any: HeapRef<'h, HeapObject>,
     map: HeapRef<'h, Map>,
     handler: MaybeWeakVal<'h, Dynamic>,
 ) -> Option<Value<'h>> {
@@ -862,17 +862,17 @@ fn try_load_fast_handler<'h>(
         let kind = v & 0xff;
         if kind == HandlerKind::Field as i64 {
             debug_assert!(!map.kind().is_oddball());
-            let obj = unsafe { any.cast_unchecked::<BaseObject>() };
+            let obj = unsafe { any.cast_unchecked::<Object>() };
             return Some(obj.slot(heap, (v >> 8) as usize).get(heap));
         }
         if kind == HandlerKind::ArrayLength as i64 {
-            let obj = unsafe { any.cast_unchecked::<BaseObject>() };
+            let obj = unsafe { any.cast_unchecked::<Object>() };
             return Some(obj.length.get_value(heap));
         }
         return None;
     }
     if !handler.is_weak_ptr()
-        && let Some(strong) = handler.as_strong().and_then(|v| v.as_object())
+        && let Some(strong) = handler.as_strong().and_then(|v| v.as_heap_object())
     {
         debug_assert!(strong.is::<DataHandler>(heap));
         // Safety: a strong non-Smi load handler is always a `DataHandler`.
@@ -880,11 +880,14 @@ fn try_load_fast_handler<'h>(
         let v = dh.smi_handler().value();
         if (v & 0xff) == HandlerKind::Field as i64
             && dh.is_cell_valid(heap)
-            && let Some(holder_obj) = dh.data(heap, 0).as_strong().and_then(|v| v.as_object())
+            && let Some(holder_obj) = dh
+                .data(heap, 0)
+                .as_strong()
+                .and_then(|v| v.as_heap_object())
         {
-            debug_assert!(holder_obj.is::<BaseObject>(heap));
-            // Safety: `HandlerKind::Field` DataHandlers only store `BaseObject` holders.
-            let holder = unsafe { holder_obj.cast_unchecked::<BaseObject>() };
+            debug_assert!(holder_obj.is::<Object>(heap));
+            // Safety: `HandlerKind::Field` DataHandlers only store `Object` holders.
+            let holder = unsafe { holder_obj.cast_unchecked::<Object>() };
             return Some(holder.slot(heap, (v >> 8) as usize).get(heap));
         }
     }
@@ -897,7 +900,7 @@ fn probe_load_poly_tail<'h>(
     heap: &'h Heap,
     pairs: HeapRef<'h, WeakFixedArray>,
     map: HeapRef<'h, Map>,
-    obj: HeapRef<'h, Object>,
+    obj: HeapRef<'h, HeapObject>,
 ) -> LoadProbe<'h> {
     let len = pairs.len();
     let mut i = 8;
@@ -916,7 +919,7 @@ fn probe_store_fast_poly_tail<'h>(
     heap: &'h Heap,
     pairs: HeapRef<'h, WeakFixedArray>,
     map: HeapRef<'h, Map>,
-    any: HeapRef<'h, Object>,
+    any: HeapRef<'h, HeapObject>,
     value: Value<'h>,
 ) -> bool {
     let len = pairs.len();
@@ -926,7 +929,7 @@ fn probe_store_fast_poly_tail<'h>(
             let handler = pairs.get(heap, i + 1);
             if let Some(v) = handler.to_i64() {
                 if (v & 0xff) == HandlerKind::Field as i64 {
-                    let recv = unsafe { any.cast_unchecked::<BaseObject>() };
+                    let recv = unsafe { any.cast_unchecked::<Object>() };
                     recv.slots(heap).set(heap, (v >> 8) as usize, value);
                     return true;
                 }
@@ -943,7 +946,7 @@ fn probe_store_fast_poly_tail<'h>(
 #[inline(never)]
 fn probe_store_fast_transition<'h>(
     heap: &'h Heap,
-    any: HeapRef<'h, Object>,
+    any: HeapRef<'h, HeapObject>,
     value: Value<'h>,
     handler: MaybeWeakVal<'h, Dynamic>,
 ) -> bool {
@@ -963,7 +966,7 @@ fn probe_store_fast_transition<'h>(
         target,
         slots: Slots::Store { offset },
     };
-    let recv = unsafe { any.cast_unchecked::<BaseObject>() };
+    let recv = unsafe { any.cast_unchecked::<Object>() };
     resolved.try_apply(heap, recv, Some(value), MapKind::NONE)
 }
 
@@ -1045,7 +1048,7 @@ fn apply_data_handler<'h>(heap: &'h Heap, dh: HeapRef<'h, DataHandler>) -> LoadP
         HandlerKind::Field => dh
             .data(heap, 0)
             .as_strong()
-            .and_then(|v| v.get_as::<BaseObject>(heap))
+            .and_then(|v| v.get_as::<Object>(heap))
             .map_or(LoadProbe::Miss, |holder| {
                 LoadProbe::Value(holder.slot(heap, payload as usize).get(heap))
             }),
@@ -1061,7 +1064,7 @@ fn apply_data_handler<'h>(heap: &'h Heap, dh: HeapRef<'h, DataHandler>) -> LoadP
         HandlerKind::Parent => dh
             .data(heap, 0)
             .as_strong()
-            .and_then(|v| v.get_as::<BaseObject>(heap))
+            .and_then(|v| v.get_as::<Object>(heap))
             .and_then(|holder| {
                 holder
                     .map(heap)
@@ -1081,17 +1084,17 @@ fn apply_data_handler<'h>(heap: &'h Heap, dh: HeapRef<'h, DataHandler>) -> LoadP
 #[inline(never)]
 fn apply_load_handler<'h>(
     heap: &'h Heap,
-    receiver: HeapRef<'h, Object>,
+    receiver: HeapRef<'h, HeapObject>,
     handler: MaybeWeakVal<'h, Dynamic>,
 ) -> LoadProbe<'h> {
     if !handler.is_ptr() {
         return match HandlerKind::decode(handler) {
             Some((HandlerKind::Field, payload)) => {
-                let obj = unsafe { receiver.cast_unchecked::<BaseObject>() };
+                let obj = unsafe { receiver.cast_unchecked::<Object>() };
                 LoadProbe::Value(obj.slot(heap, payload as usize).get(heap))
             }
             Some((HandlerKind::ArrayLength, _)) => {
-                let obj = unsafe { receiver.cast_unchecked::<BaseObject>() };
+                let obj = unsafe { receiver.cast_unchecked::<Object>() };
                 LoadProbe::Value(obj.length.get_value(heap))
             }
             Some((HandlerKind::NonExistent, _)) => LoadProbe::NotFound,
@@ -1263,7 +1266,7 @@ fn record_index_method(
     heap: &mut Heap,
     scope: &HandleScope<'_>,
     site: Site<Handle<'_, FeedbackVector>>,
-    obj: Handle<'_, Object>,
+    obj: Handle<'_, HeapObject>,
     is_store: bool,
 ) {
     let obj_ref = obj.get(heap);
@@ -1288,7 +1291,7 @@ fn record_index_method(
     else {
         return;
     };
-    if !holder.map(heap).kind().kind().is_receiver()
+    if !holder.map(heap).kind().is_receiver()
         || !Prototype::chain_has_no_elements(heap, map.get(heap))
     {
         return;

@@ -4,7 +4,7 @@
 
 use bytecode::{SourceInfo, SourceMode, disassemble_function};
 use mark_sweep::{MarkSweep, MarkSweepConfig};
-use vm::{Compiler, DefaultInterpreter, JSRuntime, JavascriptCompiler, VM, VmCore};
+use vm::{DefaultInterpreter, JSRuntime, Runtime, VM, VmCore};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -23,7 +23,10 @@ fn main() {
         .expect("vm core")
         .add::<JSRuntime>()
         .expect("js runtime");
-    let program = JavascriptCompiler::compile(&vm, &src, SourceMode::Script, SourceInfo::Complete)
+    let program = vm
+        .runtime::<JSRuntime>()
+        .compile(&src, SourceMode::Script, SourceInfo::Complete)
+        .expect("js compiler")
         .expect("compile");
     if let Some(ids) = needle.strip_prefix('#') {
         for id in ids.split(',') {

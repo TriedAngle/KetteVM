@@ -1,6 +1,6 @@
 use crate::{
-    Dynamic, EdgeVisitable, GcObject, GcSlot, Handle, HandleScope, Header, Heap, HeapObject,
-    HeapRef, ObjectKind, SlotFlags, Smi, Value, Visitor,
+    Dynamic, EdgeVisitable, GcAlloc, GcObject, GcSlot, Handle, HandleScope, Header, Heap, HeapRef,
+    Map, ObjectVtable, SlotFlags, Smi, Value, Visitor,
 };
 use core::alloc::Layout;
 
@@ -362,17 +362,23 @@ impl NumberDictionary {
     }
 }
 
+static NUMBER_DICTIONARY_VTABLE: ObjectVtable =
+    ObjectVtable::new::<NumberDictionary>("NumberDictionary", None);
+
 unsafe impl GcObject for NumberDictionary {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::NumberDictionary as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &NUMBER_DICTIONARY_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for NumberDictionary {
-    const KIND: ObjectKind = ObjectKind::NumberDictionary;
+impl GcAlloc for NumberDictionary {
     type Init<'a> = NumberDictionaryInit;
+    const VTABLE: &'static ObjectVtable = &NUMBER_DICTIONARY_VTABLE;
 
     fn layout_for(config: &Self::Init<'_>) -> Layout {
         Self::layout_for(config.capacity)

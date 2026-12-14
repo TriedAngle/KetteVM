@@ -5,10 +5,10 @@ use core::ptr::NonNull;
 #[cfg(feature = "jit")]
 use vm_core::JitCode;
 use vm_core::{
-    Acc, Args, BaseObject, CallHit, CallInfo, CallProbe, CallRecord, CallTarget, Callee, Convert,
-    Dynamic, ErasedRuntimeState, Errors, FeedbackVector, FunctionKind, GetRequest, Handle,
-    HandleScope, HandleSlice, Heap, HeapRef, HostCtx, InlineCache, LoadFeedback, LoadProbe,
-    LoadRecord, MissMode, NativeIndex, Proxy, ProxyObject, Result as VmResult, RuntimeId, Site,
+    Acc, Args, CallHit, CallInfo, CallProbe, CallRecord, CallTarget, Callee, Convert, Dynamic,
+    ErasedRuntimeState, Errors, FeedbackVector, FunctionKind, GetRequest, Handle, HandleScope,
+    HandleSlice, Heap, HeapRef, HostCtx, InlineCache, LoadFeedback, LoadProbe, LoadRecord,
+    MissMode, NativeIndex, Object, Proxy, ProxyObject, Result as VmResult, RuntimeId, Site,
     ThreadState, Thrown, VM, Value, VmError, WellKnown, bail,
 };
 
@@ -681,7 +681,7 @@ fn resolve_operator(
         } else {
             (recv, recv)
         };
-        let (mut value, mut feedback) = match BaseObject::get_property_with_feedback(
+        let (mut value, mut feedback) = match Object::get_property_with_feedback(
             vm,
             heap,
             state,
@@ -707,7 +707,7 @@ fn resolve_operator(
             && value.get(heap) == heap.known().undefined.get(heap).erase()
         {
             let prototype = scope.handle(realm.object_prototype.get(heap).erase());
-            let (fb_val, fb_info) = match BaseObject::get_property_with_feedback(
+            let (fb_val, fb_info) = match Object::get_property_with_feedback(
                 vm,
                 heap,
                 state,
@@ -860,8 +860,8 @@ fn construct_cache_record(
     roots: &WellKnown,
     state: &ThreadState,
     scope: &HandleScope<'_>,
-    callee: Handle<'_, BaseObject>,
-    obj: Handle<'_, BaseObject>,
+    callee: Handle<'_, Object>,
+    obj: Handle<'_, Object>,
 ) {
     // The first-use cache-table allocation may collect; take it before
     // capturing any words that must survive the allocations below.
@@ -941,7 +941,7 @@ fn construct_receiver_args(
             roots.the_hole.get_handle(heap, &scope).erase()
         } else {
             let callee_word = state.stack().reg(heap, base, callee_reg);
-            let Some(callee) = scope.cast::<BaseObject>(heap, callee_word) else {
+            let Some(callee) = scope.cast::<Object>(heap, callee_word) else {
                 return Err(CallFault::Raise(VmError::NotCallable));
             };
             if let Some(map) = state.construct_initial_map(heap, callee.get(heap)) {
@@ -956,7 +956,7 @@ fn construct_receiver_args(
                 let capacity = expected;
                 scope.handle(heap.new_object_prealloc(&scope, map, capacity).erase())
             } else {
-                let obj = match BaseObject::create_construct_receiver_value(
+                let obj = match Object::create_construct_receiver_value(
                     vm,
                     heap,
                     state,
@@ -966,8 +966,8 @@ fn construct_receiver_args(
                     Err(_) => return Err(CallFault::Threw),
                 };
                 let obj = scope.handle(obj);
-                let obj: Handle<'_, BaseObject> = scope
-                    .cast::<BaseObject>(heap, obj.get(heap))
+                let obj: Handle<'_, Object> = scope
+                    .cast::<Object>(heap, obj.get(heap))
                     .expect("receiver is an object");
                 construct_cache_record(heap, roots, state, &scope, callee, obj);
                 scope.handle(obj.get(heap).erase())
@@ -1000,7 +1000,7 @@ pub fn construct_start(
     let callee_word = regs.get(callee_reg, x.heap());
     let heap = x.heap();
     if !callee_word
-        .as_object()
+        .as_heap_object()
         .is_some_and(|o| o.map(heap).kind().is_constructor())
     {
         return Ok(ConstructStart::Slow);

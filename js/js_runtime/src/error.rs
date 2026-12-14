@@ -1,6 +1,6 @@
 use vm_core::{
-    Args, BaseObject, CallInfo, Convert, DenseString, Dynamic, Errors, Handle, HandleScope, Heap,
-    HostCtx, Map, ThreadState, VM, Value, VmError, bail,
+    Args, CallInfo, Convert, DenseString, Dynamic, Errors, Handle, HandleScope, Heap, HostCtx, Map,
+    Object, ThreadState, VM, Value, VmError, bail,
 };
 
 use crate::register_natives;
@@ -159,7 +159,7 @@ fn error_is_error<'a>(
     let HostCtx { heap, .. } = ctx;
     let arg = args.get(heap, 0);
     let is_error = arg
-        .as_base_object(heap)
+        .as_object(heap)
         .is_some_and(|object| object.map(heap).kind().is_error());
     Ok(Convert::boolean(heap, is_error))
 }
@@ -218,7 +218,7 @@ fn string_property<'s>(
     key: Handle<'_, Dynamic>,
     default: Handle<'s, Dynamic>,
 ) -> vm_core::Result<Handle<'s, Dynamic>> {
-    let value = scope.handle(BaseObject::get_property(
+    let value = scope.handle(Object::get_property(
         vm,
         heap,
         state,
@@ -227,5 +227,5 @@ fn string_property<'s>(
     if value.get(heap) == vm.known().undefined.get(heap) {
         return Ok(default);
     }
-    Ok(scope.handle(BaseObject::to_string(vm, heap, state, value)?))
+    Ok(scope.handle(Object::to_string(vm, heap, state, value)?))
 }

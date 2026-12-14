@@ -1,6 +1,6 @@
 use crate::{
-    AtomicGcSlot, EdgeVisitable, GcObject, Header, Heap, HeapObject, MaybeWeak, MaybeWeakVal,
-    ObjectKind, RawValue, Smi, Visitor,
+    AtomicGcSlot, EdgeVisitable, GcAlloc, GcObject, Header, Heap, Map, MaybeWeak, MaybeWeakVal,
+    ObjectVtable, RawValue, Smi, Visitor,
 };
 use core::{alloc::Layout, sync::atomic::Ordering};
 
@@ -31,17 +31,22 @@ impl Cell {
     }
 }
 
+static CELL_VTABLE: ObjectVtable = ObjectVtable::new::<Cell>("Cell", Some(Layout::new::<Cell>()));
+
 unsafe impl GcObject for Cell {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::Cell as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &CELL_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for Cell {
-    const KIND: ObjectKind = ObjectKind::Cell;
+impl GcAlloc for Cell {
     type Init<'a> = CellInit<'a>;
+    const VTABLE: &'static ObjectVtable = &CELL_VTABLE;
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
         Layout::new::<Self>()

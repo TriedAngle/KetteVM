@@ -1,5 +1,5 @@
 use crate::{
-    EdgeVisitable, GcObject, Header, Heap, HeapObject, HeapObjectRaw, ObjectKind, Visitor,
+    EdgeVisitable, GcAlloc, GcAllocRaw, GcObject, Header, Heap, Map, ObjectVtable, Visitor,
     WellKnown,
 };
 use core::alloc::Layout;
@@ -10,17 +10,23 @@ pub struct Float {
     pub value: f64,
 }
 
+static FLOAT_VTABLE: ObjectVtable =
+    ObjectVtable::leaf::<Float>("Float", Some(Layout::new::<Float>()));
+
 unsafe impl GcObject for Float {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::Float as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &FLOAT_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for Float {
-    const KIND: ObjectKind = ObjectKind::Float;
+impl GcAlloc for Float {
     type Init<'a> = f64;
+    const VTABLE: &'static ObjectVtable = &FLOAT_VTABLE;
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
         Layout::new::<Self>()
@@ -37,7 +43,7 @@ impl HeapObject for Float {
     }
 }
 
-impl HeapObjectRaw for Float {
+impl GcAllocRaw for Float {
     type RawInit<'a> = (Option<&'a WellKnown>, f64);
 
     fn layout_for_raw(_config: &Self::RawInit<'_>) -> Layout {

@@ -1,8 +1,8 @@
 //! ES 21.1: the Number constructor and prototype methods.
 
 use vm_core::{
-    Args, BaseObject, CallInfo, Convert, DenseString, HostCtx, Smi, Value, VmError, WrapperKind,
-    bail, extend_lifetime,
+    Args, CallInfo, Convert, DenseString, HostCtx, Object, Smi, Value, VmError, WrapperKind, bail,
+    extend_lifetime,
 };
 
 use crate::register_natives;
@@ -39,22 +39,16 @@ fn number_constructor<'a>(
         } else {
             scope.handle(Smi::new(0).into_value())
         };
-        BaseObject::to_numeric(vm, heap, state, arg)
+        Object::to_numeric(vm, heap, state, arg)
     }))?;
     let Some(new_target) = call.new_target else {
         return Ok(heap.new_number(n));
     };
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
-        let value = scope.handle(heap.new_number(n));
-        let obj = scope.handle(BaseObject::create_wrapper_from_constructor(
-            vm,
-            heap,
-            state,
-            new_target,
-            WrapperKind::Number,
-            value,
-        )?);
-        Ok(obj.get(heap))
+        let map = vm.known().number_wrapper_map.get_handle(heap, &scope);
+        let slots = scope.stage(&[heap.new_number(n)]);
+        let obj = Object::create_from_constructor(vm, heap, state, &scope, new_target, map, slots)?;
+        Ok(obj.get(heap).erase())
     })
 }
 
@@ -71,7 +65,7 @@ fn number_from_string<'a>(
     } = ctx;
     let input = args.get_handle(heap, 0);
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
-        let text = scope.handle(BaseObject::to_string(vm, heap, state, input)?);
+        let text = scope.handle(Object::to_string(vm, heap, state, input)?);
         let Some(dense) = text.get(heap).get_as::<DenseString>(heap) else {
             return Ok(heap.known().null.get(heap).erase());
         };
@@ -212,7 +206,7 @@ fn number_to_string<'a>(
             if arg.get(heap) == vm.known().undefined.get(heap).erase() {
                 10
             } else {
-                let number = BaseObject::to_numeric(vm, heap, state, arg)?;
+                let number = Object::to_numeric(vm, heap, state, arg)?;
                 if !number.is_finite() {
                     bail!(heap, state, VmError::IndexOutOfBounds);
                 }
@@ -256,7 +250,7 @@ fn number_to_exponential<'a>(
         let arg = args.get_handle(heap, 0);
         let present = arg.get(heap) != vm.known().undefined.get(heap).erase();
         let fraction = if present {
-            let number = BaseObject::to_numeric(vm, heap, state, arg)?;
+            let number = Object::to_numeric(vm, heap, state, arg)?;
             let number = if number.is_nan() { 0.0 } else { number.trunc() };
             if !x.is_finite() {
                 let v = scope.handle(heap.new_number(x));
@@ -314,7 +308,7 @@ fn number_to_fixed<'a>(
             if arg.get(heap) == vm.known().undefined.get(heap).erase() {
                 0
             } else {
-                let number = BaseObject::to_numeric(vm, heap, state, arg)?;
+                let number = Object::to_numeric(vm, heap, state, arg)?;
                 let number = if number.is_nan() { 0.0 } else { number.trunc() };
                 if !(0.0..=100.0).contains(&number) {
                     bail!(heap, state, VmError::IndexOutOfBounds);
@@ -357,7 +351,7 @@ fn number_to_precision<'a>(
             let s = scope.handle(Convert::to_string(vm, heap, state, &scope, v)?);
             return Ok(s.get(heap));
         }
-        let precision = BaseObject::to_numeric(vm, heap, state, arg)?;
+        let precision = Object::to_numeric(vm, heap, state, arg)?;
         let precision = if precision.is_nan() {
             0.0
         } else {

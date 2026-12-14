@@ -1,9 +1,9 @@
 #[cfg(feature = "jit")]
 use crate::JitEntry;
 use crate::{
-    Code, DenseString, EdgeVisitable, FeedbackVector, FixedArray, GcObject, GcSlot, GcType, Handle,
-    HandlerTable, Header, Heap, HeapObject, HeapRef, LanguageMode, Name, NativeIndex, ObjectKind,
-    RawValue, Smi, StrongPayload, Value, Visitor, Word,
+    Code, DenseString, EdgeVisitable, FeedbackVector, FixedArray, GcAlloc, GcObject, GcSlot,
+    GcType, Handle, HandlerTable, Header, Heap, HeapRef, LanguageMode, Map, Name, NativeIndex,
+    ObjectVtable, RawValue, Smi, StrongPayload, Value, Visitor, Word,
 };
 use core::alloc::Layout;
 use core::cell::Cell;
@@ -340,17 +340,25 @@ pub enum CallableInfoInit<'a> {
     Native { index: NativeIndex, mode: u8 },
 }
 
+static CALLABLE_INFO_VTABLE: ObjectVtable = ObjectVtable::new::<CallableInfoObject>(
+    "CallableInfoObject",
+    Some(Layout::new::<CallableInfoObject>()),
+);
+
 unsafe impl GcObject for CallableInfoObject {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::CallableInfo as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &CALLABLE_INFO_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for CallableInfoObject {
-    const KIND: ObjectKind = ObjectKind::CallableInfo;
+impl GcAlloc for CallableInfoObject {
     type Init<'a> = CallableInfoInit<'a>;
+    const VTABLE: &'static ObjectVtable = &CALLABLE_INFO_VTABLE;
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
         Layout::new::<Self>()

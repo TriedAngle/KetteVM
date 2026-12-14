@@ -9,6 +9,7 @@ members = [
     "collectors/heap_tests",
     "collectors/heap_utils",
     "collectors/mark_sweep",
+    "core_std",
     "handler_derive",
     "interpreter",
     "js/js_compiler",

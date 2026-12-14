@@ -1,9 +1,8 @@
 //! Prototype chain tracking, validity cells, cycle detection, and invalidation.
 
 use crate::{
-    BaseObject, Cell, CellInit, Dynamic, FixedArray, Handle, HandleScope, Heap, HeapRef, Map,
-    MapKind, MaybeWeakVal, ObjectKind, PrototypeInfo, Smi, Value, WeakFixedArray,
-    WeakFixedArrayInit,
+    Cell, CellInit, Dynamic, FixedArray, Handle, HandleScope, Heap, HeapRef, Map, MapKind,
+    MaybeWeakVal, Object, PrototypeInfo, Smi, Value, WeakFixedArray, WeakFixedArrayInit,
 };
 use core::sync::atomic::Ordering;
 
@@ -106,12 +105,12 @@ impl Prototype {
     }
 
     #[inline]
-    pub fn element_mutated(heap: &Heap, obj: HeapRef<'_, BaseObject>) {
+    pub fn element_mutated(heap: &Heap, obj: HeapRef<'_, Object>) {
         Self::invalidate(heap, obj.map(heap), MapKind::NONE);
     }
 
     #[inline]
-    pub fn element_mutated_kind(heap: &Heap, obj: HeapRef<'_, BaseObject>, kind: MapKind) {
+    pub fn element_mutated_kind(heap: &Heap, obj: HeapRef<'_, Object>, kind: MapKind) {
         if kind.is_prototype() {
             invalidate_cold(heap, obj.map(heap), MapKind::NONE);
         }
@@ -138,7 +137,7 @@ impl Prototype {
                     stack.push(pairs.at(heap, i));
                     i += 2;
                 }
-            } else if let Some(obj) = word.as_object() {
+            } else if let Some(obj) = word.as_heap_object() {
                 stack.push(obj.map(heap).prototype.get(heap));
             }
         }
@@ -163,12 +162,12 @@ impl Prototype {
                 }
                 return true;
             }
-            let Some(obj) = word.get_as::<BaseObject>(heap) else {
+            let Some(obj) = word.get_as::<Object>(heap) else {
                 return false;
             };
             let map = obj.map(heap);
             let kind = map.kind();
-            if kind.is_proxy() || !matches!(kind.kind(), ObjectKind::Object | ObjectKind::Array) {
+            if !kind.is_plain_object_or_array() {
                 return false;
             }
             if map
@@ -226,12 +225,12 @@ fn is_nullish_or_hole(heap: &Heap, word: Value<'_>) -> bool {
         || word == known.the_hole.get(heap)
 }
 
-fn trackable_prototype<'h>(heap: &'h Heap, word: Value<'h>) -> Option<HeapRef<'h, BaseObject>> {
+fn trackable_prototype<'h>(heap: &'h Heap, word: Value<'h>) -> Option<HeapRef<'h, Object>> {
     if is_nullish_or_hole(heap, word) {
         return None;
     }
-    let obj = word.get_as::<BaseObject>(heap)?;
-    obj.map(heap).kind().kind().is_receiver().then_some(obj)
+    let obj = word.get_as::<Object>(heap)?;
+    obj.map(heap).kind().is_receiver().then_some(obj)
 }
 
 fn publish_valid_cell<'s>(
@@ -302,11 +301,11 @@ fn collect_parent_maps<'s>(
         if is_nullish_or_hole(heap, word) {
             return false;
         }
-        let Some(obj) = word.as_object() else {
+        let Some(obj) = word.as_heap_object() else {
             return false;
         };
         let kind = obj.map(heap).kind();
-        if kind.is_proxy() || !kind.kind().is_receiver() {
+        if kind.is_proxy() || !kind.is_receiver() {
             return false;
         }
         out.push(scope.handle(obj.map(heap)));

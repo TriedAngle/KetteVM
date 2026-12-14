@@ -2,9 +2,9 @@
 
 use crate::prototype::Prototype;
 use crate::{
-    AccessorPair, BaseObject, Compare, Dynamic, ElementsKind, FixedArray, Handle, HandleScope,
-    Heap, HeapRef, Map, MapInit, MapKind, Name, PartialDescriptor, RawValue, SlotDescriptor,
-    SlotFlags, SlotName, Smi, TransitionArray, Value, WeakFixedArray,
+    AccessorPair, Compare, Dynamic, ElementsKind, FixedArray, Handle, HandleScope, Heap, HeapRef,
+    Map, MapInit, MapKind, Name, Object, PartialDescriptor, RawValue, SlotDescriptor, SlotFlags,
+    SlotName, Smi, TransitionArray, Value, WeakFixedArray,
 };
 use core::{hint, sync::atomic::Ordering};
 
@@ -130,7 +130,7 @@ impl Resolved<HeapRef<'_, Map>> {
     pub fn try_apply(
         self,
         heap: &Heap,
-        receiver: HeapRef<'_, BaseObject>,
+        receiver: HeapRef<'_, Object>,
         value: Option<Value<'_>>,
         propagate: MapKind,
     ) -> bool {
@@ -204,6 +204,7 @@ impl Transition {
         };
 
         let source_ref = source.get(heap);
+        let vtable = source_ref.vtable();
         let mut kind = source_ref.kind();
         let mut prototype = scope.handle(source_ref.prototype.get(heap));
         let mut rows = Vec::with_capacity(
@@ -247,17 +248,12 @@ impl Transition {
             Edit::PreventExtensions => kind = kind.without(MapKind::EXTENDABLE),
             Edit::Replace { .. } | Edit::Remove { .. } => {}
         }
-        let used = source_ref.value_slot_count();
-        let value_slot_count = match slots {
-            Slots::Store { offset } if offset == used => used + 1,
-            Slots::Remove { .. } => used - 1,
-            _ => used,
-        };
         let target = heap.allocate_handle::<Map>(
             MapInit {
+                vtable,
                 kind,
+                internal_slots: source_ref.internal_slot_count(),
                 prototype,
-                value_slot_count,
                 descriptors: &rows,
             },
             scope,
@@ -355,7 +351,7 @@ impl Transition {
     pub fn apply(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
-        receiver: Handle<'_, BaseObject>,
+        receiver: Handle<'_, Object>,
         resolved: Resolved<Handle<'_, Map>>,
         value: Option<Handle<'_, Dynamic>>,
         propagate: MapKind,
@@ -400,7 +396,7 @@ impl Transition {
     pub fn apply_edit<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
-        receiver: Handle<'_, BaseObject>,
+        receiver: Handle<'_, Object>,
         edit: Edit<Handle<'s, SlotName>, Handle<'s, Dynamic>>,
         value: Option<Handle<'_, Dynamic>>,
         propagate: MapKind,

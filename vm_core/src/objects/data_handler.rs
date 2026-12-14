@@ -1,13 +1,14 @@
 use crate::{
-    Cell, Dynamic, EdgeVisitable, GcObject, GcSlot, Header, Heap, HeapObject, HeapRef, Map,
-    MaybeWeak, MaybeWeakVal, ObjectKind, Smi, Visitor,
+    Cell, Dynamic, EdgeVisitable, GcAlloc, GcObject, GcSlot, Header, Heap, HeapRef, Map, MaybeWeak,
+    MaybeWeakVal, ObjectVtable, Smi, Visitor,
 };
 use core::alloc::Layout;
 
 #[repr(C)]
 pub struct DataHandler {
     pub header: Header,
-    pub smi_handler: Smi,
+    smi_handler: i32,
+    data_len: u32,
     pub validity_cell: GcSlot<MaybeWeak<Cell>>,
     pub data: [GcSlot<MaybeWeak<Dynamic>>; 0],
 }
@@ -28,17 +29,14 @@ impl DataHandler {
             .0
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn data_len(&self) -> usize {
-        // Layout/visit callbacks run without a heap borrow; the map cannot move
-        // during a GC callback.
-        let map = unsafe { &*(self.header.map.raw().raw_addr() as *const Map) };
-        map.value_slot_count()
+        self.data_len as usize
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn smi_handler(&self) -> Smi {
-        self.smi_handler
+        Smi::new(self.smi_handler as i64)
     }
 
     #[inline]
@@ -71,33 +69,34 @@ impl DataHandler {
     }
 }
 
+static DATA_HANDLER_VTABLE: ObjectVtable = ObjectVtable::new::<DataHandler>("DataHandler", None);
+
 unsafe impl GcObject for DataHandler {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::DataHandler as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &DATA_HANDLER_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for DataHandler {
-    const KIND: ObjectKind = ObjectKind::DataHandler;
+impl GcAlloc for DataHandler {
     type Init<'a> = DataHandlerInit<'a>;
+    const VTABLE: &'static ObjectVtable = &DATA_HANDLER_VTABLE;
 
     fn layout_for(config: &Self::Init<'_>) -> Layout {
         Self::layout_for(config.data.len())
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        let known = heap.known();
-        let map = match config.data.len() {
-            0 => known.handler_map_0.get(heap),
-            1 => known.handler_map_1.get(heap),
-            2 => known.handler_map_2.get(heap),
-            3 => known.handler_map_3.get(heap),
-            n => panic!("unsupported DataHandler data count {n}"),
-        };
-        self.header.map.init_value(map);
-        self.smi_handler = config.smi_handler;
+        self.header
+            .map
+            .init_value(heap.known().data_handler_map.get(heap));
+        let encoded = config.smi_handler.value();
+        self.smi_handler = i32::try_from(encoded).expect("DataHandler smi_handler fits i32");
+        self.data_len = u32::try_from(config.data.len()).expect("DataHandler data_len fits u32");
         match config.validity_cell {
             Some(cell) => self.validity_cell.set(heap, &*self, cell.as_maybe_weak()),
             None => self.validity_cell.set(heap, &*self, MaybeWeakVal::CLEARED),

@@ -1,7 +1,6 @@
 use crate::{
-    AtomicGcSlot, BaseObject, Dynamic, EdgeVisitable, GcObject, GcSlot, Handle, HandleScope,
-    Header, Heap, HeapObject, HeapRef, Key, Map, MapKind, Name, ObjectKind, RawCell, SlotName, Smi,
-    Value, Visitor,
+    AtomicGcSlot, Dynamic, EdgeVisitable, GcAlloc, GcObject, GcSlot, Handle, HandleScope, Header,
+    Heap, HeapRef, Key, Map, MapKind, Name, ObjectVtable, RawCell, SlotName, Smi, Value, Visitor,
 };
 use core::{alloc::Layout, cmp::Ordering};
 
@@ -260,17 +259,24 @@ pub enum StringRef<'a> {
 impl<'a> StringRef<'a> {
     #[inline]
     pub fn try_from(heap: &'a Heap, value: Value<'a>) -> Option<Self> {
-        if let Some(flat) = value.get_as::<DenseString>(heap) {
-            return Some(Self::Flat(flat));
+        let obj = value.as_heap_object()?;
+        let vtable = obj.map(heap).vtable();
+        if core::ptr::eq(vtable, DenseString::VTABLE) {
+            return Some(Self::Flat(unsafe { obj.cast_unchecked::<DenseString>() }));
         }
-        if let Some(utf8) = value.get_as::<Utf8String>(heap) {
-            return Some(Self::Utf8(utf8));
+        if core::ptr::eq(vtable, Utf8String::VTABLE) {
+            return Some(Self::Utf8(unsafe { obj.cast_unchecked::<Utf8String>() }));
         }
-        value.get_as::<ExternalString>(heap).map(Self::External)
+        if core::ptr::eq(vtable, ExternalString::VTABLE) {
+            return Some(Self::External(unsafe {
+                obj.cast_unchecked::<ExternalString>()
+            }));
+        }
+        None
     }
 
     pub fn from_receiver(heap: &'a Heap, receiver: Value<'a>) -> Option<Self> {
-        if let Some(obj) = receiver.get_as::<BaseObject>(heap)
+        if let Some(obj) = receiver.as_object(heap)
             && obj.map(heap).kind().contains(MapKind::PRIMITIVE_WRAPPER)
         {
             return Self::try_from(heap, obj.slots.get(heap).at(heap, 0));
@@ -572,17 +578,22 @@ impl DenseString {
     }
 }
 
+static DENSE_STRING_VTABLE: ObjectVtable = ObjectVtable::leaf::<DenseString>("DenseString", None);
+
 unsafe impl GcObject for DenseString {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::DenseString as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &DENSE_STRING_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for DenseString {
-    const KIND: ObjectKind = ObjectKind::DenseString;
+impl GcAlloc for DenseString {
     type Init<'a> = (StringData<'a>, i64);
+    const VTABLE: &'static ObjectVtable = &DENSE_STRING_VTABLE;
 
     fn layout_for(config: &Self::Init<'_>) -> Layout {
         let values = match config.0 {
@@ -729,17 +740,22 @@ impl Utf8String {
     }
 }
 
+static UTF8_STRING_VTABLE: ObjectVtable = ObjectVtable::leaf::<Utf8String>("Utf8String", None);
+
 unsafe impl GcObject for Utf8String {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::Utf8String as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &UTF8_STRING_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for Utf8String {
-    const KIND: ObjectKind = ObjectKind::Utf8String;
+impl GcAlloc for Utf8String {
     type Init<'a> = (&'a [u8], i64);
+    const VTABLE: &'static ObjectVtable = &UTF8_STRING_VTABLE;
 
     fn layout_for(config: &Self::Init<'_>) -> Layout {
         let values = Layout::array::<u8>(config.0.len() + 1).expect("string layout");
@@ -911,17 +927,23 @@ impl ExternalString {
     }
 }
 
+static EXTERNAL_STRING_VTABLE: ObjectVtable =
+    ObjectVtable::new::<ExternalString>("ExternalString", Some(Layout::new::<ExternalString>()));
+
 unsafe impl GcObject for ExternalString {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::ExternalString as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &EXTERNAL_STRING_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for ExternalString {
-    const KIND: ObjectKind = ObjectKind::ExternalString;
+impl GcAlloc for ExternalString {
     type Init<'a> = ExternalStringInit<'a>;
+    const VTABLE: &'static ObjectVtable = &EXTERNAL_STRING_VTABLE;
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
         Layout::new::<Self>()

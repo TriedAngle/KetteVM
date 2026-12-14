@@ -2,9 +2,9 @@
 use crate::JSRuntime;
 use js_compiler::native::NativeIds;
 use vm_core::{
-    Args, ArgumentsCreate, BaseObject, CallInfo, ContextObject, Convert, DenseString, Dynamic,
-    Errors, FixedArray, Handle, HandleScope, HandleSlice, Heap, HeapRef, Hit, HostCtx, Key,
-    LanguageMode, Lookup, LookupMode, Name, PartialDescriptor, PropertyDescriptor, Result, Runtime,
+    Args, ArgumentsCreate, CallInfo, ContextObject, Convert, DenseString, Dynamic, Errors,
+    FixedArray, Handle, HandleScope, HandleSlice, Heap, HeapRef, Hit, HostCtx, Key, LanguageMode,
+    Lookup, LookupMode, Name, Object, PartialDescriptor, PropertyDescriptor, Result, Runtime,
     SlotName, Smi, StoreSemantics, StringData, StringOwn, Symbol, ThreadState, VM, Value, VmError,
     bail, extend_lifetime, frame_context_value, info_is_immutable, info_is_lexical, intrinsics,
     materialize::Materialize,
@@ -105,11 +105,11 @@ fn delete_property_operator<'a>(
             bail!(heap, state, VmError::InvalidOperandType);
         }
 
-        let key = BaseObject::to_property_key(vm, heap, state, raw_key)?;
+        let key = Object::to_property_key(vm, heap, state, raw_key)?;
         let key = scope.handle(key);
         // proxies run their `deleteProperty` trap (ES 20.2.5.4); the
         // returned boolean flows through the strict handling below
-        let ok = match BaseObject::delete_property(vm, heap, state, target, key.erase()) {
+        let ok = match Object::delete_property(vm, heap, state, target, key.erase()) {
             Ok(ok) => ok,
             Err(err) => return Err(err),
         };
@@ -138,12 +138,12 @@ fn delete_identifier_sloppy<'a>(
             Ok(Some(DynamicBinding::Slot(_))) => Ok(false),
             // an eval-declared binding lives on a context extension object
             Ok(Some(DynamicBinding::Extension { holder, .. })) => {
-                BaseObject::delete_property(vm, heap, state, holder, name)
+                Object::delete_property(vm, heap, state, holder, name)
             }
             // unresolved: the global object's own property decides
             Ok(None) => {
                 let global = vm.known().global_object.get_handle(heap, &scope).erase();
-                BaseObject::delete_property(vm, heap, state, global, name)
+                Object::delete_property(vm, heap, state, global, name)
             }
             Err(err) => Err(err),
         }
@@ -182,9 +182,9 @@ fn has_property<'a>(
         bail!(heap, state, VmError::InvalidOperandType);
     }
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
-        let key = BaseObject::to_property_key(vm, heap, state, key)?;
+        let key = Object::to_property_key(vm, heap, state, key)?;
         let key = scope.handle(key);
-        let has = BaseObject::has_property(vm, heap, state, obj, key.erase())?;
+        let has = Object::has_property(vm, heap, state, obj, key.erase())?;
         Ok(Convert::boolean(heap, has))
     })
 }
@@ -215,13 +215,13 @@ fn copy_data_properties<'a>(
         // the compiler passes property keys; the ABI hands them over raw
         let mut excluded: Vec<Handle<'_, SlotName>> = Vec::with_capacity(n - 2);
         for i in 0..n - 2 {
-            let key = BaseObject::to_property_key(vm, heap, state, args.get_handle(heap, i))?;
+            let key = Object::to_property_key(vm, heap, state, args.get_handle(heap, i))?;
             excluded.push(scope.handle(key));
         }
         let target = scope
-            .cast::<BaseObject>(heap, target.get(heap))
+            .cast::<Object>(heap, target.get(heap))
             .expect("copy target is an object");
-        let keys = BaseObject::own_property_keys(vm, heap, state, &scope, source)?;
+        let keys = Object::own_property_keys(vm, heap, state, &scope, source)?;
         for key in keys {
             let name = scope.handle(key.get(heap).as_name());
             if excluded.iter().any(|e| e.get(heap) == name.get(heap)) {
@@ -234,7 +234,7 @@ fn copy_data_properties<'a>(
                     Hit::Property(p) => p.flags.is_enumerable(),
                     Hit::StringOwn { own, .. } => matches!(own, StringOwn::Index(_)),
                     Hit::Proxy(_) => {
-                        BaseObject::get_own_property(vm, heap, state, &scope, source, key)?
+                        Object::get_own_property(vm, heap, state, &scope, source, key)?
                             .is_some_and(|d| d.is_enumerable())
                     }
                     Hit::Parent { .. } | Hit::Miss => false,
@@ -242,7 +242,7 @@ fn copy_data_properties<'a>(
             if !enumerable {
                 continue;
             }
-            let value = scope.handle(BaseObject::get_property(
+            let value = scope.handle(Object::get_property(
                 vm,
                 heap,
                 state,
@@ -251,7 +251,7 @@ fn copy_data_properties<'a>(
             // CreateDataPropertyOrThrow
             let target_value = scope.handle(target.get(heap).erase());
             let name_value = scope.handle(name.get(heap).erase());
-            BaseObject::define_property_or_throw(
+            Object::define_property_or_throw(
                 vm,
                 heap,
                 state,
@@ -338,7 +338,7 @@ fn set_class_fields<'a>(
     let ctor = args.get_handle(heap, 0);
     let fields = args.get_handle(heap, 1);
     let mut ok = false;
-    if let Some(obj) = ctor.get(heap).as_base_object(heap) {
+    if let Some(obj) = ctor.get(heap).as_object(heap) {
         let slots = obj.slots(heap);
         if obj.map(heap).kind().is_class_constructor() && slots.len() >= 3 {
             slots.set(heap, 2, fields.get(heap));
@@ -365,7 +365,7 @@ fn init_instance_fields<'a>(
     let ctor = args.get_handle(heap, 0);
     let instance = args.get_handle(heap, 1);
     state.handle_scope(|scope| -> vm_core::Result<Value<'a>> {
-        let Some(obj) = ctor.get(heap).as_base_object(heap) else {
+        let Some(obj) = ctor.get(heap).as_object(heap) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         let slots = obj.slots(heap);
@@ -380,23 +380,23 @@ fn init_instance_fields<'a>(
         let fields = scope.handle(fields);
         let count = fields
             .get(heap)
-            .as_base_object(heap)
+            .as_object(heap)
             .map(|o| o.length())
             .unwrap_or(0);
         let mut i = 0;
         while i + 1 < count {
             let raw_key = fields
                 .get(heap)
-                .as_base_object(heap)
+                .as_object(heap)
                 .and_then(|o| o.element_value(heap, i))
                 .unwrap_or_else(|| vm.known().undefined.get(heap).erase());
             // computed keys need ToPropertyKey canonicalization
-            let key = BaseObject::to_property_key(vm, heap, state, scope.handle(raw_key))?;
+            let key = Object::to_property_key(vm, heap, state, scope.handle(raw_key))?;
             let key = scope.handle(key);
             // recompute the initializer after the coercion (it allocated)
             let init = fields
                 .get(heap)
-                .as_base_object(heap)
+                .as_object(heap)
                 .and_then(|o| o.element_value(heap, i + 1))
                 .unwrap_or_else(|| vm.known().undefined.get(heap).erase());
             let inst = instance.get(heap);
@@ -412,7 +412,7 @@ fn init_instance_fields<'a>(
             )?);
             let key_value = scope.handle(key.get(heap).erase());
             let instance_h = scope.handle(instance.get(heap));
-            BaseObject::define_property_or_throw(
+            Object::define_property_or_throw(
                 vm,
                 heap,
                 state,
@@ -504,7 +504,7 @@ fn dynamic_lookup_frame<'s>(
 fn extension_property<'s>(
     heap: &Heap,
     scope: &'s HandleScope<'_>,
-    extension: HeapRef<'_, BaseObject>,
+    extension: HeapRef<'_, Object>,
     name: Handle<'_, Dynamic>,
 ) -> Option<Handle<'s, Dynamic>> {
     match vm_core::Lookup::find_value(
@@ -550,7 +550,7 @@ fn get_property_lenient<'a>(
     } = ctx;
     Ok(extend_lifetime!(
         heap,
-        BaseObject::get_property(vm, heap, state, vm_core::GetRequest::new(receiver, name))?
+        Object::get_property(vm, heap, state, vm_core::GetRequest::new(receiver, name))?
     ))
 }
 
@@ -574,7 +574,7 @@ fn set_function_name<'a>(
     // name construction allocates (interning): the closure stays rooted
     // in its argument handle across it
     state.handle_scope(|scope| {
-        let key = BaseObject::to_property_key(vm, heap, state, raw_key)?;
+        let key = Object::to_property_key(vm, heap, state, raw_key)?;
         // root the name: the tagged result anchors the `&mut` borrow
         let key = scope.handle(key).erase();
         // a Symbol key contributes "[description]", any other key is
@@ -603,14 +603,14 @@ fn set_function_name<'a>(
             .interner()
             .intern(heap, &scope, StringData::Utf16(&units))
             .erase();
-        let Some(fn_obj) = scope.cast::<BaseObject>(heap, fn_value.get(heap)) else {
+        let Some(fn_obj) = scope.cast::<Object>(heap, fn_value.get(heap)) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         let name_key = vm.known().strings.name.get_handle(heap, &scope);
         // the closure's own placeholder is never writable nor an accessor,
         // so only explicit member defines match here
         let fn_value = scope.handle(fn_obj.get(heap).erase());
-        let explicit = match BaseObject::get_own_property_ordinary(
+        let explicit = match Object::get_own_property_ordinary(
             heap,
             &scope,
             fn_value,
@@ -623,7 +623,7 @@ fn set_function_name<'a>(
         let defined = if explicit {
             true
         } else {
-            BaseObject::define_own_property_ordinary(
+            Object::define_own_property_ordinary(
                 heap,
                 &scope,
                 fn_obj,
@@ -662,7 +662,7 @@ fn install_accessor<'a>(
     // the key coercion allocates: target and closure stay rooted in
     // their argument handles across it
     state.handle_scope(|scope| {
-        let key = BaseObject::to_property_key(vm, heap, state, raw_key)?;
+        let key = Object::to_property_key(vm, heap, state, raw_key)?;
         // root the name: the tagged result anchors the `&mut` borrow
         let key = scope.handle(key);
         let is_getter = flags & 1 != 0;
@@ -680,7 +680,7 @@ fn install_accessor<'a>(
             configurable: Some(true),
             ..PartialDescriptor::default()
         };
-        BaseObject::define_property_or_throw(
+        Object::define_property_or_throw(
             vm,
             heap,
             state,
@@ -706,9 +706,9 @@ fn set_prototype<'a>(
         let obj = args.get_handle(heap, 0);
         let proto = args.get_handle(heap, 1);
         let obj_ref = scope
-            .cast::<BaseObject>(heap, obj.get(heap))
+            .cast::<Object>(heap, obj.get(heap))
             .expect("obj is an object");
-        if let Err(err) = BaseObject::set_prototype_ordinary(heap, &scope, obj_ref, proto) {
+        if let Err(err) = Object::set_prototype_ordinary(heap, &scope, obj_ref, proto) {
             bail!(heap, state, err);
         }
         Ok(obj.get(heap))
@@ -729,7 +729,7 @@ fn throw_if_not_constructor_or_null<'a>(
     let null = vm.known().null.get(heap);
     let ok = v.get(heap) == null
         || v.get(heap)
-            .as_object()
+            .as_heap_object()
             .is_some_and(|obj| obj.map(heap).kind().is_constructor());
     if !ok {
         bail!(heap, state, VmError::InvalidOperandType);
@@ -816,13 +816,13 @@ fn construct_super_construct<'a>(
         }
         let derived = callee
             .get(heap)
-            .as_base_object(heap)
+            .as_object(heap)
             .and_then(|obj| obj.callable_info(heap))
             .is_some_and(|info| info.function_kind().is_derived_class_constructor());
-        let Some(callee) = scope.cast::<BaseObject>(heap, callee.get(heap)) else {
+        let Some(callee) = scope.cast::<Object>(heap, callee.get(heap)) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
-        let Some(new_target) = scope.cast::<BaseObject>(heap, new_target.get(heap)) else {
+        let Some(new_target) = scope.cast::<Object>(heap, new_target.get(heap)) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         let (receiver, allocated) = if derived {
@@ -834,8 +834,7 @@ fn construct_super_construct<'a>(
             // the receiver must stay rooted across the callee call:
             // a primitive return falls back to it after the call
             // allocated (and possibly moved it)
-            let r =
-                BaseObject::create_construct_receiver_value(vm, heap, state, new_target.erase())?;
+            let r = Object::create_construct_receiver_value(vm, heap, state, new_target.erase())?;
             (scope.handle(r), true)
         };
         let mut args_v = Vec::with_capacity(args.len() + 1);
@@ -955,11 +954,11 @@ fn construct_super_via<'a>(
     state.handle_scope(|scope| {
         let closure = args.get_handle(heap, n - 2);
         let new_target = args.get_handle(heap, n - 1);
-        let Some(obj) = closure.get(heap).as_base_object(heap) else {
+        let Some(obj) = closure.get(heap).as_object(heap) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         let proto = obj.prototype(heap);
-        let Some(proto_obj) = proto.as_object() else {
+        let Some(proto_obj) = proto.as_heap_object() else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         if !proto_obj.map(heap).kind().is_constructor() {
@@ -1093,7 +1092,7 @@ fn store_dynamic_name<'a>(
         }
 
         let key = scope.handle(name.get(heap));
-        BaseObject::set_property(
+        Object::set_property(
             vm,
             heap,
             state,
@@ -1296,11 +1295,11 @@ fn declare_eval_binding<'a>(
             && extension_property(heap, &scope, extension, name).is_some()
         {
             if let Some(value) = value {
-                let Some(extension) = scope.cast::<BaseObject>(heap, extension.erase()) else {
+                let Some(extension) = scope.cast::<Object>(heap, extension.erase()) else {
                     bail!(heap, state, VmError::InvalidOperandType);
                 };
                 let key = scope.handle(name.get(heap).as_name());
-                let defined = BaseObject::define_own_property_ordinary(
+                let defined = Object::define_own_property_ordinary(
                     heap,
                     &scope,
                     extension,
@@ -1339,14 +1338,14 @@ fn declare_eval_binding<'a>(
             }
         };
         let target = scope
-            .cast::<BaseObject>(heap, extension.get(heap).erase())
+            .cast::<Object>(heap, extension.get(heap).erase())
             .expect("context extension is an object");
         let key = scope.handle(name.get(heap).as_name());
         let value = match value {
             Some(value) => value,
             None => vm.known().undefined.get_handle(heap, &scope).erase(),
         };
-        let defined = BaseObject::define_own_property_ordinary(
+        let defined = Object::define_own_property_ordinary(
             heap,
             &scope,
             target,
@@ -1466,7 +1465,7 @@ fn create_arguments<'a>(
         let iterator_key = scope.handle(iterator_name);
         let iterator = known.array_values.get_handle(heap, &scope).erase();
         let throw_type_error = vm.known().throw_type_error.get_handle(heap, &scope).erase();
-        Ok(BaseObject::create_arguments(
+        Ok(Object::create_arguments(
             heap,
             &scope,
             ArgumentsCreate {
@@ -1504,13 +1503,10 @@ fn super_get_property<'a>(
     // the key coercion allocates: home/recv stay rooted in their
     // argument handles across it
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
-        let key = BaseObject::to_property_key(vm, heap, state, raw_key)?;
+        let key = Object::to_property_key(vm, heap, state, raw_key)?;
         // root the name: the tagged result anchors the `&mut` borrow
         let key = scope.handle(key);
-        let proto = home
-            .get(heap)
-            .as_base_object(heap)
-            .map(|o| o.prototype(heap));
+        let proto = home.get(heap).as_object(heap).map(|o| o.prototype(heap));
         let name = match key
             .get(heap)
             .erase()
@@ -1525,7 +1521,7 @@ fn super_get_property<'a>(
         };
         let start = scope.handle(proto);
         let key = scope.handle(name.erase());
-        let result = scope.handle(BaseObject::get_property(
+        let result = scope.handle(Object::get_property(
             vm,
             heap,
             state,
@@ -1561,7 +1557,7 @@ fn super_set_property<'a>(
     // the key coercion allocates: home/recv/value stay rooted in their
     // argument handles across it
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
-        let key = BaseObject::to_property_key(vm, heap, state, raw_key)?;
+        let key = Object::to_property_key(vm, heap, state, raw_key)?;
         // root the name: the tagged result anchors the `&mut` borrow
         let key = scope.handle(key);
         let semantics = if semantics_flag & bytecode::SUPER_STORE_WRITE_THROUGH != 0 {
@@ -1569,15 +1565,12 @@ fn super_set_property<'a>(
         } else {
             StoreSemantics::Shadow
         };
-        let proto = home
-            .get(heap)
-            .as_base_object(heap)
-            .map(|o| o.prototype(heap));
+        let proto = home.get(heap).as_object(heap).map(|o| o.prototype(heap));
         let start = match proto {
             Some(proto) => scope.handle(proto),
             None => recv,
         };
-        BaseObject::set_property(
+        Object::set_property(
             vm,
             heap,
             state,

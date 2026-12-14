@@ -1,6 +1,7 @@
+use crate::objects::CustomHash;
 use crate::{
-    Atom, AtomicGcSlot, BaseObject, BitArray, CValue, Heap, ProxyObject, Range, RawValue, Smi,
-    StringRef, Symbol, ThreadObject, Value,
+    Atom, AtomicGcSlot, DenseString, ExternalString, Float, GcAlloc, Heap, Object, ProxyObject,
+    Range, RawValue, Smi, Symbol, Utf8String, Value,
 };
 use core::sync::atomic::Ordering;
 
@@ -8,49 +9,39 @@ use core::sync::atomic::Ordering;
 /// resolved by the map.
 #[inline]
 pub fn key_hash(heap: &Heap, value: Value<'_>) -> u32 {
+    if let Some(i) = value.to_i64() {
+        return mix(i as u64);
+    }
     if value.is_nullish(heap) {
         return 0x9e37_79b9;
     }
-    if let Some(bits) = value.get_as::<BitArray>(heap) {
-        let len = bits.bit_len();
-        let mut hash = mix(len as u64 ^ 0x51ed_270b) as u64;
-        let mut index = 0;
-        while index < len {
-            let take = (len - index).min(63);
-            let chunk = bits.read_bits(heap, index, take);
-            hash = mix(hash ^ chunk ^ index as u64) as u64;
-            index += take;
-        }
-        return mix(hash);
+    let Some(obj) = value.as_heap_object() else {
+        return 0;
+    };
+    let map = obj.map(heap);
+    if map.kind().has_object_layout() {
+        // Safety: `OBJECT_LAYOUT` guarantees the `Object` prefix (includes `Array`, `CValue`, `ThreadObject`, etc.).
+        let base = unsafe { obj.cast_unchecked::<Object>() };
+        return base.get_or_create_identity_hash(heap);
     }
-    if let Some(string) = StringRef::try_from(heap, value) {
-        return mix(string_hash(heap, string));
+    let vtable = map.vtable();
+    if core::ptr::eq(vtable, Float::VTABLE) {
+        let f = unsafe { obj.cast_unchecked::<Float>() };
+        return number_hash(f.value);
     }
-    if let Some(number) = value.as_number(heap) {
-        return number_hash(number);
+    if core::ptr::eq(vtable, DenseString::VTABLE) {
+        let s = unsafe { obj.cast_unchecked::<DenseString>() };
+        return mix(s.hash(heap) as u64);
     }
-    if let Some(object) = value.get_as::<BaseObject>(heap) {
-        return object.get_or_create_identity_hash(heap);
+    if core::ptr::eq(vtable, Utf8String::VTABLE) {
+        let s = unsafe { obj.cast_unchecked::<Utf8String>() };
+        return mix(s.hash(heap) as u64);
     }
-    if let Some(proxy) = value.get_as::<ProxyObject>(heap) {
-        return proxy.get_or_create_identity_hash(heap);
+    if core::ptr::eq(vtable, ExternalString::VTABLE) {
+        let s = unsafe { obj.cast_unchecked::<ExternalString>() };
+        return mix(s.hash(heap) as u64);
     }
-    if let Some(symbol) = value.get_as::<Symbol>(heap) {
-        return symbol.get_or_create_identity_hash(heap);
-    }
-    if let Some(atom) = value.get_as::<Atom>(heap) {
-        return atom.get_or_create_identity_hash(heap);
-    }
-    if let Some(range) = value.get_as::<Range>(heap) {
-        return range.get_or_create_identity_hash(heap);
-    }
-    if let Some(cvalue) = value.get_as::<CValue>(heap) {
-        return cvalue.get_or_create_identity_hash(heap);
-    }
-    if let Some(thread) = value.get_as::<ThreadObject>(heap) {
-        return thread.get_or_create_identity_hash(heap);
-    }
-    0
+    obj.custom_hash(heap).unwrap_or(0)
 }
 
 pub trait IdentityHash {
@@ -86,15 +77,14 @@ macro_rules! impl_identity_hash {
     };
 }
 
-impl_identity_hash!(
-    BaseObject,
-    CValue,
-    ThreadObject,
-    ProxyObject,
-    Symbol,
-    Atom,
-    Range
-);
+impl_identity_hash!(Object, ProxyObject, Symbol, Atom, Range);
+
+impl<T: GcAlloc + IdentityHash> CustomHash for T {
+    #[inline]
+    fn custom_hash(&self, heap: &Heap) -> u32 {
+        self.get_or_create_identity_hash(heap)
+    }
+}
 
 fn next_identity_hash() -> u32 {
     use core::sync::atomic::AtomicU64;
@@ -107,14 +97,6 @@ fn next_identity_hash() -> u32 {
     value ^= value >> 31;
     let hash = (value as u32) & 0x7fff_ffff;
     if hash == 0 { 1 } else { hash }
-}
-
-fn string_hash(heap: &Heap, string: StringRef<'_>) -> u64 {
-    match string {
-        StringRef::Flat(s) => s.hash(heap) as u64,
-        StringRef::Utf8(s) => s.hash(heap) as u64,
-        StringRef::External(s) => s.hash(heap) as u64,
-    }
 }
 
 #[inline]
@@ -130,7 +112,7 @@ fn number_hash(number: f64) -> u32 {
 }
 
 #[inline]
-fn mix(mut value: u64) -> u32 {
+pub fn mix(mut value: u64) -> u32 {
     value ^= value >> 33;
     value = value.wrapping_mul(0xff51_afd7_ed55_8ccd);
     value ^= value >> 33;

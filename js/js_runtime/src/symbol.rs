@@ -1,7 +1,7 @@
 //! ES 20.4: Symbol objects.
 use vm_core::{
-    Args, BaseObject, CallInfo, DenseString, Errors, FixedArray, Handle, HandleScope, Heap,
-    HostCtx, MapKind, Symbol, Value, VmError, bail,
+    Args, CallInfo, DenseString, Errors, FixedArray, Handle, HandleScope, Heap, HostCtx, MapKind,
+    Object, Symbol, Value, VmError, bail,
 };
 
 use crate::register_natives;
@@ -36,7 +36,7 @@ fn symbol_constructor<'a>(
         if description.get(heap) == vm.known().undefined.get(heap).erase() {
             return Ok(Symbol::new(heap, &scope, None).get(heap).erase());
         }
-        let description = scope.handle(BaseObject::to_string(vm, heap, state, description)?);
+        let description = scope.handle(Object::to_string(vm, heap, state, description)?);
         let description = scope
             .cast::<DenseString>(heap, description.get(heap))
             .expect("ToString returns a String");
@@ -126,7 +126,7 @@ fn symbol_for<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core:
     } = ctx;
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let key = scope.handle(args.get(heap, 0));
-        let key = scope.handle(BaseObject::to_string(vm, heap, state, key)?);
+        let key = scope.handle(Object::to_string(vm, heap, state, key)?);
         let key = scope
             .cast::<DenseString>(heap, key.get(heap))
             .expect("ToString returns a String");
@@ -208,7 +208,7 @@ fn this_symbol_value<'s>(
     if let Some(symbol) = value.get_as::<Symbol>(heap) {
         return Some(scope.handle(symbol));
     }
-    let object = value.as_base_object(heap)?;
+    let object = value.as_object(heap)?;
     if !object.map(heap).kind().contains(MapKind::PRIMITIVE_WRAPPER) {
         return None;
     }

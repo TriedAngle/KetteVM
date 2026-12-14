@@ -12,7 +12,7 @@
 
 use mark_sweep::{MarkSweep, MarkSweepConfig};
 use std::{panic::AssertUnwindSafe, panic::catch_unwind, path::Path, path::PathBuf};
-use vm::{DefaultInterpreter, JSRuntime, JavascriptCompiler, VM, VmCore};
+use vm::{DefaultInterpreter, JSRuntime, VM, VmCore, core_std};
 
 enum Outcome {
     Pass,
@@ -154,13 +154,15 @@ fn run_one(harness: &str, path: &Path) -> Result<(), String> {
         .map_err(|e| format!("{e:?}"))?
         .add::<VmCore>()
         .expect("vm core")
+        .with(core_std::json::install)
+        .expect("json")
         .add::<JSRuntime>()
         .map_err(|e| format!("{e:?}"))?;
     if std::env::var_os("KETTEVM_GC_STRESS").is_some() {
         vm.arm_gc_stress();
     }
     let mut thread = vm.attach();
-    match thread.eval::<JavascriptCompiler>(&program) {
+    match thread.eval::<JSRuntime>(&program) {
         Ok(_) => Ok(()),
         Err(vm::ScriptError::Vm(_)) => {
             let exception = thread

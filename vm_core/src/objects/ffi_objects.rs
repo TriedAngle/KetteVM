@@ -1,9 +1,10 @@
 use crate::ffi::memory::{copy_in, copy_out};
 use crate::ffi::{CallPlan, FfiError, FfiResult, TypeId, TypeKind};
+use crate::objects::CustomCallable;
 use crate::{
-    AtomicGcSlot, CallableInfoObject, DenseString, Dynamic, EdgeVisitable, FixedArray,
-    FixedByteArray, GcObject, GcSlot, Handle, Header, Heap, HeapObject, HeapRef, Map, ObjectKind,
-    Smi, StringData, Visitor,
+    AtomicGcSlot, CallTarget, CallableInfoObject, DenseString, EdgeVisitable, FixedArray,
+    FixedByteArray, GcAlloc, GcObject, GcSlot, Handle, Header, Heap, HeapRef, Map, Object,
+    ObjectVtable, Smi, StringData, Visitor,
 };
 use core::alloc::Layout;
 
@@ -62,11 +63,7 @@ pub struct CValueInit<'a> {
 /// C side) or owned by the VM heap, in which case `storage` keeps them alive.
 #[repr(C)]
 pub struct CValue {
-    pub header: Header,
-    pub slots: GcSlot<FixedArray>,
-    pub elements: GcSlot<Dynamic>,
-    pub length: GcSlot<Smi>,
-    pub identity_hash: AtomicGcSlot<Smi>,
+    pub base: Object,
 
     pub ty: GcSlot<TypeInfo>,
     pub address: Smi,
@@ -153,17 +150,39 @@ impl CValue {
     }
 }
 
-unsafe impl GcObject for CValue {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::CValue as u64);
+impl CustomCallable for CValue {
+    fn call_target<'h>(this: HeapRef<'h, Self>, heap: &'h Heap) -> Option<CallTarget<'h>> {
+        this.callable(heap)
+            .and_then(|info| info.native_index(heap))
+            .map(CallTarget::Native)
+    }
 
-    fn header(&self) -> &Header {
-        &self.header
+    fn callable_info<'h>(
+        this: HeapRef<'h, Self>,
+        heap: &'h Heap,
+    ) -> Option<HeapRef<'h, CallableInfoObject>> {
+        this.callable(heap)
     }
 }
 
-impl HeapObject for CValue {
-    const KIND: ObjectKind = ObjectKind::CValue;
+static C_VALUE_VTABLE: ObjectVtable =
+    ObjectVtable::new::<CValue>("CValue", Some(Layout::new::<CValue>()))
+        .with_custom_callable::<CValue>();
+
+unsafe impl GcObject for CValue {
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &C_VALUE_VTABLE)
+    }
+
+    fn header(&self) -> &Header {
+        &self.base.header
+    }
+}
+
+impl GcAlloc for CValue {
     type Init<'a> = CValueInit<'a>;
+    const VTABLE: &'static ObjectVtable = &C_VALUE_VTABLE;
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
         Layout::new::<Self>()
@@ -174,12 +193,8 @@ impl HeapObject for CValue {
             Some(map) => map.get(heap),
             None => heap.known().c_value_map.get(heap),
         };
-        self.header.map.set(heap, &*self, map);
         let empty = heap.known().empty_fixed_array.get(heap);
-        self.slots.set(heap, &*self, empty);
-        self.elements.set(heap, &*self, empty.erase());
-        self.length.set_smi(Smi::new(0));
-        self.identity_hash.store_smi(Smi::new(0));
+        self.base.init_raw(heap, map, empty, empty, 0);
         self.ty.set(heap, &*self, config.ty.get(heap));
         self.address = Smi::new(config.address as usize as i64);
         self.flags.set_smi(Smi::new(config.flags.bits() as i64));
@@ -198,9 +213,7 @@ impl HeapObject for CValue {
 
 impl EdgeVisitable for CValue {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
-        visitor.visit(self.slots.as_raw());
-        visitor.visit(self.elements.as_raw());
+        self.base.visit_edges(visitor);
         visitor.visit(self.ty.as_raw());
         visitor.visit(self.storage.as_raw());
         visitor.visit(self.library.as_raw());
@@ -234,17 +247,23 @@ impl ForeignLibrary {
     }
 }
 
+static FOREIGN_LIBRARY_VTABLE: ObjectVtable =
+    ObjectVtable::new::<ForeignLibrary>("ForeignLibrary", Some(Layout::new::<ForeignLibrary>()));
+
 unsafe impl GcObject for ForeignLibrary {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::ForeignLibrary as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &FOREIGN_LIBRARY_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for ForeignLibrary {
-    const KIND: ObjectKind = ObjectKind::ForeignLibrary;
+impl GcAlloc for ForeignLibrary {
     type Init<'a> = ForeignLibraryInit<'a>;
+    const VTABLE: &'static ObjectVtable = &FOREIGN_LIBRARY_VTABLE;
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
         Layout::new::<Self>()
@@ -461,17 +480,23 @@ fn name_matches(name: &DenseString, heap: &Heap, target: &str) -> bool {
     }
 }
 
+static TYPE_INFO_VTABLE: ObjectVtable =
+    ObjectVtable::new::<TypeInfo>("TypeInfo", Some(Layout::new::<TypeInfo>()));
+
 unsafe impl GcObject for TypeInfo {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::TypeInfo as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &TYPE_INFO_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for TypeInfo {
-    const KIND: ObjectKind = ObjectKind::TypeInfo;
+impl GcAlloc for TypeInfo {
     type Init<'a> = TypeInfoInit<'a>;
+    const VTABLE: &'static ObjectVtable = &TYPE_INFO_VTABLE;
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
         Layout::new::<Self>()

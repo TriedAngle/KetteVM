@@ -1,13 +1,13 @@
 use crate::{
-    AtomicGcSlot, BaseObject, CallableInfoObject, Code, ContextObject, Dynamic, EdgeVisitable,
-    FunctionDataVal, GcObject, Header, Heap, HeapObject, HeapRef, Map, MaybeWeak, MaybeWeakVal,
-    NativeIndex, ObjectKind, RawValue, RuntimeId, Smi, Value, Visitor, WeakFixedArray,
+    AtomicGcSlot, CallableInfoObject, Code, ContextObject, Dynamic, EdgeVisitable, FunctionDataVal,
+    GcAlloc, GcObject, Header, Heap, HeapRef, Map, MaybeWeak, MaybeWeakVal, NativeIndex, Object,
+    ObjectVtable, RawValue, RuntimeId, Smi, Value, Visitor, WeakFixedArray,
 };
 use core::{alloc::Layout, sync::atomic::Ordering};
 use structures::seqlock::SeqLock;
 
 pub struct CallHit<'h> {
-    pub target: HeapRef<'h, BaseObject>,
+    pub target: HeapRef<'h, Object>,
     pub info: HeapRef<'h, CallableInfoObject>,
     pub context: HeapRef<'h, ContextObject>,
     pub code: HeapRef<'h, Code>,
@@ -218,11 +218,11 @@ impl FeedbackVector {
         if !state.is_weak_ref_to(callee) {
             return CallProbe::Miss;
         }
-        let Some(any) = callee.as_object() else {
+        let Some(any) = callee.as_heap_object() else {
             return CallProbe::Miss;
         };
-        // Safety: `record_call` only caches `BaseObject` callables.
-        let target = unsafe { any.cast_unchecked::<BaseObject>() };
+        // Safety: `record_call` only caches `Object` callables.
+        let target = unsafe { any.cast_unchecked::<Object>() };
         let handler = self.read_site(heap, slot + 1);
         if let Some(tag) = handler.to_i64() {
             return if tag & 1 != 0 && target.map(heap).kind().is_callable() {
@@ -231,12 +231,12 @@ impl FeedbackVector {
                 CallProbe::Miss
             };
         }
-        let Some(info_obj) = handler.as_strong().and_then(|v| v.as_object()) else {
+        let Some(info_obj) = handler.as_strong().and_then(|v| v.as_heap_object()) else {
             return CallProbe::Miss;
         };
         debug_assert!(info_obj.is::<CallableInfoObject>(heap));
         // Safety: `record_call` only caches weak `CallableInfoObject` handlers for
-        // same-runtime, non-class-constructor `BaseObject` bytecode closures.
+        // same-runtime, non-class-constructor `Object` bytecode closures.
         let info = unsafe { info_obj.cast_unchecked::<CallableInfoObject>() };
         debug_assert!(target.callable_info(heap).is_some_and(|i| i.ptr_eq(info)));
         debug_assert!(!info.function_kind().is_class_constructor());
@@ -244,7 +244,7 @@ impl FeedbackVector {
             return CallProbe::Miss;
         };
         debug_assert_eq!(code.runtime(), caller_runtime);
-        let Some(context_obj) = target.slots(heap).at(heap, 1).as_object() else {
+        let Some(context_obj) = target.slots(heap).at(heap, 1).as_heap_object() else {
             return CallProbe::Miss;
         };
         debug_assert!(context_obj.is::<ContextObject>(heap));
@@ -286,7 +286,7 @@ impl FeedbackVector {
     }
 }
 
-/// Fast leaf megamorphic probe for plain same-runtime `BaseObject` callables.
+/// Fast leaf megamorphic probe for plain same-runtime `Object` callables.
 /// Rare cases (proxies, bound functions, callable parents, CValues, class
 /// constructors, cross-runtime callees) return `CallProbe::Miss` so cold
 /// `call_target_miss` handles them without pulling `bl` calls into hot call handlers.
@@ -296,18 +296,17 @@ fn probe_call_megamorphic<'h>(
     callee: Value<'h>,
     caller_runtime: RuntimeId,
 ) -> CallProbe<'h> {
-    let Some(any) = callee.as_object() else {
+    let Some(any) = callee.as_heap_object() else {
         return CallProbe::Miss;
     };
     let kind = any.map(heap).kind();
-    if !kind.is_callable() || kind.is_proxy() || kind.is_bound() || kind.is_kind(ObjectKind::CValue)
-    {
+    if !kind.is_callable() || kind.is_proxy() || kind.is_bound() || kind.is_custom_callable() {
         return CallProbe::Miss;
     }
-    // Safety: non-proxy, non-CValue callables are `BaseObject`-laid-out.
-    let target = unsafe { any.cast_unchecked::<BaseObject>() };
+    // Safety: non-proxy, non-custom callables are `Object`-laid-out.
+    let target = unsafe { any.cast_unchecked::<Object>() };
     let slots = target.slots(heap);
-    let Some(info_obj) = slots.at(heap, 0).as_object() else {
+    let Some(info_obj) = slots.at(heap, 0).as_heap_object() else {
         return CallProbe::Miss;
     };
     debug_assert!(info_obj.is::<CallableInfoObject>(heap));
@@ -318,7 +317,7 @@ fn probe_call_megamorphic<'h>(
             if info.is_class_constructor() || code.runtime() != caller_runtime {
                 return CallProbe::Miss;
             }
-            let Some(context_obj) = slots.at(heap, 1).as_object() else {
+            let Some(context_obj) = slots.at(heap, 1).as_heap_object() else {
                 return CallProbe::Miss;
             };
             debug_assert!(context_obj.is::<ContextObject>(heap));
@@ -333,17 +332,23 @@ fn probe_call_megamorphic<'h>(
     }
 }
 
+static FEEDBACK_VECTOR_VTABLE: ObjectVtable =
+    ObjectVtable::new::<FeedbackVector>("FeedbackVector", None);
+
 unsafe impl GcObject for FeedbackVector {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::FeedbackVector as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &FEEDBACK_VECTOR_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for FeedbackVector {
-    const KIND: ObjectKind = ObjectKind::FeedbackVector;
+impl GcAlloc for FeedbackVector {
     type Init<'a> = FeedbackVectorInit;
+    const VTABLE: &'static ObjectVtable = &FEEDBACK_VECTOR_VTABLE;
 
     fn layout_for(config: &Self::Init<'_>) -> Layout {
         Self::layout_for(config.length)

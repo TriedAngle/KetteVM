@@ -3,9 +3,9 @@
 
 use crate::JSRuntime;
 use vm_core::{
-    Args, BaseObject, CallInfo, ContextObject, DenseString, Dynamic, Handle, HandleScope,
-    HandleSlice, Heap, HostCtx, PropertyDescriptor, Result, Runtime, Smi, ThreadState, VM, Value,
-    VmError, bail, extend_lifetime, materialize::Materialize,
+    Args, CallInfo, ContextObject, DenseString, Dynamic, Handle, HandleScope, HandleSlice, Heap,
+    HostCtx, Object, PropertyDescriptor, Result, Runtime, Smi, ThreadState, VM, Value, VmError,
+    bail, extend_lifetime, materialize::Materialize,
 };
 
 use crate::register_natives;
@@ -43,7 +43,7 @@ fn function_constructor<'a>(
             let text = if i + 1 == args.len() && arg.get(heap) == vm.known().undefined.get(heap) {
                 String::new()
             } else {
-                let text = scope.handle(BaseObject::to_string(vm, heap, state, arg)?);
+                let text = scope.handle(Object::to_string(vm, heap, state, arg)?);
                 text.get(heap)
                     .get_as::<DenseString>(heap)
                     .map(|s| s.to_rust_string(heap))
@@ -113,7 +113,7 @@ fn function_to_string<'a>(
     // get the implementation-defined NativeFunction form.
     Ok(state.handle_scope(|scope| {
         let name_key = vm.known().strings.name.get_handle(heap, &scope);
-        let name = match BaseObject::get_own_property_ordinary(
+        let name = match Object::get_own_property_ordinary(
             heap,
             &scope,
             function,
@@ -222,12 +222,12 @@ fn create_list_from_array_like<'s>(
     if object.get(heap).is_primitive(heap) {
         bail!(heap, state, VmError::CreateListFromArrayLikeNonObject);
     }
-    let length = BaseObject::length_of_array_like(vm, heap, state, scope, object)?;
+    let length = Object::length_of_array_like(vm, heap, state, scope, object)?;
     let mut elements = Vec::with_capacity(length as usize);
     for index in 0..length {
         let index = scope.handle(Smi::new(index as i64).into_value());
-        let key = scope.handle(BaseObject::to_property_key(vm, heap, state, index)?);
-        let element = scope.handle(BaseObject::get_property(
+        let key = scope.handle(Object::to_property_key(vm, heap, state, index)?);
+        let element = scope.handle(Object::get_property(
             vm,
             heap,
             state,
@@ -259,7 +259,7 @@ fn function_bind<'a>(
         .collect();
     let bound_count = prepend.len();
     state.handle_scope(|scope| {
-        let Some(target_object) = target.get(heap).as_object() else {
+        let Some(target_object) = target.get(heap).as_heap_object() else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         let constructable = target_object.map(heap).kind().is_constructor();
@@ -283,7 +283,7 @@ fn function_bind<'a>(
             bound_args.get(heap).erase(),
         ]);
         let bound = scope.handle(heap.new_object(&scope, map, slots));
-        if let Err(err) = BaseObject::set_prototype_ordinary(heap, &scope, bound, prototype) {
+        if let Err(err) = Object::set_prototype_ordinary(heap, &scope, bound, prototype) {
             bail!(heap, state, err);
         }
         copy_bound_name_and_length(vm, heap, state, &scope, bound.erase(), target, bound_count)
@@ -304,14 +304,14 @@ fn copy_bound_name_and_length<'a>(
     target: Handle<'_, Dynamic>,
     bound_count: usize,
 ) -> vm_core::Result<Value<'a>> {
-    let Some(bound_object) = scope.cast::<BaseObject>(heap, bound.get(heap)) else {
+    let Some(bound_object) = scope.cast::<Object>(heap, bound.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
     let length_key = vm.known().strings.length.get_handle(heap, scope);
     let mut length = 0.0;
     // TODO: HasOwnProperty must run the getOwnPropertyDescriptor trap when the
     // target is a proxy; this reads its ordinary own descriptor instead.
-    let has_length = BaseObject::get_own_property_ordinary(
+    let has_length = Object::get_own_property_ordinary(
         heap,
         scope,
         target,
@@ -319,7 +319,7 @@ fn copy_bound_name_and_length<'a>(
     )
     .is_some();
     if has_length {
-        let target_length = match BaseObject::get_property(
+        let target_length = match Object::get_property(
             vm,
             heap,
             state,
@@ -337,7 +337,7 @@ fn copy_bound_name_and_length<'a>(
         }
     }
     let length_value = scope.handle(heap.new_number(length));
-    BaseObject::define_own_property_ordinary(
+    Object::define_own_property_ordinary(
         heap,
         scope,
         bound_object,
@@ -345,7 +345,7 @@ fn copy_bound_name_and_length<'a>(
         PropertyDescriptor::non_enumerable(length_value.erase()),
     );
     let name_key = vm.known().strings.name.get_handle(heap, scope);
-    let target_name = match BaseObject::get_property(
+    let target_name = match Object::get_property(
         vm,
         heap,
         state,
@@ -360,7 +360,7 @@ fn copy_bound_name_and_length<'a>(
         None => "bound ".to_string(),
     };
     let name = DenseString::from_utf8(heap, scope, &name);
-    BaseObject::define_own_property_ordinary(
+    Object::define_own_property_ordinary(
         heap,
         scope,
         bound_object,

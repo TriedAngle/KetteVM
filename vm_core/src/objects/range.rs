@@ -1,5 +1,5 @@
 use crate::{
-    AtomicGcSlot, EdgeVisitable, GcObject, GcSlot, Header, Heap, HeapObject, ObjectKind, Smi,
+    AtomicGcSlot, EdgeVisitable, GcAlloc, GcObject, GcSlot, Header, Heap, Map, ObjectVtable, Smi,
     Visitor,
 };
 use core::alloc::Layout;
@@ -83,17 +83,23 @@ impl Range {
     }
 }
 
+static RANGE_VTABLE: ObjectVtable =
+    ObjectVtable::leaf::<Range>("Range", Some(Layout::new::<Range>())).with_hash::<Range>();
+
 unsafe impl GcObject for Range {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::Range as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &RANGE_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for Range {
-    const KIND: ObjectKind = ObjectKind::Range;
+impl GcAlloc for Range {
     type Init<'a> = RangeInit;
+    const VTABLE: &'static ObjectVtable = &RANGE_VTABLE;
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
         Layout::new::<Self>()

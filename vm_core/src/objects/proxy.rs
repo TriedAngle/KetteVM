@@ -1,6 +1,6 @@
 use crate::{
-    AtomicGcSlot, Dynamic, EdgeVisitable, GcObject, GcSlot, Handle, Header, Heap, HeapObject, Map,
-    ObjectKind, Smi, Value, Visitor,
+    AtomicGcSlot, Dynamic, EdgeVisitable, GcAlloc, GcObject, GcSlot, Handle, Header, Heap, Map,
+    ObjectVtable, Smi, Value, Visitor,
 };
 use core::alloc::Layout;
 
@@ -34,17 +34,24 @@ impl ProxyObject {
     }
 }
 
+static PROXY_OBJECT_VTABLE: ObjectVtable =
+    ObjectVtable::new::<ProxyObject>("ProxyObject", Some(Layout::new::<ProxyObject>()))
+        .with_hash::<ProxyObject>();
+
 unsafe impl GcObject for ProxyObject {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::Proxy as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &PROXY_OBJECT_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for ProxyObject {
-    const KIND: ObjectKind = ObjectKind::Proxy;
+impl GcAlloc for ProxyObject {
     type Init<'a> = ProxyInit<'a>;
+    const VTABLE: &'static ObjectVtable = &PROXY_OBJECT_VTABLE;
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
         Self::layout_for()

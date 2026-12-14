@@ -1,6 +1,6 @@
 use crate::{
-    BaseObject, CallableInfoObject, Code, ContextObject, Dynamic, EdgeVisitable, FeedbackVector,
-    FixedArray, Handle, HandleSlice, Heap, HeapRef, RawValue, Register, Smi, Value, Visitor,
+    CallableInfoObject, Code, ContextObject, Dynamic, EdgeVisitable, FeedbackVector, FixedArray,
+    Handle, HandleSlice, Heap, HeapRef, Object, RawValue, Register, Smi, Value, Visitor,
 };
 use core::cell::{Cell, UnsafeCell};
 
@@ -29,7 +29,7 @@ const _: () = assert!(
 /// `formal_min`) decode from the info object's packed descriptor.
 #[derive(Clone, Copy)]
 pub struct Callee<'h> {
-    pub callable: HeapRef<'h, BaseObject>,
+    pub callable: HeapRef<'h, Object>,
     pub info: HeapRef<'h, CallableInfoObject>,
     pub context: HeapRef<'h, ContextObject>,
     pub code: HeapRef<'h, Code>,
@@ -268,13 +268,13 @@ impl FrameHeader {
     }
 
     #[inline(always)]
-    pub fn callable<'h>(&self, heap: &'h Heap) -> HeapRef<'h, BaseObject> {
+    pub fn callable<'h>(&self, heap: &'h Heap) -> HeapRef<'h, Object> {
         unsafe {
             self.callable
                 .get(heap)
-                .as_object()
+                .as_heap_object()
                 .unwrap_unchecked()
-                .cast_unchecked::<BaseObject>()
+                .cast_unchecked::<Object>()
         }
     }
 
@@ -323,7 +323,7 @@ impl FrameHeader {
             self.callable(heap)
                 .slots(heap)
                 .at(heap, 0)
-                .as_object()
+                .as_heap_object()
                 .unwrap_unchecked()
         };
         debug_assert!(info_obj.is::<CallableInfoObject>(heap));
@@ -598,15 +598,15 @@ impl Stack {
         }
     }
 
-    pub fn callable<'h>(&self, heap: &'h Heap, base: usize) -> HeapRef<'h, BaseObject> {
+    pub fn callable<'h>(&self, heap: &'h Heap, base: usize) -> HeapRef<'h, Object> {
         self.frame_header(base).callable(heap)
     }
 
     pub fn super_constructor<'h>(&self, heap: &'h Heap, base: usize) -> Option<Value<'h>> {
         let callable = self.frame_header(base).callable_slot().get(heap);
-        let obj = callable.as_object()?;
+        let obj = callable.as_heap_object()?;
         let proto = obj.map(heap).prototype.get(heap);
-        let proto_obj = proto.as_object()?;
+        let proto_obj = proto.as_heap_object()?;
         proto_obj.map(heap).kind().is_constructor().then_some(proto)
     }
 

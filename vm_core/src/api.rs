@@ -2,9 +2,10 @@
 //! runtime.
 
 use crate::{
-    BaseObject, Dynamic, EdgeVisitable, Handle, HandleSlice, Heap, Realm, Result, SetupError,
+    Dynamic, EdgeVisitable, Handle, HandleSlice, Heap, Object, Realm, Result, SetupError,
     ThreadState, VM, Value,
 };
+use bytecode::{FrontendError, Program, SourceInfo, SourceMode};
 use core::any::Any;
 
 pub type EntryFn = for<'h, 'v, 's, 'c, 'r, 'n, 't> fn(
@@ -12,7 +13,7 @@ pub type EntryFn = for<'h, 'v, 's, 'c, 'r, 'n, 't> fn(
     runtime: &'t dyn ErasedRuntimeState,
     heap: &'h mut Heap,
     state: &'s ThreadState,
-    callable: Handle<'c, BaseObject>,
+    callable: Handle<'c, Object>,
     args: HandleSlice<'r>,
     new_target: Option<Handle<'n, Dynamic>>,
 ) -> Result<Value<'h>>;
@@ -40,10 +41,24 @@ pub trait Runtime: EdgeVisitable + Default + Send + Sync + Any + 'static {
     /// a direct index into the VM's runtime list.
     const ID: RuntimeId;
 
+    /// Optional language name exposed to `KetteTools.eval` / `KetteTools.bytecode`
+    /// (for example `"js"` or `"kette"`).
+    const LANGUAGE: Option<&'static str> = None;
+
     fn setup(vm: &mut VM, state: &mut Self) -> Result<(), SetupError>;
 
     /// Per-language realm roots, when this runtime has its own realm.
     fn realm(&self) -> Option<&Realm> {
+        None
+    }
+
+    /// Compile source code targeting this runtime, when it owns a front end.
+    fn compile(
+        &self,
+        _source: &str,
+        _mode: SourceMode,
+        _source_info: SourceInfo,
+    ) -> Option<core::result::Result<Program, FrontendError>> {
         None
     }
 }
@@ -54,7 +69,15 @@ pub const RUNTIME_SLOTS: usize = 8;
 
 pub trait ErasedRuntimeState: EdgeVisitable + Send + Sync {
     fn as_any(&self) -> &dyn Any;
+    fn id(&self) -> RuntimeId;
+    fn language(&self) -> Option<&'static str>;
     fn realm(&self) -> Option<&Realm>;
+    fn compile(
+        &self,
+        source: &str,
+        mode: SourceMode,
+        source_info: SourceInfo,
+    ) -> Option<core::result::Result<Program, FrontendError>>;
 }
 
 impl<T: Runtime> ErasedRuntimeState for T {
@@ -63,7 +86,26 @@ impl<T: Runtime> ErasedRuntimeState for T {
     }
 
     #[inline(always)]
+    fn id(&self) -> RuntimeId {
+        T::ID
+    }
+
+    #[inline(always)]
+    fn language(&self) -> Option<&'static str> {
+        T::LANGUAGE
+    }
+
+    #[inline(always)]
     fn realm(&self) -> Option<&Realm> {
         Runtime::realm(self)
+    }
+
+    fn compile(
+        &self,
+        source: &str,
+        mode: SourceMode,
+        source_info: SourceInfo,
+    ) -> Option<core::result::Result<Program, FrontendError>> {
+        Runtime::compile(self, source, mode, source_info)
     }
 }

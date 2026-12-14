@@ -4,8 +4,8 @@ use crate::{FloatReg, Frame, RootsArg};
 use bytecode::Opcode;
 use handler_derive::{handler, handler_tail_call, tail_call_table};
 use vm_core::{
-    Acc, BaseObject, CallTarget, Callee, Ctx, Dynamic, EntryFn, ErasedRuntimeState, Errors,
-    FrameMeta, Handle, HandleSlice, Heap, Interpreter, NativeIndex, Ops, Regs, Result, Termination,
+    Acc, CallTarget, Callee, Ctx, Dynamic, EntryFn, ErasedRuntimeState, Errors, FrameMeta, Handle,
+    HandleSlice, Heap, Interpreter, NativeIndex, Object, Ops, Regs, Result, Termination,
     ThreadState, Thrown, VM, Value, VmError, bail,
 };
 
@@ -408,7 +408,7 @@ fn enter<'h, 't>(
     runtime: &'t dyn ErasedRuntimeState,
     heap: &'h mut Heap,
     state: &'h ThreadState,
-    callable: Handle<'_, BaseObject>,
+    callable: Handle<'_, Object>,
     args: HandleSlice<'_>,
     new_target: Option<Handle<'h, Dynamic>>,
 ) -> Result<Acc> {
@@ -511,7 +511,7 @@ pub fn execute<'h, 't>(
     runtime: &'t dyn ErasedRuntimeState,
     heap: &'h mut Heap,
     state: &ThreadState,
-    callable: Handle<'_, BaseObject>,
+    callable: Handle<'_, Object>,
     args: HandleSlice<'_>,
     new_target: Option<Handle<'_, Dynamic>>,
 ) -> Result<Value<'h>> {
@@ -635,7 +635,7 @@ pub extern "rust-preserve-none" fn throw_dispatch<'h, const STRIDE: usize>(
                 .callable_slot()
                 .get(ctx.heap());
             callable
-                .get_as::<BaseObject>(ctx.heap())
+                .get_as::<Object>(ctx.heap())
                 .and_then(|obj| obj.callable_info(ctx.heap()))
                 .and_then(|info| info.handlers.get(ctx.heap()))
                 .and_then(|handlers| handlers.lookup(pc))

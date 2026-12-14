@@ -4,11 +4,10 @@ use bytecode::{FunctionId, SourceMode, disassemble, disassemble_function};
 
 use crate::materialize::Materialize;
 use crate::{
-    Args, BaseObject, CallInfo, CallableInfoObject, Dynamic, Errors, FixedArray, Handle,
-    HandleScope, HandleSlice, Heap, HostCtx, Map, MapInit, MapKind, Name, NativeIndex,
-    PropertyDescriptor, RawCell, RawValue, Result, Smi, SourceFunction, SourceUnit, StringInterner,
-    StringRef, ThreadState, Thrown, VM, Value, VmError, WeakFixedArray, WellKnown,
-    eval_global_context, ic, ic::handler_kind_name,
+    Args, CallInfo, CallableInfoObject, Dynamic, Errors, FixedArray, Handle, HandleScope,
+    HandleSlice, Heap, HostCtx, Map, MapInit, MapKind, NativeIndex, Object, RawCell, RawValue,
+    Result, SlotFlags, Smi, SourceFunction, SourceUnit, StringInterner, StringRef, ThreadState,
+    Thrown, VM, Value, VmError, WeakFixedArray, eval_global_context, ic, ic::handler_kind_name,
 };
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -174,7 +173,7 @@ impl KetteTools {
                 "bytecode expects a source string",
             ));
         };
-        let Some(info) = vm.eval_language(&language) else {
+        let Some(runtime) = vm.runtime_by_language(&language) else {
             return Err(Errors::throw_with(
                 heap,
                 state,
@@ -182,7 +181,15 @@ impl KetteTools {
                 &format!("unknown eval language '{language}'"),
             ));
         };
-        let program = match (info.compile)(vm, &source, SourceMode::Script, vm.source_info()) {
+        let Some(compiled) = runtime.compile(&source, SourceMode::Script, vm.source_info()) else {
+            return Err(Errors::throw_with(
+                heap,
+                state,
+                VmError::EvalError,
+                &format!("runtime '{language}' does not provide a compiler"),
+            ));
+        };
+        let program = match compiled {
             Ok(program) => program,
             Err(error) => {
                 return Err(Errors::throw_with(
@@ -583,11 +590,7 @@ impl KetteTools {
             ));
         }
         state.handle_scope(|scope| {
-            let Some(object) = args
-                .get_handle(heap, 0)
-                .get(heap)
-                .get_as::<BaseObject>(heap)
-            else {
+            let Some(object) = args.get_handle(heap, 0).get(heap).get_as::<Object>(heap) else {
                 return Err(Errors::throw_with(
                     heap,
                     state,
@@ -607,21 +610,15 @@ impl KetteTools {
         })
     }
 
-    pub fn install(
-        heap: &mut Heap,
-        roots: &WellKnown,
-        interner: &StringInterner,
-        scope: &HandleScope<'_>,
-        natives: [NativeIndex; 13],
-    ) {
+    pub fn install(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, natives: [NativeIndex; 13]) {
+        let roots = vm.known();
         let global = roots.global_object.get_handle(heap, scope);
         let map = heap.allocate_handle::<Map>(
-            MapInit {
-                kind: MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                value_slot_count: 0,
-                descriptors: &[],
-                prototype: roots.object_prototype.get_handle(heap, scope).erase(),
-            },
+            MapInit::object(
+                MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                &[],
+                roots.object_prototype.get_handle(heap, scope).erase(),
+            ),
             scope,
         );
         let tools = scope.handle(heap.new_object(scope, map, HandleSlice::EMPTY));
@@ -643,36 +640,26 @@ impl KetteTools {
             ("unitHash", natives[12]),
         ];
         for (name, index) in methods {
-            let method = BaseObject::native_function(heap, scope, index, 0);
-            let name_str = interner.intern_str(heap, scope, name);
-            let method_name = scope.handle(Name::from(name_str.get(heap)));
-            BaseObject::define_own_property_ordinary(
-                heap,
-                scope,
-                tools,
-                method_name,
-                PropertyDescriptor::method(method.erase()),
-            );
+            Object::install_method(vm, heap, scope, tools, name, index, 0);
         }
 
-        let primitives_name = interner.intern_str(heap, scope, "primitives");
-        let primitives_name = scope.handle(Name::from(primitives_name.get(heap)));
-        BaseObject::define_own_property_ordinary(
+        Object::install_data(
+            vm,
             heap,
             scope,
             tools,
-            primitives_name,
-            PropertyDescriptor::data(primitives.erase()),
+            "primitives",
+            primitives.erase(),
+            SlotFlags::DATA,
         );
-
-        let name_str = interner.intern_str(heap, scope, "KetteTools");
-        let name = scope.handle(Name::from(name_str.get(heap)));
-        BaseObject::define_own_property_ordinary(
+        Object::install_data(
+            vm,
             heap,
             scope,
             global,
-            name,
-            PropertyDescriptor::data(tools.erase()),
+            "KetteTools",
+            tools.erase(),
+            SlotFlags::DATA,
         );
     }
 
@@ -680,22 +667,19 @@ impl KetteTools {
         heap: &mut Heap,
         interner: &StringInterner,
         scope: &'s HandleScope<'_>,
-    ) -> Option<Handle<'s, BaseObject>> {
+    ) -> Option<Handle<'s, Object>> {
         let global = heap.known().global_object.get_handle(heap, scope);
         let tools_name = interner.intern_str(heap, scope, "KetteTools");
-        let tools = BaseObject::get_data_property(
-            heap,
-            global.get(heap).erase(),
-            tools_name.get(heap).erase(),
-        );
-        let tools = scope.handle(tools.get_as::<BaseObject>(heap)?);
+        let tools =
+            Object::get_data_property(heap, global.get(heap).erase(), tools_name.get(heap).erase());
+        let tools = scope.handle(tools.get_as::<Object>(heap)?);
         let primitives_name = interner.intern_str(heap, scope, "primitives");
-        let primitives = BaseObject::get_data_property(
+        let primitives = Object::get_data_property(
             heap,
             tools.get(heap).erase(),
             primitives_name.get(heap).erase(),
         );
-        Some(scope.handle(primitives.get_as::<BaseObject>(heap)?))
+        Some(scope.handle(primitives.get_as::<Object>(heap)?))
     }
 }
 
@@ -811,7 +795,7 @@ fn query_send(
 }
 
 fn query_target(units: &[SourceUnit], heap: &Heap, value: Value<'_>) -> Option<QueryTarget> {
-    let object = value.get_as::<BaseObject>(heap)?;
+    let object = value.get_as::<Object>(heap)?;
     let info = object.callable_info(heap)?;
     let unit_id = info.source_unit();
     let start = info.source_start();
@@ -860,7 +844,7 @@ fn eval_source<'h>(
     mode: bytecode::SourceMode,
     name: &str,
 ) -> Result<Value<'h>> {
-    let Some(info) = vm.eval_language(language) else {
+    let Some(runtime_state) = vm.runtime_by_language(language) else {
         return Err(Errors::throw_with(
             heap,
             state,
@@ -868,10 +852,17 @@ fn eval_source<'h>(
             &format!("unknown eval language '{language}'"),
         ));
     };
-    let compile = info.compile;
-    let runtime = info.runtime;
+    let runtime = runtime_state.id();
     let source_info = vm.source_info();
-    let program = match compile(vm, source, mode, source_info) {
+    let Some(compiled) = runtime_state.compile(source, mode, source_info) else {
+        return Err(Errors::throw_with(
+            heap,
+            state,
+            VmError::EvalError,
+            &format!("runtime '{language}' does not provide a compiler"),
+        ));
+    };
+    let program = match compiled {
         Ok(program) => program,
         Err(error) => {
             return Err(Errors::throw_with(

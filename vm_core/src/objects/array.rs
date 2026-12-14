@@ -1,6 +1,7 @@
 use crate::{
-    AtomicGcSlot, Dynamic, EdgeVisitable, GcObject, GcSlot, GcType, HandleSlice, Header, Heap,
-    HeapObject, HeapObjectRaw, MaybeWeak, MaybeWeakVal, ObjectKind, Smi, StrongPayload, Visitor,
+    AtomicGcSlot, Dynamic, EdgeVisitable, GcAlloc, GcAllocRaw, GcObject, GcSlot, GcType,
+    HandleSlice, Header, Heap, Map, MaybeWeak, MaybeWeakVal, ObjectVtable, Smi, StrongPayload,
+    Visitor,
 };
 use core::alloc::Layout;
 
@@ -57,17 +58,23 @@ impl<T: GcType> FixedArray<T> {
     }
 }
 
+static FIXED_ARRAY_VTABLE: ObjectVtable =
+    ObjectVtable::new::<FixedArray<Dynamic>>("FixedArray", None);
+
 unsafe impl<T: GcType> GcObject for FixedArray<T> {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::FixedArray as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &FIXED_ARRAY_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl<T: GcType> HeapObject for FixedArray<T> {
-    const KIND: ObjectKind = ObjectKind::FixedArray;
+impl<T: GcType> GcAlloc for FixedArray<T> {
     type Init<'a> = HandleSlice<'a>;
+    const VTABLE: &'static ObjectVtable = &FIXED_ARRAY_VTABLE;
 
     fn layout_for(config: &Self::Init<'_>) -> Layout {
         Self::layout_for(config.len())
@@ -94,7 +101,7 @@ pub struct HoleArrayInit {
     pub len: usize,
 }
 
-impl HeapObjectRaw for FixedArray<Dynamic> {
+impl GcAllocRaw for FixedArray<Dynamic> {
     type RawInit<'a> = HoleArrayInit;
 
     fn layout_for_raw(config: &Self::RawInit<'_>) -> Layout {
@@ -184,24 +191,32 @@ impl<T: StrongPayload> WeakFixedArray<T> {
     }
 }
 
+static WEAK_FIXED_ARRAY_VTABLE: ObjectVtable =
+    ObjectVtable::new::<WeakFixedArray<Dynamic>>("WeakFixedArray", None);
+
 unsafe impl<T: StrongPayload> GcObject for WeakFixedArray<T> {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::FixedArray as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &WEAK_FIXED_ARRAY_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl<T: StrongPayload> HeapObject for WeakFixedArray<T> {
-    const KIND: ObjectKind = ObjectKind::FixedArray;
+impl<T: StrongPayload> GcAlloc for WeakFixedArray<T> {
     type Init<'a> = WeakFixedArrayInit<'a, T>;
+    const VTABLE: &'static ObjectVtable = &WEAK_FIXED_ARRAY_VTABLE;
 
     fn layout_for(config: &Self::Init<'_>) -> Layout {
         Self::layout_for(config.values.len())
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header.map.init_value(heap.known().array_map.get(heap));
+        self.header
+            .map
+            .init_value(heap.known().weak_array_map.get(heap));
         self.size = Smi::new(config.values.len() as i64);
         for (i, v) in config.values.iter().enumerate() {
             self.element_slot(i).set_relaxed(heap, &*self, *v);

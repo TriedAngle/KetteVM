@@ -4,7 +4,7 @@
 
 use bytecode::SourceMode;
 use mark_sweep::{MarkSweep, MarkSweepConfig};
-use vm::{Compiler, DefaultInterpreter, Interpreter, JSRuntime, JavascriptCompiler, Runtime, VM};
+use vm::{DefaultInterpreter, Interpreter, JSRuntime, Runtime, VM};
 
 fn run<I: Interpreter>(src: &str) {
     let vm = VM::new::<MarkSweep, I>(MarkSweepConfig::default())
@@ -17,9 +17,11 @@ fn run<I: Interpreter>(src: &str) {
     if std::env::var("KETTEVM_JIT").is_ok_and(|value| value == "0") {
         vm.disable_jit();
     }
-    let program =
-        JavascriptCompiler::compile(&vm, src, SourceMode::Script, bytecode::SourceInfo::Lazy)
-            .expect("compile");
+    let program = vm
+        .runtime::<JSRuntime>()
+        .compile(src, SourceMode::Script, bytecode::SourceInfo::Lazy)
+        .expect("js compiler")
+        .expect("compile");
     let mut thread = vm.attach();
     thread
         .run_program(program, JSRuntime::ID)

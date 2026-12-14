@@ -1,7 +1,7 @@
 use crate::{
-    Atom, BaseObject, DETAILS_ACCESSOR, DETAILS_DATA, Dynamic, EdgeVisitable, GcObject, GcSlot,
-    Handle, HandleScope, Header, Heap, HeapObject, HeapRef, Map, MapInit, MapKind, Name,
-    NumberDictionary, ObjectKind, SlotFlags, SlotName, Smi, StringRef, Value, Visitor,
+    Atom, DETAILS_ACCESSOR, DETAILS_DATA, Dynamic, EdgeVisitable, GcAlloc, GcObject, GcSlot,
+    Handle, HandleScope, Header, Heap, HeapRef, Map, MapInit, MapKind, Name, NumberDictionary,
+    Object, ObjectVtable, SlotFlags, SlotName, Smi, StringRef, Value, Visitor,
 };
 use core::alloc::Layout;
 
@@ -337,9 +337,9 @@ impl NameDictionary {
     pub fn migrate_object<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
-        receiver: Handle<'_, BaseObject>,
+        receiver: Handle<'_, Object>,
     ) -> Handle<'s, Map> {
-        let (old_map, kind, prototype, rows) = {
+        let (old_map, vtable, kind, prototype, rows) = {
             let obj = receiver.get(heap);
             let map = obj.map(heap);
             let rows: Vec<(Handle<'_, SlotName>, SlotFlags, Handle<'_, Dynamic>)> = map
@@ -356,6 +356,7 @@ impl NameDictionary {
                 .collect();
             (
                 scope.handle(map),
+                map.vtable(),
                 map.kind(),
                 scope.handle(map.prototype.get(heap)),
                 rows,
@@ -363,8 +364,9 @@ impl NameDictionary {
         };
         let map = heap.allocate_handle::<Map>(
             MapInit {
+                vtable,
                 kind: kind.union(MapKind::PROPERTIES_DICTIONARY),
-                value_slot_count: 0,
+                internal_slots: 0,
                 descriptors: &[],
                 prototype,
             },
@@ -388,17 +390,23 @@ impl NameDictionary {
     }
 }
 
+static NAME_DICTIONARY_VTABLE: ObjectVtable =
+    ObjectVtable::new::<NameDictionary>("NameDictionary", None);
+
 unsafe impl GcObject for NameDictionary {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::NameDictionary as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &NAME_DICTIONARY_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for NameDictionary {
-    const KIND: ObjectKind = ObjectKind::NameDictionary;
+impl GcAlloc for NameDictionary {
     type Init<'a> = NameDictionaryInit;
+    const VTABLE: &'static ObjectVtable = &NAME_DICTIONARY_VTABLE;
 
     fn layout_for(config: &Self::Init<'_>) -> Layout {
         Self::layout_for(config.capacity)

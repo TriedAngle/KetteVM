@@ -1,7 +1,7 @@
 use super::{JitInstall, JitInstallResult};
 use crate::{
-    Args, BaseObject, CallInfo, CallableInfoObject, Convert, Dynamic, Errors, FixedByteArray,
-    Handle, HandleScope, HandleSlice, Heap, HostCtx, KetteTools, Map, MapInit, MapKind,
+    Args, CallInfo, CallableInfoObject, Convert, Dynamic, Errors, FixedByteArray, Handle,
+    HandleScope, HandleSlice, Heap, HostCtx, KetteTools, Map, MapInit, MapKind, Object,
     Result as VmResult, SetupError, SlotFlags, Smi, StringRef, VM, Value, VmError,
 };
 use bytecode::{OPERAND_SIZES_NARROW, OPERAND_SIZES_WIDE, Opcode, Operand};
@@ -30,12 +30,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             .get_handle(heap, &scope)
             .erase();
         let map = heap.allocate_handle::<Map>(
-            MapInit {
-                kind: MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                value_slot_count: 0,
-                descriptors: &[],
-                prototype,
-            },
+            MapInit::object(MapKind::OBJECT.union(MapKind::EXTENDABLE), &[], prototype),
             &scope,
         );
         let namespace = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
@@ -54,10 +49,10 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             ("stats", stats, 0),
         ];
         for (name, index, arity) in methods {
-            BaseObject::install_method(vm, heap, &scope, namespace, name, index, arity);
+            Object::install_method(vm, heap, &scope, namespace, name, index, arity);
         }
 
-        BaseObject::install_data(
+        Object::install_data(
             vm,
             heap,
             &scope,
@@ -135,16 +130,12 @@ fn jit_install_batch<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> V
     let mut installs = Vec::new();
     let mut results = Vec::new();
 
-    if let Some(batch) = args
-        .get_handle(heap, 0)
-        .get(heap)
-        .get_as::<BaseObject>(heap)
-    {
+    if let Some(batch) = args.get_handle(heap, 0).get(heap).get_as::<Object>(heap) {
         for index in 0..batch.length() {
             let Some(record) = batch.element_value(heap, index) else {
                 continue;
             };
-            let Some(record) = record.get_as::<BaseObject>(heap) else {
+            let Some(record) = record.get_as::<Object>(heap) else {
                 continue;
             };
             let token = record
@@ -251,7 +242,7 @@ fn jit_describe<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResu
     } = ctx;
     state.handle_scope(|scope| {
         let value = args.get_handle(heap, 0).get(heap);
-        let info = if let Some(object) = value.get_as::<BaseObject>(heap) {
+        let info = if let Some(object) = value.get_as::<Object>(heap) {
             object.callable_info(heap)
         } else {
             value.get_as::<CallableInfoObject>(heap)

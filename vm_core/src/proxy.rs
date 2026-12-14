@@ -8,10 +8,10 @@ use crate::access::{DefineRequest, GetRequest, MissMode, SetRequest};
 use crate::lookup::{Hit, Lookup, LookupMode, PropertyHit, PropertyKind};
 use crate::transition::Transition;
 use crate::{
-    Args, BaseObject, Compare, Convert, Dynamic, Handle, HandleScope, Heap, HeapRef, HostCtx, Key,
-    LanguageMode, Name, PartialDescriptor, PropertyDescriptor, ProxyInit, ProxyObject, Result,
-    SetApplied, Smi, StoreSemantics, StringRef, Symbol, ThreadState, VM, Value, VmError, bail,
-    errors::Errors,
+    Args, Compare, Convert, Dynamic, Handle, HandleScope, Heap, HeapRef, HostCtx, Key,
+    LanguageMode, Name, Object, PartialDescriptor, PropertyDescriptor, ProxyInit, ProxyObject,
+    Result, SetApplied, Smi, StoreSemantics, StringRef, Symbol, ThreadState, VM, Value, VmError,
+    bail, errors::Errors,
 };
 
 macro_rules! proxy_traps {
@@ -114,7 +114,7 @@ fn enter_trap<'s>(
             }) => scope.handle(value),
             _ => {
                 let key = scope.handle(key);
-                scope.handle(BaseObject::get_property(
+                scope.handle(Object::get_property(
                     vm,
                     heap,
                     state,
@@ -214,8 +214,8 @@ fn check_proto_match(
     expected: Handle<'_, Dynamic>,
     mismatch: VmError,
 ) -> Result<()> {
-    if !BaseObject::is_extendable(vm, heap, state, target)? {
-        let target_proto = BaseObject::get_prototype_of(vm, heap, state, scope, target)?;
+    if !Object::is_extendable(vm, heap, state, target)? {
+        let target_proto = Object::get_prototype_of(vm, heap, state, scope, target)?;
         if !Compare::same_value(heap, expected.get(heap), target_proto.get(heap)) {
             return Err(Errors::throw(heap, state, mismatch));
         }
@@ -232,11 +232,11 @@ fn check_false_invariant(
     key: Handle<'_, Dynamic>,
     errors: (VmError, VmError),
 ) -> Result<()> {
-    if let Some(d) = BaseObject::get_own_property(vm, heap, state, scope, target, key)? {
+    if let Some(d) = Object::get_own_property(vm, heap, state, scope, target, key)? {
         if !d.is_configurable() {
             return Err(Errors::throw(heap, state, errors.0));
         }
-        if !BaseObject::is_extendable(vm, heap, state, target)? {
+        if !Object::is_extendable(vm, heap, state, target)? {
             return Err(Errors::throw(heap, state, errors.1));
         }
     }
@@ -252,7 +252,7 @@ fn check_get_set_invariant(
     key: Handle<'_, Dynamic>,
     check: AccessCheck<'_>,
 ) -> Result<()> {
-    let Some(d) = BaseObject::get_own_property(vm, heap, state, scope, target, key)?
+    let Some(d) = Object::get_own_property(vm, heap, state, scope, target, key)?
         .filter(|d| !d.is_configurable())
     else {
         return Ok(());
@@ -373,7 +373,7 @@ impl Proxy {
         let known = heap.known();
         let kind = target
             .get(heap)
-            .as_object()
+            .as_heap_object()
             .expect("proxy target must be a JSReceiver")
             .map(heap)
             .kind();
@@ -423,7 +423,7 @@ impl Proxy {
             },
         )? {
             TrapResult::Forward(target) => {
-                return BaseObject::get_prototype_of(vm, heap, state, scope, target);
+                return Object::get_prototype_of(vm, heap, state, scope, target);
             }
             TrapResult::Called { target, result } => (target, result),
         };
@@ -466,7 +466,7 @@ impl Proxy {
                 },
             )? {
                 TrapResult::Forward(target) => {
-                    return BaseObject::set_prototype_of(vm, heap, state, target, proto);
+                    return Object::set_prototype_of(vm, heap, state, target, proto);
                 }
                 TrapResult::Called { target, result } => (target, result),
             };
@@ -508,12 +508,12 @@ impl Proxy {
                 },
             )? {
                 TrapResult::Forward(target) => {
-                    return BaseObject::is_extendable(vm, heap, state, target);
+                    return Object::is_extendable(vm, heap, state, target);
                 }
                 TrapResult::Called { target, result } => (target, result),
             };
             let trap_bool = result.get(heap).is_truthy(heap);
-            if trap_bool != BaseObject::is_extendable(vm, heap, state, target)? {
+            if trap_bool != Object::is_extendable(vm, heap, state, target)? {
                 bail!(heap, state, VmError::ProxyExtensibilityMismatch);
             }
             Ok(trap_bool)
@@ -542,14 +542,14 @@ impl Proxy {
                 },
             )? {
                 TrapResult::Forward(target) => {
-                    return BaseObject::prevent_extensions(vm, heap, state, target);
+                    return Object::prevent_extensions(vm, heap, state, target);
                 }
                 TrapResult::Called { target, result } => (target, result),
             };
             if !result.get(heap).is_truthy(heap) {
                 return Ok(false);
             }
-            if BaseObject::is_extendable(vm, heap, state, target)? {
+            if Object::is_extendable(vm, heap, state, target)? {
                 bail!(heap, state, VmError::ProxyPreventExtensionsTrue);
             }
             Ok(true)
@@ -579,7 +579,7 @@ impl Proxy {
             },
         )? {
             TrapResult::Forward(target) => {
-                return BaseObject::get_own_property(vm, heap, state, scope, target, key);
+                return Object::get_own_property(vm, heap, state, scope, target, key);
             }
             TrapResult::Called { target, result } => (target, result),
         };
@@ -603,9 +603,9 @@ impl Proxy {
             )?;
             return Ok(None);
         }
-        let target_desc = BaseObject::get_own_property(vm, heap, state, scope, target, key)?;
-        let extensible = BaseObject::is_extendable(vm, heap, state, target)?;
-        let partial = BaseObject::to_property_descriptor(vm, heap, state, scope, result)?;
+        let target_desc = Object::get_own_property(vm, heap, state, scope, target, key)?;
+        let extensible = Object::is_extendable(vm, heap, state, target)?;
+        let partial = Object::to_property_descriptor(vm, heap, state, scope, result)?;
         let desc = partial.complete_against(undefined, None);
         let desc_partial = PartialDescriptor::from(&desc);
         check_descriptor_invariant(
@@ -632,7 +632,7 @@ impl Proxy {
         let (target, handler, trap) =
             match enter_trap(vm, heap, state, scope, proxy, Trap::DefineProperty)? {
                 TrapStep::Forward(target) => {
-                    return BaseObject::define_own_property(
+                    return Object::define_own_property(
                         vm,
                         heap,
                         state,
@@ -646,7 +646,7 @@ impl Proxy {
                     trap,
                 } => (target, handler, trap),
             };
-        let desc_obj = BaseObject::from_property_descriptor(heap, scope, &req.descriptor)?;
+        let desc_obj = Object::from_property_descriptor(heap, scope, &req.descriptor)?;
         let key_arg = if req.key.get(heap).is_smi() {
             scope.handle(Convert::to_string(vm, heap, state, scope, req.key)?)
         } else {
@@ -663,8 +663,8 @@ impl Proxy {
         if !result.get(heap).is_truthy(heap) {
             return Ok(false);
         }
-        let desc = BaseObject::get_own_property(vm, heap, state, scope, target, req.key)?;
-        let extensible = BaseObject::is_extendable(vm, heap, state, target)?;
+        let desc = Object::get_own_property(vm, heap, state, scope, target, req.key)?;
+        let extensible = Object::is_extendable(vm, heap, state, target)?;
         check_descriptor_invariant(
             heap,
             state,
@@ -699,7 +699,7 @@ impl Proxy {
                 },
             )? {
                 TrapResult::Forward(target) => {
-                    return BaseObject::has_property(vm, heap, state, target, key);
+                    return Object::has_property(vm, heap, state, target, key);
                 }
                 TrapResult::Called { target, result } => (target, result),
             };
@@ -746,7 +746,7 @@ impl Proxy {
             },
         )? {
             TrapResult::Forward(target) => {
-                let value = BaseObject::get_property(
+                let value = Object::get_property(
                     vm,
                     heap,
                     state,
@@ -798,7 +798,7 @@ impl Proxy {
                 },
             )? {
                 TrapResult::Forward(target) => {
-                    let applied = BaseObject::set_property(
+                    let applied = Object::set_property(
                         vm,
                         heap,
                         state,
@@ -853,7 +853,7 @@ impl Proxy {
                 },
             )? {
                 TrapResult::Forward(target) => {
-                    return BaseObject::delete_property(vm, heap, state, target, key);
+                    return Object::delete_property(vm, heap, state, target, key);
                 }
                 TrapResult::Called { target, result } => (target, result),
             };
@@ -898,18 +898,18 @@ impl Proxy {
             },
         )? {
             TrapResult::Forward(target) => {
-                return BaseObject::own_property_keys(vm, heap, state, scope, target);
+                return Object::own_property_keys(vm, heap, state, scope, target);
             }
             TrapResult::Called { target, result } => (target, result),
         };
         if raw.get(heap).is_primitive(heap) {
             bail!(heap, state, VmError::CreateListFromArrayLikeNonObject);
         }
-        let length = BaseObject::length_of_array_like(vm, heap, state, scope, raw)?;
+        let length = Object::length_of_array_like(vm, heap, state, scope, raw)?;
         let mut trap_result: Vec<Handle<'s, Dynamic>> = Vec::with_capacity(length as usize);
         for index in 0..length {
             let key = scope.handle(Smi::new(index as i64).into_value());
-            let value = scope.handle(BaseObject::get_property(
+            let value = scope.handle(Object::get_property(
                 vm,
                 heap,
                 state,
@@ -936,11 +936,11 @@ impl Proxy {
             trap_result.push(value);
         }
 
-        let extensible = BaseObject::is_extendable(vm, heap, state, target)?;
-        let target_keys = BaseObject::own_property_keys(vm, heap, state, scope, target)?;
+        let extensible = Object::is_extendable(vm, heap, state, target)?;
+        let target_keys = Object::own_property_keys(vm, heap, state, scope, target)?;
         let (mut configurable, mut non_configurable) = (Vec::new(), Vec::new());
         for key in target_keys {
-            let desc = BaseObject::get_own_property(vm, heap, state, scope, target, key)?;
+            let desc = Object::get_own_property(vm, heap, state, scope, target, key)?;
             if desc.is_some_and(|d| !d.is_configurable()) {
                 non_configurable.push(key);
             } else {
@@ -1054,7 +1054,7 @@ impl Proxy {
             let (target, handler, trap) =
                 match enter_trap(vm, heap, state, &scope, proxy, Trap::Construct)? {
                     TrapStep::Forward(target) => {
-                        return BaseObject::construct_forward(
+                        return Object::construct_forward(
                             vm, heap, state, target, &args, new_target,
                         );
                     }

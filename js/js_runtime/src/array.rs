@@ -1,7 +1,7 @@
 use crate::JSRuntime;
 use vm_core::{
-    Args, BaseObject, CallInfo, Compare, Convert, DenseString, Dynamic, Float, Handle, HandleScope,
-    HandleSlice, Heap, HeapRef, HostCtx, LanguageMode, Prototype, Result, SlotName, Smi,
+    Args, CallInfo, Compare, Convert, DenseString, Dynamic, Float, Handle, HandleScope,
+    HandleSlice, Heap, HeapRef, HostCtx, LanguageMode, Object, Prototype, Result, SlotName, Smi,
     StoreSemantics, ThreadState, Thrown, VM, Value, VmError, bail, extend_lifetime,
 };
 
@@ -57,34 +57,29 @@ fn get_indexed_value<'s>(
     obj: Handle<'_, Dynamic>,
     index: u64,
 ) -> Result<IndexedValue<'s>> {
-    if let Some(o) = obj.get(heap).as_base_object(heap)
+    if let Some(o) = obj.get(heap).as_object(heap)
         && let Some(value) = o.element_value(heap, index as usize)
     {
         return Ok(IndexedValue::Present(scope.handle(value)));
     }
     // TODO: handle the 2^53 max length/key.
-    let key = scope.handle(BaseObject::to_property_key(
+    let key = scope.handle(Object::to_property_key(
         vm,
         heap,
         state,
         scope.handle(Smi::new(index as i64).into_value()),
     )?);
-    let present = BaseObject::has_property(vm, heap, state, obj, key.erase())?;
+    let present = Object::has_property(vm, heap, state, obj, key.erase())?;
     if !present {
         return Ok(IndexedValue::Absent);
     }
-    let value =
-        BaseObject::get_property(vm, heap, state, vm_core::GetRequest::new(obj, key.erase()))?;
+    let value = Object::get_property(vm, heap, state, vm_core::GetRequest::new(obj, key.erase()))?;
     Ok(IndexedValue::Present(scope.handle(value)))
 }
 
 /// The intrinsic's instance map already carries `%Array.prototype%`, so
 /// a reserved young bump needs no prototype lookup or write.
-fn new_array_direct<'a>(
-    heap: &'a mut Heap,
-    capacity: usize,
-    length: usize,
-) -> HeapRef<'a, BaseObject> {
+fn new_array_direct<'a>(heap: &'a mut Heap, capacity: usize, length: usize) -> HeapRef<'a, Object> {
     heap.try_new_array_with_capacity_and_length_with_realm(capacity, length, None)
         .expect("young array reservation")
 }
@@ -110,12 +105,8 @@ fn array_constructor_slow<'a>(
                     .get_handle(heap, &scope)
                     .erase();
                 Some(
-                    match BaseObject::get_property(
-                        vm,
-                        heap,
-                        state,
-                        vm_core::GetRequest::new(nt, name),
-                    ) {
+                    match Object::get_property(vm, heap, state, vm_core::GetRequest::new(nt, name))
+                    {
                         Ok(v) => scope.handle(v),
                         Err(err) => return Err(err),
                     },
@@ -123,7 +114,7 @@ fn array_constructor_slow<'a>(
             }
             _ => None,
         };
-        let proto = proto.and_then(|proto| scope.cast::<BaseObject>(heap, proto.get(heap)));
+        let proto = proto.and_then(|proto| scope.cast::<Object>(heap, proto.get(heap)));
 
         let array = match single_len {
             Some(n) => {
@@ -134,7 +125,7 @@ fn array_constructor_slow<'a>(
                     heap.new_array_with_realm(&scope, HandleSlice::EMPTY, None)
                         .as_handle(&scope)
                 };
-                BaseObject::set_array_length(heap, &scope, &array, n);
+                Object::set_array_length(heap, &scope, &array, n);
                 array
             }
             None => match args.len() {
@@ -155,7 +146,7 @@ fn array_constructor_slow<'a>(
             },
         };
         if let Some(proto) = proto
-            && let Err(err) = BaseObject::set_prototype_ordinary(heap, &scope, array, proto.erase())
+            && let Err(err) = Object::set_prototype_ordinary(heap, &scope, array, proto.erase())
         {
             bail!(heap, state, err);
         }
@@ -238,7 +229,7 @@ fn array_push<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::
         };
 
         let length_key = vm.known().strings.length.get_handle(heap, &scope).erase();
-        let mut length = BaseObject::length_of_array_like(vm, heap, state, &scope, obj)?;
+        let mut length = Object::length_of_array_like(vm, heap, state, &scope, obj)?;
         let arg_count = args.len() as u64;
         if length.saturating_add(arg_count) > (1u64 << 53) - 1 {
             bail!(heap, state, VmError::InvalidOperandType);
@@ -247,7 +238,7 @@ fn array_push<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::
         for i in 0..args.len() {
             let item = args.get_handle(heap, i);
             let key = index_key(vm, heap, state, &scope, length)?.erase();
-            match BaseObject::set_property(
+            match Object::set_property(
                 vm,
                 heap,
                 state,
@@ -268,7 +259,7 @@ fn array_push<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::
         }
 
         let length_value = scope.handle(heap.new_number(length as f64));
-        match BaseObject::set_property(
+        match Object::set_property(
             vm,
             heap,
             state,
@@ -303,7 +294,7 @@ fn array_push_fast(
     }
     let len = {
         let r = receiver.get(heap);
-        let obj = r.as_base_object(heap)?;
+        let obj = r.as_object(heap)?;
         if !obj.as_ref().is_array_exotic(heap) {
             return None;
         }
@@ -328,17 +319,17 @@ fn array_push_fast(
         len
     };
     state.handle_scope(|scope| {
-        let obj = receiver.get(heap).as_base_object(heap)?;
+        let obj = receiver.get(heap).as_object(heap)?;
         let receiver_obj = scope.handle(obj);
         let arg = args.get_handle(heap, 0);
-        BaseObject::store_array_element(heap, &scope, &receiver_obj, len, &arg);
+        Object::store_array_element(heap, &scope, &receiver_obj, len, &arg);
         Some(len + 1)
     })
 }
 
 /// Whether a direct element store matches `Set(obj, index, item, true)`.
 #[inline]
-fn fast_path_exact(heap: &Heap, obj: HeapRef<'_, BaseObject>, index: usize) -> bool {
+fn fast_path_exact(heap: &Heap, obj: HeapRef<'_, Object>, index: usize) -> bool {
     let known = heap.known();
     let kind = obj.map(heap).kind();
     if !kind.is_extendable() || kind.is_prototype() || !obj.map(heap).length_writable(heap) {
@@ -354,7 +345,7 @@ fn fast_path_exact(heap: &Heap, obj: HeapRef<'_, BaseObject>, index: usize) -> b
 }
 
 #[inline]
-fn has_own_element(heap: &Heap, obj: HeapRef<'_, BaseObject>, index: usize) -> bool {
+fn has_own_element(heap: &Heap, obj: HeapRef<'_, Object>, index: usize) -> bool {
     if let Some(dict) = obj.element_dictionary(heap) {
         dict.find(heap, index).is_some()
     } else if let Some(elements) = obj.elements_array(heap) {
@@ -381,11 +372,11 @@ fn array_pop<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> vm_core::
 
         // LengthOfArrayLike (ES 7.3.18): Get(obj, "length") then ToLength.
         let length_key = vm.known().strings.length.get_handle(heap, &scope).erase();
-        let length = BaseObject::length_of_array_like(vm, heap, state, &scope, obj)?;
+        let length = Object::length_of_array_like(vm, heap, state, &scope, obj)?;
 
         if length == 0 {
             let zero = scope.handle(Smi::new(0).into_value());
-            BaseObject::set_property(
+            Object::set_property(
                 vm,
                 heap,
                 state,
@@ -406,17 +397,17 @@ fn array_pop<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> vm_core::
         let new_length_value = scope.handle(Smi::new(new_length as i64).into_value());
         // ToString(newLen), interned: named keys compare by pointer.
         let index =
-            scope.handle(BaseObject::to_property_key(vm, heap, state, new_length_value)?.erase());
-        let element = scope.handle(BaseObject::get_property(
+            scope.handle(Object::to_property_key(vm, heap, state, new_length_value)?.erase());
+        let element = scope.handle(Object::get_property(
             vm,
             heap,
             state,
             vm_core::GetRequest::new(obj, index),
         )?);
-        if !BaseObject::delete_property(vm, heap, state, obj, index)? {
+        if !Object::delete_property(vm, heap, state, obj, index)? {
             bail!(heap, state, VmError::InvalidOperandType);
         }
-        BaseObject::set_property(
+        Object::set_property(
             vm,
             heap,
             state,
@@ -444,7 +435,7 @@ fn array_pop_fast<'s>(
     scope: &'s HandleScope<'_>,
     receiver: Handle<'_, Dynamic>,
 ) -> Option<Handle<'s, Dynamic>> {
-    let obj = receiver.get(heap).as_base_object(heap)?;
+    let obj = receiver.get(heap).as_object(heap)?;
     if !obj.as_ref().is_array_exotic(heap) || !obj.as_ref().map(heap).length_writable(heap) {
         return None;
     }
@@ -515,7 +506,7 @@ fn array_iterator_next<'a>(
     } = ctx;
     let receiver = call.receiver;
     state.handle_scope(|scope| {
-        let Some(iterator) = receiver.get(heap).as_base_object(heap) else {
+        let Some(iterator) = receiver.get(heap).as_object(heap) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         let iterator = scope.handle(iterator);
@@ -549,7 +540,7 @@ fn array_iterator_next<'a>(
                 bail!(heap, state, VmError::InvalidOperandType);
             };
             let index = index.value() as u64;
-            let length = BaseObject::length_of_array_like(vm, heap, state, &scope, array)?;
+            let length = Object::length_of_array_like(vm, heap, state, &scope, array)?;
             if index >= length {
                 iterator
                     .get(heap)
@@ -567,15 +558,10 @@ fn array_iterator_next<'a>(
                     ARRAY_ITERATOR_KIND_KEY => scope.handle(index_number),
                     ARRAY_ITERATOR_KIND_VALUE | ARRAY_ITERATOR_KIND_KEY_VALUE => {
                         let index_key = scope.handle(
-                            BaseObject::to_property_key(
-                                vm,
-                                heap,
-                                state,
-                                scope.handle(index_number),
-                            )?
-                            .erase(),
+                            Object::to_property_key(vm, heap, state, scope.handle(index_number))?
+                                .erase(),
                         );
-                        let value = match BaseObject::get_property(
+                        let value = match Object::get_property(
                             vm,
                             heap,
                             state,
@@ -651,7 +637,7 @@ fn array_map<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::R
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
-        let len = BaseObject::length_of_array_like(vm, heap, state, &scope, obj)?;
+        let len = Object::length_of_array_like(vm, heap, state, &scope, obj)?;
         let callback = args.get_handle(heap, 0);
         if !callback.get(heap).is_callable(heap) {
             bail!(heap, state, VmError::InvalidOperandType);
@@ -692,9 +678,9 @@ fn array_map<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::R
                 Ok(value) => scope.handle(value),
                 Err(err) => return Err(err),
             };
-            BaseObject::store_array_element(heap, &scope, &result, k as usize, &mapped);
+            Object::store_array_element(heap, &scope, &result, k as usize, &mapped);
         }
-        BaseObject::set_array_length(heap, &scope, &result, len as usize);
+        Object::set_array_length(heap, &scope, &result, len as usize);
         Ok(result.get(heap).erase())
     })
 }
@@ -716,7 +702,7 @@ fn array_for_each<'a>(
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
-        let len = BaseObject::length_of_array_like(vm, heap, state, &scope, obj)?;
+        let len = Object::length_of_array_like(vm, heap, state, &scope, obj)?;
         let callback = args.get_handle(heap, 0);
         if !callback.get(heap).is_callable(heap) {
             bail!(heap, state, VmError::InvalidOperandType);
@@ -772,7 +758,7 @@ fn array_reduce<'a>(
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
-        let len = BaseObject::length_of_array_like(vm, heap, state, &scope, obj)?;
+        let len = Object::length_of_array_like(vm, heap, state, &scope, obj)?;
         let callback = args.get_handle(heap, 0);
         if !callback.get(heap).is_callable(heap) {
             bail!(heap, state, VmError::InvalidOperandType);
@@ -852,15 +838,11 @@ fn array_to_string<'a>(
             Err(err) => return Err(err),
         };
         let join_key = known.strings.join.get_handle(heap, &scope).erase();
-        let join = match BaseObject::get_property(
-            vm,
-            heap,
-            state,
-            vm_core::GetRequest::new(obj, join_key),
-        ) {
-            Ok(v) => scope.handle(v),
-            Err(err) => return Err(err),
-        };
+        let join =
+            match Object::get_property(vm, heap, state, vm_core::GetRequest::new(obj, join_key)) {
+                Ok(v) => scope.handle(v),
+                Err(err) => return Err(err),
+            };
         let func = if join.get(heap).is_callable(heap) {
             join
         } else {
@@ -895,11 +877,11 @@ fn join_impl<'a>(
             Err(err) => return Err(err),
         };
 
-        let length = BaseObject::length_of_array_like(vm, heap, state, &scope, obj)?;
+        let length = Object::length_of_array_like(vm, heap, state, &scope, obj)?;
 
         let sep = match separator {
             Some(h) if h.get(heap) != vm.known().undefined.get(heap) => {
-                let s = scope.handle(BaseObject::to_string(vm, heap, state, h)?);
+                let s = scope.handle(Object::to_string(vm, heap, state, h)?);
                 s.get(heap)
                     .get_as::<DenseString>(heap)
                     .map(|d| d.to_rust_string(heap))
@@ -914,7 +896,7 @@ fn join_impl<'a>(
                 out.push_str(&sep);
             }
             let index = scope.handle(
-                BaseObject::to_property_key(
+                Object::to_property_key(
                     vm,
                     heap,
                     state,
@@ -922,22 +904,18 @@ fn join_impl<'a>(
                 )?
                 .erase(),
             );
-            let element = match BaseObject::get_property(
-                vm,
-                heap,
-                state,
-                vm_core::GetRequest::new(obj, index),
-            ) {
-                Ok(v) => scope.handle(v),
-                Err(err) => return Err(err),
-            };
+            let element =
+                match Object::get_property(vm, heap, state, vm_core::GetRequest::new(obj, index)) {
+                    Ok(v) => scope.handle(v),
+                    Err(err) => return Err(err),
+                };
             let element_value = element.get(heap);
             if element_value == vm.known().undefined.get(heap)
                 || element_value == vm.known().null.get(heap)
             {
                 continue;
             }
-            let s = scope.handle(BaseObject::to_string(vm, heap, state, element)?);
+            let s = scope.handle(Object::to_string(vm, heap, state, element)?);
             if let Some(d) = s.get(heap).get_as::<DenseString>(heap) {
                 out.push_str(&d.to_rust_string(heap));
             }
@@ -957,7 +935,7 @@ fn array_is_array<'a>(
 ) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
     let arg = args.get(heap, 0);
-    let Some(is_array) = BaseObject::is_array(heap, arg) else {
+    let Some(is_array) = Object::is_array(heap, arg) else {
         bail!(heap, state, VmError::RevokedProxy);
     };
     Ok(Convert::boolean(heap, is_array))
@@ -982,7 +960,7 @@ fn slice_bound(
     if let Some(smi) = Smi::decode(v.raw()) {
         return Ok(smi.value() as f64);
     }
-    let n = BaseObject::to_numeric(vm, heap, state, h)?;
+    let n = Object::to_numeric(vm, heap, state, h)?;
     Ok(if n.is_nan() { 0.0 } else { n.trunc() })
 }
 
@@ -999,7 +977,7 @@ fn array_slice<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core:
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
-        let len = BaseObject::length_of_array_like(vm, heap, state, &scope, obj)?;
+        let len = Object::length_of_array_like(vm, heap, state, &scope, obj)?;
         let len_f = len as f64;
 
         let start = slice_bound(
@@ -1038,17 +1016,17 @@ fn array_slice<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core:
         for n in 0..count {
             let from = start + n;
             // TODO: handle the 2^53 max length/key.
-            let from_key = scope.handle(BaseObject::to_property_key(
+            let from_key = scope.handle(Object::to_property_key(
                 vm,
                 heap,
                 state,
                 scope.handle(Smi::new(from as i64).into_value()),
             )?);
-            let present = BaseObject::has_property(vm, heap, state, obj, from_key.erase())?;
+            let present = Object::has_property(vm, heap, state, obj, from_key.erase())?;
             if !present {
                 continue;
             }
-            let value = match BaseObject::get_property(
+            let value = match Object::get_property(
                 vm,
                 heap,
                 state,
@@ -1057,7 +1035,7 @@ fn array_slice<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core:
                 Ok(v) => scope.handle(v),
                 Err(err) => return Err(err),
             };
-            let to_key = scope.handle(BaseObject::to_property_key(
+            let to_key = scope.handle(Object::to_property_key(
                 vm,
                 heap,
                 state,
@@ -1065,7 +1043,7 @@ fn array_slice<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core:
             )?);
             let result_value = scope.handle(result.get(heap).erase());
             let key_value = scope.handle(to_key.get(heap).erase());
-            match BaseObject::define_property_or_throw(
+            match Object::define_property_or_throw(
                 vm,
                 heap,
                 state,
@@ -1080,7 +1058,7 @@ fn array_slice<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core:
                 Err(err) => return Err(err),
             }
         }
-        BaseObject::set_array_length(heap, &scope, &result, count as usize);
+        Object::set_array_length(heap, &scope, &result, count as usize);
         Ok(result.get(heap).erase())
     })
 }
@@ -1113,7 +1091,7 @@ fn array_sort<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
-        let len = BaseObject::length_of_array_like(vm, heap, state, &scope, obj)?;
+        let len = Object::length_of_array_like(vm, heap, state, &scope, obj)?;
         let undefined = vm.known().undefined.get_handle(heap, &scope).erase();
 
         // SortIndexedProperties with skip-holes: read present values in
@@ -1122,17 +1100,17 @@ fn array_sort<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::
         let mut undefined_count = 0usize;
         for i in 0..len {
             // TODO: handle the 2^53 max length/key.
-            let key = scope.handle(BaseObject::to_property_key(
+            let key = scope.handle(Object::to_property_key(
                 vm,
                 heap,
                 state,
                 scope.handle(Smi::new(i as i64).into_value()),
             )?);
-            let present = BaseObject::has_property(vm, heap, state, obj, key.erase())?;
+            let present = Object::has_property(vm, heap, state, obj, key.erase())?;
             if !present {
                 continue;
             }
-            let value = match BaseObject::get_property(
+            let value = match Object::get_property(
                 vm,
                 heap,
                 state,
@@ -1161,7 +1139,7 @@ fn array_sort<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::
                     let mut pairs: Vec<(Handle<'_, Dynamic>, Handle<'_, Dynamic>)> =
                         Vec::with_capacity(elems.len());
                     for h in elems.iter() {
-                        let key = scope.handle(BaseObject::to_string(vm, heap, state, *h)?);
+                        let key = scope.handle(Object::to_string(vm, heap, state, *h)?);
                         pairs.push((*h, key));
                     }
                     pairs.sort_by(|a, b| cmp_dense_strings(heap, a.1.get(heap), b.1.get(heap)));
@@ -1193,7 +1171,7 @@ fn array_sort<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::
                                 return core::cmp::Ordering::Equal;
                             }
                         };
-                        match BaseObject::to_numeric(vm, heap, state, result) {
+                        match Object::to_numeric(vm, heap, state, result) {
                             Ok(n) => {
                                 if n < 0.0 {
                                     core::cmp::Ordering::Less
@@ -1226,14 +1204,14 @@ fn array_sort<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::
         for (j, value) in elems.iter().enumerate() {
             // TODO: handle the 2^53 max length/key.
             let key = scope
-                .handle(BaseObject::to_property_key(
+                .handle(Object::to_property_key(
                     vm,
                     heap,
                     state,
                     scope.handle(Smi::new(j as i64).into_value()),
                 )?)
                 .erase();
-            match BaseObject::set_property(
+            match Object::set_property(
                 vm,
                 heap,
                 state,
@@ -1256,14 +1234,14 @@ fn array_sort<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::
         for j in item_count..len {
             // TODO: handle the 2^53 max length/key.
             let key = scope
-                .handle(BaseObject::to_property_key(
+                .handle(Object::to_property_key(
                     vm,
                     heap,
                     state,
                     scope.handle(Smi::new(j as i64).into_value()),
                 )?)
                 .erase();
-            match BaseObject::delete_property(vm, heap, state, obj, key) {
+            match Object::delete_property(vm, heap, state, obj, key) {
                 Ok(true) => {}
                 Ok(false) => {
                     bail!(heap, state, VmError::InvalidOperandType);
@@ -1288,7 +1266,7 @@ fn array_at<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Re
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
-        let len = BaseObject::length_of_array_like(vm, heap, state, &scope, obj)?;
+        let len = Object::length_of_array_like(vm, heap, state, &scope, obj)?;
         let k = Convert::to_absolute_index(vm, heap, state, args.get_handle(heap, 0), len)?;
         if k < 0.0 || k >= len as f64 {
             return Ok(vm.known().undefined.get(heap).erase());
@@ -1297,15 +1275,12 @@ fn array_at<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Re
             Ok(key) => key,
             Err(err) => return Err(err),
         };
-        let value = match BaseObject::get_property(
-            vm,
-            heap,
-            state,
-            vm_core::GetRequest::new(obj, key.erase()),
-        ) {
-            Ok(value) => scope.handle(value),
-            Err(err) => return Err(err),
-        };
+        let value =
+            match Object::get_property(vm, heap, state, vm_core::GetRequest::new(obj, key.erase()))
+            {
+                Ok(value) => scope.handle(value),
+                Err(err) => return Err(err),
+            };
         Ok(value.get(heap))
     })
 }
@@ -1327,7 +1302,7 @@ fn array_includes<'a>(
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
-        let len = BaseObject::length_of_array_like(vm, heap, state, &scope, obj)?;
+        let len = Object::length_of_array_like(vm, heap, state, &scope, obj)?;
         if len == 0 {
             return Ok(Convert::boolean(heap, false));
         }
@@ -1336,7 +1311,7 @@ fn array_includes<'a>(
         let mut k = Convert::to_clamped_index(vm, heap, state, args.get_handle(heap, 1), len)?;
         while k < len_f {
             let key = index_key(vm, heap, state, &scope, k as u64)?;
-            let value = match BaseObject::get_property(
+            let value = match Object::get_property(
                 vm,
                 heap,
                 state,
@@ -1371,7 +1346,7 @@ fn array_index_of<'a>(
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
-        let len = BaseObject::length_of_array_like(vm, heap, state, &scope, obj)?;
+        let len = Object::length_of_array_like(vm, heap, state, &scope, obj)?;
         if len == 0 {
             return Ok(heap.new_number(-1.0));
         }
@@ -1412,7 +1387,7 @@ fn array_last_index_of<'a>(
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
-        let len = BaseObject::length_of_array_like(vm, heap, state, &scope, obj)?;
+        let len = Object::length_of_array_like(vm, heap, state, &scope, obj)?;
         if len == 0 {
             return Ok(heap.new_number(-1.0));
         }
@@ -1455,7 +1430,7 @@ fn array_fill<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
-        let len = BaseObject::length_of_array_like(vm, heap, state, &scope, obj)?;
+        let len = Object::length_of_array_like(vm, heap, state, &scope, obj)?;
         let len_f = len as f64;
         let value = args.get_handle(heap, 0);
         let mut k = Convert::to_clamped_index(vm, heap, state, args.get_handle(heap, 1), len)?;
@@ -1467,7 +1442,7 @@ fn array_fill<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::
         };
         while k < final_index {
             let key = index_key(vm, heap, state, &scope, k as u64)?;
-            match BaseObject::set_property(
+            match Object::set_property(
                 vm,
                 heap,
                 state,
@@ -1507,16 +1482,16 @@ fn array_reverse<'a>(
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
-        let len = BaseObject::length_of_array_like(vm, heap, state, &scope, obj)?;
+        let len = Object::length_of_array_like(vm, heap, state, &scope, obj)?;
         let middle = len / 2;
         let mut lower = 0u64;
         while lower != middle {
             let upper = len - lower - 1;
             let lower_key = index_key(vm, heap, state, &scope, lower)?;
             let upper_key = index_key(vm, heap, state, &scope, upper)?;
-            let lower_present = BaseObject::has_property(vm, heap, state, obj, lower_key.erase())?;
+            let lower_present = Object::has_property(vm, heap, state, obj, lower_key.erase())?;
             let lower_value = if lower_present {
-                match BaseObject::get_property(
+                match Object::get_property(
                     vm,
                     heap,
                     state,
@@ -1528,9 +1503,9 @@ fn array_reverse<'a>(
             } else {
                 None
             };
-            let upper_present = BaseObject::has_property(vm, heap, state, obj, upper_key.erase())?;
+            let upper_present = Object::has_property(vm, heap, state, obj, upper_key.erase())?;
             let upper_value = if upper_present {
-                match BaseObject::get_property(
+                match Object::get_property(
                     vm,
                     heap,
                     state,
@@ -1544,7 +1519,7 @@ fn array_reverse<'a>(
             };
             match (lower_value, upper_value) {
                 (Some(lower_value), Some(upper_value)) => {
-                    if let Err(_) = BaseObject::set_property(
+                    if let Err(_) = Object::set_property(
                         vm,
                         heap,
                         state,
@@ -1560,7 +1535,7 @@ fn array_reverse<'a>(
                     ) {
                         return Err(Thrown);
                     }
-                    if let Err(_) = BaseObject::set_property(
+                    if let Err(_) = Object::set_property(
                         vm,
                         heap,
                         state,
@@ -1578,7 +1553,7 @@ fn array_reverse<'a>(
                     }
                 }
                 (None, Some(upper_value)) => {
-                    if let Err(_) = BaseObject::set_property(
+                    if let Err(_) = Object::set_property(
                         vm,
                         heap,
                         state,
@@ -1594,19 +1569,19 @@ fn array_reverse<'a>(
                     ) {
                         return Err(Thrown);
                     }
-                    match BaseObject::delete_property(vm, heap, state, obj, upper_key.erase()) {
+                    match Object::delete_property(vm, heap, state, obj, upper_key.erase()) {
                         Ok(true) => {}
                         Ok(false) => bail!(heap, state, VmError::InvalidOperandType),
                         Err(err) => return Err(err),
                     }
                 }
                 (Some(lower_value), None) => {
-                    match BaseObject::delete_property(vm, heap, state, obj, lower_key.erase()) {
+                    match Object::delete_property(vm, heap, state, obj, lower_key.erase()) {
                         Ok(true) => {}
                         Ok(false) => bail!(heap, state, VmError::InvalidOperandType),
                         Err(err) => return Err(err),
                     }
-                    if let Err(_) = BaseObject::set_property(
+                    if let Err(_) = Object::set_property(
                         vm,
                         heap,
                         state,
@@ -1648,11 +1623,11 @@ fn array_shift<'a>(
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
-        let len = BaseObject::length_of_array_like(vm, heap, state, &scope, obj)?;
+        let len = Object::length_of_array_like(vm, heap, state, &scope, obj)?;
         let length_key = vm.known().strings.length.get_handle(heap, &scope).erase();
         if len == 0 {
             let zero = scope.handle(heap.new_number(0.0));
-            if let Err(_) = BaseObject::set_property(
+            if let Err(_) = Object::set_property(
                 vm,
                 heap,
                 state,
@@ -1671,7 +1646,7 @@ fn array_shift<'a>(
             return Ok(vm.known().undefined.get(heap).erase());
         }
         let first_key = index_key(vm, heap, state, &scope, 0)?;
-        let first = match BaseObject::get_property(
+        let first = match Object::get_property(
             vm,
             heap,
             state,
@@ -1684,9 +1659,9 @@ fn array_shift<'a>(
         while k < len {
             let from_key = index_key(vm, heap, state, &scope, k)?;
             let to_key = (index_key(vm, heap, state, &scope, k - 1))?;
-            let present = BaseObject::has_property(vm, heap, state, obj, from_key.erase())?;
+            let present = Object::has_property(vm, heap, state, obj, from_key.erase())?;
             if present {
-                let value = match BaseObject::get_property(
+                let value = match Object::get_property(
                     vm,
                     heap,
                     state,
@@ -1695,7 +1670,7 @@ fn array_shift<'a>(
                     Ok(value) => scope.handle(value),
                     Err(err) => return Err(err),
                 };
-                if let Err(_) = BaseObject::set_property(
+                if let Err(_) = Object::set_property(
                     vm,
                     heap,
                     state,
@@ -1712,7 +1687,7 @@ fn array_shift<'a>(
                     return Err(Thrown);
                 }
             } else {
-                match BaseObject::delete_property(vm, heap, state, obj, to_key.erase()) {
+                match Object::delete_property(vm, heap, state, obj, to_key.erase()) {
                     Ok(true) => {}
                     Ok(false) => bail!(heap, state, VmError::InvalidOperandType),
                     Err(err) => return Err(err),
@@ -1721,13 +1696,13 @@ fn array_shift<'a>(
             k += 1;
         }
         let last_key = (index_key(vm, heap, state, &scope, len - 1))?;
-        match BaseObject::delete_property(vm, heap, state, obj, last_key.erase()) {
+        match Object::delete_property(vm, heap, state, obj, last_key.erase()) {
             Ok(true) => {}
             Ok(false) => bail!(heap, state, VmError::InvalidOperandType),
             Err(err) => return Err(err),
         }
         let new_len = scope.handle(heap.new_number((len - 1) as f64));
-        if let Err(_) = BaseObject::set_property(
+        if let Err(_) = Object::set_property(
             vm,
             heap,
             state,
@@ -1764,7 +1739,7 @@ fn array_unshift<'a>(
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
-        let len = BaseObject::length_of_array_like(vm, heap, state, &scope, obj)?;
+        let len = Object::length_of_array_like(vm, heap, state, &scope, obj)?;
         let arg_count = args.len() as u64;
         if arg_count > 0 {
             if len.saturating_add(arg_count) > (1u64 << 53) - 1 {
@@ -1774,7 +1749,7 @@ fn array_unshift<'a>(
             // so a huge sparse receiver is not walked 2^32 times
             if obj
                 .get(heap)
-                .as_base_object(heap)
+                .as_object(heap)
                 .is_some_and(|o| o.as_ref().is_array_exotic(heap))
                 && len.saturating_add(arg_count) > u32::MAX as u64
             {
@@ -1784,9 +1759,9 @@ fn array_unshift<'a>(
             while k > 0 {
                 let from_key = (index_key(vm, heap, state, &scope, k - 1))?;
                 let to_key = (index_key(vm, heap, state, &scope, k + arg_count - 1))?;
-                let present = BaseObject::has_property(vm, heap, state, obj, from_key.erase())?;
+                let present = Object::has_property(vm, heap, state, obj, from_key.erase())?;
                 if present {
-                    let value = match BaseObject::get_property(
+                    let value = match Object::get_property(
                         vm,
                         heap,
                         state,
@@ -1795,7 +1770,7 @@ fn array_unshift<'a>(
                         Ok(value) => scope.handle(value),
                         Err(err) => return Err(err),
                     };
-                    if let Err(_) = BaseObject::set_property(
+                    if let Err(_) = Object::set_property(
                         vm,
                         heap,
                         state,
@@ -1812,7 +1787,7 @@ fn array_unshift<'a>(
                         return Err(Thrown);
                     }
                 } else {
-                    match BaseObject::delete_property(vm, heap, state, obj, to_key.erase()) {
+                    match Object::delete_property(vm, heap, state, obj, to_key.erase()) {
                         Ok(true) => {}
                         Ok(false) => bail!(heap, state, VmError::InvalidOperandType),
                         Err(err) => return Err(err),
@@ -1823,7 +1798,7 @@ fn array_unshift<'a>(
             for j in 0..arg_count {
                 let key = index_key(vm, heap, state, &scope, j)?;
                 let item = args.get_handle(heap, j as usize);
-                if let Err(_) = BaseObject::set_property(
+                if let Err(_) = Object::set_property(
                     vm,
                     heap,
                     state,
@@ -1844,7 +1819,7 @@ fn array_unshift<'a>(
         let new_len = len + arg_count;
         let length_key = vm.known().strings.length.get_handle(heap, &scope).erase();
         let length_value = scope.handle(heap.new_number(new_len as f64));
-        if let Err(_) = BaseObject::set_property(
+        if let Err(_) = Object::set_property(
             vm,
             heap,
             state,
@@ -1877,10 +1852,10 @@ fn array_of<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Re
         let length_value = scope.handle(heap.new_number(count as f64));
         let is_constructor = this
             .get(heap)
-            .as_base_object(heap)
+            .as_object(heap)
             .is_some_and(|obj| obj.map(heap).kind().is_constructor());
         let array: Handle<'_, Dynamic> = if is_constructor {
-            match BaseObject::construct_forward(vm, heap, state, this, &[length_value], this) {
+            match Object::construct_forward(vm, heap, state, this, &[length_value], this) {
                 Ok(value) => scope.handle(value),
                 Err(err) => return Err(err),
             }
@@ -1896,7 +1871,7 @@ fn array_of<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Re
         for j in 0..count {
             let key = index_key(vm, heap, state, &scope, j)?;
             let item = scope.handle(args.get_handle(heap, j as usize).get(heap));
-            match BaseObject::define_property_or_throw(
+            match Object::define_property_or_throw(
                 vm,
                 heap,
                 state,
@@ -1912,7 +1887,7 @@ fn array_of<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Re
             }
         }
         let length_key = vm.known().strings.length.get_handle(heap, &scope).erase();
-        if let Err(_) = BaseObject::set_property(
+        if let Err(_) = Object::set_property(
             vm,
             heap,
             state,
@@ -1942,7 +1917,7 @@ fn index_key<'s>(
 ) -> Result<Handle<'s, SlotName>> {
     // TODO: handle the 2^53 max length/key.
     let number = scope.handle(Smi::new(index as i64).into_value());
-    Ok(scope.handle(BaseObject::to_property_key(vm, heap, state, number)?))
+    Ok(scope.handle(Object::to_property_key(vm, heap, state, number)?))
 }
 
 /// Lexicographic `DenseString` comparison over UTF-16 code units, in

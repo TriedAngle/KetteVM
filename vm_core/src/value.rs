@@ -1,4 +1,4 @@
-use crate::{Atom, BaseObject, DenseString, Handle, HandleScope, Header, Heap, Map, Symbol};
+use crate::{Atom, DenseString, Handle, HandleScope, Header, Heap, Map, Object, Symbol};
 use core::{cell::UnsafeCell, marker::PhantomData, ops::Deref, ptr::NonNull};
 
 pub use heap_api::{PTR_BIT, STRONG_PTR, TAG_MASK, TAG_SMI, WEAK_BIT, WEAK_PTR, Word};
@@ -153,44 +153,36 @@ pub struct SlotName;
 /// Common layout contract for every type reachable through a `HeapRef<'h, T>`.
 ///
 /// # Safety
-/// Every implementor must be `#[repr(C)]` with [`Header`] at offset 0.
+/// Every implementor must be `#[repr(C)]` with [`Header`] at offset 0, and
+/// `matches_map` must return `true` only for maps whose objects have a valid
+/// runtime layout for `Self`.
 pub unsafe trait GcObject: 'static {
-    /// Bitmask of `ObjectKind` discriminants (0..64) accepted by `cast::<Self>`.
-    const KIND_MASK: u64 = 0;
-
-    /// Check whether a raw kind discriminant from `MapKind` matches `Self`.
-    /// Extensible for runtime-registered types with discriminants >= 64.
-    #[inline(always)]
-    fn matches_kind(raw_kind: u64) -> bool {
-        raw_kind < 64 && (Self::KIND_MASK & (1u64 << raw_kind)) != 0
-    }
+    fn matches_map(map: &Map) -> bool;
 
     fn header(&self) -> &Header;
 }
 
 /// The 8-byte common prefix of every GC heap object (`Header` only).
 ///
-/// `HeapRef<'h, Object>` (default `HeapRef<'h>`) is the sound erased reference
-/// to any heap object regardless of concrete size. `!Sync` so a `!Sync` object
-/// cannot be laundered across threads via upcast + downcast.
+/// `HeapRef<'h, HeapObject>` (default `HeapRef<'h>`) is the sound erased
+/// reference to any heap object regardless of concrete size. `!Sync` so a
+/// `!Sync` object cannot be laundered across threads via upcast + downcast.
 #[repr(C)]
-pub struct Object {
+pub struct HeapObject {
     pub header: Header,
     _not_sync: PhantomData<UnsafeCell<()>>,
 }
 
-impl Object {
+impl HeapObject {
     #[inline(always)]
     pub fn map<'h>(&self, heap: &'h Heap) -> HeapRef<'h, Map> {
         self.header.map(heap)
     }
 }
 
-unsafe impl GcObject for Object {
-    const KIND_MASK: u64 = u64::MAX;
-
+unsafe impl GcObject for HeapObject {
     #[inline(always)]
-    fn matches_kind(_raw_kind: u64) -> bool {
+    fn matches_map(_map: &Map) -> bool {
         true
     }
 
@@ -235,7 +227,7 @@ impl<T: GcObject> WriteHost for HeapRef<'_, T> {
 /// - Cannot be forged from foreign/stack memory in safe code.
 /// - `PartialEq` compares pointer identity.
 #[repr(transparent)]
-pub struct HeapRef<'h, T: GcObject = Object> {
+pub struct HeapRef<'h, T: GcObject = HeapObject> {
     ptr: NonNull<T>,
     _anchor: PhantomData<(&'h Heap, &'h T)>,
 }
@@ -322,9 +314,9 @@ impl<'h, T: GcObject> HeapRef<'h, T> {
         self.ptr.as_ptr() as Word
     }
 
-    /// Upcast to the 8-byte `Object` header view.
+    /// Upcast to the 8-byte `HeapObject` header view.
     #[inline(always)]
-    pub fn upcast(self) -> HeapRef<'h, Object> {
+    pub fn upcast(self) -> HeapRef<'h, HeapObject> {
         HeapRef {
             ptr: self.ptr.cast(),
             _anchor: PhantomData,
@@ -377,11 +369,10 @@ impl<'h, T: GcObject> HeapRef<'h, T> {
     }
 }
 
-impl<'h> HeapRef<'h, Object> {
+impl<'h> HeapRef<'h, HeapObject> {
     #[inline(always)]
     pub fn cast<T: GcObject>(self, heap: &Heap) -> Option<HeapRef<'h, T>> {
-        let raw_kind = self.map(heap).kind().raw_kind();
-        if T::matches_kind(raw_kind) {
+        if T::matches_map(self.map(heap).as_ref()) {
             Some(HeapRef {
                 ptr: self.ptr.cast(),
                 _anchor: PhantomData,
@@ -393,11 +384,11 @@ impl<'h> HeapRef<'h, Object> {
 
     #[inline(always)]
     pub fn is<T: GcObject>(self, heap: &Heap) -> bool {
-        T::matches_kind(self.map(heap).kind().raw_kind())
+        T::matches_map(self.map(heap).as_ref())
     }
 }
 
-/// Anchored dynamic strong VM value: either a `Smi` or a strong `HeapRef<'h, Object>`.
+/// Anchored dynamic strong VM value: either a `Smi` or a strong `HeapRef<'h, HeapObject>`.
 ///
 /// 8-byte `#[repr(transparent)]` tagged word, `!Send + !Sync`, `Copy`.
 #[repr(transparent)]
@@ -541,12 +532,12 @@ impl<'h> Value<'h> {
         Smi::decode(self.raw)
     }
 
-    /// Sound 8-byte `Object` header view for any strong heap pointer.
+    /// Sound 8-byte `HeapObject` header view for any strong heap pointer.
     #[inline(always)]
-    pub fn as_object(self) -> Option<HeapRef<'h, Object>> {
+    pub fn as_heap_object(self) -> Option<HeapRef<'h, HeapObject>> {
         if self.raw.is_ptr() {
             debug_assert!(self.raw.is_strong_ptr(), "weak pointer in Value");
-            let ptr = unsafe { NonNull::new_unchecked(self.raw.raw_addr() as *mut Object) };
+            let ptr = unsafe { NonNull::new_unchecked(self.raw.raw_addr() as *mut HeapObject) };
             Some(unsafe { HeapRef::from_non_null(ptr) })
         } else {
             None
@@ -555,12 +546,12 @@ impl<'h> Value<'h> {
 
     #[inline(always)]
     pub fn get_as<T: GcObject>(self, heap: &Heap) -> Option<HeapRef<'h, T>> {
-        self.as_object()?.cast::<T>(heap)
+        self.as_heap_object()?.cast::<T>(heap)
     }
 
     #[inline(always)]
-    pub fn as_base_object(self, heap: &Heap) -> Option<HeapRef<'h, BaseObject>> {
-        self.get_as::<BaseObject>(heap)
+    pub fn as_object(self, heap: &Heap) -> Option<HeapRef<'h, Object>> {
+        self.get_as::<Object>(heap)
     }
 
     #[inline(always)]

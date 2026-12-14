@@ -8,10 +8,10 @@ use crate::JitEntry;
 #[cfg(debug_assertions)]
 use crate::stack::StackStamp;
 use crate::{
-    Args, BaseObject, CallInfo, Code, Dynamic, Errors, FeedbackVector, FixedArray, Handle, HeapRef,
-    HostCtx, LanguageMode, NativeIndex, RawValue, Realm, Result, RuntimeId, STRONG_PTR,
-    ThreadState, Thrown, VM, Value, VmError, Word, api::ErasedRuntimeState, heap::Heap,
-    heap::Register, stack::FrameHeader, stack::FrameMeta, stack::HEADER_SLOTS, stack::Stack,
+    Args, CallInfo, Code, Dynamic, Errors, FeedbackVector, FixedArray, Handle, HeapRef, HostCtx,
+    LanguageMode, NativeIndex, Object, RawValue, Realm, Result, RuntimeId, STRONG_PTR, ThreadState,
+    Thrown, VM, Value, VmError, Word, api::ErasedRuntimeState, heap::Heap, heap::Register,
+    stack::FrameHeader, stack::FrameMeta, stack::HEADER_SLOTS, stack::Stack,
 };
 use bytecode::Opcode;
 use core::cell::Cell;
@@ -651,7 +651,7 @@ pub fn unwind<'h>(ctx: &'h Ctx<'_>, fault_pc: usize) -> Unwind<'h> {
         } else {
             let callable = ctx.stack().frame_header(base).callable_slot().get(heap);
             callable
-                .get_as::<BaseObject>(heap)
+                .get_as::<Object>(heap)
                 .and_then(|obj| obj.callable_info(heap))
                 .and_then(|info| info.handlers.get(heap))
                 .and_then(|handlers| handlers.lookup(pc))

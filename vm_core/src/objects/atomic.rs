@@ -1,6 +1,6 @@
 use crate::{
-    AtomicGcSlot, Dynamic, EdgeVisitable, GcObject, Header, Heap, HeapObject, ObjectKind, RawValue,
-    Value, Visitor, Word, WriteHost,
+    AtomicGcSlot, Dynamic, EdgeVisitable, GcAlloc, GcObject, Header, Heap, Map, ObjectVtable,
+    RawValue, Value, Visitor, Word, WriteHost,
 };
 use core::alloc::Layout;
 use core::sync::atomic::{AtomicI64, Ordering};
@@ -22,17 +22,25 @@ impl AtomicI64Object {
     }
 }
 
+static ATOMIC_I64_VTABLE: ObjectVtable = ObjectVtable::leaf::<AtomicI64Object>(
+    "AtomicI64Object",
+    Some(Layout::new::<AtomicI64Object>()),
+);
+
 unsafe impl GcObject for AtomicI64Object {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::AtomicI64Object as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &ATOMIC_I64_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for AtomicI64Object {
-    const KIND: ObjectKind = ObjectKind::AtomicI64Object;
+impl GcAlloc for AtomicI64Object {
     type Init<'a> = AtomicI64ObjectInit;
+    const VTABLE: &'static ObjectVtable = &ATOMIC_I64_VTABLE;
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
         Layout::new::<Self>()
@@ -94,17 +102,23 @@ impl AtomicRefObject {
     }
 }
 
+static ATOMIC_REF_VTABLE: ObjectVtable =
+    ObjectVtable::new::<AtomicRefObject>("AtomicRefObject", Some(Layout::new::<AtomicRefObject>()));
+
 unsafe impl GcObject for AtomicRefObject {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::AtomicRefObject as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &ATOMIC_REF_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for AtomicRefObject {
-    const KIND: ObjectKind = ObjectKind::AtomicRefObject;
+impl GcAlloc for AtomicRefObject {
     type Init<'a> = AtomicRefObjectInit<'a>;
+    const VTABLE: &'static ObjectVtable = &ATOMIC_REF_VTABLE;
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
         Layout::new::<Self>()

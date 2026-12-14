@@ -1,7 +1,7 @@
 //! ES 22.1 (Math): function properties of the Math namespace object.
 
 use std::{sync::atomic::AtomicU64, sync::atomic::Ordering};
-use vm_core::{Args, BaseObject, CallInfo, Heap, HostCtx, Result, ThreadState, VM, Value};
+use vm_core::{Args, CallInfo, Heap, HostCtx, Object, Result, ThreadState, VM, Value};
 
 use crate::register_natives;
 
@@ -59,7 +59,7 @@ fn numeric_arg_cold(
 ) -> Result<f64> {
     state.handle_scope(|scope| {
         let arg = scope.handle(args.get(heap, i));
-        BaseObject::to_numeric(vm, heap, state, arg)
+        Object::to_numeric(vm, heap, state, arg)
     })
 }
 

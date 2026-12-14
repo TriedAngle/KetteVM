@@ -1,6 +1,6 @@
 use crate::{
-    AtomicGcSlot, Dynamic, EdgeVisitable, FixedArray, GcObject, GcSlot, Handle, Header, Heap,
-    HeapObject, ObjectKind, RuntimeId, Smi, Value, Visitor,
+    AtomicGcSlot, Dynamic, EdgeVisitable, GcAlloc, GcObject, GcSlot, Handle, Header, Heap, Map,
+    Object, ObjectVtable, RuntimeId, Smi, Value, Visitor,
 };
 use core::alloc::Layout;
 use core::sync::atomic::{AtomicU16, Ordering};
@@ -54,11 +54,7 @@ impl ThreadStatus {
 /// Guest-facing thread object.
 #[repr(C)]
 pub struct ThreadObject {
-    pub header: Header,
-    pub slots: GcSlot<FixedArray>,
-    pub elements: GcSlot<Dynamic>,
-    pub length: GcSlot<Smi>,
-    pub identity_hash: AtomicGcSlot<Smi>,
+    pub base: Object,
     /// Stable guest id; also the VM thread-state key.
     pub tid: Smi,
     /// Platform or virtual.
@@ -145,31 +141,32 @@ impl ThreadObject {
     }
 }
 
+static THREAD_OBJECT_VTABLE: ObjectVtable =
+    ObjectVtable::new::<ThreadObject>("ThreadObject", Some(Layout::new::<ThreadObject>()));
+
 unsafe impl GcObject for ThreadObject {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::ThreadObject as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &THREAD_OBJECT_VTABLE)
+    }
 
     fn header(&self) -> &Header {
-        &self.header
+        &self.base.header
     }
 }
 
-impl HeapObject for ThreadObject {
-    const KIND: ObjectKind = ObjectKind::ThreadObject;
+impl GcAlloc for ThreadObject {
     type Init<'a> = ThreadObjectInit<'a>;
+    const VTABLE: &'static ObjectVtable = &THREAD_OBJECT_VTABLE;
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
         Layout::new::<Self>()
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header
-            .map
-            .set(heap, &*self, heap.known().thread_object_map.get(heap));
+        let map = heap.known().thread_object_map.get(heap);
         let empty = heap.known().empty_fixed_array.get(heap);
-        self.slots.set(heap, &*self, empty);
-        self.elements.set(heap, &*self, empty.erase());
-        self.length.set_smi(Smi::new(0));
-        self.identity_hash.store_smi(Smi::new(0));
+        self.base.init_raw(heap, map, empty, empty, 0);
         self.tid = Smi::new(config.tid);
         self.kind = Smi::new(config.kind as i64);
         self.target.set(heap, &*self, config.target.get(heap));
@@ -187,9 +184,7 @@ impl HeapObject for ThreadObject {
 
 impl EdgeVisitable for ThreadObject {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
-        visitor.visit(self.slots.as_raw());
-        visitor.visit(self.elements.as_raw());
+        self.base.visit_edges(visitor);
         visitor.visit(self.target.as_raw());
         visitor.visit(self.name.as_raw());
         visitor.visit_atomic(self.exception.as_raw());

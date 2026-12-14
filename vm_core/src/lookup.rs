@@ -2,9 +2,8 @@
 
 use crate::exotic::ExoticOps;
 use crate::{
-    AccessorInfo, AccessorPair, BaseObject, Dynamic, FixedArray, Handle, HandleScope, Heap,
-    HeapRef, Key, Map, Name, NativeIndex, ProxyObject, Realm, SetApplied, SlotFlags, StringOwn,
-    Value,
+    AccessorInfo, AccessorPair, Dynamic, FixedArray, Handle, HandleScope, Heap, HeapRef, Key, Map,
+    Name, NativeIndex, Object, ProxyObject, Realm, SetApplied, SlotFlags, StringOwn, Value,
 };
 
 #[derive(Clone, Copy)]
@@ -29,7 +28,7 @@ pub enum PropertyKind<'h> {
 
 #[derive(Clone, Copy)]
 pub struct PropertyHit<'h> {
-    pub holder: HeapRef<'h, BaseObject>,
+    pub holder: HeapRef<'h, Object>,
     pub location: PropertyLocation,
     pub kind: PropertyKind<'h>,
     pub flags: SlotFlags,
@@ -43,7 +42,7 @@ pub enum Hit<'h> {
         own: StringOwn,
     },
     Parent {
-        holder: HeapRef<'h, BaseObject>,
+        holder: HeapRef<'h, Object>,
         slot: usize,
         value: Value<'h>,
     },
@@ -53,7 +52,7 @@ pub enum Hit<'h> {
 /// Cacheable load summary captured before invoking any getter.
 pub enum LoadFeedback<'s> {
     Field {
-        holder: Handle<'s, BaseObject>,
+        holder: Handle<'s, Object>,
         offset: usize,
         own: bool,
     },
@@ -66,7 +65,7 @@ pub enum LoadFeedback<'s> {
         info: Handle<'s, Dynamic>,
     },
     Parent {
-        holder: Handle<'s, BaseObject>,
+        holder: Handle<'s, Object>,
         slot: usize,
     },
     NonExistent {
@@ -84,9 +83,9 @@ impl<'s> LoadFeedback<'s> {
         key: Name<'_>,
         hit: &Hit<'_>,
     ) -> Self {
-        let recv_obj = receiver.get_as::<BaseObject>(heap);
-        let is_own = |h: HeapRef<'_, BaseObject>| recv_obj.is_some_and(|r| h.ptr_eq(r));
-        let cacheable = |h: HeapRef<'_, BaseObject>| h.map(heap).kind().kind().is_receiver();
+        let recv_obj = receiver.get_as::<Object>(heap);
+        let is_own = |h: HeapRef<'_, Object>| recv_obj.is_some_and(|r| h.ptr_eq(r));
+        let cacheable = |h: HeapRef<'_, Object>| h.map(heap).kind().is_receiver();
         match *hit {
             Hit::Property(p) => match (p.location, p.kind) {
                 (PropertyLocation::MapSlot { offset, .. }, PropertyKind::Data(_))
@@ -193,7 +192,10 @@ impl Lookup {
             if current.is_nullish(heap) || current == hole {
                 return Hit::Miss;
             }
-            if let Some(pairs) = current.get_as::<FixedArray>(heap) {
+            if let Some(any) = current.as_heap_object()
+                && !any.map(heap).kind().is_receiver()
+                && let Some(pairs) = any.cast::<FixedArray>(heap)
+            {
                 return if own_only {
                     Hit::Miss
                 } else {
@@ -209,9 +211,6 @@ impl Lookup {
             let Some(next) = next_prototype(heap, current, realm) else {
                 return Hit::Miss;
             };
-            if let Some(pairs) = next.get_as::<FixedArray>(heap) {
-                return find_in_parent_list(heap, pairs, &key, realm);
-            }
             current = next;
         }
     }
@@ -261,7 +260,7 @@ fn find_in_parent_list<'h>(
         };
         if next_parent.is_nullish(heap)
             || next_parent == hole
-            || next_parent.as_object().is_none()
+            || next_parent.as_heap_object().is_none()
             || on_path(&stack, next_parent)
         {
             continue;
@@ -307,12 +306,12 @@ fn next_prototype<'h>(
             .or_else(|| holder.primitive_prototype(heap)),
         None => holder.primitive_prototype(heap),
     };
-    primitive.or_else(|| Some(holder.as_object()?.map(heap).prototype.get(heap)))
+    primitive.or_else(|| Some(holder.as_heap_object()?.map(heap).prototype.get(heap)))
 }
 
 #[inline]
 fn probe_holder<'h>(heap: &'h Heap, at: Value<'h>, key: &Key<'h>) -> Option<Hit<'h>> {
-    let any = at.as_object()?;
+    let any = at.as_heap_object()?;
     let kind = any.map(heap).kind();
     let exotic = if kind.is_ordinary_object() {
         None
@@ -325,7 +324,7 @@ fn probe_holder<'h>(heap: &'h Heap, at: Value<'h>, key: &Key<'h>) -> Option<Hit<
         }
         Some(ops)
     };
-    let o = any.cast::<BaseObject>(heap)?;
+    let o = any.cast::<Object>(heap)?;
     match *key {
         Key::Element(i) => {
             if let Some(dict) = o.element_dictionary(heap)

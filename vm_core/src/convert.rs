@@ -1,8 +1,37 @@
 use crate::{
-    BaseObject, DenseString, Dynamic, Float, Handle, HandleScope, Heap, HeapRef, Map, Object,
-    Result, StringData, StringRef, Symbol, ThreadState, Utf8String, VM, Value, VmError,
-    WrapperKind, bail, flatten,
+    DenseString, Dynamic, Float, Handle, HandleScope, Heap, HeapObject, HeapRef, Map, MapKind,
+    Object, Result, StringData, StringRef, Symbol, ThreadState, Utf8String, VM, Value, VmError,
+    WellKnown, bail, flatten,
 };
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum WrapperKind {
+    Number,
+    Boolean,
+    String,
+}
+
+impl WrapperKind {
+    pub fn classify(heap: &Heap, roots: &WellKnown, v: Value<'_>) -> Option<WrapperKind> {
+        if v.is_smi() || v.get_as::<Float>(heap).is_some() {
+            Some(WrapperKind::Number)
+        } else if StringRef::try_from(heap, v).is_some() {
+            Some(WrapperKind::String)
+        } else if v == roots.true_object.get(heap) || v == roots.false_object.get(heap) {
+            Some(WrapperKind::Boolean)
+        } else {
+            None
+        }
+    }
+
+    pub fn wrapper_map<'a>(self, heap: &'a Heap, roots: &'a WellKnown) -> HeapRef<'a, Map> {
+        match self {
+            WrapperKind::Number => roots.number_wrapper_map.get(heap),
+            WrapperKind::Boolean => roots.boolean_wrapper_map.get(heap),
+            WrapperKind::String => roots.string_wrapper_map.get(heap),
+        }
+    }
+}
 
 /// ToPrimitive hint (ES 7.1.1).
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -22,7 +51,7 @@ impl<'h> Value<'h> {
         if let Some(i) = self.to_i64() {
             return Some(i as f64);
         }
-        let obj = self.as_object()?;
+        let obj = self.as_heap_object()?;
         if obj.map(heap) == float_map {
             // Safety: `float_map` is exclusively assigned to `Float` objects.
             let f = unsafe { obj.cast_unchecked::<Float>() };
@@ -107,7 +136,7 @@ impl<'h> Value<'h> {
 
     #[inline(always)]
     pub fn is_object(self, heap: &Heap) -> bool {
-        let Some(obj) = self.as_object() else {
+        let Some(obj) = self.as_heap_object() else {
             return false;
         };
         obj.map(heap).kind().is_receiver()
@@ -135,6 +164,24 @@ impl<'h> Value<'h> {
                 }
             }
         })
+    }
+
+    pub fn wrapper_value(
+        self,
+        heap: &'h Heap,
+        roots: &WellKnown,
+        kind: WrapperKind,
+    ) -> Option<Value<'h>> {
+        if WrapperKind::classify(heap, roots, self) == Some(kind) {
+            return Some(self);
+        }
+        let obj = self.get_as::<Object>(heap)?;
+        let map = obj.map(heap);
+        if !map.kind().contains(MapKind::PRIMITIVE_WRAPPER) {
+            return None;
+        }
+        let value = obj.slots(heap).at(heap, 0);
+        (WrapperKind::classify(heap, roots, value) == Some(kind)).then_some(value)
     }
 }
 
@@ -165,14 +212,14 @@ impl Convert {
         state: &ThreadState,
         scope: &'s HandleScope<'_>,
         value: Handle<'_, Dynamic>,
-    ) -> Result<Handle<'s, Object>> {
+    ) -> Result<Handle<'s, HeapObject>> {
         if value.get(heap).is_nullish(heap) {
             bail!(heap, state, VmError::CannotConvertNullishToObject);
         }
         if !value.get(heap).is_primitive(heap) {
             let obj = value
                 .get(heap)
-                .as_object()
+                .as_heap_object()
                 .expect("non-primitive values are objects");
             return Ok(scope.handle(obj));
         }
@@ -197,7 +244,7 @@ impl Convert {
         state: &ThreadState,
         value: Handle<'_, Dynamic>,
     ) -> Result<f64> {
-        let n = BaseObject::to_numeric(vm, heap, state, value)?;
+        let n = Object::to_numeric(vm, heap, state, value)?;
         Ok(if n.is_nan() { 0.0 } else { n.trunc() })
     }
 

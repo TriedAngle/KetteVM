@@ -1,6 +1,6 @@
 use crate::{
-    AtomicGcSlot, DenseString, EdgeVisitable, FixedArray, GcObject, Handle, HandleScope, Header,
-    Heap, HeapObject, HeapRef, ObjectKind, Smi, Visitor,
+    AtomicGcSlot, DenseString, EdgeVisitable, FixedArray, GcAlloc, GcObject, Handle, HandleScope,
+    Header, Heap, HeapRef, Map, ObjectVtable, Smi, Visitor,
 };
 use core::alloc::Layout;
 
@@ -68,17 +68,23 @@ impl Atom {
     }
 }
 
+static ATOM_VTABLE: ObjectVtable =
+    ObjectVtable::new::<Atom>("Atom", Some(Layout::new::<Atom>())).with_hash::<Atom>();
+
 unsafe impl GcObject for Atom {
-    const KIND_MASK: u64 = 1u64 << (ObjectKind::Atom as u64);
+    #[inline(always)]
+    fn matches_map(map: &Map) -> bool {
+        core::ptr::eq(map.vtable(), &ATOM_VTABLE)
+    }
 
     fn header(&self) -> &Header {
         &self.header
     }
 }
 
-impl HeapObject for Atom {
-    const KIND: ObjectKind = ObjectKind::Atom;
+impl GcAlloc for Atom {
     type Init<'a> = (Handle<'a, DenseString>, u32);
+    const VTABLE: &'static ObjectVtable = &ATOM_VTABLE;
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
         Layout::new::<Self>()

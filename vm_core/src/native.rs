@@ -1,5 +1,5 @@
 use crate::{
-    Args, BaseObject, Dynamic, ErasedRuntimeState, Errors, Handle, HandleScope, HandleSlice, Heap,
+    Args, Dynamic, ErasedRuntimeState, Errors, Handle, HandleScope, HandleSlice, Heap, Object,
     Realm, Result, ThreadState, Thrown, VM, Value, VmError, api::Runtime,
 };
 
@@ -102,7 +102,7 @@ impl<'a> HostCtx<'a> {
         new_target: Option<Handle<'_, Dynamic>>,
     ) -> Result<Value<'h>> {
         let scope = state.scope();
-        let Some(callable) = scope.cast::<BaseObject>(heap, callable.get(heap)) else {
+        let Some(callable) = scope.cast::<Object>(heap, callable.get(heap)) else {
             bail!(heap, state, VmError::NotCallable);
         };
         let new_target = match new_target {
@@ -143,7 +143,7 @@ impl<'a> HostCtx<'a> {
         new_target: Option<Handle<'_, Dynamic>>,
     ) -> Result<Value<'h>> {
         state.handle_scope(|scope| {
-            let Some(function) = bound.get(heap).get_as::<BaseObject>(heap) else {
+            let Some(function) = bound.get(heap).get_as::<Object>(heap) else {
                 bail!(heap, state, VmError::NotCallable);
             };
             let slots = function.slots(heap);
@@ -151,7 +151,7 @@ impl<'a> HostCtx<'a> {
             let bound_this = scope.handle(slots.at(heap, 1));
             let bound_args = scope.handle(slots.at(heap, 2));
             let mut combined: Vec<Handle<'_, Dynamic>> = Vec::new();
-            if let Some(arguments) = bound_args.get(heap).get_as::<BaseObject>(heap) {
+            if let Some(arguments) = bound_args.get(heap).get_as::<Object>(heap) {
                 for index in 0..arguments.length() {
                     if let Some(argument) = arguments.element_value(heap, index) {
                         combined.push(scope.handle(argument));
@@ -174,7 +174,7 @@ impl<'a> HostCtx<'a> {
                     } else {
                         new_target.get(heap)
                     });
-                    BaseObject::construct_forward(vm, heap, state, target, &combined, new_target)
+                    Object::construct_forward(vm, heap, state, target, &combined, new_target)
                 }
             }
         })

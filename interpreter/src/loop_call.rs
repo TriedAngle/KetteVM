@@ -8,8 +8,8 @@ use crate::loop_match::{
 use bytecode::Opcode;
 use handler_derive::loop_call_table;
 use vm_core::{
-    Acc, BaseObject, Ctx, Dynamic, EntryFn, ErasedRuntimeState, Handle, HandleSlice, Heap,
-    Interpreter, Regs, Result, ThreadState, Thrown, Unwind, VM, Value, interpreter::unwind,
+    Acc, Ctx, Dynamic, EntryFn, ErasedRuntimeState, Handle, HandleSlice, Heap, Interpreter, Object,
+    Regs, Result, ThreadState, Thrown, Unwind, VM, Value, interpreter::unwind,
 };
 
 type DebugHandler = for<'h> fn(*const u8, Regs, &mut Acc, &mut Ctx<'h>, RootsArg<'h>) -> *const u8;
@@ -167,7 +167,7 @@ pub fn execute<'h>(
     runtime: &dyn ErasedRuntimeState,
     heap: &'h mut Heap,
     state: &ThreadState,
-    callable: Handle<'_, BaseObject>,
+    callable: Handle<'_, Object>,
     args: HandleSlice<'_>,
     new_target: Option<Handle<'_, Dynamic>>,
 ) -> Result<Value<'h>> {

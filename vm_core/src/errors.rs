@@ -1,5 +1,5 @@
 use crate::{
-    BaseObject, DenseString, Dynamic, GcSlot, Handle, HandleSlice, Heap, Map, PropertyDescriptor,
+    DenseString, Dynamic, GcSlot, Handle, HandleSlice, Heap, Map, Object, PropertyDescriptor,
     Result, ThreadState, Thrown, VM, Value,
 };
 use std::borrow::Cow;
@@ -175,7 +175,7 @@ impl Errors {
     ) -> Result<Value<'h>> {
         state.handle_scope(|scope| {
             let object = match new_target {
-                Some(new_target) => BaseObject::create_from_constructor(
+                Some(new_target) => Object::create_from_constructor(
                     vm,
                     heap,
                     state,
@@ -188,9 +188,9 @@ impl Errors {
             };
             let known = vm.known();
             if message.get(heap) != known.undefined.get(heap) {
-                let message = scope.handle(BaseObject::to_string(vm, heap, state, message)?);
+                let message = scope.handle(Object::to_string(vm, heap, state, message)?);
                 let message_key = known.strings.message.get_handle(heap, &scope);
-                BaseObject::define_own_property_ordinary(
+                Object::define_own_property_ordinary(
                     heap,
                     &scope,
                     object,
@@ -200,16 +200,16 @@ impl Errors {
             }
             if !options.get(heap).is_primitive(heap) {
                 let cause_key = known.strings.cause.get_handle(heap, &scope);
-                let found = BaseObject::has_property(vm, heap, state, options, cause_key.erase())?;
+                let found = Object::has_property(vm, heap, state, options, cause_key.erase())?;
                 if found {
-                    let cause = BaseObject::get_property(
+                    let cause = Object::get_property(
                         vm,
                         heap,
                         state,
                         crate::GetRequest::new(options, cause_key.erase()),
                     )?;
                     let cause = scope.handle(cause);
-                    BaseObject::define_own_property_ordinary(
+                    Object::define_own_property_ordinary(
                         heap,
                         &scope,
                         object,
@@ -267,7 +267,7 @@ impl Errors {
             let object = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
             let msg = DenseString::from_utf8(heap, &scope, message);
             let message_key = heap.known().strings.message.get_handle(heap, &scope);
-            BaseObject::define_own_property_ordinary(
+            Object::define_own_property_ordinary(
                 heap,
                 &scope,
                 object,

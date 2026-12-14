@@ -15,8 +15,8 @@
 //! through [`time_clip`].
 use crate::JSRuntime;
 use vm_core::{
-    Args, BaseObject, CallInfo, DenseString, Dynamic, Handle, HandleScope, Heap, Hint, HostCtx,
-    MapKind, Result, ThreadState, VM, Value, VmError, bail,
+    Args, CallInfo, DenseString, Dynamic, Handle, HandleScope, Heap, Hint, HostCtx, MapKind,
+    Object, Result, ThreadState, VM, Value, VmError, bail,
 };
 
 use crate::register_natives;
@@ -466,7 +466,7 @@ fn date_parse<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core:
         return Ok(heap.new_number(parse_text(&text)));
     }
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
-        let s = scope.handle(BaseObject::to_string(vm, heap, state, arg)?);
+        let s = scope.handle(Object::to_string(vm, heap, state, arg)?);
         let text = s
             .get(heap)
             .get_as::<DenseString>(heap)
@@ -506,13 +506,7 @@ fn date_from_value(
         };
     }
     state.handle_scope(|scope| {
-        let value = scope.handle(BaseObject::to_primitive(
-            vm,
-            heap,
-            state,
-            value,
-            Hint::Default,
-        )?);
+        let value = scope.handle(Object::to_primitive(vm, heap, state, value, Hint::Default)?);
         if let Some(text) = value.get(heap).get_as::<DenseString>(heap) {
             let text = text.to_rust_string(heap);
             Ok(parse_text(&text))
@@ -576,7 +570,7 @@ fn component_number(
             None => bail!(heap, state, VmError::CannotConvertToNumber),
         };
     }
-    BaseObject::to_numeric(vm, heap, state, value)
+    Object::to_numeric(vm, heap, state, value)
 }
 
 fn date_from_components(vm: &VM, heap: &mut Heap, state: &ThreadState, args: Args) -> Result<f64> {
@@ -628,7 +622,7 @@ fn date_constructor<'a>(
         let time = scope.handle(heap.new_number(time));
         let slots = scope.stage(&[time.get(heap)]);
         let object =
-            BaseObject::create_from_constructor(vm, heap, state, &scope, new_target, map, slots)?;
+            Object::create_from_constructor(vm, heap, state, &scope, new_target, map, slots)?;
         Ok(object.get(heap).erase())
     })
 }
@@ -642,7 +636,7 @@ fn date_now<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> vm_core::
 
 /// The [[DateValue]] of a receiver, or `None` when it is not a Date.
 fn date_value(heap: &Heap, receiver: Value<'_>) -> Option<f64> {
-    let object = receiver.as_base_object(heap)?;
+    let object = receiver.as_object(heap)?;
     if !object.as_ref().map(heap).kind().contains(MapKind::DATE) {
         return None;
     }
@@ -768,7 +762,7 @@ fn store_time<'a>(
     let number = scope.handle(heap.new_number(time));
     let object = receiver
         .get(heap)
-        .as_base_object(heap)
+        .as_object(heap)
         .expect("a Date receiver is an object");
     object.slots(heap).set(heap, 0, number.get(heap));
     Ok(number.get(heap))
@@ -1318,7 +1312,7 @@ fn date_to_json<'a>(
     state.handle_scope(|scope| {
         let this = call.receiver;
         let object = scope.handle(this.get(heap));
-        let primitive = match BaseObject::to_primitive(vm, heap, state, object, Hint::Number) {
+        let primitive = match Object::to_primitive(vm, heap, state, object, Hint::Number) {
             Ok(value) => scope.handle(value),
             Err(err) => return Err(err),
         };
@@ -1331,8 +1325,7 @@ fn date_to_json<'a>(
         }
         let name = known.strings.to_iso_string.get_handle(heap, &scope).erase();
         let method =
-            match BaseObject::get_property(vm, heap, state, vm_core::GetRequest::new(object, name))
-            {
+            match Object::get_property(vm, heap, state, vm_core::GetRequest::new(object, name)) {
                 Ok(value) => scope.handle(value),
                 Err(err) => return Err(err),
             };

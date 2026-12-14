@@ -5,12 +5,10 @@
 use crate::ffi::bindings;
 #[cfg(feature = "jit")]
 use crate::jit;
-use crate::json;
-use crate::poller;
 use crate::{
-    AccessorInfo, Args, BaseObject, CallInfo, CallableInfoInit, CallableInfoObject, ContextObject,
-    Convert, Dynamic, EdgeVisitable, FixedArray, FunctionKind, Handle, HandleScope, Heap, HeapRef,
-    HostCtx, INFO_GLOBAL, MODE_CLASS, MODE_LET, Map, MapInit, MapKind, PropertyDescriptor, Result,
+    AccessorInfo, Args, CallInfo, CallableInfoInit, CallableInfoObject, ContextObject, Convert,
+    Dynamic, EdgeVisitable, FixedArray, FunctionKind, Handle, HandleScope, Heap, HeapRef, HostCtx,
+    INFO_GLOBAL, MODE_CLASS, MODE_LET, Map, MapInit, MapKind, Object, PropertyDescriptor, Result,
     Runtime, RuntimeId, ScriptContextTable, SetupError, SlotFlags, Smi, VM, Value, Visitor,
     VmError, bail, frame_context_value, info_is_lexical, info_mode, lookup::Hit, lookup::Lookup,
     mode_from_strict, threading, tools::KetteTools,
@@ -22,7 +20,7 @@ pub fn array_length_get<'h>(
     _args: Args,
 ) -> Result<Value<'h>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(object) = call.receiver.get(heap).get_as::<BaseObject>(heap) else {
+    let Some(object) = call.receiver.get(heap).get_as::<Object>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
     if !object.is_array_exotic(heap) {
@@ -38,7 +36,7 @@ pub fn array_length_set<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) ->
     state.handle_scope(|scope| {
         let holder = call.receiver;
         let value = args.get(heap, 0);
-        let Some(obj) = holder.get(heap).get_as::<BaseObject>(heap) else {
+        let Some(obj) = holder.get(heap).get_as::<Object>(heap) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         if !obj.is_array_exotic(heap) {
@@ -46,7 +44,7 @@ pub fn array_length_set<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) ->
         }
         let obj = scope.handle(obj);
         let value = scope.handle(value);
-        let new_len = BaseObject::anything_to_array_length(vm, heap, state, value)?;
+        let new_len = Object::anything_to_array_length(vm, heap, state, value)?;
         let length_name = vm.known().strings.length.get(heap);
         let writable = obj
             .get(heap)
@@ -58,7 +56,7 @@ pub fn array_length_set<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) ->
         if !writable && new_len as usize != obj.get(heap).length() {
             return Ok(Convert::boolean(heap, false));
         }
-        let shrunk = BaseObject::set_array_length(heap, &scope, &obj, new_len as usize);
+        let shrunk = Object::set_array_length(heap, &scope, &obj, new_len as usize);
         Ok(Convert::boolean(heap, shrunk))
     })
 }
@@ -91,8 +89,6 @@ impl Runtime for VmCore {
         let throw_index = vm.register_native(throw_type_error);
         let getter = vm.register_native(array_length_get);
         let setter = vm.register_native(array_length_set);
-        let json_parse = vm.register_native(json::parse_native);
-        let json_stringify = vm.register_native(json::stringify_native);
         debug_assert_eq!(setter.0, getter.0 + 1);
         let tools = [
             vm.register_native(KetteTools::force_minor_gc),
@@ -135,14 +131,14 @@ impl Runtime for VmCore {
                 FunctionKind::Normal,
             );
             let map = heap.allocate_handle::<Map>(
-                MapInit {
-                    kind: MapKind::OBJECT
+                MapInit::object(
+                    MapKind::OBJECT
                         .union(MapKind::CALLABLE)
                         .union(MapKind::EXTENDABLE),
-                    value_slot_count: 2,
-                    descriptors: &[],
-                    prototype: object_prototype,
-                },
+                    &[],
+                    object_prototype,
+                )
+                .with_internal_slots(2),
                 &scope,
             );
             let slots = scope.stage(&[info.get(heap).erase(), empty_context.get(heap)]);
@@ -165,7 +161,7 @@ impl Runtime for VmCore {
                 (length_key, scope.handle(Smi::new(0).into_value())),
                 (name_key, empty.erase()),
             ] {
-                BaseObject::define_own_property_ordinary(
+                Object::define_own_property_ordinary(
                     heap,
                     &scope,
                     function_prototype,
@@ -174,12 +170,17 @@ impl Runtime for VmCore {
                 );
             }
 
-            let throw_type_error = BaseObject::native_function(heap, &scope, throw_index, 0);
+            let fn_map = vm
+                .known()
+                .non_constructor_function_map
+                .get_handle(heap, &scope);
+            let throw_type_error =
+                Object::native_function(vm, heap, &scope, throw_index, 0, None, fn_map);
             for (key, value) in [
                 (length_key, scope.handle(Smi::new(0).into_value())),
                 (name_key, empty.erase()),
             ] {
-                BaseObject::define_own_property_ordinary(
+                Object::define_own_property_ordinary(
                     heap,
                     &scope,
                     throw_type_error,
@@ -190,7 +191,7 @@ impl Runtime for VmCore {
             if let Some(info) = throw_type_error.get(heap).callable_info(heap) {
                 info.set_name(heap, Some(empty.get(heap).erase()));
             }
-            BaseObject::prevent_extensions_ordinary(heap, &scope, throw_type_error);
+            Object::prevent_extensions_ordinary(heap, &scope, throw_type_error);
             vm.known()
                 .throw_type_error
                 .init_value(throw_type_error.get(heap));
@@ -206,13 +207,11 @@ impl Runtime for VmCore {
             {
                 info.set_natives(heap, Some(getter), Some(setter));
             }
-            json::install(heap, &scope, vm.interner(), json_parse, json_stringify);
-            KetteTools::install(heap, vm.known(), vm.interner(), &scope, tools)
+            KetteTools::install(vm, heap, &scope, tools)
         });
         drop(thread);
         bindings::install(vm)?;
         threading::install(vm)?;
-        poller::install(vm)?;
         #[cfg(feature = "jit")]
         jit::install(vm)?;
         Ok(())
@@ -293,7 +292,7 @@ pub fn can_declare_global_var_in(
     }
     global
         .get(heap)
-        .as_object()
+        .as_heap_object()
         .is_some_and(|object| object.map(heap).kind().is_extendable())
 }
 
@@ -315,7 +314,7 @@ pub fn can_declare_global_function_in(
     let Some(flags) = global_property_flags_in(heap, scope, global, name) else {
         return global
             .get(heap)
-            .as_object()
+            .as_heap_object()
             .is_some_and(|object| object.map(heap).kind().is_extendable());
     };
     flags.is_configurable()
@@ -342,7 +341,7 @@ pub fn create_global_var_binding_in(
     if global_property_flags_in(heap, scope, global, name).is_some() {
         return true;
     }
-    let Some(global) = scope.cast::<BaseObject>(heap, global.get(heap)) else {
+    let Some(global) = scope.cast::<Object>(heap, global.get(heap)) else {
         return false;
     };
     if !global.get(heap).map(heap).kind().is_extendable() {
@@ -350,7 +349,7 @@ pub fn create_global_var_binding_in(
     }
     let key = scope.handle(name.get(heap).as_name());
     let value = heap.known().undefined.get_handle(heap, scope).erase();
-    BaseObject::define_own_property_ordinary(
+    Object::define_own_property_ordinary(
         heap,
         scope,
         global,
@@ -383,7 +382,7 @@ pub fn create_global_function_binding_in(
     value: Handle<'_, Dynamic>,
     deletable: bool,
 ) -> bool {
-    let Some(global) = scope.cast::<BaseObject>(heap, global.get(heap)) else {
+    let Some(global) = scope.cast::<Object>(heap, global.get(heap)) else {
         return false;
     };
     let global_value = scope.handle(global.get(heap).erase());
@@ -403,7 +402,7 @@ pub fn create_global_function_binding_in(
         },
     };
     let key = scope.handle(name.get(heap).as_name());
-    BaseObject::define_own_property_ordinary(heap, scope, global, key, desc)
+    Object::define_own_property_ordinary(heap, scope, global, key, desc)
 }
 
 pub fn declare_globals<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> Result<Value<'h>> {
@@ -506,9 +505,9 @@ pub fn declare_globals<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) ->
             let value = match realm {
                 Some(realm) => {
                     let map = realm.callable_map.get_handle(heap, &scope);
-                    BaseObject::create_closure_with_map(heap, &scope, *info, context, map)
+                    Object::create_closure_with_map(heap, &scope, *info, context, map)
                 }
-                None => BaseObject::create_closure(heap, &scope, *info, context),
+                None => Object::create_closure(heap, &scope, *info, context),
             };
             let value = scope.handle(value.erase());
             if !create_global_function_binding_in(heap, &scope, global_value, *name, value, false) {
