@@ -1,3 +1,4 @@
+use crate::bit_array::BitArray;
 use crate::bitops;
 use vm_core::{Args, CallInfo, Convert, HostCtx, Smi, StringRef, Utf8String, Value, VmError, bail};
 
@@ -54,10 +55,7 @@ fn equals(heap: &vm_core::Heap, a: Value<'_>, b: Value<'_>) -> bool {
     if a.is_nullish(heap) && b.is_nullish(heap) {
         return true;
     }
-    if let (Some(a), Some(b)) = (
-        a.get_as::<vm_core::BitArray>(heap),
-        b.get_as::<vm_core::BitArray>(heap),
-    ) {
+    if let (Some(a), Some(b)) = (a.get_as::<BitArray>(heap), b.get_as::<BitArray>(heap)) {
         return bitops::equals(heap, a, b);
     }
     if let (Some(x), Some(y)) = (a.to_i64(), b.to_i64()) {

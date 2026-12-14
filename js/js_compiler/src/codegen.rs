@@ -14,10 +14,7 @@ use oxc_syntax::{
     node::NodeId, scope::ScopeFlags, scope::ScopeId, symbol::SymbolFlags, symbol::SymbolId,
 };
 use std::collections::HashMap;
-use vm_core::{
-    INFO_GLOBAL, MODE_CLASS, MODE_CONST, MODE_LET, MODE_VAR, SCOPE_DECLARATION, SCOPE_REPL,
-    SCOPE_SCRIPT,
-};
+use vm_core::{BindingMode, INFO_GLOBAL, ScopeFlags as VmScopeFlags};
 
 use oxc_ast::ast::*;
 
@@ -748,15 +745,16 @@ impl<'a, 'p> Compiler<'a, 'p> {
 
     fn scope_local_info(&self, sym: SymbolId) -> u32 {
         let flags = self.scoping.symbol_flags(sym);
-        if flags.contains(SymbolFlags::ConstVariable) {
-            MODE_CONST as u32
+        let mode = if flags.contains(SymbolFlags::ConstVariable) {
+            BindingMode::Const
         } else if flags.contains(SymbolFlags::Class) {
-            MODE_CLASS as u32
+            BindingMode::Class
         } else if flags.contains(SymbolFlags::BlockScopedVariable) {
-            MODE_LET as u32
+            BindingMode::Let
         } else {
-            MODE_VAR as u32
-        }
+            BindingMode::Var
+        };
+        mode as u32
     }
 
     /// Assign every slot of `fid`'s scopes (its prologue's layout).
@@ -941,9 +939,9 @@ impl<'a, 'p> Compiler<'a, 'p> {
             slot_names.push(ScopeLocal {
                 name: b"arguments".as_slice().into(),
                 info: if self.facts.functions[fid.0 as usize].strict {
-                    MODE_CONST as u32
+                    BindingMode::Const as u32
                 } else {
-                    MODE_VAR as u32
+                    BindingMode::Var as u32
                 },
             });
             Some(slot)
@@ -5176,19 +5174,19 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             let declaration = !(eval_root && !func.strict);
             let script =
                 func.kind == FnKind::Script && !eval_root && self.c.facts.mode != Mode::File;
-            let mut flags = 0;
+            let mut flags = VmScopeFlags::empty();
             if declaration {
-                flags |= SCOPE_DECLARATION;
+                flags |= VmScopeFlags::DECLARATION;
             }
             if script {
-                flags |= SCOPE_SCRIPT;
+                flags |= VmScopeFlags::SCRIPT;
                 if self.c.facts.mode == Mode::Repl {
-                    flags |= SCOPE_REPL;
+                    flags |= VmScopeFlags::REPL;
                 }
             }
             let ctx_info = self.b.constant(Constant::ScopeInfo(ScopeLayout {
                 locals: layout.slot_names.clone().into_boxed_slice(),
-                flags,
+                flags: flags.bits(),
             }));
             self.b.create_function_context(ctx_info);
             self.push_frame_context();

@@ -1,4 +1,6 @@
-use vm_core::{Args, CallInfo, HostCtx, Range, RangeInit, Smi, Utf8String, Value, VmError, bail};
+use crate::KetteRuntime;
+use crate::range::{Range, RangeInit};
+use vm_core::{Args, CallInfo, HostCtx, Smi, ThreadState, Utf8String, VM, Value, VmError, bail};
 
 fn boolean<'a>(heap: &'a vm_core::Heap, value: bool) -> Value<'a> {
     if value {
@@ -13,28 +15,40 @@ fn range_arg(heap: &vm_core::Heap, args: Args, index: usize) -> Option<i64> {
 }
 
 fn allocate<'a>(
+    vm: &VM,
     heap: &'a mut vm_core::Heap,
+    state: &ThreadState,
     start: i64,
     end: i64,
     current: i64,
     inclusive: bool,
 ) -> Value<'a> {
-    heap.allocate::<Range>(RangeInit {
-        start,
-        end,
-        current,
-        inclusive,
+    state.handle_scope(|scope| {
+        let map = vm
+            .runtime::<KetteRuntime>()
+            .known
+            .range_map
+            .get_handle(heap, &scope);
+        heap.allocate::<Range>(RangeInit {
+            map,
+            start,
+            end,
+            current,
+            inclusive,
+        })
+        .erase()
     })
-    .erase()
 }
 
 pub fn new<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
-    let HostCtx { heap, state, .. } = ctx;
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
     let (Some(start), Some(end)) = (range_arg(heap, args, 0), range_arg(heap, args, 1)) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let inclusive = args.get(heap, 2).is_truthy(heap);
-    Ok(allocate(heap, start, end, start, inclusive))
+    Ok(allocate(vm, heap, state, start, end, start, inclusive))
 }
 
 pub fn inclusive<'a>(
@@ -42,11 +56,13 @@ pub fn inclusive<'a>(
     _call: CallInfo<'_>,
     args: Args,
 ) -> vm_core::Result<Value<'a>> {
-    let HostCtx { heap, state, .. } = ctx;
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
     let (Some(start), Some(end)) = (range_arg(heap, args, 0), range_arg(heap, args, 1)) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
-    Ok(allocate(heap, start, end, start, true))
+    Ok(allocate(vm, heap, state, start, end, start, true))
 }
 
 pub fn exclusive<'a>(
@@ -54,11 +70,13 @@ pub fn exclusive<'a>(
     _call: CallInfo<'_>,
     args: Args,
 ) -> vm_core::Result<Value<'a>> {
-    let HostCtx { heap, state, .. } = ctx;
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
     let (Some(start), Some(end)) = (range_arg(heap, args, 0), range_arg(heap, args, 1)) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
-    Ok(allocate(heap, start, end, start, false))
+    Ok(allocate(vm, heap, state, start, end, start, false))
 }
 
 pub fn iterator<'a>(
@@ -66,18 +84,17 @@ pub fn iterator<'a>(
     call: CallInfo<'_>,
     _args: Args,
 ) -> vm_core::Result<Value<'a>> {
-    let HostCtx { heap, state, .. } = ctx;
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
     let Some(range) = call.receiver.get(heap).get_as::<Range>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
-    let range = range.as_ref();
-    Ok(allocate(
-        heap,
-        range.start(),
-        range.end(),
-        range.start(),
-        range.inclusive(),
-    ))
+    let (start, end, inclusive) = {
+        let r = range.as_ref();
+        (r.start(), r.end(), r.inclusive())
+    };
+    Ok(allocate(vm, heap, state, start, end, start, inclusive))
 }
 
 pub fn has_next<'a>(

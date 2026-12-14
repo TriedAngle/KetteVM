@@ -13,13 +13,11 @@ use kette_syntax::ast::{
 use kette_syntax::ops::{AssignOp, BinaryOp};
 use kette_syntax::resolve::{Binding, BindingId, BindingKind, Resolution, Resolved};
 use kette_syntax::{NodeId, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, Tree};
-use vm_core::{
-    INFO_GLOBAL, MODE_LET, MODE_VAR, NativeIndex, SCOPE_DECLARATION, SCOPE_REPL, SCOPE_SCRIPT, Smi,
-    bit_program,
-};
+use vm_core::{BindingMode, INFO_GLOBAL, NativeIndex, ScopeFlags, Smi};
 
-use crate::CompileError;
+use crate::bit_program::{Segment, SegmentFlags, SegmentKind, SizeForm};
 use crate::plan::{Frame, FrameId, FrameKind, Location, Plan};
+use crate::{CompileError, bit_program};
 
 pub fn generate(
     tree: &Tree,
@@ -512,9 +510,9 @@ impl<'a> FunctionGen<'a> {
                         binding.kind,
                         BindingKind::Param | BindingKind::Rest | BindingKind::SelfParam
                     ) {
-                        MODE_VAR
+                        BindingMode::Var as i64
                     } else {
-                        MODE_LET
+                        BindingMode::Let as i64
                     };
                     if root_global
                         && !matches!(
@@ -530,16 +528,16 @@ impl<'a> FunctionGen<'a> {
                     });
                 }
             }
-            let mut flags = SCOPE_DECLARATION;
+            let mut flags = ScopeFlags::DECLARATION;
             if root_global {
-                flags |= SCOPE_SCRIPT;
+                flags |= ScopeFlags::SCRIPT;
                 if self.mode == SourceMode::Repl {
-                    flags |= SCOPE_REPL;
+                    flags |= ScopeFlags::REPL;
                 }
             }
             let info = self.b.constant(Constant::ScopeInfo(ScopeLayout {
                 locals: locals.into_boxed_slice(),
-                flags,
+                flags: flags.bits(),
             }));
             self.b.create_function_context(info);
             self.b.push_context(self.ctx_save);
@@ -906,7 +904,7 @@ impl<'a> FunctionGen<'a> {
             Expr(Expr<'a>),
             Bytes(ConstIdx),
         }
-        let mut segments: Vec<bit_program::Segment> = Vec::new();
+        let mut segments: Vec<Segment> = Vec::new();
         let mut args: Vec<BitArg<'a>> = Vec::new();
         let mut next_arg = 1u32;
         for segment in bits.segments() {
@@ -927,39 +925,39 @@ impl<'a> FunctionGen<'a> {
             if let Some(bytes) = string_literal.as_deref()
                 && matches!(
                     kind,
-                    bit_program::KIND_UTF8 | bit_program::KIND_UTF16 | bit_program::KIND_UTF32
+                    SegmentKind::Utf8 | SegmentKind::Utf16 | SegmentKind::Utf32
                 )
             {
                 let Some(encoded) = encode_utf_string(bytes, kind, little) else {
                     return self.err_node(segment.syntax().id(), "string is not valid UTF-8");
                 };
                 string_literal = Some(encoded);
-                kind = bit_program::KIND_BINARY;
+                kind = SegmentKind::Binary;
                 unit = 8;
                 little = false;
             }
             if string_literal.is_some() && type_tokens.is_empty() {
-                kind = bit_program::KIND_BINARY;
+                kind = SegmentKind::Binary;
                 unit = 8;
                 little = false;
             }
-            let mut descriptor = bit_program::Segment {
+            let mut descriptor = Segment {
                 kind,
-                flags: 0,
-                size_form: bit_program::SIZE_DEFAULT,
+                flags: SegmentFlags::empty(),
+                size_form: SizeForm::Default,
                 size: 0,
                 unit,
                 literal: 0,
             };
             if signed {
-                descriptor.flags |= bit_program::FLAG_SIGNED;
+                descriptor.flags |= SegmentFlags::SIGNED;
             }
             if little {
-                descriptor.flags |= bit_program::FLAG_LITTLE;
+                descriptor.flags |= SegmentFlags::LITTLE;
             }
             match string_literal {
                 Some(bytes) => {
-                    if kind != bit_program::KIND_BINARY && kind != bit_program::KIND_BITSTRING {
+                    if kind != SegmentKind::Binary && kind != SegmentKind::Bitstring {
                         return self
                             .err_node(segment.syntax().id(), "a string segment is binary data");
                     }
@@ -970,7 +968,7 @@ impl<'a> FunctionGen<'a> {
             }
             next_arg += 1;
             if let Some(size) = segment.size() {
-                descriptor.size_form = bit_program::SIZE_ARG;
+                descriptor.size_form = SizeForm::Arg;
                 descriptor.size = next_arg;
                 args.push(BitArg::Expr(size));
                 next_arg += 1;
@@ -1004,8 +1002,8 @@ impl<'a> FunctionGen<'a> {
         &mut self,
         node: NodeId,
         tokens: Vec<SyntaxToken<'a>>,
-    ) -> Result<(u8, bool, bool, u32), CompileError> {
-        let mut kind = bit_program::KIND_INTEGER;
+    ) -> Result<(SegmentKind, bool, bool, u32), CompileError> {
+        let mut kind = SegmentKind::Integer;
         let mut signed = false;
         let mut little = false;
         let mut unit = 1u32;
@@ -1024,23 +1022,23 @@ impl<'a> FunctionGen<'a> {
                 }
             }
             match token.text() {
-                "integer" => kind = bit_program::KIND_INTEGER,
-                "float" => kind = bit_program::KIND_FLOAT,
+                "integer" => kind = SegmentKind::Integer,
+                "float" => kind = SegmentKind::Float,
                 "binary" | "bytes" => {
-                    kind = bit_program::KIND_BINARY;
+                    kind = SegmentKind::Binary;
                     if !unit_explicit {
                         unit = 8;
                     }
                 }
                 "bitstring" | "bits" => {
-                    kind = bit_program::KIND_BITSTRING;
+                    kind = SegmentKind::Bitstring;
                     if !unit_explicit {
                         unit = 1;
                     }
                 }
-                "utf8" => kind = bit_program::KIND_UTF8,
-                "utf16" => kind = bit_program::KIND_UTF16,
-                "utf32" => kind = bit_program::KIND_UTF32,
+                "utf8" => kind = SegmentKind::Utf8,
+                "utf16" => kind = SegmentKind::Utf16,
+                "utf32" => kind = SegmentKind::Utf32,
                 "signed" => signed = true,
                 "unsigned" => signed = false,
                 "big" => little = false,
@@ -1068,15 +1066,12 @@ impl<'a> FunctionGen<'a> {
             }
             index += 1;
         }
-        if kind == bit_program::KIND_BITSTRING && unit != 1 {
+        if kind == SegmentKind::Bitstring && unit != 1 {
             return Err(self.error(node, "bitstring segments only support unit 1"));
         }
         if matches!(
             kind,
-            bit_program::KIND_FLOAT
-                | bit_program::KIND_UTF8
-                | bit_program::KIND_UTF16
-                | bit_program::KIND_UTF32
+            SegmentKind::Float | SegmentKind::Utf8 | SegmentKind::Utf16 | SegmentKind::Utf32
         ) && unit != 1
         {
             return Err(self.error(node, "this bit type only supports unit 1"));
@@ -2674,19 +2669,19 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
                     let (kind, signed, little, unit) = self
                         .function
                         .bit_type(segment.syntax().id(), segment.type_tokens())?;
-                    let mut descriptor = bit_program::Segment {
+                    let mut descriptor = Segment {
                         kind,
-                        flags: 0,
-                        size_form: bit_program::SIZE_DEFAULT,
+                        flags: SegmentFlags::empty(),
+                        size_form: SizeForm::Default,
                         size: 0,
                         unit,
                         literal: 0,
                     };
                     if signed {
-                        descriptor.flags |= bit_program::FLAG_SIGNED;
+                        descriptor.flags |= SegmentFlags::SIGNED;
                     }
                     if little {
-                        descriptor.flags |= bit_program::FLAG_LITTLE;
+                        descriptor.flags |= SegmentFlags::LITTLE;
                     }
                     match pattern {
                         Pattern::Name(name) => {
@@ -2697,7 +2692,7 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
                             };
                             if token.text() != "_" {
                                 let binding = self.function.binding(token)?;
-                                descriptor.flags |= bit_program::FLAG_CAPTURE;
+                                descriptor.flags |= SegmentFlags::CAPTURE;
                                 captures.push((binding, capture_index));
                                 earlier.push((token.text().to_string(), capture_index));
                             }
@@ -2728,19 +2723,19 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
                                     "only numeric bit segment literals are supported",
                                 );
                             }
-                            if kind == bit_program::KIND_FLOAT {
+                            if kind == SegmentKind::Float {
                                 let mut parsed = value.text().parse::<f64>().unwrap_or(f64::NAN);
                                 if negative {
                                     parsed = -parsed;
                                 }
-                                descriptor.flags |= bit_program::FLAG_FLOAT_LITERAL;
+                                descriptor.flags |= SegmentFlags::FLOAT_LITERAL;
                                 descriptor.literal = parsed.to_bits();
                             } else {
                                 let mut parsed = value.text().parse::<i64>().unwrap_or(0);
                                 if negative {
                                     parsed = -parsed;
                                 }
-                                descriptor.flags |= bit_program::FLAG_LITERAL;
+                                descriptor.flags |= SegmentFlags::LITERAL;
                                 descriptor.literal = parsed as u64;
                             }
                         }
@@ -2761,14 +2756,14 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
                                 };
                                 match token.kind() {
                                     SyntaxKind::Number => {
-                                        descriptor.size_form = bit_program::SIZE_LITERAL;
+                                        descriptor.size_form = SizeForm::Literal;
                                         descriptor.size = token.text().parse::<u32>().unwrap_or(0);
                                     }
                                     SyntaxKind::Ident => {
                                         if let Some((_, index)) =
                                             earlier.iter().find(|(name, _)| name == token.text())
                                         {
-                                            descriptor.size_form = bit_program::SIZE_CAPTURE;
+                                            descriptor.size_form = SizeForm::Capture;
                                             descriptor.size = *index;
                                         } else if declared.contains(token.text()) {
                                             return self.function.err_node(
@@ -2778,7 +2773,7 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
                                         } else {
                                             self.function.load_resolution(atom.syntax().id())?;
                                             let reg = self.function.b.stage_acc(&self.temps);
-                                            descriptor.size_form = bit_program::SIZE_ARG;
+                                            descriptor.size_form = SizeForm::Arg;
                                             descriptor.size = 2 + extra.len() as u32;
                                             extra.push(reg);
                                         }
@@ -2799,7 +2794,7 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
                             }
                         }
                     }
-                    if descriptor.flags & bit_program::FLAG_CAPTURE != 0 {
+                    if descriptor.flags.contains(SegmentFlags::CAPTURE) {
                         capture_index += 1;
                     }
                     segments.push(descriptor);
@@ -3648,12 +3643,12 @@ fn decode_char(text: &str) -> Option<u32> {
     Some(value as u32)
 }
 
-fn encode_utf_string(bytes: &[u8], kind: u8, little: bool) -> Option<Vec<u8>> {
+fn encode_utf_string(bytes: &[u8], kind: SegmentKind, little: bool) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(bytes).ok()?;
     let mut out = Vec::new();
     match kind {
-        bit_program::KIND_UTF8 => out.extend_from_slice(bytes),
-        bit_program::KIND_UTF16 => {
+        SegmentKind::Utf8 => out.extend_from_slice(bytes),
+        SegmentKind::Utf16 => {
             for unit in text.encode_utf16() {
                 let encoded = if little {
                     unit.to_le_bytes()
@@ -3663,7 +3658,7 @@ fn encode_utf_string(bytes: &[u8], kind: u8, little: bool) -> Option<Vec<u8>> {
                 out.extend_from_slice(&encoded);
             }
         }
-        bit_program::KIND_UTF32 => {
+        SegmentKind::Utf32 => {
             for ch in text.chars() {
                 let encoded = if little {
                     (ch as u32).to_le_bytes()

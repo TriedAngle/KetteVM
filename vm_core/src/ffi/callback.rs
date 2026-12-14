@@ -1,7 +1,6 @@
 use crate::ffi::call::encode_value;
 use crate::ffi::{
-    ClosureEntry, EntryPtr, FLAG_VARIADIC, FfiError, FfiResult, FfiState, TypeKind,
-    cif_for_signature,
+    ClosureEntry, EntryPtr, FfiError, FfiResult, FfiState, TypeKind, cif_for_signature,
 };
 
 use crate::{
@@ -98,7 +97,7 @@ pub fn callback<'s>(
     if info.kind() != TypeKind::Function {
         return Err(FfiError::NotAFunction(info.id()));
     }
-    if info.flags() & FLAG_VARIADIC != 0 {
+    if info.is_variadic() {
         return Err(FfiError::VariadicCallback);
     }
     let cif = cif_for_signature(heap, info)?;

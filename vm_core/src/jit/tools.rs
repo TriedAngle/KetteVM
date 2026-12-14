@@ -8,17 +8,19 @@ use bytecode::{OPERAND_SIZES_NARROW, OPERAND_SIZES_WIDE, Opcode, Operand};
 use std::time::Duration;
 
 pub fn install(vm: &mut VM) -> Result<(), SetupError> {
-    let register = vm.register_native(jit_register);
-    let wake = vm.register_native(jit_wake);
-    let wait = vm.register_native(jit_wait);
-    let next_batch = vm.register_native(jit_next_batch);
-    let install_batch = vm.register_native(jit_install_batch);
-    let fail = vm.register_native(jit_fail);
-    let retry = vm.register_native(jit_retry);
-    let describe = vm.register_native(jit_describe);
-    let request_info = vm.register_native(jit_request_info);
-    let opcode_table = vm.register_native(jit_opcode_table);
-    let stats = vm.register_native(jit_stats);
+    let methods = vm.register_methods([
+        ("register", jit_register, 0),
+        ("wake", jit_wake, 0),
+        ("wait", jit_wait, 1),
+        ("nextBatch", jit_next_batch, 1),
+        ("installBatch", jit_install_batch, 1),
+        ("fail", jit_fail, 2),
+        ("retry", jit_retry, 1),
+        ("describe", jit_describe, 1),
+        ("requestInfo", jit_request_info, 1),
+        ("opcodeTable", jit_opcode_table, 0),
+        ("stats", jit_stats, 0),
+    ]);
 
     let mut thread = vm.attach();
     thread.handle_scope(|vm, heap, _, scope| {
@@ -34,24 +36,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             &scope,
         );
         let namespace = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
-
-        let methods = [
-            ("register", register, 0),
-            ("wake", wake, 0),
-            ("wait", wait, 1),
-            ("nextBatch", next_batch, 1),
-            ("installBatch", install_batch, 1),
-            ("fail", fail, 2),
-            ("retry", retry, 1),
-            ("describe", describe, 1),
-            ("requestInfo", request_info, 1),
-            ("opcodeTable", opcode_table, 0),
-            ("stats", stats, 0),
-        ];
-        for (name, index, arity) in methods {
-            Object::install_method(vm, heap, &scope, namespace, name, index, arity);
-        }
-
+        Object::install_methods(vm, heap, &scope, namespace, &methods);
         Object::install_data(
             vm,
             heap,
@@ -339,11 +324,7 @@ fn snapshot<'s>(
     }
     let handlers = scope.stage(&handlers);
 
-    let name = info.name(heap).map(|name| {
-        StringRef::try_from(heap, name)
-            .map(|name| name.to_rust_string(heap))
-            .unwrap_or_default()
-    });
+    let name = info.name(heap).map(|name| name.to_rust_string(heap));
     let register_count = info.register_count() as i64;
     let formal_min = info.formal_min() as i64;
     let kind = info.function_kind() as i64;

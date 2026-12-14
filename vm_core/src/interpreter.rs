@@ -9,8 +9,8 @@ use crate::JitEntry;
 use crate::stack::StackStamp;
 use crate::{
     Args, CallInfo, Code, Dynamic, Errors, FeedbackVector, FixedArray, Handle, HeapRef, HostCtx,
-    LanguageMode, NativeIndex, Object, RawValue, Realm, Result, RuntimeId, STRONG_PTR, ThreadState,
-    Thrown, VM, Value, VmError, Word, api::ErasedRuntimeState, heap::Heap, heap::Register,
+    LanguageMode, NativeIndex, RawValue, Realm, Result, RuntimeId, STRONG_PTR, ThreadState, Thrown,
+    VM, Value, VmError, Word, api::ErasedRuntimeState, heap::Heap, heap::Register,
     stack::FrameHeader, stack::FrameMeta, stack::HEADER_SLOTS, stack::Stack,
 };
 use bytecode::Opcode;
@@ -649,10 +649,10 @@ pub fn unwind<'h>(ctx: &'h Ctx<'_>, fault_pc: usize) -> Unwind<'h> {
         let handled = if ctx.state().termination().is_some() {
             None
         } else {
-            let callable = ctx.stack().frame_header(base).callable_slot().get(heap);
-            callable
-                .get_as::<Object>(heap)
-                .and_then(|obj| obj.callable_info(heap))
+            ctx.stack()
+                .frame_header(base)
+                .callable(heap)
+                .callable_info(heap)
                 .and_then(|info| info.handlers.get(heap))
                 .and_then(|handlers| handlers.lookup(pc))
         };

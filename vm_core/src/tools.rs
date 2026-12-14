@@ -5,8 +5,8 @@ use bytecode::{FunctionId, SourceMode, disassemble, disassemble_function};
 use crate::materialize::Materialize;
 use crate::{
     Args, CallInfo, CallableInfoObject, Dynamic, Errors, FixedArray, Handle, HandleScope,
-    HandleSlice, Heap, HostCtx, Map, MapInit, MapKind, NativeIndex, Object, RawCell, RawValue,
-    Result, SlotFlags, Smi, SourceFunction, SourceUnit, StringInterner, StringRef, ThreadState,
+    HandleSlice, Heap, HostCtx, Map, MapInit, MapKind, Object, RawCell, RawValue, Result,
+    SetupError, SlotFlags, Smi, SourceFunction, SourceUnit, StringInterner, StringRef, ThreadState,
     Thrown, VM, Value, VmError, WeakFixedArray, eval_global_context, ic, ic::handler_kind_name,
 };
 
@@ -610,57 +610,57 @@ impl KetteTools {
         })
     }
 
-    pub fn install(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, natives: [NativeIndex; 13]) {
-        let roots = vm.known();
-        let global = roots.global_object.get_handle(heap, scope);
-        let map = heap.allocate_handle::<Map>(
-            MapInit::object(
-                MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                &[],
-                roots.object_prototype.get_handle(heap, scope).erase(),
-            ),
-            scope,
-        );
-        let tools = scope.handle(heap.new_object(scope, map, HandleSlice::EMPTY));
-        let primitives = scope.handle(heap.new_object(scope, map, HandleSlice::EMPTY));
-
-        let methods: [(&str, NativeIndex); 13] = [
-            ("forceMinorGC", natives[0]),
-            ("forceMajorGC", natives[1]),
-            ("shutdown", natives[2]),
-            ("eval", natives[3]),
-            ("evalFile", natives[4]),
-            ("bytecode", natives[5]),
-            ("readFeedbackVector", natives[6]),
-            ("evalRepl", natives[7]),
-            ("setSourceInfo", natives[8]),
-            ("sendTarget", natives[9]),
-            ("unitText", natives[10]),
-            ("unitNames", natives[11]),
-            ("unitHash", natives[12]),
-        ];
-        for (name, index) in methods {
-            Object::install_method(vm, heap, scope, tools, name, index, 0);
-        }
-
-        Object::install_data(
-            vm,
-            heap,
-            scope,
-            tools,
-            "primitives",
-            primitives.erase(),
-            SlotFlags::DATA,
-        );
-        Object::install_data(
-            vm,
-            heap,
-            scope,
-            global,
-            "KetteTools",
-            tools.erase(),
-            SlotFlags::DATA,
-        );
+    pub fn install(vm: &mut VM) -> std::result::Result<(), SetupError> {
+        let methods = vm.register_methods([
+            ("forceMinorGC", Self::force_minor_gc, 0),
+            ("forceMajorGC", Self::force_major_gc, 0),
+            ("shutdown", Self::shutdown, 0),
+            ("eval", Self::eval, 0),
+            ("evalFile", Self::eval_file, 0),
+            ("bytecode", Self::bytecode, 0),
+            ("readFeedbackVector", Self::read_feedback_vector, 0),
+            ("evalRepl", Self::eval_repl, 0),
+            ("setSourceInfo", Self::set_source_info, 0),
+            ("sendTarget", Self::send_target, 0),
+            ("unitText", Self::unit_text, 0),
+            ("unitNames", Self::unit_names, 0),
+            ("unitHash", Self::unit_hash, 0),
+        ]);
+        let mut thread = vm.attach();
+        thread.handle_scope(|vm, heap, _, scope| {
+            let roots = vm.known();
+            let global = roots.global_object.get_handle(heap, &scope);
+            let map = heap.allocate_handle::<Map>(
+                MapInit::object(
+                    MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                    &[],
+                    roots.object_prototype.get_handle(heap, &scope).erase(),
+                ),
+                &scope,
+            );
+            let tools = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
+            let primitives = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
+            Object::install_methods(vm, heap, &scope, tools, &methods);
+            Object::install_data(
+                vm,
+                heap,
+                &scope,
+                tools,
+                "primitives",
+                primitives.erase(),
+                SlotFlags::DATA,
+            );
+            Object::install_data(
+                vm,
+                heap,
+                &scope,
+                global,
+                "KetteTools",
+                tools.erase(),
+                SlotFlags::DATA,
+            );
+        });
+        Ok(())
     }
 
     pub fn primitives<'s>(
@@ -800,7 +800,8 @@ fn query_target(units: &[SourceUnit], heap: &Heap, value: Value<'_>) -> Option<Q
     let unit_id = info.source_unit();
     let start = info.source_start();
     let end = info.source_end();
-    let name = StringRef::try_from(heap, info.name.get(heap))
+    let name = info
+        .name(heap)
         .map(|name| name.to_rust_string(heap))
         .unwrap_or_default();
     if unit_id == 0 {

@@ -42,12 +42,6 @@ impl<'a> TransitionArray<'a> {
             .get_relaxed(heap)
     }
 
-    pub fn key_strong<'h>(self, heap: &'h Heap, i: usize) -> Option<Value<'h>> {
-        self.array
-            .element_slot(Self::HEADER + 2 * i)
-            .get_strong(heap)
-    }
-
     pub fn target<'h>(self, heap: &'h Heap, i: usize) -> Option<HeapRef<'h, Map>> {
         self.array
             .element_slot(Self::HEADER + 2 * i + 1)

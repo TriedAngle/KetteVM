@@ -14,6 +14,8 @@ use crate::{
     WellKnown,
 };
 
+use bitflags::bitflags;
+
 const MAX_POLYMORPHIC_ENTRIES: usize = 4;
 
 /// A feedback vector + slot pair (`HeapRef` on probes, `Handle` on updates).
@@ -86,9 +88,14 @@ pub struct LoadRecord<'s> {
     pub guard_map: Option<Handle<'s, Map>>,
 }
 
-const ELEM_HOLEY: i64 = 1 << 0;
-const ELEM_CLEAN: i64 = 1 << 1;
-const STORE_GROW: i64 = 1 << 2;
+bitflags! {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    struct ElemFlags: i64 {
+        const HOLEY = 1 << 0;
+        const CLEAN = 1 << 1;
+        const STORE_GROW = 1 << 2;
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StoreKind {
@@ -564,8 +571,9 @@ impl InlineCache {
         let map = any.map(heap);
         let handler = site.vector.probe_handler(heap, site.slot, map)?;
         let (kind, payload) = HandlerKind::decode(handler)?;
-        let allow_oob = payload & ELEM_CLEAN != 0;
-        let holey = payload & ELEM_HOLEY != 0;
+        let flags = ElemFlags::from_bits_truncate(payload);
+        let allow_oob = flags.contains(ElemFlags::CLEAN);
+        let holey = flags.contains(ElemFlags::HOLEY);
         match kind {
             HandlerKind::Element => {
                 let obj = unsafe { any.cast_unchecked::<Object>() };
@@ -617,22 +625,22 @@ impl InlineCache {
             if index >= s.len() && !clean {
                 return;
             }
-            let mut payload = 0;
+            let mut payload = ElemFlags::empty();
             if clean {
                 proto_map.get(heap).mark_prototype(heap);
                 match Prototype::chain_guard(heap, scope, proto_map) {
                     ChainGuard::Empty => {
                         map.get(heap).set_validity_cell_sentinel(heap);
-                        payload = ELEM_CLEAN;
+                        payload = ElemFlags::CLEAN;
                     }
                     ChainGuard::Cell(cell) => {
                         map.get(heap).set_validity_cell(heap, cell.get(heap));
-                        payload = ELEM_CLEAN;
+                        payload = ElemFlags::CLEAN;
                     }
                     ChainGuard::Uncacheable => {}
                 }
             }
-            Handler::Smi(HandlerKind::IndexedString.encode(payload))
+            Handler::Smi(HandlerKind::IndexedString.encode(payload.bits()))
         } else if let Some(obj) = any.cast::<Object>(heap)
             && obj.is_array_exotic(heap)
             && map.get(heap).kind().is_dense_elements()
@@ -646,8 +654,14 @@ impl InlineCache {
             let allow_oob = (index >= obj.length() || hole_miss)
                 && Prototype::chain_has_no_elements(heap, map.get(heap))
                 && Prototype::attach_chain_cell(heap, scope, map);
-            let payload = (i64::from(holey) * ELEM_HOLEY) | (i64::from(allow_oob) * ELEM_CLEAN);
-            Handler::Smi(HandlerKind::Element.encode(payload))
+            let mut payload = ElemFlags::empty();
+            if holey {
+                payload |= ElemFlags::HOLEY;
+            }
+            if allow_oob {
+                payload |= ElemFlags::CLEAN;
+            }
+            Handler::Smi(HandlerKind::Element.encode(payload.bits()))
         } else {
             return;
         };
@@ -677,12 +691,13 @@ impl InlineCache {
         }
         let valid_chain = || map.is_prototype_validity_cell_valid(heap);
         let append = index == obj.length();
-        let can_grow = payload & STORE_GROW != 0;
+        let flags = ElemFlags::from_bits_truncate(payload);
+        let can_grow = flags.contains(ElemFlags::STORE_GROW);
         if append && (!can_grow || !map.length_writable(heap) || !valid_chain()) {
             return None;
         }
-        let holey = payload & ELEM_HOLEY != 0;
-        let clean = payload & ELEM_CLEAN != 0;
+        let holey = flags.contains(ElemFlags::HOLEY);
+        let clean = flags.contains(ElemFlags::CLEAN);
         if !append
             && holey
             && elements.at(heap, index) == heap.known().the_hole.get(heap)
@@ -715,10 +730,17 @@ impl InlineCache {
         let holey = map.get(heap).kind().is_holey();
         let clean = Prototype::chain_has_no_elements(heap, map.get(heap))
             && Prototype::attach_chain_cell(heap, scope, map);
-        let payload = (i64::from(holey) * ELEM_HOLEY)
-            | (i64::from(clean) * ELEM_CLEAN)
-            | (i64::from(clean && grew) * STORE_GROW);
-        let handler = Handler::Smi(HandlerKind::ElementStore.encode(payload));
+        let mut payload = ElemFlags::empty();
+        if holey {
+            payload |= ElemFlags::HOLEY;
+        }
+        if clean {
+            payload |= ElemFlags::CLEAN;
+            if grew {
+                payload |= ElemFlags::STORE_GROW;
+            }
+        }
+        let handler = Handler::Smi(HandlerKind::ElementStore.encode(payload.bits()));
         update_site(heap, scope, site, &map, &handler);
     }
 
@@ -768,7 +790,8 @@ impl InlineCache {
         let Some(any) = recv.as_heap_object() else {
             return;
         };
-        if recv.get_as::<DenseString>(heap).is_some() || any.map(heap).kind().is_array() {
+        let map = any.map(heap);
+        if map.is_type::<DenseString>() || map.kind().is_array() {
             Self::record_element_load(heap, scope, site, receiver, index);
             return;
         }

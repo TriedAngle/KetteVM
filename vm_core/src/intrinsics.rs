@@ -6,12 +6,12 @@ use crate::ffi::bindings;
 #[cfg(feature = "jit")]
 use crate::jit;
 use crate::{
-    AccessorInfo, Args, CallInfo, CallableInfoInit, CallableInfoObject, ContextObject, Convert,
-    Dynamic, EdgeVisitable, FixedArray, FunctionKind, Handle, HandleScope, Heap, HeapRef, HostCtx,
-    INFO_GLOBAL, MODE_CLASS, MODE_LET, Map, MapInit, MapKind, Object, PropertyDescriptor, Result,
+    AccessorInfo, Args, BindingMode, CallInfo, CallableInfoInit, CallableInfoObject, ContextObject,
+    Convert, Dynamic, EdgeVisitable, FixedArray, FunctionKind, Handle, HandleScope, Heap, HeapRef,
+    HostCtx, INFO_GLOBAL, LanguageMode, Map, MapInit, MapKind, Object, PropertyDescriptor, Result,
     Runtime, RuntimeId, ScriptContextTable, SetupError, SlotFlags, Smi, VM, Value, Visitor,
-    VmError, bail, frame_context_value, info_is_lexical, info_mode, lookup::Hit, lookup::Lookup,
-    mode_from_strict, threading, tools::KetteTools,
+    VmError, bail, frame_context_value, info_is_lexical, lookup::Hit, lookup::Lookup, threading,
+    tools::KetteTools,
 };
 
 pub fn array_length_get<'h>(
@@ -90,21 +90,6 @@ impl Runtime for VmCore {
         let getter = vm.register_native(array_length_get);
         let setter = vm.register_native(array_length_set);
         debug_assert_eq!(setter.0, getter.0 + 1);
-        let tools = [
-            vm.register_native(KetteTools::force_minor_gc),
-            vm.register_native(KetteTools::force_major_gc),
-            vm.register_native(KetteTools::shutdown),
-            vm.register_native(KetteTools::eval),
-            vm.register_native(KetteTools::eval_file),
-            vm.register_native(KetteTools::bytecode),
-            vm.register_native(KetteTools::read_feedback_vector),
-            vm.register_native(KetteTools::eval_repl),
-            vm.register_native(KetteTools::set_source_info),
-            vm.register_native(KetteTools::send_target),
-            vm.register_native(KetteTools::unit_text),
-            vm.register_native(KetteTools::unit_names),
-            vm.register_native(KetteTools::unit_hash),
-        ];
         let mut thread = vm.attach();
         thread.handle_scope(|vm, heap, _, scope| {
             // the canonical empty function object: callable, non-constructable,
@@ -116,16 +101,17 @@ impl Runtime for VmCore {
                 .erase();
             let empty_context = heap.known().empty_context.get_handle(heap, &scope).erase();
             let empty = heap.known().strings.empty.get_handle(heap, &scope);
+            let empty_str = vm.interner().intern_str(heap, &scope, "");
             let info = heap.allocate_handle::<CallableInfoObject>(
                 CallableInfoInit::Native {
                     index: call_index,
-                    mode: mode_from_strict(true),
+                    mode: LanguageMode::Strict,
                 },
                 &scope,
             );
             info.get(heap).set_metadata_full(
                 heap,
-                Some(empty.get(heap).erase()),
+                Some(empty_str.get(heap)),
                 0,
                 0,
                 FunctionKind::Normal,
@@ -189,7 +175,7 @@ impl Runtime for VmCore {
                 );
             }
             if let Some(info) = throw_type_error.get(heap).callable_info(heap) {
-                info.set_name(heap, Some(empty.get(heap).erase()));
+                info.set_name(heap, Some(empty_str.get(heap)));
             }
             Object::prevent_extensions_ordinary(heap, &scope, throw_type_error);
             vm.known()
@@ -207,9 +193,9 @@ impl Runtime for VmCore {
             {
                 info.set_natives(heap, Some(getter), Some(setter));
             }
-            KetteTools::install(vm, heap, &scope, tools)
         });
         drop(thread);
+        KetteTools::install(vm)?;
         bindings::install(vm)?;
         threading::install(vm)?;
         #[cfg(feature = "jit")]
@@ -460,11 +446,11 @@ pub fn declare_globals<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) ->
                     .context(heap, found.context_index)
                     .scope_info
                     .get(heap);
-                let old_mode = info_mode(found.info);
-                let new_mode = info_mode(*mode);
+                let old_mode = BindingMode::from_info(found.info);
+                let new_mode = BindingMode::from_info(*mode);
                 let same_mode = old_mode == new_mode
-                    || (old_mode == MODE_LET && new_mode == MODE_CLASS)
-                    || (old_mode == MODE_CLASS && new_mode == MODE_LET);
+                    || (old_mode == BindingMode::Let && new_mode == BindingMode::Class)
+                    || (old_mode == BindingMode::Class && new_mode == BindingMode::Let);
                 let same_repl_mode =
                     repl_entry && existing.is_repl_context() && same_mode && info_is_lexical(*mode);
                 if !same_repl_mode {

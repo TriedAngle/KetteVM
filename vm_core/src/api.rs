@@ -61,6 +61,12 @@ pub trait Runtime: EdgeVisitable + Default + Send + Sync + Any + 'static {
     ) -> Option<core::result::Result<Program, FrontendError>> {
         None
     }
+
+    /// Decode a runtime-specific slice range (e.g. Kette `Range`) into
+    /// `(start, end, inclusive)` for keyed array slicing.
+    fn range_bounds(&self, _heap: &Heap, _value: Value<'_>) -> Option<(i64, i64, bool)> {
+        None
+    }
 }
 
 /// Number of runtime slots. Runtime ids are dense indices into this table;
@@ -78,6 +84,7 @@ pub trait ErasedRuntimeState: EdgeVisitable + Send + Sync {
         mode: SourceMode,
         source_info: SourceInfo,
     ) -> Option<core::result::Result<Program, FrontendError>>;
+    fn range_bounds(&self, heap: &Heap, value: Value<'_>) -> Option<(i64, i64, bool)>;
 }
 
 impl<T: Runtime> ErasedRuntimeState for T {
@@ -107,5 +114,10 @@ impl<T: Runtime> ErasedRuntimeState for T {
         source_info: SourceInfo,
     ) -> Option<core::result::Result<Program, FrontendError>> {
         Runtime::compile(self, source, mode, source_info)
+    }
+
+    #[inline(always)]
+    fn range_bounds(&self, heap: &Heap, value: Value<'_>) -> Option<(i64, i64, bool)> {
+        Runtime::range_bounds(self, heap, value)
     }
 }

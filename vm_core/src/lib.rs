@@ -10,7 +10,6 @@ use std::{
 
 pub mod access;
 pub mod api;
-pub mod bit_program;
 pub mod bootstrap;
 pub mod compare;
 pub mod convert;
@@ -44,9 +43,8 @@ pub mod value;
 pub use objects::descriptor::{PartialDescriptor, PropertyDescriptor};
 pub use objects::object::SetApplied;
 pub use objects::script_context::{
-    GlobalLexicalProbe, eval_global_context, global_lexical_get, global_lexical_get_in,
-    global_lexical_set, global_lexical_set_in, probe_global_lexical, record_global_lexical,
-    store_global_lexical,
+    GlobalLexicalProbe, eval_global_context, global_lexical_get, global_lexical_set,
+    probe_global_lexical, record_global_lexical, store_global_lexical,
 };
 pub use objects::string;
 
@@ -90,7 +88,7 @@ pub use interner::StringInterner;
 pub use interpreter::{Acc, Ctx, Ops, Regs, Unwind};
 #[cfg(feature = "jit")]
 pub use jit::{JIT_CALL_THRESHOLD, JIT_LOOP_THRESHOLD, JitCode, JitEntry, JitEntryState, JitState};
-pub use language::{LanguageMode, MODE_SLOPPY, MODE_STRICT, mode_from_strict};
+pub use language::LanguageMode;
 
 pub use ic::{InlineCache, LoadProbe, LoadRecord, Site, StoreKind, StoreOp, StoreProbe};
 pub use intrinsics::VmCore;
@@ -101,24 +99,22 @@ pub use lookup::{
 pub use native::{CallInfo, HostCtx, NativeFn, NativeIndex, NativeRegistry, frame_context_value};
 pub use objects::{
     AccessorInfo, AccessorInfoInit, AccessorPair, ArgumentsCreate, Atom, AtomicI64Object,
-    AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit, BitArray, BitArrayInit, CValue,
-    CValueFlags, CValueInit, CallHit, CallProbe, CallRecord, CallTarget, CallableInfoInit,
-    CallableInfoObject, Cell, CellInit, Code, CodeInit, ContextInit, ContextObject,
-    DETAILS_ACCESSOR, DETAILS_CONFIGURABLE, DETAILS_DATA, DETAILS_ENUMERABLE, DETAILS_WRITABLE,
-    DataHandler, DataHandlerInit, DenseString, ElementsKind, Encoding, ExternalString,
-    ExternalStringInit, FeedbackVector, FeedbackVectorInit, FixedArray, FixedByteArray, Float,
-    ForeignLibrary, ForeignLibraryInit, FunctionData, FunctionDataVal, FunctionKind, GcAlloc,
-    GcAllocRaw, GlobalLexicalBinding, HandlerEntry, HandlerEntryInit, HandlerTable,
-    HandlerTableInit, Header, HoleArrayInit, INFO_GLOBAL, INFO_MODE_MASK, Key, MODE_CLASS,
-    MODE_CONST, MODE_LET, MODE_VAR, Map, MapInit, MapKind, NameDictionary, NameDictionaryInit,
-    NameToIndexHashTable, NameToIndexHashTableInit, NumberDictionary, NumberDictionaryInit, Object,
-    ObjectInit, ObjectRawInit, ObjectSlotsInit, ObjectVtable, PrototypeInfo, ProxyInit,
-    ProxyObject, Range, RangeInit, SCOPE_DECLARATION, SCOPE_REPL, SCOPE_SCRIPT, ScopeInfo,
-    ScopeInfoInit, ScriptContextTable, ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags,
-    StringData, StringOwn, StringRef, Symbol, ThreadKind, ThreadObject, ThreadObjectInit,
-    ThreadStatus, TransitionArray, TypeInfo, TypeInfoInit, Utf8String, WeakFixedArray,
-    WeakFixedArrayInit, decode_wtf8, flatten, info_is_immutable, info_is_lexical, info_mode,
-    key_hash, string_content_hash, string_content_hash_units,
+    AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit, BindingMode, CValue, CValueFlags,
+    CValueInit, CallHit, CallProbe, CallRecord, CallTarget, CallableInfoInit, CallableInfoObject,
+    Cell, CellInit, Code, CodeInit, ContextInit, ContextObject, CustomHash, DataHandler,
+    DataHandlerInit, DenseString, ElementsKind, Encoding, ExternalString, ExternalStringInit,
+    FeedbackVector, FeedbackVectorInit, FixedArray, FixedByteArray, Float, ForeignLibrary,
+    ForeignLibraryInit, FunctionData, FunctionDataVal, FunctionKind, GcAlloc, GcAllocRaw,
+    GlobalLexicalBinding, HandlerEntry, HandlerEntryInit, HandlerTable, HandlerTableInit, Header,
+    HoleArrayInit, INFO_GLOBAL, INFO_MODE_MASK, IdentityHash, Key, Map, MapInit, MapKind,
+    NameDictionary, NameDictionaryInit, NameToIndexHashTable, NameToIndexHashTableInit,
+    NumberDictionary, NumberDictionaryInit, Object, ObjectInit, ObjectRawInit, ObjectSlotsInit,
+    ObjectVtable, PrototypeInfo, ProxyInit, ProxyObject, ScopeFlags, ScopeInfo, ScopeInfoInit,
+    ScriptContextTable, ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags, StringData,
+    StringOwn, StringRef, Symbol, ThreadKind, ThreadObject, ThreadObjectInit, ThreadStatus,
+    TransitionArray, TypeFlags, TypeInfo, TypeInfoInit, Utf8String, WeakFixedArray,
+    WeakFixedArrayInit, decode_wtf8, flatten, info_is_immutable, info_is_lexical, key_hash,
+    mix_hash, string_content_hash, string_content_hash_units,
 };
 pub use prototype::{ChainGuard, Prototype};
 pub use proxy::Proxy;
@@ -130,7 +126,7 @@ pub use transition::{Edit, Resolved, Row, Slots, Transition};
 pub use value::{
     Dynamic, GcObject, GcType, HeapObject, HeapRef, IntoRoot, MaybeWeak, MaybeWeakVal, Name,
     PTR_BIT, RawValue, Rootable, STRONG_PTR, SlotName, Smi, StrongPayload, TAG_MASK, TAG_SMI,
-    Value, WEAK_BIT, WEAK_PTR, Word, WriteHost,
+    Value, WEAK_BIT, WEAK_PTR, WithMap, Word, WriteHost,
 };
 
 pub use heap_api::{
@@ -194,6 +190,10 @@ impl ErasedRuntimeState for UninstalledRuntime {
         _mode: bytecode::SourceMode,
         _source_info: bytecode::SourceInfo,
     ) -> Option<Result<bytecode::Program, bytecode::FrontendError>> {
+        None
+    }
+
+    fn range_bounds(&self, _heap: &Heap, _value: Value<'_>) -> Option<(i64, i64, bool)> {
         None
     }
 }
@@ -298,9 +298,9 @@ pub struct ThreadState {
     /// Entries are `[closure(weak), fn_map, proto, proto_slot(Smi),
     /// initial_map]`; a closure's entry is valid while its map and the
     /// `.prototype` slot value compare equal. The hole = not yet allocated.
-    construct_cache: Register,
+    construct_cache: Register<Option<WeakFixedArray>>,
     /// The guest `Thread` object mounted on this execution context.
-    thread_object: Register,
+    thread_object: Register<Option<ThreadObject>>,
     /// Debug guard: a task may be mounted by at most one carrier.
     mounting: AtomicBool,
     id: u64,
@@ -342,8 +342,8 @@ impl ThreadState {
             park_pending: StdCell::new(false),
             execute_depth: StdCell::new(0),
             task_base: StdCell::new(0),
-            construct_cache: unsafe { Register::from_value(the_hole) },
-            thread_object: unsafe { Register::from_value(the_hole) },
+            construct_cache: unsafe { Register::new_none() },
+            thread_object: unsafe { Register::new_none() },
             mounting: AtomicBool::new(false),
         }
     }
@@ -400,18 +400,14 @@ impl ThreadState {
 
     /// Park the current task. `unpark` either leaves a permit or wakes it.
     pub fn park(&self, heap: &mut Heap) {
-        let Some(thread) = self
-            .thread_object(heap)
-            .and_then(|object| object.erase().get_as::<ThreadObject>(heap))
-        else {
+        let Some(thread) = self.thread_object(heap) else {
             return;
         };
         if !self.is_frame_active() {
             return;
         }
-        if !thread.as_ref().is_virtual(heap) {
-            let thread = thread.raw();
-            self.park_platform(heap, thread, None);
+        if !thread.is_virtual(heap) {
+            self.park_platform(heap, None);
             return;
         }
         {
@@ -517,18 +513,14 @@ impl ThreadState {
     }
 
     pub fn park_timed(&self, heap: &mut Heap, duration: Duration) -> bool {
-        let Some(thread) = self
-            .thread_object(heap)
-            .and_then(|object| object.erase().get_as::<ThreadObject>(heap))
-        else {
+        let Some(thread) = self.thread_object(heap) else {
             return false;
         };
         if !self.is_frame_active() {
             return false;
         }
-        if !thread.as_ref().is_virtual(heap) {
-            let thread = thread.raw();
-            return self.park_platform(heap, thread, Some(duration));
+        if !thread.is_virtual(heap) {
+            return self.park_platform(heap, Some(duration));
         }
         let mut park = self.sync.park_state.lock().unwrap();
         park.timed_out = false;
@@ -545,13 +537,11 @@ impl ThreadState {
         true
     }
 
-    fn park_platform(&self, heap: &mut Heap, thread: RawValue, timeout: Option<Duration>) -> bool {
-        let thread = unsafe {
-            HeapRef::<ThreadObject>::from_non_null(NonNull::new_unchecked(
-                thread.raw_addr() as *mut ThreadObject
-            ))
-        };
+    fn park_platform(&self, heap: &mut Heap, timeout: Option<Duration>) -> bool {
         {
+            let thread = self
+                .thread_object(heap)
+                .expect("platform park requires a thread object");
             let mut park = self.sync.park_state.lock().unwrap();
             park.timed_out = false;
             if park.permit {
@@ -684,12 +674,7 @@ impl ThreadState {
         heap: &'h Heap,
         closure: HeapRef<'_, Object>,
     ) -> Option<HeapRef<'h, Map>> {
-        let word = self.construct_cache.get(heap);
-        if word.raw() == heap.known().the_hole.raw() {
-            return None;
-        }
-        let table = word.get_as::<WeakFixedArray>(heap)?;
-        let t = table;
+        let t = self.construct_cache.get(heap)?;
         let mask = t.len() / 5 - 1;
         let mut i = ((closure.raw().to_bits() >> 5) as usize) & mask;
         for _ in 0..=mask {
@@ -722,13 +707,12 @@ impl ThreadState {
     }
 
     pub fn construct_cache_ensure_table(&self, heap: &mut Heap) {
-        let the_hole = heap.known().the_hole.raw();
-        if self.construct_cache.get(heap).raw() != the_hole {
+        if self.construct_cache.get(heap).is_some() {
             return;
         }
         self.handle_scope(|_scope| {
             let table = heap.allocate_hole_weak_array(320);
-            self.construct_cache.store(table.erase());
+            self.construct_cache.set_some(table);
         });
     }
 
@@ -741,11 +725,10 @@ impl ThreadState {
         initial_map: HeapRef<'_, Map>,
     ) {
         let the_hole = heap.known().the_hole.raw();
-        let word = self.construct_cache.get(heap);
-        debug_assert_ne!(word.raw(), the_hole, "cache table must be ensured");
-        let table = word
-            .get_as::<WeakFixedArray>(heap)
-            .expect("construct cache slot holds the table");
+        let table = self
+            .construct_cache
+            .get(heap)
+            .expect("construct cache table must be ensured");
         let mask = table.len() / 5 - 1;
         let fn_map = closure.map(heap);
         let mut i = ((closure.raw().to_bits() >> 5) as usize) & mask;
@@ -808,17 +791,12 @@ impl ThreadState {
         self.callback_threw.replace(false)
     }
 
-    pub fn thread_object<'h>(&self, heap: &'h Heap) -> Option<HeapRef<'h, Object>> {
-        let word = self.thread_object.get(heap);
-        (word.raw() != heap.known().the_hole.raw()).then(|| unsafe {
-            word.as_heap_object()
-                .unwrap_unchecked()
-                .cast_unchecked::<Object>()
-        })
+    pub fn thread_object<'h>(&self, heap: &'h Heap) -> Option<HeapRef<'h, ThreadObject>> {
+        self.thread_object.get(heap)
     }
 
     pub fn set_thread_object(&self, object: HeapRef<'_, ThreadObject>) {
-        self.thread_object.store(object.erase());
+        self.thread_object.set_some(object);
     }
 
     #[inline(always)]
@@ -1003,7 +981,6 @@ impl Thread {
         let result = main_state.handle_scope(|scope| {
             let object = main_state
                 .thread_object(&self.heap)
-                .and_then(|object| object.erase().get_as::<ThreadObject>(&self.heap))
                 .expect("thread object must be installed");
             let object = scope.handle(object);
             let is_virtual = object.get(&self.heap).is_virtual(&self.heap);
@@ -1166,7 +1143,7 @@ impl VM {
         let shared = Arc::new(SharedVM {
             heap,
             ffi: FfiState::default(),
-            known: WellKnown::uninit(),
+            known: WellKnown::default(),
             threads: ThreadRegistry::default(),
             interner,
             natives: NativeRegistry::new(),
@@ -1357,6 +1334,20 @@ impl VM {
             .expect("cannot register natives on a shared VM")
             .natives
             .insert_leaf(f)
+    }
+
+    pub fn register_methods<const N: usize>(
+        &mut self,
+        specs: [(&'static str, NativeFn, u32); N],
+    ) -> [(&'static str, NativeIndex, u32); N] {
+        specs.map(|(name, f, arity)| (name, self.register_native(f), arity))
+    }
+
+    pub fn register_leaf_methods<const N: usize>(
+        &mut self,
+        specs: [(&'static str, NativeFn, u32); N],
+    ) -> [(&'static str, NativeIndex, u32); N] {
+        specs.map(|(name, f, arity)| (name, self.register_leaf_native(f), arity))
     }
 
     /// Creates a strong persistent root (requires `T: Sync`).

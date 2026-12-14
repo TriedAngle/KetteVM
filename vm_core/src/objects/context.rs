@@ -2,34 +2,62 @@ use crate::{
     DenseString, Dynamic, EdgeVisitable, FixedArray, GcAlloc, GcObject, GcSlot, Handle,
     HandleSlice, Header, Heap, HeapRef, Map, Object, ObjectVtable, Smi, Value, Visitor,
 };
+use bitflags::bitflags;
 use core::alloc::Layout;
 
-/// `ScopeInfo::flags` bit: variable-declaration environment (`var` hoists here).
-pub const SCOPE_DECLARATION: i64 = 1 << 0;
-/// `ScopeInfo::flags` bit: script/global environment.
-pub const SCOPE_SCRIPT: i64 = 1 << 1;
-/// `ScopeInfo::flags` bit: REPL entry context.
-pub const SCOPE_REPL: i64 = 1 << 2;
+bitflags! {
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    pub struct ScopeFlags: i64 {
+        /// Variable-declaration environment (`var` hoists here).
+        const DECLARATION = 1 << 0;
+        /// Script/global environment.
+        const SCRIPT = 1 << 1;
+        /// REPL entry context.
+        const REPL = 1 << 2;
+    }
+}
 
-pub const MODE_VAR: i64 = 0;
-pub const MODE_LET: i64 = 1;
-pub const MODE_CONST: i64 = 2;
-pub const MODE_CLASS: i64 = 3;
+#[repr(i64)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum BindingMode {
+    Var = 0,
+    Let = 1,
+    Const = 2,
+    Class = 3,
+}
+
+impl BindingMode {
+    #[inline(always)]
+    pub const fn from_info(info: i64) -> Self {
+        match info & INFO_MODE_MASK {
+            1 => Self::Let,
+            2 => Self::Const,
+            3 => Self::Class,
+            _ => Self::Var,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn is_lexical(self) -> bool {
+        matches!(self, Self::Let | Self::Const | Self::Class)
+    }
+
+    #[inline(always)]
+    pub const fn is_immutable(self) -> bool {
+        matches!(self, Self::Const)
+    }
+}
 
 pub const INFO_MODE_MASK: i64 = 0xf;
 /// local belongs to the global declarative record
 pub const INFO_GLOBAL: i64 = 1 << 4;
 
-pub fn info_mode(info: i64) -> i64 {
-    info & INFO_MODE_MASK
-}
-
 pub fn info_is_lexical(info: i64) -> bool {
-    matches!(info_mode(info), MODE_LET | MODE_CONST | MODE_CLASS)
+    BindingMode::from_info(info).is_lexical()
 }
 
 pub fn info_is_immutable(info: i64) -> bool {
-    info_mode(info) == MODE_CONST
+    BindingMode::from_info(info).is_immutable()
 }
 
 #[repr(C)]
@@ -73,20 +101,20 @@ impl ScopeInfo {
         unsafe { core::slice::from_raw_parts(self.data.as_ptr(), len) }
     }
 
-    pub fn flags(&self) -> i64 {
-        self.flags.value()
+    pub fn flags(&self) -> ScopeFlags {
+        ScopeFlags::from_bits_truncate(self.flags.value())
     }
 
     pub fn is_declaration_context(&self) -> bool {
-        self.flags() & SCOPE_DECLARATION != 0
+        self.flags().contains(ScopeFlags::DECLARATION)
     }
 
     pub fn is_script_context(&self) -> bool {
-        self.flags() & SCOPE_SCRIPT != 0
+        self.flags().contains(ScopeFlags::SCRIPT)
     }
 
     pub fn is_repl_context(&self) -> bool {
-        self.flags() & SCOPE_REPL != 0
+        self.flags().contains(ScopeFlags::REPL)
     }
 
     pub fn local_count(&self) -> usize {

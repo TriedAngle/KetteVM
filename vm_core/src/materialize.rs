@@ -13,9 +13,9 @@ use crate::SourceUnit;
 use crate::{
     Atom, CallableInfoInit, CallableInfoObject, Code, CodeInit, ContextObject, DenseString,
     Dynamic, FeedbackVector, FeedbackVectorInit, FixedArray, FixedByteArray, FunctionKind, Handle,
-    HandleScope, HandleSlice, HandlerEntryInit, HandlerTable, HandlerTableInit, Heap, Object,
-    RuntimeId, ScopeInfo, ScopeInfoInit, Smi, StringData, ThreadState, Utf8String, VM, decode_wtf8,
-    mode_from_strict,
+    HandleScope, HandleSlice, HandlerEntryInit, HandlerTable, HandlerTableInit, Heap, LanguageMode,
+    Object, RuntimeId, ScopeInfo, ScopeInfoInit, Smi, StringData, ThreadState, Utf8String, VM,
+    decode_wtf8,
 };
 use bytecode::{AtomSwitchTable, CallableKind, Constant, FunctionId, Program};
 
@@ -207,7 +207,7 @@ fn materialize_function<'s>(
             register_count: function.register_count as usize,
             handlers,
             expected_slots: function.expected_slots as usize,
-            mode: mode_from_strict(function.strict),
+            mode: LanguageMode::from_strict(function.strict),
             tail_callable: function.tail_callable,
             needs_bind_this: function.needs_bind_this,
             source_unit: unit_id,
@@ -245,7 +245,7 @@ fn materialize_function<'s>(
     };
     info.get(heap).set_metadata_full(
         heap,
-        name.map(|h| h.get(heap).erase()),
+        name.map(|h| h.get(heap)),
         function.arity as usize,
         function.length as usize,
         kind,

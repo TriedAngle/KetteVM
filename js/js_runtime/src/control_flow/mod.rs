@@ -532,10 +532,7 @@ fn frame_super_parts<'a>(heap: &'a Heap, state: &ThreadState) -> Option<(Value<'
     }
     let base = state.frame_base();
     let callee = state.stack().super_constructor(heap, base)?;
-    Some((
-        callee,
-        state.stack().frame_header(base).new_target_slot().get(heap),
-    ))
+    Some((callee, state.stack().frame_header(base).new_target(heap)))
 }
 
 /// A full [[Get]] that treats non-callable getters (an absent half of an

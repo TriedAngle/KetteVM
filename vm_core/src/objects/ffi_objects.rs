@@ -6,38 +6,19 @@ use crate::{
     FixedByteArray, GcAlloc, GcObject, GcSlot, Handle, Header, Heap, HeapRef, Map, Object,
     ObjectVtable, Smi, StringData, Visitor,
 };
+use bitflags::bitflags;
 use core::alloc::Layout;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CValueFlags(u8);
-
-impl CValueFlags {
-    pub const NONE: Self = Self(0);
-    /// The value owns its external storage and must be freed.
-    pub const OWNED: Self = Self(1);
-    /// The value was freed.
-    pub const DEAD: Self = Self(2);
-    /// The value came from a pointer-typed expression, not from storage.
-    pub const POINTER: Self = Self(4);
-
-    pub const fn from_bits(bits: u8) -> Self {
-        Self(bits)
-    }
-
-    pub const fn bits(self) -> u8 {
-        self.0
-    }
-
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    pub const fn without(self, other: Self) -> Self {
-        Self(self.0 & !other.0)
-    }
-
-    pub const fn contains(self, other: Self) -> bool {
-        self.0 & other.0 == other.0
+bitflags! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct CValueFlags: u8 {
+        const NONE = 0;
+        /// The value owns its external storage and must be freed.
+        const OWNED = 1 << 0;
+        /// The value was freed.
+        const DEAD = 1 << 1;
+        /// The value came from a pointer-typed expression, not from storage.
+        const POINTER = 1 << 2;
     }
 }
 
@@ -83,7 +64,7 @@ impl CValue {
     }
 
     pub fn flags(&self) -> CValueFlags {
-        CValueFlags::from_bits(self.flags.to_smi_unchecked().value() as u8)
+        CValueFlags::from_bits_truncate(self.flags.to_smi_unchecked().value() as u8)
     }
 
     pub fn set_flags(&self, _heap: &Heap, flags: CValueFlags) {
@@ -290,15 +271,20 @@ impl EdgeVisitable for ForeignLibrary {
     }
 }
 
-/// `flags` bit: the function type accepts extra arguments.
-pub const FLAG_VARIADIC: u32 = 1 << 0;
+bitflags! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct TypeFlags: u32 {
+        /// The function type accepts extra variadic arguments.
+        const VARIADIC = 1 << 0;
+    }
+}
 
 pub struct TypeInfoInit<'a> {
     pub kind: TypeKind,
     pub id: TypeId,
     pub size: usize,
     pub align: usize,
-    pub flags: u32,
+    pub flags: TypeFlags,
     pub name: Option<Handle<'a, DenseString>>,
     pub pointee: Option<Handle<'a, TypeInfo>>,
     pub element: Option<Handle<'a, TypeInfo>>,
@@ -378,8 +364,12 @@ impl TypeInfo {
         self.align.value() as usize
     }
 
-    pub fn flags(&self) -> u32 {
-        self.flags.value() as u32
+    pub fn flags(&self) -> TypeFlags {
+        TypeFlags::from_bits_truncate(self.flags.value() as u32)
+    }
+
+    pub fn is_variadic(&self) -> bool {
+        self.flags().contains(TypeFlags::VARIADIC)
     }
 
     pub fn object_layout(&self) -> Option<Layout> {
@@ -510,7 +500,7 @@ impl GcAlloc for TypeInfo {
         self.id = Smi::new(config.id.as_i64());
         self.size = Smi::new(config.size as i64);
         self.align = Smi::new(config.align as i64);
-        self.flags = Smi::new(config.flags as i64);
+        self.flags = Smi::new(config.flags.bits() as i64);
         self.cif = Smi::new(config.cif as i64);
         self.len = Smi::new(config.len as i64);
 

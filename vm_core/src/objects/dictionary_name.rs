@@ -1,7 +1,7 @@
 use crate::{
-    Atom, DETAILS_ACCESSOR, DETAILS_DATA, Dynamic, EdgeVisitable, GcAlloc, GcObject, GcSlot,
-    Handle, HandleScope, Header, Heap, HeapRef, Map, MapInit, MapKind, Name, NumberDictionary,
-    Object, ObjectVtable, SlotFlags, SlotName, Smi, StringRef, Value, Visitor,
+    Atom, Dynamic, EdgeVisitable, GcAlloc, GcObject, GcSlot, Handle, HandleScope, Header, Heap,
+    HeapRef, Map, MapInit, MapKind, Name, NumberDictionary, Object, ObjectVtable, SlotFlags,
+    SlotName, Smi, StringRef, Value, Visitor,
 };
 use core::alloc::Layout;
 
@@ -83,11 +83,11 @@ impl NameDictionary {
         self.value_slot(entry).get(heap)
     }
 
-    pub fn details_at(&self, heap: &Heap, entry: usize) -> i64 {
+    pub fn details_at(&self, heap: &Heap, entry: usize) -> SlotFlags {
         self.details_slot(entry)
             .get(heap)
             .to_i64()
-            .unwrap_or(DETAILS_DATA)
+            .map_or(SlotFlags::DATA, |bits| SlotFlags::new(bits as u64))
     }
 
     pub fn order_at(&self, heap: &Heap, entry: usize) -> usize {
@@ -95,7 +95,7 @@ impl NameDictionary {
     }
 
     pub fn is_accessor_at(&self, heap: &Heap, entry: usize) -> bool {
-        self.details_at(heap, entry) & DETAILS_ACCESSOR != 0
+        self.details_at(heap, entry).is_accessor()
     }
 
     pub fn key_at<'a>(&self, heap: &'a Heap, entry: usize) -> Option<Name<'a>> {
@@ -183,10 +183,10 @@ impl NameDictionary {
         nof + needed_free <= capacity
     }
 
-    pub fn set_entry(&self, heap: &Heap, entry: usize, value: Value<'_>, details: i64) {
+    pub fn set_entry(&self, heap: &Heap, entry: usize, value: Value<'_>, details: SlotFlags) {
         self.value_slot(entry).set(heap, self, value);
         self.details_slot(entry)
-            .set(heap, self, Smi::new(details).into_value());
+            .set(heap, self, Smi::new(details.bits() as i64).into_value());
     }
 
     pub fn insert<'s>(
@@ -195,7 +195,7 @@ impl NameDictionary {
         dict: &Handle<'s, NameDictionary>,
         key: Handle<'_, SlotName>,
         value: Handle<'_, Dynamic>,
-        details: i64,
+        details: SlotFlags,
     ) -> Handle<'s, NameDictionary> {
         let current = *dict;
         if let Some(entry) = current.get(heap).find(heap, key.get(heap)) {
@@ -212,7 +212,7 @@ impl NameDictionary {
             t.key_slot(entry).set(heap, t, key.get(heap).erase());
             t.value_slot(entry).set(heap, t, value.get(heap));
             t.details_slot(entry)
-                .set(heap, t, Smi::new(details).into_value());
+                .set(heap, t, Smi::new(details.bits() as i64).into_value());
             let order = t.next_order();
             t.order_slot(entry)
                 .set(heap, t, Smi::new(order as i64).into_value());
@@ -243,7 +243,7 @@ impl NameDictionary {
     pub fn for_each_entry<'a>(
         &self,
         heap: &'a Heap,
-        mut f: impl FnMut(Name<'a>, Value<'a>, i64, usize),
+        mut f: impl FnMut(Name<'a>, Value<'a>, SlotFlags, usize),
     ) {
         for entry in 0..self.capacity() {
             let Some(key) = self.key_at(heap, entry) else {
@@ -281,7 +281,7 @@ impl NameDictionary {
             target.details_slot(entry).set(
                 heap,
                 target,
-                Smi::new(src.details_at(heap, entry)).into_value(),
+                Smi::new(src.details_at(heap, entry).bits() as i64).into_value(),
             );
             target
                 .order_slot(entry)
@@ -302,7 +302,7 @@ impl NameDictionary {
             new.details_slot(target).set(
                 heap,
                 new,
-                Smi::new(self.details_at(heap, entry)).into_value(),
+                Smi::new(self.details_at(heap, entry).bits() as i64).into_value(),
             );
             new.order_slot(target).set(
                 heap,
@@ -379,7 +379,7 @@ impl NameDictionary {
             scope,
         );
         for (name, flags, value) in &rows {
-            dict = Self::insert(heap, scope, &dict, *name, *value, flags.bits() as i64);
+            dict = Self::insert(heap, scope, &dict, *name, *value, *flags);
         }
         let slots = heap.allocate_hole_array(1).as_handle(scope);
         slots.get(heap).set(heap, 0, dict.get(heap).erase());

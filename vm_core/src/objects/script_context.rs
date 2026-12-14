@@ -1,8 +1,8 @@
 use crate::{
-    ContextInit, ContextObject, DenseString, Dynamic, EdgeVisitable, FeedbackVector, GcAlloc,
-    GcObject, GcSlot, Handle, HandleScope, HandleSlice, Header, Heap, HeapRef, INFO_GLOBAL, Map,
-    MaybeWeakVal, ObjectVtable, Result, SCOPE_DECLARATION, SCOPE_SCRIPT, ScopeInfo, ScopeInfoInit,
-    Smi, VM, Value, Visitor, VmError, WriteHost, info_is_immutable, info_is_lexical,
+    ContextInit, ContextObject, DenseString, EdgeVisitable, FeedbackVector, GcAlloc, GcObject,
+    GcSlot, Handle, HandleScope, HandleSlice, Header, Heap, HeapRef, INFO_GLOBAL, Map,
+    MaybeWeakVal, ObjectVtable, Result, ScopeFlags, ScopeInfo, ScopeInfoInit, Smi, VM, Value,
+    Visitor, VmError, WriteHost, info_is_immutable, info_is_lexical,
 };
 use core::alloc::Layout;
 
@@ -10,7 +10,7 @@ const INITIAL_HASH_CAPACITY: usize = 16;
 
 #[repr(C)]
 pub struct NameIndexEntry {
-    pub name: GcSlot<Dynamic>,
+    pub name: GcSlot<Option<DenseString>>,
     pub index: GcSlot<Smi>,
 }
 
@@ -49,20 +49,19 @@ impl NameToIndexHashTable {
         unsafe { &*self.entries.as_ptr().add(index) }
     }
 
-    fn slot(&self, heap: &Heap, name: Value<'_>) -> Option<usize> {
+    fn slot(&self, heap: &Heap, name: HeapRef<'_, DenseString>) -> Option<usize> {
         let capacity = self.capacity();
         if capacity == 0 {
             return None;
         }
-        let hash = name.get_as::<DenseString>(heap)?.hash(heap) as usize;
+        let hash = name.hash(heap) as usize;
         let mut index = hash & (capacity - 1);
         for _ in 0..capacity {
             let entry = self.entry(index);
-            let key = entry.name.get(heap);
-            if key == heap.known().the_hole.get(heap) {
+            let Some(key) = entry.name.get(heap) else {
                 return None;
-            }
-            if key == name {
+            };
+            if key.ptr_eq(name) {
                 return Some(index);
             }
             index = (index + 1) & (capacity - 1);
@@ -71,26 +70,30 @@ impl NameToIndexHashTable {
     }
 
     pub fn lookup(&self, heap: &Heap, name: Value<'_>) -> Option<usize> {
+        let name = name.get_as::<DenseString>(heap)?;
         let index = self.slot(heap, name)?;
         Some(self.entry(index).index.to_smi_unchecked().value() as usize)
     }
 
-    pub fn insert(&self, heap: &Heap, host: impl WriteHost, name: Value<'_>, value: usize) {
+    pub fn insert(
+        &self,
+        heap: &Heap,
+        host: impl WriteHost,
+        name: HeapRef<'_, DenseString>,
+        value: usize,
+    ) {
         if let Some(index) = self.slot(heap, name) {
             self.entry(index).index.set_smi(Smi::new(value as i64));
             return;
         }
         let capacity = self.capacity();
         debug_assert!(capacity > self.count());
-        let hash = name
-            .get_as::<DenseString>(heap)
-            .expect("script-context names are strings")
-            .hash(heap) as usize;
+        let hash = name.hash(heap) as usize;
         let mut index = hash & (capacity - 1);
         loop {
             let entry = self.entry(index);
-            if entry.name.get(heap) == heap.known().the_hole.get(heap) {
-                entry.name.set(heap, host, name);
+            if entry.name.get(heap).is_none() {
+                entry.name.set(heap, host, Some(name));
                 entry.index.set_smi(Smi::new(value as i64));
                 self.count.set_smi(Smi::new(self.count() as i64 + 1));
                 return;
@@ -128,10 +131,9 @@ impl GcAlloc for NameToIndexHashTable {
             .init_value(heap.known().name_index_table_map.get(heap));
         self.capacity = Smi::new(config.capacity as i64);
         self.count.set_smi(Smi::new(0));
-        let hole = heap.known().the_hole.get(heap).erase();
         for i in 0..config.capacity {
             let entry = self.entry(i);
-            entry.name.set(heap, &*self, hole);
+            entry.name.clear(heap);
             entry.index.set_smi(Smi::new(-1));
         }
     }
@@ -156,7 +158,7 @@ pub struct ScriptContextTable {
     pub capacity: Smi,
     pub length: GcSlot<Smi>,
     pub names: GcSlot<NameToIndexHashTable>,
-    pub contexts: [GcSlot<Dynamic>; 0],
+    pub contexts: [GcSlot<Option<ContextObject>>; 0],
 }
 
 pub struct ScriptContextTableInit<'a> {
@@ -180,7 +182,8 @@ pub struct ScriptContextLookup {
 
 impl ScriptContextTable {
     pub fn layout_for(capacity: usize) -> Layout {
-        let contexts = Layout::array::<GcSlot<Dynamic>>(capacity).expect("script contexts");
+        let contexts =
+            Layout::array::<GcSlot<Option<ContextObject>>>(capacity).expect("script contexts");
         Layout::new::<Self>()
             .extend(contexts)
             .expect("script context table layout")
@@ -195,7 +198,7 @@ impl ScriptContextTable {
         self.length.to_smi_unchecked().value() as usize
     }
 
-    fn context_slot(&self, index: usize) -> &GcSlot<Dynamic> {
+    fn context_slot(&self, index: usize) -> &GcSlot<Option<ContextObject>> {
         debug_assert!(index < self.capacity());
         unsafe { &*self.contexts.as_ptr().add(index) }
     }
@@ -203,7 +206,6 @@ impl ScriptContextTable {
     pub fn context<'h>(&self, heap: &'h Heap, index: usize) -> HeapRef<'h, ContextObject> {
         self.context_slot(index)
             .get(heap)
-            .get_as::<ContextObject>(heap)
             .expect("script context slot holds a context")
     }
 
@@ -258,8 +260,7 @@ impl ScriptContextTable {
             let old_names = old.get(heap).names.get(heap);
             for i in 0..old_names.capacity() {
                 let entry = old_names.entry(i);
-                let name = entry.name.get(heap);
-                if name != heap.known().the_hole.get(heap) {
+                if let Some(name) = entry.name.get(heap) {
                     names_ref.insert(
                         heap,
                         names_ref,
@@ -273,12 +274,7 @@ impl ScriptContextTable {
             let names_ref = names.get(heap);
             let scope_info = context.get(heap).scope_info.get(heap);
             for &slot in &lexical {
-                names_ref.insert(
-                    heap,
-                    names_ref,
-                    scope_info.name(heap, slot).erase(),
-                    old_len,
-                );
+                names_ref.insert(heap, names_ref, scope_info.name(heap, slot), old_len);
             }
         }
 
@@ -302,7 +298,7 @@ impl ScriptContextTable {
         }
         table_ref
             .context_slot(old_len)
-            .set(heap, table_ref, context.get(heap).erase());
+            .set(heap, table_ref, Some(context.get(heap)));
         table_ref.length.set_smi(Smi::new((old_len + 1) as i64));
         table
     }
@@ -337,9 +333,8 @@ impl GcAlloc for ScriptContextTable {
         self.capacity = Smi::new(config.capacity as i64);
         self.length.set_smi(Smi::new(0));
         self.names.set(heap, &*self, config.names.get(heap));
-        let hole = heap.known().the_hole.get(heap).erase();
         for i in 0..config.capacity {
-            self.context_slot(i).set(heap, &*self, hole);
+            self.context_slot(i).clear(heap);
         }
     }
 
@@ -367,7 +362,7 @@ pub fn eval_global_context<'s>(
         ScopeInfoInit {
             names: HandleSlice::EMPTY,
             infos: &[],
-            flags: SCOPE_DECLARATION | SCOPE_SCRIPT,
+            flags: (ScopeFlags::DECLARATION | ScopeFlags::SCRIPT).bits(),
         },
         scope,
     );
@@ -384,13 +379,6 @@ pub fn eval_global_context<'s>(
 }
 
 pub fn global_lexical_get<'a>(
-    heap: &'a Heap,
-    name: Value<'_>,
-) -> Result<Option<(Value<'a>, GlobalLexicalBinding<'a>)>, VmError> {
-    global_lexical_get_in(None, heap, name)
-}
-
-pub fn global_lexical_get_in<'a>(
     realm_table: Option<HeapRef<'_, ScriptContextTable>>,
     heap: &'a Heap,
     name: Value<'_>,
@@ -419,14 +407,6 @@ pub fn global_lexical_get_in<'a>(
 }
 
 pub fn global_lexical_set<'a>(
-    heap: &'a Heap,
-    name: Value<'_>,
-    value: Value<'_>,
-) -> Result<Option<GlobalLexicalBinding<'a>>, VmError> {
-    global_lexical_set_in(None, heap, name, value)
-}
-
-pub fn global_lexical_set_in<'a>(
     realm_table: Option<HeapRef<'_, ScriptContextTable>>,
     heap: &'a Heap,
     name: Value<'_>,

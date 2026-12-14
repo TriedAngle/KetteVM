@@ -1,8 +1,8 @@
 //! Prototype chain tracking, validity cells, cycle detection, and invalidation.
 
 use crate::{
-    Cell, CellInit, Dynamic, FixedArray, Handle, HandleScope, Heap, HeapRef, Map, MapKind,
-    MaybeWeakVal, Object, PrototypeInfo, Smi, Value, WeakFixedArray, WeakFixedArrayInit,
+    Cell, CellInit, FixedArray, Handle, HandleScope, Heap, HeapRef, Map, MapKind, MaybeWeakVal,
+    Object, PrototypeInfo, Smi, Value, WeakFixedArray, WeakFixedArrayInit,
 };
 use core::sync::atomic::Ordering;
 
@@ -391,14 +391,14 @@ fn register_user(heap: &mut Heap, info: Handle<'_, PrototypeInfo>, child: Handle
     loop {
         let live = {
             let info_ref = info.get(heap);
-            let child_word = child.get(heap).erase();
+            let child_map = child.get(heap);
             match info_ref.prototype_users(heap) {
                 None => 0,
                 Some(users) => {
                     let mut live = 0;
                     for i in 0..users.len() {
                         if let Some(u) = users.get(heap, i).as_strong() {
-                            if u.ptr_eq(child_word) {
+                            if u.ptr_eq(child_map) {
                                 return;
                             }
                             live += 1;
@@ -409,17 +409,17 @@ fn register_user(heap: &mut Heap, info: Handle<'_, PrototypeInfo>, child: Handle
             }
         };
         let published = heap.allocate_token_enter_heap(
-            WeakFixedArray::<Dynamic>::layout_for(live + 1),
+            WeakFixedArray::<Map>::layout_for(live + 1),
             |token, heap| {
                 let info_ref = info.get(heap);
                 let expected = info_ref.prototype_users.load_word(Ordering::Acquire);
                 let current = info_ref.prototype_users.decode(heap, expected);
-                let child_word = child.get(heap).erase();
+                let child_map = child.get(heap);
                 let mut words = Vec::with_capacity(live + 1);
                 if let Some(users) = current {
                     for i in 0..users.len() {
                         if let Some(u) = users.get(heap, i).as_strong() {
-                            if u.ptr_eq(child_word) {
+                            if u.ptr_eq(child_map) {
                                 token.discard_remaining();
                                 return true;
                             }
@@ -431,8 +431,9 @@ fn register_user(heap: &mut Heap, info: Handle<'_, PrototypeInfo>, child: Handle
                         }
                     }
                 }
-                words.push(child_word.as_weak());
-                let arr = token.allocate::<WeakFixedArray>(WeakFixedArrayInit { values: &words });
+                words.push(child_map.as_weak());
+                let arr =
+                    token.allocate::<WeakFixedArray<Map>>(WeakFixedArrayInit { values: &words });
                 token.discard_remaining();
                 info_ref
                     .prototype_users
@@ -464,11 +465,7 @@ fn walk_dependents(
     };
     path.push(id);
     for i in 0..users.len() {
-        let Some(user) = users
-            .get(heap, i)
-            .as_strong()
-            .and_then(|v| v.get_as::<Map>(heap))
-        else {
+        let Some(user) = users.get(heap, i).as_strong() else {
             continue;
         };
         let multi = user.is_multi_parent();

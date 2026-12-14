@@ -67,36 +67,42 @@ static NANO_TIME_ORIGIN: OnceLock<Instant> = OnceLock::new();
 
 /// Install the `thread` and `atomic` primitives.
 pub fn install(vm: &mut VM) -> Result<(), SetupError> {
-    let thread_new_platform_index = vm.register_leaf_native(thread_new_platform);
-    let thread_new_virtual_index = vm.register_leaf_native(thread_new_virtual);
-    let thread_start_index = vm.register_leaf_native(thread_start);
-    let thread_join_index = vm.register_leaf_native(thread_join);
-    let thread_is_alive_index = vm.register_leaf_native(thread_is_alive);
-    let thread_name_index = vm.register_leaf_native(thread_name);
-    let thread_id_index = vm.register_leaf_native(thread_id);
-    let thread_current_index = vm.register_leaf_native(thread_current);
-    let thread_interrupt_index = vm.register_leaf_native(thread_interrupt);
-    let thread_is_interrupted_index = vm.register_leaf_native(thread_is_interrupted);
-    let thread_mount_index = vm.register_native(thread_mount);
-    let thread_park_index = vm.register_leaf_native(thread_park);
-    let thread_unpark_index = vm.register_leaf_native(thread_unpark);
-    let thread_nano_time_index = vm.register_leaf_native(thread_nano_time);
-    let thread_is_ready_index = vm.register_leaf_native(thread_is_ready);
-    let thread_sleep_index = vm.register_leaf_native(thread_sleep);
-    let thread_yield_index = vm.register_leaf_native(thread_yield);
-    let thread_available_processors_index = vm.register_leaf_native(thread_available_processors);
-    let thread_drain_wake_index = vm.register_leaf_native(thread_drain_wake);
+    let new_platform = vm.register_leaf_native(thread_new_platform);
+    let park = vm.register_leaf_native(thread_park);
+    let mount = vm.register_native(thread_mount);
+    let thread_leaf_methods = vm.register_leaf_methods([
+        ("start", thread_start, 0),
+        ("join", thread_join, 0),
+        ("isAlive", thread_is_alive, 0),
+        ("name", thread_name, 0),
+        ("threadId", thread_id, 0),
+        ("newVirtual", thread_new_virtual, 2),
+        ("current", thread_current, 0),
+        ("unpark", thread_unpark, 0),
+        ("nanoTime", thread_nano_time, 0),
+        ("isReady", thread_is_ready, 0),
+        ("interruptNow", thread_interrupt, 0),
+        ("isInterrupted", thread_is_interrupted, 0),
+        ("sleep", thread_sleep, 1),
+        ("yield", thread_yield, 0),
+        ("availableProcessors", thread_available_processors, 0),
+        ("drainWake", thread_drain_wake, 0),
+    ]);
     let atomic_i64_new_index = vm.register_leaf_native(atomic_i64_new);
-    let atomic_i64_load_index = vm.register_leaf_native(atomic_i64_load);
-    let atomic_i64_store_index = vm.register_leaf_native(atomic_i64_store);
-    let atomic_i64_swap_index = vm.register_leaf_native(atomic_i64_swap);
-    let atomic_i64_compare_exchange_index = vm.register_leaf_native(atomic_i64_compare_exchange);
-    let atomic_i64_add_index = vm.register_leaf_native(atomic_i64_add);
+    let atomic_i64_methods = vm.register_leaf_methods([
+        ("load", atomic_i64_load, 0),
+        ("store", atomic_i64_store, 1),
+        ("swap", atomic_i64_swap, 1),
+        ("compareExchange", atomic_i64_compare_exchange, 2),
+        ("add", atomic_i64_add, 1),
+    ]);
     let atomic_ref_new_index = vm.register_leaf_native(atomic_ref_new);
-    let atomic_ref_load_index = vm.register_leaf_native(atomic_ref_load);
-    let atomic_ref_store_index = vm.register_leaf_native(atomic_ref_store);
-    let atomic_ref_swap_index = vm.register_leaf_native(atomic_ref_swap);
-    let atomic_ref_compare_exchange_index = vm.register_leaf_native(atomic_ref_compare_exchange);
+    let atomic_ref_methods = vm.register_leaf_methods([
+        ("load", atomic_ref_load, 0),
+        ("store", atomic_ref_store, 1),
+        ("swap", atomic_ref_swap, 1),
+        ("compareExchange", atomic_ref_compare_exchange, 2),
+    ]);
 
     let mut thread = vm.attach();
     thread.handle_scope(|thread_vm, heap, state, scope| {
@@ -118,194 +124,25 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
         };
 
         let thread_prototype = make_prototype(heap);
-        Object::install_method(
+        Object::install_methods(
             thread_vm,
             heap,
             &scope,
             thread_prototype,
-            "start",
-            thread_start_index,
-            0,
+            &thread_leaf_methods,
         );
-        Object::install_method(
+        Object::install_methods(
             thread_vm,
             heap,
             &scope,
             thread_prototype,
-            "join",
-            thread_join_index,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            thread_prototype,
-            "isAlive",
-            thread_is_alive_index,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            thread_prototype,
-            "name",
-            thread_name_index,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            thread_prototype,
-            "threadId",
-            thread_id_index,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            thread_prototype,
-            "new",
-            thread_new_platform_index,
-            2,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            thread_prototype,
-            "newPlatform",
-            thread_new_platform_index,
-            2,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            thread_prototype,
-            "newVirtual",
-            thread_new_virtual_index,
-            2,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            thread_prototype,
-            "current",
-            thread_current_index,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            thread_prototype,
-            "mount",
-            thread_mount_index,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            thread_prototype,
-            "park",
-            thread_park_index,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            thread_prototype,
-            "parkNanos",
-            thread_park_index,
-            1,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            thread_prototype,
-            "unpark",
-            thread_unpark_index,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            thread_prototype,
-            "nanoTime",
-            thread_nano_time_index,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            thread_prototype,
-            "isReady",
-            thread_is_ready_index,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            thread_prototype,
-            "interruptNow",
-            thread_interrupt_index,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            thread_prototype,
-            "isInterrupted",
-            thread_is_interrupted_index,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            thread_prototype,
-            "sleep",
-            thread_sleep_index,
-            1,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            thread_prototype,
-            "yield",
-            thread_yield_index,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            thread_prototype,
-            "availableProcessors",
-            thread_available_processors_index,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            thread_prototype,
-            "drainWake",
-            thread_drain_wake_index,
-            0,
+            &[
+                ("new", new_platform, 2),
+                ("newPlatform", new_platform, 2),
+                ("mount", mount, 0),
+                ("park", park, 0),
+                ("parkNanos", park, 1),
+            ],
         );
 
         let map = heap.known().thread_object_map.get_handle(heap, &scope);
@@ -313,50 +150,12 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
         m.prototype.set(heap, m, thread_prototype.get(heap).erase());
 
         let atomic_prototype = make_prototype(heap);
-        Object::install_method(
+        Object::install_methods(
             thread_vm,
             heap,
             &scope,
             atomic_prototype,
-            "load",
-            atomic_i64_load_index,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            atomic_prototype,
-            "store",
-            atomic_i64_store_index,
-            1,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            atomic_prototype,
-            "swap",
-            atomic_i64_swap_index,
-            1,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            atomic_prototype,
-            "compareExchange",
-            atomic_i64_compare_exchange_index,
-            2,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            atomic_prototype,
-            "add",
-            atomic_i64_add_index,
-            1,
+            &atomic_i64_methods,
         );
 
         let map = heap.known().atomic_i64_map.get_handle(heap, &scope);
@@ -364,41 +163,12 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
         m.prototype.set(heap, m, atomic_prototype.get(heap).erase());
 
         let atomic_ref_prototype = make_prototype(heap);
-        Object::install_method(
+        Object::install_methods(
             thread_vm,
             heap,
             &scope,
             atomic_ref_prototype,
-            "load",
-            atomic_ref_load_index,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            atomic_ref_prototype,
-            "store",
-            atomic_ref_store_index,
-            1,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            atomic_ref_prototype,
-            "swap",
-            atomic_ref_swap_index,
-            1,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            atomic_ref_prototype,
-            "compareExchange",
-            atomic_ref_compare_exchange_index,
-            2,
+            &atomic_ref_methods,
         );
         let map = heap.known().atomic_ref_map.get_handle(heap, &scope);
         let m = map.get(heap);
@@ -422,26 +192,19 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
         let main_object = scope
             .cast::<Object>(heap, main.get(heap).erase())
             .expect("main thread object");
-        Object::install_data(
-            thread_vm,
-            heap,
-            &scope,
-            main_object,
-            "prototype",
-            thread_prototype.erase(),
-            SlotFlags::DATA,
-        );
-        Object::install_data(
-            thread_vm,
-            heap,
-            &scope,
-            main_object,
-            "parent",
-            thread_prototype.erase(),
-            SlotFlags::DATA,
-        );
-        let main = main.get(heap);
-        state.set_thread_object(main);
+        for name in ["prototype", "parent"] {
+            Object::install_data(
+                thread_vm,
+                heap,
+                &scope,
+                main_object,
+                name,
+                thread_prototype.erase(),
+                SlotFlags::DATA,
+            );
+        }
+        state.set_thread_object(main.get(heap));
+
         let atomic_i64 = make_prototype(heap);
         Object::install_method(
             thread_vm,
@@ -481,24 +244,20 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             SlotFlags::DATA,
         );
         let atomic_namespace = make_prototype(heap);
-        Object::install_data(
-            thread_vm,
-            heap,
-            &scope,
-            atomic_namespace,
-            "AtomicI64",
-            atomic_i64.erase(),
-            SlotFlags::DATA,
-        );
-        Object::install_data(
-            thread_vm,
-            heap,
-            &scope,
-            atomic_namespace,
-            "AtomicRef",
-            atomic_ref.erase(),
-            SlotFlags::DATA,
-        );
+        for (name, value) in [
+            ("AtomicI64", atomic_i64.erase()),
+            ("AtomicRef", atomic_ref.erase()),
+        ] {
+            Object::install_data(
+                thread_vm,
+                heap,
+                &scope,
+                atomic_namespace,
+                name,
+                value,
+                SlotFlags::DATA,
+            );
+        }
         let primitives = KetteTools::primitives(heap, thread_vm.interner(), &scope)
             .expect("KetteTools primitives are installed before threading");
         for (name, value) in [
@@ -778,22 +537,17 @@ fn run_thread(vm: VM, task_state: Arc<ThreadState>, runtime: RuntimeId) {
     task_state.handle_scope(|scope| {
         let callable = {
             let (_, heap, state) = thread.split();
-            state
-                .thread_object(heap)
-                .and_then(|object| object.erase().get_as::<ThreadObject>(heap))
-                .and_then(|object| {
-                    let target = object.as_ref().target(heap);
-                    scope.cast::<Object>(heap, target)
-                })
+            state.thread_object(heap).and_then(|object| {
+                let target = object.as_ref().target(heap);
+                scope.cast::<Object>(heap, target)
+            })
         };
         if let Some(callable) = callable
             && thread.execute(callable, &[], runtime).is_err()
         {
             let (_, heap, state) = thread.split();
             if let Some(exception) = state.take_pending_exception_value(heap)
-                && let Some(object) = state
-                    .thread_object(heap)
-                    .and_then(|object| object.erase().get_as::<ThreadObject>(heap))
+                && let Some(object) = state.thread_object(heap)
             {
                 object.as_ref().set_exception(heap, exception);
             }
@@ -820,9 +574,7 @@ fn thread_join<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResul
         if object.get(heap).state(heap) == ThreadStatus::New {
             return Ok(vm.known().undefined.get(heap).erase());
         }
-        let current = state
-            .thread_object(heap)
-            .and_then(|object| object.erase().get_as::<ThreadObject>(heap));
+        let current = state.thread_object(heap);
         let current_virtual = current.is_some_and(|thread| thread.is_virtual(heap));
         let current = current.map(|thread| scope.handle(thread));
         if current_virtual {
@@ -916,7 +668,6 @@ fn thread_park<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResul
     } = ctx;
     let has_task = state
         .thread_object(heap)
-        .and_then(|object| object.erase().get_as::<ThreadObject>(heap))
         .is_some_and(|object| state_for(vm, heap, object).is_some());
     if !has_task {
         bail!(heap, state, VmError::InvalidOperandType);
@@ -1159,9 +910,7 @@ fn thread_sleep<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResu
         bail!(heap, state, VmError::InvalidTimeValue);
     }
     let total = Duration::from_millis(millis as u64);
-    let current = state
-        .thread_object(heap)
-        .and_then(|object| object.erase().get_as::<ThreadObject>(heap));
+    let current = state.thread_object(heap);
     if let Some(current) = current
         && current.as_ref().is_interrupted(heap)
     {
@@ -1176,7 +925,6 @@ fn thread_sleep<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResu
             let heap = &*heap;
             state
                 .thread_object(heap)
-                .and_then(|object| object.erase().get_as::<ThreadObject>(heap))
                 .is_some_and(|current| current.as_ref().is_interrupted(heap))
         };
         if interrupted {
@@ -1197,9 +945,7 @@ fn thread_yield<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, _args: Args) -> VmRes
         vm, heap, state, ..
     } = ctx;
     let suspended = {
-        let current = state
-            .thread_object(heap)
-            .and_then(|object| object.erase().get_as::<ThreadObject>(heap));
+        let current = state.thread_object(heap);
         if let Some(current) = current
             && current.as_ref().is_virtual(heap)
             && state.is_frame_active()

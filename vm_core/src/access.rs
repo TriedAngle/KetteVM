@@ -9,11 +9,10 @@ use crate::prototype::Prototype;
 use crate::proxy::Proxy;
 use crate::transition::{Edit, Resolved, Row, Slots, Transition};
 use crate::{
-    AccessorInfo, AccessorPair, Args, CallInfo, DETAILS_CONFIGURABLE, DenseString, Dynamic,
-    ElementsKind, FixedArray, Handle, HandleScope, Heap, HeapRef, HostCtx, Key, LanguageMode, Map,
-    MapKind, Name, NameDictionary, NativeIndex, Object, PartialDescriptor, PropertyDescriptor,
-    Realm, Result, SetApplied, SlotFlags, SlotName, Smi, Symbol, ThreadState, VM, Value, VmError,
-    bail,
+    AccessorInfo, AccessorPair, Args, CallInfo, DenseString, Dynamic, ElementsKind, FixedArray,
+    Handle, HandleScope, Heap, HeapRef, HostCtx, Key, LanguageMode, Map, MapKind, Name,
+    NameDictionary, NativeIndex, Object, PartialDescriptor, PropertyDescriptor, Realm, Result,
+    SetApplied, SlotFlags, SlotName, Smi, Symbol, ThreadState, VM, Value, VmError, bail,
 };
 
 pub const MAX_FAST_PROPERTIES: usize = 1024;
@@ -567,8 +566,7 @@ impl Object {
                     .allocate_handle::<AccessorPair>((get, set), scope)
                     .erase(),
             };
-            let table =
-                NameDictionary::insert(heap, scope, &dict, name, value, desc.flags().bits() as i64);
+            let table = NameDictionary::insert(heap, scope, &dict, name, value, desc.flags());
             if table.get(heap) != dict.get(heap) {
                 receiver
                     .get(heap)
@@ -686,7 +684,7 @@ impl Object {
                 let obj = receiver.get(heap);
                 if let Some(dict) = obj.element_dictionary(heap) {
                     if let Some(entry) = dict.find(heap, i) {
-                        if dict.details_at(heap, entry) & DETAILS_CONFIGURABLE == 0 {
+                        if !dict.details_at(heap, entry).is_configurable() {
                             return Ok(false);
                         }
                         dict.delete(heap, i);
@@ -714,7 +712,7 @@ impl Object {
                     let Some(entry) = dict.find(heap, name) else {
                         return Ok(true);
                     };
-                    if dict.details_at(heap, entry) & DETAILS_CONFIGURABLE == 0 {
+                    if !dict.details_at(heap, entry).is_configurable() {
                         return Ok(false);
                     }
                     dict.delete(heap, name);
@@ -1420,7 +1418,7 @@ fn define_own_apply<'s>(
                     .erase(),
             };
             dict.get(heap)
-                .set_entry(heap, entry, value.get(heap), full.flags().bits() as i64);
+                .set_entry(heap, entry, value.get(heap), full.flags());
             Prototype::invalidate(heap, target.receiver.get(heap).map(heap), MapKind::NONE);
             true
         }

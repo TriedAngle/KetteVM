@@ -1,3 +1,4 @@
+pub mod bit_program;
 pub mod emit;
 pub mod plan;
 

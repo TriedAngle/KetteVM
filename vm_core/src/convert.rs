@@ -1,7 +1,7 @@
 use crate::{
-    DenseString, Dynamic, Float, Handle, HandleScope, Heap, HeapObject, HeapRef, Map, MapKind,
-    Object, Result, StringData, StringRef, Symbol, ThreadState, Utf8String, VM, Value, VmError,
-    WellKnown, bail, flatten,
+    DenseString, Dynamic, ExternalString, Float, Handle, HandleScope, Heap, HeapObject, HeapRef,
+    Map, MapKind, Object, Result, StringData, StringRef, Symbol, ThreadState, Utf8String, VM,
+    Value, VmError, WellKnown, bail, flatten,
 };
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -13,12 +13,20 @@ pub enum WrapperKind {
 
 impl WrapperKind {
     pub fn classify(heap: &Heap, roots: &WellKnown, v: Value<'_>) -> Option<WrapperKind> {
-        if v.is_smi() || v.get_as::<Float>(heap).is_some() {
+        if v.is_smi() {
+            return Some(WrapperKind::Number);
+        }
+        if v == roots.true_object.get(heap) || v == roots.false_object.get(heap) {
+            return Some(WrapperKind::Boolean);
+        }
+        let obj = v.as_heap_object()?.with_map(heap);
+        if obj.cast::<Float>().is_some() {
             Some(WrapperKind::Number)
-        } else if StringRef::try_from(heap, v).is_some() {
+        } else if obj.cast::<DenseString>().is_some()
+            || obj.cast::<Utf8String>().is_some()
+            || obj.cast::<ExternalString>().is_some()
+        {
             Some(WrapperKind::String)
-        } else if v == roots.true_object.get(heap) || v == roots.false_object.get(heap) {
-            Some(WrapperKind::Boolean)
         } else {
             None
         }

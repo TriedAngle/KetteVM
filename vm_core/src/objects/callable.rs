@@ -3,7 +3,7 @@ use crate::JitEntry;
 use crate::{
     Code, DenseString, EdgeVisitable, FeedbackVector, FixedArray, GcAlloc, GcObject, GcSlot,
     GcType, Handle, HandlerTable, Header, Heap, HeapRef, LanguageMode, Map, Name, NativeIndex,
-    ObjectVtable, RawValue, Smi, StrongPayload, Value, Visitor, Word,
+    ObjectVtable, RawValue, Smi, StrongPayload, Visitor, Word,
 };
 use core::alloc::Layout;
 use core::cell::Cell;
@@ -38,19 +38,18 @@ impl CallableFlags {
         register_count: usize,
         formal_min: usize,
         kind: FunctionKind,
-        mode: u8,
+        mode: LanguageMode,
         tail_callable: bool,
         needs_bind_this: bool,
     ) -> Self {
         debug_assert!(register_count <= u16::MAX as usize);
         debug_assert!((1..=u16::MAX as usize).contains(&formal_min));
         debug_assert!((kind as u64) <= 0xf);
-        debug_assert!(mode <= 0x3);
         Self(
             (register_count as u64 & Self::REGISTER_COUNT_MASK)
                 | ((formal_min as u64 & 0xffff) << Self::FORMAL_MIN_SHIFT)
                 | ((kind as u64 & 0xf) << Self::KIND_SHIFT)
-                | ((mode as u64 & 0x3) << Self::MODE_SHIFT)
+                | (((mode as u64) & 0x3) << Self::MODE_SHIFT)
                 | if tail_callable {
                     Self::TAIL_CALLABLE
                 } else {
@@ -101,8 +100,8 @@ impl CallableFlags {
     }
 
     #[inline(always)]
-    pub fn mode(self) -> u8 {
-        ((self.0 & Self::MODE_MASK) >> Self::MODE_SHIFT) as u8
+    pub fn mode(self) -> LanguageMode {
+        LanguageMode::from_bits(((self.0 & Self::MODE_MASK) >> Self::MODE_SHIFT) as u8)
     }
 
     #[inline(always)]
@@ -248,7 +247,7 @@ pub struct CallableInfoObject {
     /// The entry lives outside the moving heap and is never visited.
     #[cfg(feature = "jit")]
     pub jit_entry: AtomicPtr<JitEntry>,
-    pub name: GcSlot,
+    pub name: GcSlot<Option<DenseString>>,
     /// Frame facts, language mode, kind and tail-callability.
     pub flags: Cell<CallableFlags>,
     /// JS-visible `length`, constructor slot estimate and source unit.
@@ -330,14 +329,17 @@ pub enum CallableInfoInit<'a> {
         register_count: usize,
         handlers: Option<Handle<'a, HandlerTable>>,
         expected_slots: usize,
-        mode: u8,
+        mode: LanguageMode,
         tail_callable: bool,
         needs_bind_this: bool,
         source_unit: u32,
         source_span: bytecode::SourceSpan,
     },
     /// A native function backed by the VM's NativeRegistry.
-    Native { index: NativeIndex, mode: u8 },
+    Native {
+        index: NativeIndex,
+        mode: LanguageMode,
+    },
 }
 
 static CALLABLE_INFO_VTABLE: ObjectVtable = ObjectVtable::new::<CallableInfoObject>(
@@ -423,8 +425,7 @@ impl GcAlloc for CallableInfoObject {
         #[cfg(feature = "jit")]
         self.jit_entry
             .store(core::ptr::null_mut(), Ordering::Relaxed);
-        self.name
-            .init_value(heap.known().the_hole.get(heap).erase());
+        self.name.clear(heap);
     }
 
     fn layout(&self) -> Layout {
@@ -504,7 +505,7 @@ impl CallableInfoObject {
 
     #[inline(always)]
     pub fn mode(&self) -> LanguageMode {
-        LanguageMode::from_mode(self.flags.get().mode())
+        self.flags.get().mode()
     }
 
     #[inline(always)]
@@ -558,27 +559,20 @@ impl CallableInfoObject {
     }
 
     /// Bind a name without changing the function's `length`/`kind`.
-    pub fn set_name(&self, heap: &Heap, name: Option<Value<'_>>) {
-        self.name.set(
-            heap,
-            self,
-            name.unwrap_or_else(|| heap.known().the_hole.get(heap).erase()),
-        );
+    #[inline(always)]
+    pub fn set_name(&self, heap: &Heap, name: Option<HeapRef<'_, DenseString>>) {
+        self.name.set(heap, self, name);
     }
 
     pub fn set_metadata_full(
         &self,
         heap: &Heap,
-        name: Option<Value<'_>>,
+        name: Option<HeapRef<'_, DenseString>>,
         formal_parameter_count: usize,
         formal_length: usize,
         kind: FunctionKind,
     ) {
-        self.name.set(
-            heap,
-            self,
-            name.unwrap_or_else(|| heap.known().the_hole.get(heap).erase()),
-        );
+        self.name.set(heap, self, name);
         self.flags.set(
             self.flags
                 .get()
@@ -615,11 +609,8 @@ impl CallableInfoObject {
         self.feedback.get(heap)
     }
 
-    pub fn name<'a>(&self, heap: &'a Heap) -> Option<Value<'a>> {
-        self.name
-            .get(heap)
-            .get_as::<DenseString>(heap)
-            .map(|name| name.erase())
+    pub fn name<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, DenseString>> {
+        self.name.get(heap)
     }
 
     /// Decode a constant-pool property name.

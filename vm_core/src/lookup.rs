@@ -330,7 +330,7 @@ fn probe_holder<'h>(heap: &'h Heap, at: Value<'h>, key: &Key<'h>) -> Option<Hit<
             if let Some(dict) = o.element_dictionary(heap)
                 && let Some(entry) = dict.find(heap, i)
             {
-                let flags = SlotFlags::new(dict.details_at(heap, entry) as u64);
+                let flags = dict.details_at(heap, entry);
                 let kind = if flags.is_accessor() {
                     PropertyKind::Accessor(
                         dict.value_at(heap, entry)
@@ -368,7 +368,7 @@ fn probe_holder<'h>(heap: &'h Heap, at: Value<'h>, key: &Key<'h>) -> Option<Hit<
                     .property_dictionary(heap)
                     .expect("slow object has a property dictionary");
                 if let Some(entry) = dict.find(heap, name) {
-                    let flags = SlotFlags::new(dict.details_at(heap, entry) as u64);
+                    let flags = dict.details_at(heap, entry);
                     let kind = if flags.is_accessor() {
                         PropertyKind::Accessor(
                             dict.value_at(heap, entry)

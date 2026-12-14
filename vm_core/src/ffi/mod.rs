@@ -13,11 +13,10 @@ pub use callback::callback;
 pub use error::{FfiError, FfiResult};
 pub use ty::{Abi, TypeError, TypeId, TypeKind, TypeRegistry};
 
-use crate::objects::FLAG_VARIADIC;
 use crate::{
     AccessorInfo, AccessorInfoInit, CValue, DenseString, EdgeVisitable, FixedArray, GcSlot, Handle,
     HandleScope, Heap, HeapRef, Map, MapInit, MapKind, NativeIndex, Object, SharedVM, SlotFlags,
-    Smi, TypeInfo, TypeInfoInit, VM, Visitor,
+    Smi, TypeFlags, TypeInfo, TypeInfoInit, VM, Visitor,
 };
 use libffi::middle::{Cif, Type};
 use std::sync::Mutex;
@@ -27,13 +26,15 @@ pub struct FfiTypes {
     slots: [GcSlot<Option<TypeInfo>>; TypeKind::BUILTIN_COUNT],
 }
 
-impl FfiTypes {
-    pub fn uninit() -> Self {
+impl Default for FfiTypes {
+    fn default() -> Self {
         Self {
             slots: std::array::from_fn(|_| GcSlot::new_none()),
         }
     }
+}
 
+impl FfiTypes {
     pub fn get<'h>(&self, heap: &'h Heap, id: TypeId) -> Option<HeapRef<'h, TypeInfo>> {
         self.slots.get(id.index()).and_then(|slot| slot.get(heap))
     }
@@ -44,8 +45,10 @@ impl FfiTypes {
             .expect("builtin FFI type id")
             .init_some(ty);
     }
+}
 
-    pub fn visit_edges(&self, visitor: &mut dyn Visitor) {
+impl EdgeVisitable for FfiTypes {
+    fn visit_edges(&self, visitor: &mut dyn Visitor) {
         for slot in &self.slots {
             visitor.visit(slot.as_raw());
         }
@@ -157,7 +160,7 @@ impl FfiState {
                     id: TypeId::from_i64(index as i64),
                     size,
                     align,
-                    flags: 0,
+                    flags: TypeFlags::empty(),
                     name: None,
                     pointee: None,
                     element: None,
@@ -415,7 +418,7 @@ pub fn cif_for_signature(heap: &Heap, signature: HeapRef<'_, TypeInfo>) -> FfiRe
     } else {
         lower(heap, result)?
     };
-    let variadic = signature.flags() & FLAG_VARIADIC != 0;
+    let variadic = signature.is_variadic();
     Ok(build_cif(lowered, params.len(), lowered_result, variadic))
 }
 
@@ -432,7 +435,7 @@ fn build_cif(lowered: Vec<Type>, fixed: usize, result: Type, variadic: bool) -> 
 /// passed directly or inside a pointer/aggregate). Variadic signatures are
 /// conservatively reentrant.
 pub fn signature_may_reenter(heap: &Heap, signature: HeapRef<'_, TypeInfo>) -> bool {
-    if signature.flags() & FLAG_VARIADIC != 0 {
+    if signature.is_variadic() {
         return true;
     }
     let Some(params) = signature.params(heap) else {

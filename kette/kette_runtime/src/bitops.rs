@@ -1,6 +1,9 @@
+use crate::KetteRuntime;
+use crate::bit_array::{BitArray, BitArrayInit};
+use kette_compiler::bit_program::{self, SegmentFlags, SegmentKind, SizeForm};
 use vm_core::{
-    Args, BitArray, BitArrayInit, CallInfo, Dynamic, FixedByteArray, Float, Handle, HeapRef,
-    HostCtx, Smi, Utf8String, Value, VmError, bail, bit_program,
+    Args, CallInfo, Dynamic, FixedByteArray, Float, Handle, HeapRef, HostCtx, Smi, Utf8String, VM,
+    Value, VmError, bail,
 };
 
 /// A bit source for construction: a `BitArray` or raw byte storage.
@@ -206,9 +209,26 @@ fn float_from_bits(raw: u64, bits: usize) -> Option<f64> {
     }
 }
 
-fn inline<'a>(heap: &'a mut vm_core::Heap, bytes: &[u8], bit_len: usize) -> Value<'a> {
-    heap.allocate::<BitArray>(BitArrayInit::Inline { bytes, bit_len })
+fn inline<'a>(
+    vm: &VM,
+    heap: &'a mut vm_core::Heap,
+    state: &vm_core::ThreadState,
+    bytes: &[u8],
+    bit_len: usize,
+) -> Value<'a> {
+    state.handle_scope(|scope| {
+        let map = vm
+            .runtime::<KetteRuntime>()
+            .known
+            .bit_array_map
+            .get_handle(heap, &scope);
+        heap.allocate::<BitArray>(BitArrayInit::Inline {
+            map,
+            bytes,
+            bit_len,
+        })
         .erase()
+    })
 }
 
 fn source_of<'a>(heap: &'a vm_core::Heap, value: Value<'a>) -> Option<Source<'a>> {
@@ -230,7 +250,9 @@ pub fn bit_build<'a>(
     _call: CallInfo<'_>,
     args: Args,
 ) -> vm_core::Result<Value<'a>> {
-    let HostCtx { heap, state, .. } = ctx;
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
     let program = match args
         .get_handle(heap, 0)
         .get(heap)
@@ -250,7 +272,7 @@ pub fn bit_build<'a>(
         arg += 1;
         if matches!(
             segment.kind,
-            bit_program::KIND_UTF8 | bit_program::KIND_UTF16 | bit_program::KIND_UTF32
+            SegmentKind::Utf8 | SegmentKind::Utf16 | SegmentKind::Utf32
         ) {
             let Some(codepoint) = value.get(heap).to_i64() else {
                 bail!(heap, state, VmError::InvalidOperandType)
@@ -258,10 +280,10 @@ pub fn bit_build<'a>(
             let Ok(codepoint) = u32::try_from(codepoint) else {
                 bail!(heap, state, VmError::InvalidOperandType)
             };
-            let little = segment.flags & bit_program::FLAG_LITTLE != 0;
+            let little = segment.flags.contains(SegmentFlags::LITTLE);
             let encoded = match segment.kind {
-                bit_program::KIND_UTF8 => builder.push_utf8(codepoint),
-                bit_program::KIND_UTF16 => builder.push_utf16(codepoint, little),
+                SegmentKind::Utf8 => builder.push_utf8(codepoint),
+                SegmentKind::Utf16 => builder.push_utf16(codepoint, little),
                 _ => builder.push_utf32(codepoint, little),
             };
             if !encoded {
@@ -271,10 +293,10 @@ pub fn bit_build<'a>(
         }
         let source = source_of(heap, value.get(heap));
         let bits = match segment.size_form {
-            bit_program::SIZE_DEFAULT => match segment.kind {
-                bit_program::KIND_INTEGER => 8 * segment.unit as usize,
-                bit_program::KIND_FLOAT => 64,
-                bit_program::KIND_BINARY | bit_program::KIND_BITSTRING => {
+            SizeForm::Default => match segment.kind {
+                SegmentKind::Integer => 8 * segment.unit as usize,
+                SegmentKind::Float => 64,
+                SegmentKind::Binary | SegmentKind::Bitstring => {
                     let Some(source) = source else {
                         bail!(heap, state, VmError::InvalidOperandType)
                     };
@@ -286,48 +308,45 @@ pub fn bit_build<'a>(
                 }
                 _ => bail!(heap, state, VmError::InvalidOperandType),
             },
-            bit_program::SIZE_LITERAL => segment.size as usize * segment.unit as usize,
-            bit_program::SIZE_ARG => {
+            SizeForm::Literal => segment.size as usize * segment.unit as usize,
+            SizeForm::Arg => {
                 let Some(units) = size_arg(args, heap, &mut arg) else {
                     bail!(heap, state, VmError::InvalidOperandType)
                 };
                 units * segment.unit as usize
             }
-            _ => bail!(heap, state, VmError::InvalidOperandType),
+            SizeForm::Capture => bail!(heap, state, VmError::InvalidOperandType),
         };
+        let little = segment.flags.contains(SegmentFlags::LITTLE);
         match segment.kind {
-            bit_program::KIND_FLOAT => {
+            SegmentKind::Float => {
                 let Some(value) = value.get(heap).as_number(heap) else {
                     bail!(heap, state, VmError::InvalidOperandType)
                 };
-                if !builder.push_float(value, bits, segment.flags & bit_program::FLAG_LITTLE != 0) {
+                if !builder.push_float(value, bits, little) {
                     bail!(heap, state, VmError::InvalidOperandType)
                 }
             }
-            bit_program::KIND_INTEGER => {
+            SegmentKind::Integer => {
                 let Some(value) = value.get(heap).to_i64() else {
                     bail!(heap, state, VmError::InvalidOperandType)
                 };
                 if bits > 64 {
                     bail!(heap, state, VmError::IntegerOverflow)
                 }
-                if segment.flags & bit_program::FLAG_LITTLE != 0 && bits % 8 != 0 {
+                if little && bits % 8 != 0 {
                     bail!(heap, state, VmError::InvalidOperandType)
                 }
-                builder.push_int(
-                    value as u64,
-                    bits,
-                    segment.flags & bit_program::FLAG_LITTLE != 0,
-                );
+                builder.push_int(value as u64, bits, little);
             }
-            bit_program::KIND_BINARY | bit_program::KIND_BITSTRING => {
+            SegmentKind::Binary | SegmentKind::Bitstring => {
                 let Some(source) = source else {
                     bail!(heap, state, VmError::InvalidOperandType)
                 };
                 if bits > source.bit_len(heap) {
                     bail!(heap, state, VmError::InvalidOperandType)
                 }
-                if segment.kind == bit_program::KIND_BINARY && bits % 8 != 0 {
+                if segment.kind == SegmentKind::Binary && bits % 8 != 0 {
                     bail!(heap, state, VmError::InvalidOperandType)
                 }
                 builder.push_source(heap, source, bits);
@@ -335,7 +354,7 @@ pub fn bit_build<'a>(
             _ => bail!(heap, state, VmError::InvalidOperandType),
         }
     }
-    Ok(inline(heap, &builder.bytes, builder.bits))
+    Ok(inline(vm, heap, state, &builder.bytes, builder.bits))
 }
 
 fn capture_value(
@@ -452,7 +471,9 @@ pub fn bit_match<'a>(
     _call: CallInfo<'_>,
     args: Args,
 ) -> vm_core::Result<Value<'a>> {
-    let HostCtx { heap, state, .. } = ctx;
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
     let program = match args
         .get_handle(heap, 1)
         .get(heap)
@@ -476,30 +497,31 @@ pub fn bit_match<'a>(
         let mut captures: Vec<Handle<'_, Dynamic>> = Vec::new();
         let mut cursor = 0usize;
         while let Some(segment) = decoder.next() {
+            let little = segment.flags.contains(SegmentFlags::LITTLE);
+            let capture = segment.flags.contains(SegmentFlags::CAPTURE);
             if matches!(
                 segment.kind,
-                bit_program::KIND_UTF8 | bit_program::KIND_UTF16 | bit_program::KIND_UTF32
+                SegmentKind::Utf8 | SegmentKind::Utf16 | SegmentKind::Utf32
             ) {
-                let little = segment.flags & bit_program::FLAG_LITTLE != 0;
                 let decoded = match segment.kind {
-                    bit_program::KIND_UTF8 => decode_utf8(subject, heap, cursor, bit_len),
-                    bit_program::KIND_UTF16 => decode_utf16(subject, heap, cursor, bit_len, little),
+                    SegmentKind::Utf8 => decode_utf8(subject, heap, cursor, bit_len),
+                    SegmentKind::Utf16 => decode_utf16(subject, heap, cursor, bit_len, little),
                     _ => decode_utf32(subject, heap, cursor, bit_len, little),
                 };
                 let Some((codepoint, consumed)) = decoded else {
                     return heap.known().null.get(heap).erase();
                 };
-                if segment.flags & bit_program::FLAG_CAPTURE != 0 {
+                if capture {
                     captures.push(scope.handle(Smi::new(codepoint as i64).into_value()));
                 }
                 cursor += consumed;
                 continue;
             }
             let bits = match segment.size_form {
-                bit_program::SIZE_DEFAULT => match segment.kind {
-                    bit_program::KIND_INTEGER => 8 * segment.unit as usize,
-                    bit_program::KIND_FLOAT => 64,
-                    bit_program::KIND_BINARY | bit_program::KIND_BITSTRING => {
+                SizeForm::Default => match segment.kind {
+                    SegmentKind::Integer => 8 * segment.unit as usize,
+                    SegmentKind::Float => 64,
+                    SegmentKind::Binary | SegmentKind::Bitstring => {
                         let remaining = bit_len.saturating_sub(cursor);
                         if remaining % segment.unit as usize != 0 {
                             return heap.known().null.get(heap).erase();
@@ -508,8 +530,8 @@ pub fn bit_match<'a>(
                     }
                     _ => return heap.known().null.get(heap).erase(),
                 },
-                bit_program::SIZE_LITERAL => segment.size as usize * segment.unit as usize,
-                bit_program::SIZE_CAPTURE => {
+                SizeForm::Literal => segment.size as usize * segment.unit as usize,
+                SizeForm::Capture => {
                     let Some(value) = capture_value(heap, &captures, segment.size) else {
                         return heap.known().null.get(heap).erase();
                     };
@@ -518,7 +540,7 @@ pub fn bit_match<'a>(
                     }
                     value as usize * segment.unit as usize
                 }
-                bit_program::SIZE_ARG => {
+                SizeForm::Arg => {
                     let Some(value) = args
                         .get_handle(heap, segment.size as usize)
                         .get(heap)
@@ -531,34 +553,33 @@ pub fn bit_match<'a>(
                     }
                     value as usize * segment.unit as usize
                 }
-                _ => return heap.known().null.get(heap).erase(),
             };
             if cursor + bits > bit_len {
                 return heap.known().null.get(heap).erase();
             }
             match segment.kind {
-                bit_program::KIND_FLOAT => {
+                SegmentKind::Float => {
                     if !matches!(bits, 16 | 32 | 64) {
                         return heap.known().null.get(heap).erase();
                     }
                     let mut raw = subject.get(heap).as_ref().read_bits(heap, cursor, bits);
-                    if segment.flags & bit_program::FLAG_LITTLE != 0 {
+                    if little {
                         if bits % 8 != 0 {
                             return heap.known().null.get(heap).erase();
                         }
                         raw = swap_bytes(raw, bits);
                     }
-                    if segment.flags & bit_program::FLAG_FLOAT_LITERAL != 0 {
+                    if segment.flags.contains(SegmentFlags::FLOAT_LITERAL) {
                         let literal = f64::from_bits(segment.literal);
                         if float_bits(literal, bits) != Some(raw) {
                             return heap.known().null.get(heap).erase();
                         }
-                    } else if segment.flags & bit_program::FLAG_LITERAL != 0
+                    } else if segment.flags.contains(SegmentFlags::LITERAL)
                         && raw != segment.literal
                     {
                         return heap.known().null.get(heap).erase();
                     }
-                    if segment.flags & bit_program::FLAG_CAPTURE != 0 {
+                    if capture {
                         let Some(value) = float_from_bits(raw, bits) else {
                             return heap.known().null.get(heap).erase();
                         };
@@ -566,12 +587,12 @@ pub fn bit_match<'a>(
                         captures.push(scope.handle(value.erase()));
                     }
                 }
-                bit_program::KIND_INTEGER => {
+                SegmentKind::Integer => {
                     if bits > 64 {
                         return heap.known().null.get(heap).erase();
                     }
                     let raw = subject.get(heap).as_ref().read_bits(heap, cursor, bits);
-                    let raw = if segment.flags & bit_program::FLAG_LITTLE != 0 {
+                    let raw = if little {
                         if bits % 8 != 0 {
                             return heap.known().null.get(heap).erase();
                         }
@@ -580,7 +601,7 @@ pub fn bit_match<'a>(
                         raw
                     };
                     let mut value = raw;
-                    if segment.flags & bit_program::FLAG_SIGNED != 0 && bits > 0 && bits < 64 {
+                    if segment.flags.contains(SegmentFlags::SIGNED) && bits > 0 && bits < 64 {
                         let sign = 1u64 << (bits - 1);
                         if raw & sign != 0 {
                             value = raw | (!0u64 << bits);
@@ -591,29 +612,35 @@ pub fn bit_match<'a>(
                     } else {
                         (1u64 << bits) - 1
                     };
-                    if segment.flags & bit_program::FLAG_LITERAL != 0
+                    if segment.flags.contains(SegmentFlags::LITERAL)
                         && (raw & mask) != (segment.literal & mask)
                     {
                         return heap.known().null.get(heap).erase();
                     }
-                    if segment.flags & bit_program::FLAG_CAPTURE != 0 {
+                    if capture {
                         if !Smi::in_range(value as i64) {
                             return heap.known().null.get(heap).erase();
                         }
                         captures.push(scope.handle(Smi::new(value as i64).into_value()));
                     }
                 }
-                bit_program::KIND_BINARY | bit_program::KIND_BITSTRING => {
-                    if segment.kind == bit_program::KIND_BINARY && bits % 8 != 0 {
+                SegmentKind::Binary | SegmentKind::Bitstring => {
+                    if segment.kind == SegmentKind::Binary && bits % 8 != 0 {
                         return heap.known().null.get(heap).erase();
                     }
-                    if segment.flags & bit_program::FLAG_CAPTURE != 0 {
+                    if capture {
                         let origin = {
-                            let root = subject.get(heap).root(heap);
+                            let root = BitArray::root(subject.get(heap), heap);
                             scope.handle(root)
                         };
                         let offset = subject.get(heap).as_ref().bit_offset() + cursor;
+                        let map = vm
+                            .runtime::<KetteRuntime>()
+                            .known
+                            .bit_array_map
+                            .get_handle(heap, &scope);
                         let value = heap.allocate::<BitArray>(BitArrayInit::View {
+                            map,
                             origin,
                             bit_offset: offset,
                             bit_len: bits,
@@ -741,7 +768,9 @@ pub fn bit_at<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::
 }
 
 pub fn slice<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
-    let HostCtx { heap, state, .. } = ctx;
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
     state.handle_scope(move |scope| {
         let heap = &mut *heap;
         let Some(bits) = call.receiver.get(heap).get_as::<BitArray>(heap) else {
@@ -756,12 +785,18 @@ pub fn slice<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::R
             bail!(heap, state, VmError::InvalidOperandType);
         }
         let origin = {
-            let root = bits.get(heap).root(heap);
+            let root = BitArray::root(bits.get(heap), heap);
             scope.handle(root)
         };
         let offset = bits.get(heap).as_ref().bit_offset() + start as usize;
+        let map = vm
+            .runtime::<KetteRuntime>()
+            .known
+            .bit_array_map
+            .get_handle(heap, &scope);
         Ok(heap
             .allocate::<BitArray>(BitArrayInit::View {
+                map,
                 origin,
                 bit_offset: offset,
                 bit_len: (end - start) as usize,
@@ -771,17 +806,21 @@ pub fn slice<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::R
 }
 
 pub fn copy<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> vm_core::Result<Value<'a>> {
-    let HostCtx { heap, state, .. } = ctx;
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
     let Some(bits) = call.receiver.get(heap).get_as::<BitArray>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let bit_len = bits.as_ref().bit_len();
     let bytes = bits.as_ref().copy_bits(heap, 0, bit_len);
-    Ok(inline(heap, &bytes, bit_len))
+    Ok(inline(vm, heap, state, &bytes, bit_len))
 }
 
 pub fn concat<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
-    let HostCtx { heap, state, .. } = ctx;
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
     let Some(left) = call.receiver.get(heap).get_as::<BitArray>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
@@ -791,11 +830,13 @@ pub fn concat<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::
     let mut builder = BitBuilder::default();
     builder.push_source(heap, Source::Bits(left), left.as_ref().bit_len());
     builder.push_source(heap, Source::Bits(right), right.as_ref().bit_len());
-    Ok(inline(heap, &builder.bytes, builder.bits))
+    Ok(inline(vm, heap, state, &builder.bytes, builder.bits))
 }
 
 pub fn xor<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
-    let HostCtx { heap, state, .. } = ctx;
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
     let Some(left) = call.receiver.get(heap).get_as::<BitArray>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
@@ -810,7 +851,7 @@ pub fn xor<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Res
     for index in 0..bit_len {
         builder.push_bit(left.as_ref().bit_at(heap, index) ^ right.as_ref().bit_at(heap, index));
     }
-    Ok(inline(heap, &builder.bytes, builder.bits))
+    Ok(inline(vm, heap, state, &builder.bytes, builder.bits))
 }
 
 /// Bitwise equality used by the `==` operator.

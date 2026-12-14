@@ -533,8 +533,10 @@ fn stringify_value<'s, 'd>(
 }
 
 pub fn install(vm: &mut VM) -> std::result::Result<(), SetupError> {
-    let parse = vm.register_native(parse_native);
-    let stringify = vm.register_native(stringify_native);
+    let methods = vm.register_methods([
+        ("parse", parse_native, 2),
+        ("stringify", stringify_native, 3),
+    ]);
     let mut thread = vm.attach();
     thread.handle_scope(|vm, heap, _, scope| {
         let prototype = heap.known().object_prototype.get_handle(heap, &scope);
@@ -547,9 +549,7 @@ pub fn install(vm: &mut VM) -> std::result::Result<(), SetupError> {
             &scope,
         );
         let json = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
-        for (name, index, length) in [("parse", parse, 2u32), ("stringify", stringify, 3)] {
-            Object::install_method(vm, heap, &scope, json, name, index, length);
-        }
+        Object::install_methods(vm, heap, &scope, json, &methods);
         let global = heap.known().global_object.get_handle(heap, &scope);
         Object::install_data(
             vm,

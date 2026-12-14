@@ -1,30 +1,74 @@
 //! Shared varint segment encoding for the Kette compiler and `BitArray`
 //! build/match natives.
 
-pub const KIND_INTEGER: u8 = 0;
-pub const KIND_FLOAT: u8 = 1;
-pub const KIND_BINARY: u8 = 2;
-pub const KIND_BITSTRING: u8 = 3;
-pub const KIND_UTF8: u8 = 4;
-pub const KIND_UTF16: u8 = 5;
-pub const KIND_UTF32: u8 = 6;
+use bitflags::bitflags;
 
-pub const FLAG_CAPTURE: u8 = 0x08;
-pub const FLAG_SIGNED: u8 = 0x10;
-pub const FLAG_LITTLE: u8 = 0x20;
-pub const FLAG_LITERAL: u8 = 0x40;
-pub const FLAG_FLOAT_LITERAL: u8 = 0x80;
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SegmentKind {
+    #[default]
+    Integer = 0,
+    Float = 1,
+    Binary = 2,
+    Bitstring = 3,
+    Utf8 = 4,
+    Utf16 = 5,
+    Utf32 = 6,
+}
 
-pub const SIZE_DEFAULT: u8 = 0;
-pub const SIZE_LITERAL: u8 = 1;
-pub const SIZE_ARG: u8 = 2;
-pub const SIZE_CAPTURE: u8 = 3;
+impl SegmentKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Integer),
+            1 => Some(Self::Float),
+            2 => Some(Self::Binary),
+            3 => Some(Self::Bitstring),
+            4 => Some(Self::Utf8),
+            5 => Some(Self::Utf16),
+            6 => Some(Self::Utf32),
+            _ => None,
+        }
+    }
+}
+
+bitflags! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct SegmentFlags: u8 {
+        const CAPTURE = 0x08;
+        const SIGNED = 0x10;
+        const LITTLE = 0x20;
+        const LITERAL = 0x40;
+        const FLOAT_LITERAL = 0x80;
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SizeForm {
+    #[default]
+    Default = 0,
+    Literal = 1,
+    Arg = 2,
+    Capture = 3,
+}
+
+impl SizeForm {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Default),
+            1 => Some(Self::Literal),
+            2 => Some(Self::Arg),
+            3 => Some(Self::Capture),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Segment {
-    pub kind: u8,
-    pub flags: u8,
-    pub size_form: u8,
+    pub kind: SegmentKind,
+    pub flags: SegmentFlags,
+    pub size_form: SizeForm,
     pub size: u32,
     pub unit: u32,
     pub literal: u64,
@@ -51,11 +95,14 @@ pub fn encode(segments: &[Segment]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + segments.len() * 8);
     write_varint(&mut out, segments.len() as u32);
     for segment in segments {
-        out.push(segment.kind | segment.flags);
+        out.push((segment.kind as u8) | segment.flags.bits());
         write_varint(&mut out, segment.size_form as u32);
         write_varint(&mut out, segment.size);
         write_varint(&mut out, segment.unit);
-        if segment.flags & (FLAG_LITERAL | FLAG_FLOAT_LITERAL) != 0 {
+        if segment
+            .flags
+            .intersects(SegmentFlags::LITERAL | SegmentFlags::FLOAT_LITERAL)
+        {
             write_u64(&mut out, segment.literal);
         }
     }
@@ -86,18 +133,20 @@ impl<'a> Decoder<'a> {
         self.remaining -= 1;
         let kind_flags = *self.bytes.get(self.pos)?;
         self.pos += 1;
-        let size_form = self.varint()? as u8;
+        let kind = SegmentKind::from_u8(kind_flags & 0x07)?;
+        let flags = SegmentFlags::from_bits_truncate(kind_flags & !0x07);
+        let size_form = SizeForm::from_u8(self.varint()? as u8)?;
         let size = self.varint()?;
         let unit = self.varint()?;
         let mut literal = 0;
-        if kind_flags & (FLAG_LITERAL | FLAG_FLOAT_LITERAL) != 0 {
+        if flags.intersects(SegmentFlags::LITERAL | SegmentFlags::FLOAT_LITERAL) {
             let lo = self.varint()? as u64;
             let hi = self.varint()? as u64;
             literal = lo | (hi << 32);
         }
         Some(Segment {
-            kind: kind_flags & 0x07,
-            flags: kind_flags & !0x07,
+            kind,
+            flags,
             size_form,
             size,
             unit,

@@ -4,5 +4,6 @@ version = "0.1.0"
 edition.workspace = true
 
 [dependencies]
+bitflags = { workspace = true }
 libc = { workspace = true }
 vm_core = { path = "../vm_core" }

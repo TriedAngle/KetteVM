@@ -2,6 +2,7 @@ use crate::{
     Dynamic, EdgeVisitable, GcAlloc, GcObject, GcSlot, Handle, HandleScope, Header, Heap, HeapRef,
     Map, ObjectVtable, SlotFlags, Smi, Value, Visitor,
 };
+use bitflags::bitflags;
 use core::alloc::Layout;
 
 /// Sparse-array elements backing store: open-addressing hash table keyed by array index.
@@ -17,15 +18,14 @@ pub struct NumberDictionary {
 
 pub const ENTRY_WORDS: usize = 3;
 
-pub const DETAILS_ACCESSOR: i64 = SlotFlags::ACCESSOR.bits() as i64;
-pub const DETAILS_WRITABLE: i64 = SlotFlags::WRITABLE.bits() as i64;
-pub const DETAILS_CONFIGURABLE: i64 = SlotFlags::CONFIGURABLE.bits() as i64;
-pub const DETAILS_ENUMERABLE: i64 = SlotFlags::ENUMERABLE.bits() as i64;
-pub const DETAILS_DATA: i64 = DETAILS_WRITABLE | DETAILS_ENUMERABLE | DETAILS_CONFIGURABLE;
+bitflags! {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    struct DictFlags: i64 {
+        const SLOW_ELEMENTS = 1 << 0;
+        const ATTRIBUTE_ENTRIES = 1 << 1;
+    }
+}
 
-const FLAG_SLOW_ELEMENTS: i64 = 1;
-const FLAG_ATTRIBUTE_ENTRIES: i64 = 1 << 1;
-const FLAG_MASK: i64 = FLAG_SLOW_ELEMENTS | FLAG_ATTRIBUTE_ENTRIES;
 const MAX_KEY_SHIFT: i64 = 2;
 
 const REQUIRES_SLOW_LIMIT: usize = (1 << 29) - 1;
@@ -59,8 +59,12 @@ impl NumberDictionary {
         self.nod.to_smi_unchecked().value() as usize
     }
 
+    fn dict_flags(&self) -> DictFlags {
+        DictFlags::from_bits_truncate(self.flags.to_smi_unchecked().value())
+    }
+
     pub fn requires_slow_elements(&self) -> bool {
-        self.flags.to_smi_unchecked().value() & FLAG_SLOW_ELEMENTS != 0
+        self.dict_flags().contains(DictFlags::SLOW_ELEMENTS)
     }
 
     pub fn max_number_key(&self) -> usize {
@@ -68,13 +72,13 @@ impl NumberDictionary {
     }
 
     pub fn can_densify(&self) -> bool {
-        self.flags.to_smi_unchecked().value() & FLAG_MASK == 0
+        self.dict_flags().is_empty()
     }
 
-    fn set_flag(&self, _heap: &Heap, flag: i64) {
+    fn set_flag(&self, _heap: &Heap, flag: DictFlags) {
         let flags = self.flags.to_smi_unchecked().value();
-        if flags & flag == 0 {
-            self.flags.set_smi(Smi::new(flags | flag));
+        if flags & flag.bits() == 0 {
+            self.flags.set_smi(Smi::new(flags | flag.bits()));
         }
     }
 
@@ -85,12 +89,12 @@ impl NumberDictionary {
     }
 
     fn set_requires_slow_elements(&self, heap: &Heap) {
-        self.set_flag(heap, FLAG_SLOW_ELEMENTS);
+        self.set_flag(heap, DictFlags::SLOW_ELEMENTS);
     }
 
     pub fn note_index(&self, heap: &Heap, index: usize) {
         let flags = self.flags.to_smi_unchecked().value();
-        if flags & FLAG_SLOW_ELEMENTS != 0 {
+        if DictFlags::from_bits_truncate(flags).contains(DictFlags::SLOW_ELEMENTS) {
             return;
         }
         if index > REQUIRES_SLOW_LIMIT {
@@ -99,7 +103,7 @@ impl NumberDictionary {
         }
         let current = (flags >> MAX_KEY_SHIFT) as usize;
         if index > current {
-            let updated = (flags & FLAG_MASK) | ((index as i64) << MAX_KEY_SHIFT);
+            let updated = (flags & DictFlags::all().bits()) | ((index as i64) << MAX_KEY_SHIFT);
             self.flags.set_smi(Smi::new(updated));
         }
     }
@@ -134,15 +138,15 @@ impl NumberDictionary {
         self.value_slot(entry).get(heap)
     }
 
-    pub fn details_at(&self, heap: &Heap, entry: usize) -> i64 {
+    pub fn details_at(&self, heap: &Heap, entry: usize) -> SlotFlags {
         self.details_slot(entry)
             .get(heap)
             .to_i64()
-            .unwrap_or(DETAILS_DATA)
+            .map_or(SlotFlags::DATA, |bits| SlotFlags::new(bits as u64))
     }
 
     pub fn is_accessor_at(&self, heap: &Heap, entry: usize) -> bool {
-        self.details_at(heap, entry) & DETAILS_ACCESSOR != 0
+        self.details_at(heap, entry).is_accessor()
     }
 
     pub fn key_at(&self, heap: &Heap, entry: usize) -> Option<usize> {
@@ -209,7 +213,13 @@ impl NumberDictionary {
         nof + needed_free <= capacity
     }
 
-    pub fn set_in_place(&self, heap: &Heap, index: usize, value: Value<'_>, details: i64) -> bool {
+    pub fn set_in_place(
+        &self,
+        heap: &Heap,
+        index: usize,
+        value: Value<'_>,
+        details: SlotFlags,
+    ) -> bool {
         match self.find(heap, index) {
             Some(entry) => {
                 self.set_entry(heap, entry, value, details);
@@ -219,13 +229,13 @@ impl NumberDictionary {
         }
     }
 
-    pub fn set_entry(&self, heap: &Heap, entry: usize, value: Value<'_>, details: i64) {
-        if details != DETAILS_DATA {
-            self.set_flag(heap, FLAG_ATTRIBUTE_ENTRIES);
+    pub fn set_entry(&self, heap: &Heap, entry: usize, value: Value<'_>, details: SlotFlags) {
+        if details != SlotFlags::DATA {
+            self.set_flag(heap, DictFlags::ATTRIBUTE_ENTRIES);
         }
         self.value_slot(entry).set(heap, self, value);
         self.details_slot(entry)
-            .set(heap, self, Smi::new(details).into_value());
+            .set(heap, self, Smi::new(details.bits() as i64).into_value());
     }
 
     pub fn clone_shallow<'s>(
@@ -252,7 +262,7 @@ impl NumberDictionary {
             target.details_slot(entry).set(
                 heap,
                 target,
-                Smi::new(src.details_at(heap, entry)).into_value(),
+                Smi::new(src.details_at(heap, entry).bits() as i64).into_value(),
             );
         }
         clone
@@ -271,7 +281,7 @@ impl NumberDictionary {
             new.details_slot(target).set(
                 heap,
                 new,
-                Smi::new(self.details_at(heap, entry)).into_value(),
+                Smi::new(self.details_at(heap, entry).bits() as i64).into_value(),
             );
         }
         new.nof.set_smi(Smi::new(self.nof() as i64));
@@ -304,7 +314,7 @@ impl NumberDictionary {
         dict: &Handle<'s, NumberDictionary>,
         index: usize,
         value: Handle<'_, Dynamic>,
-        details: i64,
+        details: SlotFlags,
     ) -> Handle<'s, NumberDictionary> {
         let current = *dict;
         if current
@@ -322,9 +332,9 @@ impl NumberDictionary {
                 .set(heap, t, Smi::new(index as i64).into_value());
             t.value_slot(entry).set(heap, t, value.get(heap));
             t.details_slot(entry)
-                .set(heap, t, Smi::new(details).into_value());
-            if details != DETAILS_DATA {
-                t.set_flag(heap, FLAG_ATTRIBUTE_ENTRIES);
+                .set(heap, t, Smi::new(details.bits() as i64).into_value());
+            if details != SlotFlags::DATA {
+                t.set_flag(heap, DictFlags::ATTRIBUTE_ENTRIES);
             }
             let nof = t.nof() + 1;
             t.nof.set_smi(Smi::new(nof as i64));
@@ -348,7 +358,11 @@ impl NumberDictionary {
         true
     }
 
-    pub fn for_each_entry<'a>(&self, heap: &'a Heap, mut f: impl FnMut(usize, Value<'a>, i64)) {
+    pub fn for_each_entry<'a>(
+        &self,
+        heap: &'a Heap,
+        mut f: impl FnMut(usize, Value<'a>, SlotFlags),
+    ) {
         for entry in 0..self.capacity() {
             let Some(index) = self.key_at(heap, entry) else {
                 continue;

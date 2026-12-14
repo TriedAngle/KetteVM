@@ -11,43 +11,52 @@ use crate::{
 pub fn install(vm: &mut VM) -> Result<(), SetupError> {
     let ffi_call = vm.register_native(ffi_trampoline);
     let ffi_call_leaf = vm.register_leaf_native(ffi_trampoline);
-    let library = vm.register_native(ffi_library);
-    let cstring = vm.register_native(ffi_cstring);
-    let wstring = vm.register_native(ffi_wstring);
-    let string_at = vm.register_native(ffi_string_at);
-    let string = vm.register_native(ffi_string);
-    let wstring_at = vm.register_native(ffi_wstring_at);
-    let is_null = vm.register_native(ffi_is_null);
-    let pointer = vm.register_native(ffi_pointer);
-    let fn_type = vm.register_native(ffi_fn);
-    let callback = vm.register_native(ffi_callback);
-    let lib_fn = vm.register_native(library_fn);
-    let lib_symbol = vm.register_native(library_symbol);
-    let lib_close = vm.register_native(library_close);
-    let lib_path = vm.register_native(library_path);
-    let struct_type = vm.register_native(ffi_struct);
-    let enum_type = vm.register_native(ffi_enum);
-    let enum_value = vm.register_native(ffi_enum_value);
-    let enum_from_value = vm.register_native(ffi_enum_from_value);
-    let type_new = vm.register_native(c_type_new);
-    let type_callback = vm.register_native(type_callback);
-    let type_size = vm.register_native(c_type_size);
-    let type_align = vm.register_native(c_type_align);
-    let buffer_get = vm.register_native(c_value_get);
-    let buffer_set = vm.register_native(c_value_set);
-    let array_type = vm.register_native(ffi_array);
     let field_get = vm.register_native(c_value_field_get);
     let field_set = vm.register_native(c_value_field_set);
-    let value_copy = vm.register_native(c_value_copy);
-    let value_add = vm.register_native(c_value_add);
-    let value_cast = vm.register_native(c_value_cast);
-    let value_free = vm.register_native(c_value_free);
-    let value_dispose = vm.register_native(c_value_dispose);
-    let value_size = vm.register_native(c_value_size);
-    let type_wrap = vm.register_native(c_type_wrap);
-    let buffer = vm.register_native(ffi_buffer);
-    let read_bytes = vm.register_native(c_read_bytes);
-    let write_bytes = vm.register_native(c_write_bytes);
+    let enum_value = vm.register_native(ffi_enum_value);
+    let enum_from_value = vm.register_native(ffi_enum_from_value);
+    let buffer_get = vm.register_native(c_value_get);
+    let buffer_set = vm.register_native(c_value_set);
+
+    let library_methods = vm.register_methods([
+        ("fn", library_fn, 3),
+        ("symbol", library_symbol, 2),
+        ("close", library_close, 0),
+        ("path", library_path, 0),
+    ]);
+    let type_methods = vm.register_methods([
+        ("new", c_type_new, 0),
+        ("size", c_type_size, 0),
+        ("align", c_type_align, 0),
+        ("wrap", c_type_wrap, 1),
+        ("callback", type_callback, 1),
+    ]);
+    let buffer_methods = vm.register_methods([
+        ("copy", c_value_copy, 0),
+        ("add", c_value_add, 1),
+        ("cast", c_value_cast, 1),
+        ("free", c_value_free, 0),
+        ("dispose", c_value_dispose, 0),
+        ("size", c_value_size, 0),
+        ("read_bytes", c_read_bytes, 2),
+        ("write_bytes", c_write_bytes, 1),
+    ]);
+    let namespace_methods = vm.register_methods([
+        ("library", ffi_library, 1),
+        ("cstring", ffi_cstring, 1),
+        ("wstring", ffi_wstring, 1),
+        ("string_at", ffi_string_at, 1),
+        ("isNull", ffi_is_null, 1),
+        ("string", ffi_string, 2),
+        ("wstring_at", ffi_wstring_at, 1),
+        ("pointer", ffi_pointer, 1),
+        ("fn", ffi_fn, 2),
+        ("callback", ffi_callback, 3),
+        ("struct", ffi_struct, 1),
+        ("enum", ffi_enum, 2),
+        ("array", ffi_array, 2),
+        ("buffer", ffi_buffer, 1),
+    ]);
     let scalars: Vec<(&'static str, _, _)> = SCALAR_METHODS
         .iter()
         .map(|&(name, read, write)| (name, vm.register_native(read), vm.register_native(write)))
@@ -66,290 +75,63 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             .object_prototype
             .get_handle(heap, &scope)
             .erase();
+        let make_object = |heap: &mut Heap| {
+            let map = heap.allocate_handle::<Map>(
+                MapInit::object(
+                    MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                    &[],
+                    object_prototype,
+                ),
+                &scope,
+            );
+            scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY))
+        };
 
-        let prototype_map = heap.allocate_handle::<Map>(
-            MapInit::object(
-                MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                &[],
-                object_prototype.clone(),
-            ),
-            &scope,
-        );
-        let library_prototype =
-            scope.handle(heap.new_object(&scope, prototype_map, HandleSlice::EMPTY));
-        Object::install_method(thread_vm, heap, &scope, library_prototype, "fn", lib_fn, 3);
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            library_prototype,
-            "symbol",
-            lib_symbol,
-            2,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            library_prototype,
-            "close",
-            lib_close,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            library_prototype,
-            "path",
-            lib_path,
-            0,
-        );
-        {
-            let map = heap.known().foreign_library_map.get(heap);
-            map.prototype
-                .set(heap, map, library_prototype.get(heap).erase());
-        }
+        let library_prototype = make_object(heap);
+        Object::install_methods(thread_vm, heap, &scope, library_prototype, &library_methods);
+        let map = heap.known().foreign_library_map.get(heap);
+        map.prototype
+            .set(heap, map, library_prototype.get(heap).erase());
 
-        let type_prototype_map = heap.allocate_handle::<Map>(
-            MapInit::object(
-                MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                &[],
-                object_prototype.clone(),
-            ),
-            &scope,
-        );
-        let type_prototype =
-            scope.handle(heap.new_object(&scope, type_prototype_map, HandleSlice::EMPTY));
-        Object::install_method(thread_vm, heap, &scope, type_prototype, "new", type_new, 0);
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            type_prototype,
-            "size",
-            type_size,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            type_prototype,
-            "align",
-            type_align,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            type_prototype,
-            "wrap",
-            type_wrap,
-            1,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            type_prototype,
-            "callback",
-            type_callback,
-            1,
-        );
-        {
-            let map = heap.known().c_type_map.get(heap);
-            map.prototype
-                .set(heap, map, type_prototype.get(heap).erase());
-        }
+        let type_prototype = make_object(heap);
+        Object::install_methods(thread_vm, heap, &scope, type_prototype, &type_methods);
+        let map = heap.known().c_type_map.get(heap);
+        map.prototype
+            .set(heap, map, type_prototype.get(heap).erase());
 
-        let buffer_prototype_map = heap.allocate_handle::<Map>(
-            MapInit::object(
-                MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                &[],
-                object_prototype.clone(),
-            ),
-            &scope,
-        );
-        let buffer_prototype =
-            scope.handle(heap.new_object(&scope, buffer_prototype_map, HandleSlice::EMPTY));
-        Object::install_method(
+        let buffer_prototype = make_object(heap);
+        Object::install_methods(thread_vm, heap, &scope, buffer_prototype, &buffer_methods);
+        Object::install_methods(
             thread_vm,
             heap,
             &scope,
             buffer_prototype,
-            "copy",
-            value_copy,
-            0,
+            &[
+                ("get", buffer_get, 1),
+                ("[]", buffer_get, 1),
+                ("set", buffer_set, 2),
+                ("[]=", buffer_set, 2),
+            ],
         );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            buffer_prototype,
-            "get",
-            buffer_get,
-            1,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            buffer_prototype,
-            "[]",
-            buffer_get,
-            1,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            buffer_prototype,
-            "set",
-            buffer_set,
-            2,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            buffer_prototype,
-            "[]=",
-            buffer_set,
-            2,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            buffer_prototype,
-            "add",
-            value_add,
-            1,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            buffer_prototype,
-            "cast",
-            value_cast,
-            1,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            buffer_prototype,
-            "free",
-            value_free,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            buffer_prototype,
-            "dispose",
-            value_dispose,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            buffer_prototype,
-            "size",
-            value_size,
-            0,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            buffer_prototype,
-            "read_bytes",
-            read_bytes,
-            2,
-        );
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            buffer_prototype,
-            "write_bytes",
-            write_bytes,
-            1,
-        );
-        {
-            let map = heap.known().c_value_map.get(heap);
-            map.prototype
-                .set(heap, map, buffer_prototype.get(heap).erase());
-        }
+        let map = heap.known().c_value_map.get(heap);
+        map.prototype
+            .set(heap, map, buffer_prototype.get(heap).erase());
 
         for &(name, read, write) in &scalars {
-            let read_name = format!("read_{name}");
-            let write_name = format!("write_{name}");
-            Object::install_method(
+            Object::install_methods(
                 thread_vm,
                 heap,
                 &scope,
                 buffer_prototype,
-                &read_name,
-                read,
-                1,
-            );
-            Object::install_method(
-                thread_vm,
-                heap,
-                &scope,
-                buffer_prototype,
-                &write_name,
-                write,
-                2,
+                &[
+                    (&format!("read_{name}"), read, 1),
+                    (&format!("write_{name}"), write, 2),
+                ],
             );
         }
 
-        let namespace_map = heap.allocate_handle::<Map>(
-            MapInit::object(
-                MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                &[],
-                object_prototype.clone(),
-            ),
-            &scope,
-        );
-        let namespace = scope.handle(heap.new_object(&scope, namespace_map, HandleSlice::EMPTY));
-        Object::install_method(thread_vm, heap, &scope, namespace, "library", library, 1);
-        Object::install_method(thread_vm, heap, &scope, namespace, "cstring", cstring, 1);
-        Object::install_method(thread_vm, heap, &scope, namespace, "wstring", wstring, 1);
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            namespace,
-            "string_at",
-            string_at,
-            1,
-        );
-        Object::install_method(thread_vm, heap, &scope, namespace, "isNull", is_null, 1);
-        Object::install_method(thread_vm, heap, &scope, namespace, "string", string, 2);
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            namespace,
-            "wstring_at",
-            wstring_at,
-            1,
-        );
-        Object::install_method(thread_vm, heap, &scope, namespace, "pointer", pointer, 1);
-        Object::install_method(thread_vm, heap, &scope, namespace, "fn", fn_type, 2);
-        Object::install_method(thread_vm, heap, &scope, namespace, "callback", callback, 3);
-        Object::install_method(thread_vm, heap, &scope, namespace, "struct", struct_type, 1);
-        Object::install_method(thread_vm, heap, &scope, namespace, "enum", enum_type, 2);
-        Object::install_method(thread_vm, heap, &scope, namespace, "array", array_type, 2);
-        Object::install_method(thread_vm, heap, &scope, namespace, "buffer", buffer, 1);
+        let namespace = make_object(heap);
+        Object::install_methods(thread_vm, heap, &scope, namespace, &namespace_methods);
 
         for (name, id) in [
             ("void", TypeId::VOID),

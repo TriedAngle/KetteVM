@@ -1,25 +1,48 @@
+use bitflags::bitflags;
 use std::io;
 use vm_core::{
     Args, CallInfo, Errors, HandleSlice, Heap, HostCtx, KetteTools, Map, MapInit, MapKind, Object,
     Result as VmResult, SetupError, SlotFlags, Smi, VM, Value, VmError, bail,
 };
 
-pub const OP_ADD: i64 = 1;
-pub const OP_DEL: i64 = 2;
-pub const OP_MOD: i64 = 3;
+#[repr(i64)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PollOp {
+    Add = 1,
+    Del = 2,
+    Mod = 3,
+}
 
-pub const READABLE: i64 = 1;
-pub const WRITABLE: i64 = 2;
-pub const ERROR: i64 = 4;
-pub const HUP: i64 = 8;
+impl PollOp {
+    pub fn from_i64(value: i64) -> Option<Self> {
+        match value {
+            1 => Some(Self::Add),
+            2 => Some(Self::Del),
+            3 => Some(Self::Mod),
+            _ => None,
+        }
+    }
+}
+
+bitflags! {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct PollEvents: i64 {
+        const READABLE = 1 << 0;
+        const WRITABLE = 1 << 1;
+        const ERROR = 1 << 2;
+        const HUP = 1 << 3;
+    }
+}
 
 pub fn install(vm: &mut VM) -> Result<(), SetupError> {
-    let create = vm.register_native(poller_create);
-    let ctl = vm.register_native(poller_ctl);
-    let wait = vm.register_native(poller_wait);
-    let wake = vm.register_native(poller_wake);
-    let close = vm.register_native(poller_close);
-    let nonblocking = vm.register_native(poller_set_nonblocking);
+    let methods = vm.register_methods([
+        ("create", poller_create, 0),
+        ("ctl", poller_ctl, 5),
+        ("wait", poller_wait, 3),
+        ("wake", poller_wake, 2),
+        ("close", poller_close, 2),
+        ("setNonBlocking", poller_set_nonblocking, 1),
+    ]);
 
     let mut thread = vm.attach();
     thread.handle_scope(|vm, heap, _, scope| {
@@ -35,27 +58,16 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             &scope,
         );
         let namespace = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
-
-        let methods = [
-            ("create", create, 0),
-            ("ctl", ctl, 5),
-            ("wait", wait, 3),
-            ("wake", wake, 2),
-            ("close", close, 2),
-            ("setNonBlocking", nonblocking, 1),
-        ];
-        for (name, index, arity) in methods {
-            Object::install_method(vm, heap, &scope, namespace, name, index, arity);
-        }
+        Object::install_methods(vm, heap, &scope, namespace, &methods);
 
         let constants = [
-            ("add", OP_ADD),
-            ("del", OP_DEL),
-            ("mod", OP_MOD),
-            ("readable", READABLE),
-            ("writable", WRITABLE),
-            ("error", ERROR),
-            ("hup", HUP),
+            ("add", PollOp::Add as i64),
+            ("del", PollOp::Del as i64),
+            ("mod", PollOp::Mod as i64),
+            ("readable", PollEvents::READABLE.bits()),
+            ("writable", PollEvents::WRITABLE.bits()),
+            ("error", PollEvents::ERROR.bits()),
+            ("hup", PollEvents::HUP.bits()),
         ];
         for (name, value) in constants {
             let value = scope.handle(Smi::new(value).into_value());
@@ -133,10 +145,13 @@ fn poller_ctl<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult
             "poller.ctl expects a target fd"
         );
     };
-    let events = number(heap, args, 3).unwrap_or(0);
+    let events = PollEvents::from_bits_truncate(number(heap, args, 3).unwrap_or(0));
     let id = number(heap, args, 4).unwrap_or(0);
-    let status = imp::ctl(fd as i32, op, target as i32, events, id as u64)
-        .unwrap_or_else(|error| error.raw_os_error().unwrap_or(-1));
+    let status = match PollOp::from_i64(op) {
+        Some(op) => imp::ctl(fd as i32, op, target as i32, events, id as u64)
+            .unwrap_or_else(|error| error.raw_os_error().unwrap_or(-1)),
+        None => 0,
+    };
     Ok(Smi::new(status as i64).into_value())
 }
 
@@ -163,7 +178,7 @@ fn poller_wait<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResul
                 let mut values = Vec::with_capacity(events.len() * 2);
                 for (id, mask) in events {
                     values.push(Smi::new(id as i64).into_value());
-                    values.push(Smi::new(mask).into_value());
+                    values.push(Smi::new(mask.bits()).into_value());
                 }
                 let values = scope.stage(&values);
                 heap.new_array(&scope, values).erase()
@@ -239,7 +254,7 @@ fn poller_set_nonblocking<'h>(
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{ERROR, HUP, OP_ADD, OP_DEL, OP_MOD, READABLE, WRITABLE};
+    use super::{PollEvents, PollOp};
     use std::io;
 
     pub fn create() -> io::Result<(i32, i32)> {
@@ -268,24 +283,24 @@ mod imp {
         }
     }
 
-    fn mask(events: i64) -> u32 {
+    fn mask(events: PollEvents) -> u32 {
         let mut mask = 0;
-        if events & READABLE != 0 {
+        if events.contains(PollEvents::READABLE) {
             mask |= libc::EPOLLIN | libc::EPOLLRDHUP;
         }
-        if events & WRITABLE != 0 {
+        if events.contains(PollEvents::WRITABLE) {
             mask |= libc::EPOLLOUT;
         }
-        if events & ERROR != 0 {
+        if events.contains(PollEvents::ERROR) {
             mask |= libc::EPOLLERR;
         }
-        if events & HUP != 0 {
+        if events.contains(PollEvents::HUP) {
             mask |= libc::EPOLLHUP;
         }
         mask as u32
     }
 
-    fn arm(fd: i32, op: i32, target: i32, events: i64, id: u64) -> io::Result<()> {
+    fn arm(fd: i32, op: i32, target: i32, events: PollEvents, id: u64) -> io::Result<()> {
         let mut event = libc::epoll_event {
             events: mask(events) | libc::EPOLLET as u32,
             u64: id,
@@ -296,9 +311,9 @@ mod imp {
         Ok(())
     }
 
-    pub fn ctl(fd: i32, op: i64, target: i32, events: i64, id: u64) -> io::Result<i32> {
+    pub fn ctl(fd: i32, op: PollOp, target: i32, events: PollEvents, id: u64) -> io::Result<i32> {
         match op {
-            OP_ADD => {
+            PollOp::Add => {
                 if let Err(error) = arm(fd, libc::EPOLL_CTL_ADD, target, events, id) {
                     if error.raw_os_error() == Some(libc::EEXIST) {
                         arm(fd, libc::EPOLL_CTL_MOD, target, events, id)?;
@@ -307,7 +322,7 @@ mod imp {
                     }
                 }
             }
-            OP_MOD => {
+            PollOp::Mod => {
                 if let Err(error) = arm(fd, libc::EPOLL_CTL_MOD, target, events, id) {
                     if error.raw_os_error() == Some(libc::ENOENT) {
                         arm(fd, libc::EPOLL_CTL_ADD, target, events, id)?;
@@ -316,7 +331,7 @@ mod imp {
                     }
                 }
             }
-            OP_DEL => {
+            PollOp::Del => {
                 let status = unsafe {
                     libc::epoll_ctl(fd, libc::EPOLL_CTL_DEL, target, std::ptr::null_mut())
                 };
@@ -327,12 +342,11 @@ mod imp {
                     }
                 }
             }
-            _ => {}
         }
         Ok(0)
     }
 
-    pub fn wait(fd: i32, wake: i32, timeout: i64) -> io::Result<Vec<(u64, i64)>> {
+    pub fn wait(fd: i32, wake: i32, timeout: i64) -> io::Result<Vec<(u64, PollEvents)>> {
         let mut buffer: [libc::epoll_event; 128] = unsafe { std::mem::zeroed() };
         let timeout = if timeout < 0 {
             -1
@@ -361,22 +375,19 @@ mod imp {
                 }
                 continue;
             }
-            let mut result = 0;
+            let mut result = PollEvents::empty();
             let flags = event.events as i32;
             if flags & (libc::EPOLLIN | libc::EPOLLRDHUP) != 0 {
-                result |= READABLE;
+                result |= PollEvents::READABLE;
             }
             if flags & libc::EPOLLOUT != 0 {
-                result |= WRITABLE;
+                result |= PollEvents::WRITABLE;
             }
             if flags & libc::EPOLLERR != 0 {
-                result |= ERROR;
+                result |= PollEvents::ERROR | PollEvents::READABLE | PollEvents::WRITABLE;
             }
             if flags & libc::EPOLLHUP != 0 {
-                result |= HUP | READABLE | WRITABLE;
-            }
-            if flags & libc::EPOLLERR != 0 {
-                result |= READABLE | WRITABLE;
+                result |= PollEvents::HUP | PollEvents::READABLE | PollEvents::WRITABLE;
             }
             events.push((event.u64, result));
         }
@@ -415,7 +426,7 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{ERROR, HUP, OP_ADD, OP_DEL, OP_MOD, READABLE, WRITABLE};
+    use super::{PollEvents, PollOp};
     use std::io;
 
     const USER_IDENT: usize = 1;
@@ -454,31 +465,30 @@ mod imp {
         }
     }
 
-    pub fn ctl(fd: i32, op: i64, target: i32, events: i64, id: u64) -> io::Result<i32> {
+    pub fn ctl(fd: i32, op: PollOp, target: i32, events: PollEvents, id: u64) -> io::Result<i32> {
         let mut changes = Vec::with_capacity(2);
         match op {
-            OP_ADD | OP_MOD => {
+            PollOp::Add | PollOp::Mod => {
                 let flags = libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR;
-                if events & READABLE != 0 {
+                if events.contains(PollEvents::READABLE) {
                     changes.push(change(target, libc::EVFILT_READ, id, flags));
                 }
-                if events & WRITABLE != 0 {
+                if events.contains(PollEvents::WRITABLE) {
                     changes.push(change(target, libc::EVFILT_WRITE, id, flags));
                 }
             }
-            OP_DEL => {
+            PollOp::Del => {
                 let flags = libc::EV_DELETE;
                 changes.push(change(target, libc::EVFILT_READ, id, flags));
                 changes.push(change(target, libc::EVFILT_WRITE, id, flags));
             }
-            _ => {}
         }
         for change in &changes {
             let status =
                 unsafe { libc::kevent(fd, change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
             if status < 0 {
                 let error = io::Error::last_os_error();
-                if op != OP_DEL || error.raw_os_error() != Some(libc::ENOENT) {
+                if op != PollOp::Del || error.raw_os_error() != Some(libc::ENOENT) {
                     return Err(error);
                 }
             }
@@ -486,7 +496,7 @@ mod imp {
         Ok(0)
     }
 
-    pub fn wait(fd: i32, _wake: i32, timeout: i64) -> io::Result<Vec<(u64, i64)>> {
+    pub fn wait(fd: i32, _wake: i32, timeout: i64) -> io::Result<Vec<(u64, PollEvents)>> {
         let mut buffer: [libc::kevent; 128] = unsafe { std::mem::zeroed() };
         let timespec = if timeout < 0 {
             None
@@ -522,18 +532,18 @@ mod imp {
                 continue;
             }
             let id = event.udata as usize as u64;
-            let mut result = 0;
+            let mut result = PollEvents::empty();
             if event.filter == libc::EVFILT_READ {
-                result |= READABLE;
+                result |= PollEvents::READABLE;
             }
             if event.filter == libc::EVFILT_WRITE {
-                result |= WRITABLE;
+                result |= PollEvents::WRITABLE;
             }
             if event.flags & libc::EV_EOF != 0 {
-                result |= HUP | READABLE | WRITABLE;
+                result |= PollEvents::HUP | PollEvents::READABLE | PollEvents::WRITABLE;
             }
             if event.flags & libc::EV_ERROR != 0 {
-                result |= ERROR | READABLE | WRITABLE;
+                result |= PollEvents::ERROR | PollEvents::READABLE | PollEvents::WRITABLE;
             }
             events.push((id, result));
         }
@@ -568,6 +578,7 @@ mod imp {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod imp {
+    use super::{PollEvents, PollOp};
     use std::io;
 
     pub fn create() -> io::Result<(i32, i32)> {
@@ -577,14 +588,20 @@ mod imp {
         ))
     }
 
-    pub fn ctl(_fd: i32, _op: i64, _target: i32, _events: i64, _id: u64) -> io::Result<i32> {
+    pub fn ctl(
+        _fd: i32,
+        _op: PollOp,
+        _target: i32,
+        _events: PollEvents,
+        _id: u64,
+    ) -> io::Result<i32> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "poller is not implemented",
         ))
     }
 
-    pub fn wait(_fd: i32, _wake: i32, _timeout: i64) -> io::Result<Vec<(u64, i64)>> {
+    pub fn wait(_fd: i32, _wake: i32, _timeout: i64) -> io::Result<Vec<(u64, PollEvents)>> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "poller is not implemented",

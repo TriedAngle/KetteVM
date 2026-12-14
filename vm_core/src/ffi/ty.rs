@@ -1,9 +1,8 @@
 use crate::ffi::CallPlan;
 use crate::ffi::{FfiError, FfiResult};
-use crate::objects::FLAG_VARIADIC;
 use crate::{
     Atom, EdgeVisitable, FixedArray, GcSlot, Handle, HandleScope, Heap, HeapRef, MaybeWeak, Smi,
-    TypeInfo, TypeInfoInit, VM, Value, Visitor,
+    TypeFlags, TypeInfo, TypeInfoInit, VM, Value, Visitor,
 };
 use core::alloc::Layout;
 use std::collections::HashMap;
@@ -300,7 +299,7 @@ impl TypeRegistry {
                 id,
                 size: POINTER_SIZE,
                 align: POINTER_SIZE,
-                flags: 0,
+                flags: TypeFlags::empty(),
                 name: None,
                 pointee: Some(pointee.clone()),
                 element: None,
@@ -343,7 +342,7 @@ impl TypeRegistry {
                 id,
                 size: layout.size(),
                 align: layout.align(),
-                flags: 0,
+                flags: TypeFlags::empty(),
                 name: None,
                 pointee: None,
                 element: Some(element.clone()),
@@ -395,7 +394,11 @@ impl TypeRegistry {
                 id,
                 size: 0,
                 align: 1,
-                flags: if variadic { FLAG_VARIADIC } else { 0 },
+                flags: if variadic {
+                    TypeFlags::VARIADIC
+                } else {
+                    TypeFlags::empty()
+                },
                 name: None,
                 pointee: None,
                 element: None,
@@ -451,7 +454,7 @@ impl TypeRegistry {
                 id,
                 size: base_layout.size(),
                 align: base_layout.align(),
-                flags: 0,
+                flags: TypeFlags::empty(),
                 name: None,
                 pointee: None,
                 element: Some(base.clone()),
@@ -543,7 +546,7 @@ impl TypeRegistry {
                 id,
                 size: layout.size(),
                 align: layout.align(),
-                flags: 0,
+                flags: TypeFlags::empty(),
                 name: type_name,
                 pointee: None,
                 element: None,

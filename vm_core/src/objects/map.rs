@@ -1,9 +1,10 @@
 use crate::{
     Atom, AtomicGcSlot, Cell, DenseString, Dynamic, EdgeVisitable, ExternalString, FixedArray,
-    GcAlloc, GcObject, GcSlot, Handle, Header, Heap, HeapObject, HeapRef, MaybeWeak, MaybeWeakVal,
-    Name, NativeIndex, Object, ObjectVtable, PrototypeInfo, SlotName, Smi, StringRef, Symbol,
-    TransitionArray, Utf8String, Value, Visitor, WeakFixedArray, Word,
+    GcAlloc, GcObject, GcSlot, Handle, Header, Heap, HeapRef, MaybeWeak, MaybeWeakVal, Name,
+    NativeIndex, Object, ObjectVtable, PrototypeInfo, SlotName, Smi, StringRef, Symbol,
+    TransitionArray, Utf8String, Value, Visitor, WeakFixedArray, WithMap, Word,
 };
+use bitflags::bitflags;
 use core::alloc::Layout;
 use core::sync::atomic::Ordering;
 
@@ -36,6 +37,8 @@ unsafe impl Sync for Map {}
 
 impl Map {
     pub const NO_VALIDITY_CELL_SENTINEL: Smi = Smi::new(0);
+    const NO_VALIDITY_CELL: MaybeWeakVal<'static, Cell> =
+        unsafe { MaybeWeakVal::from_raw_unchecked(Self::NO_VALIDITY_CELL_SENTINEL.encode()) };
 
     /// Extra slots reserved beyond the parser's property estimate.
     pub const SLACK_MARGIN: usize = 8;
@@ -157,11 +160,8 @@ impl Map {
     }
 
     pub fn set_validity_cell_sentinel(&self, heap: &Heap) {
-        let sentinel = unsafe {
-            MaybeWeakVal::<Cell>::from_raw_unchecked(Map::NO_VALIDITY_CELL_SENTINEL.encode())
-        };
         self.prototype_validity_cell
-            .store(heap, self, sentinel, Ordering::Relaxed);
+            .store(heap, self, Self::NO_VALIDITY_CELL, Ordering::Relaxed);
     }
 
     fn data_ptr(&self) -> *mut SlotDescriptor {
@@ -329,11 +329,8 @@ impl GcAlloc for Map {
                     .as_maybe_weak(),
             );
         } else {
-            let sentinel = unsafe {
-                MaybeWeakVal::<Cell>::from_raw_unchecked(Map::NO_VALIDITY_CELL_SENTINEL.encode())
-            };
             self.prototype_validity_cell
-                .set_relaxed(heap, &*self, sentinel);
+                .set_relaxed(heap, &*self, Self::NO_VALIDITY_CELL);
         }
         self.prototype_info.clear(heap);
         for (i, (name, flags, value)) in config.descriptors.iter().enumerate() {
@@ -398,181 +395,153 @@ impl ElementsKind {
     }
 }
 
-/// Per-map metadata, one word laid out in byte lanes:
-///
-/// - byte 0 (bits 0..7): the `ObjectKind` instance type
-/// - byte 1 (bits 8..15): capability flags (see below)
-/// - byte 2 (bits 16..23): the `ElementsKind` storage kind
-/// - bit 24: named-properties mode
-///
-/// Constructor implies callable. Every callable object's slot 0 is its
-/// `CallableInfoObject`; native functions carry their registry index in
-/// that info's `function_data`.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct MapKind(u64);
+bitflags! {
+    /// Per-map capability and layout bitflags (byte 0: layout/receiver bits,
+    /// byte 1: capability flags, byte 2: embedded `ElementsKind`, bit 24+: misc).
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    #[repr(transparent)]
+    pub struct MapKind: u64 {
+        const NONE = 0;
+
+        // Core layout and receiver capability bits (0..7).
+        const BIT_RECEIVER = 1 << 0;
+        const BIT_OBJECT_LAYOUT = 1 << 1;
+        const BIT_ARRAY = 1 << 2;
+        const BIT_PROXY = 1 << 3;
+        const BIT_ODDBALL = 1 << 4;
+        const BIT_CUSTOM_CALLABLE = 1 << 5;
+        const BIT_SUBTYPE = 1 << 6;
+
+        /// Receiver with non-`Object` Rust layout (e.g. `AtomicI64Object`, `AtomicRefObject`).
+        const RECEIVER = Self::BIT_RECEIVER.bits();
+        /// Ordinary JS/Kette `Object` receiver.
+        const OBJECT = Self::BIT_RECEIVER.bits() | Self::BIT_OBJECT_LAYOUT.bits();
+        /// ECMAScript Array exotic object (`Object` layout + array length semantics).
+        const ARRAY = Self::BIT_RECEIVER.bits() | Self::BIT_OBJECT_LAYOUT.bits() | Self::BIT_ARRAY.bits();
+        /// ECMAScript Proxy exotic object (`ProxyObject` layout).
+        const PROXY = Self::BIT_RECEIVER.bits() | Self::BIT_PROXY.bits();
+        /// Sentinel / oddball heap value (`undefined`, `null`, booleans, the hole; `Object` layout, not a receiver).
+        const ODDBALL = Self::BIT_OBJECT_LAYOUT.bits() | Self::BIT_ODDBALL.bits();
+        /// Subtype with `Object` prefix layout plus extra trailing Rust fields (e.g. `CValue`, `ThreadObject`).
+        const OBJECT_SUBTYPE = Self::BIT_RECEIVER.bits() | Self::BIT_OBJECT_LAYOUT.bits() | Self::BIT_SUBTYPE.bits();
+        /// Callable that dispatches via `ObjectVtable::call_target` / `callable_info`.
+        const CUSTOM_CALLABLE = Self::BIT_CUSTOM_CALLABLE.bits();
+
+        const EXTENDABLE = 1 << 8;
+        const CALLABLE = 1 << 9;
+        const CONSTRUCTOR = 1 << 10;
+        const UTF8 = 1 << 11;
+        const PRIMITIVE_WRAPPER = 1 << 12;
+        const CLASS_CONSTRUCTOR = 1 << 13;
+        const LATIN1 = 1 << 14;
+        const PROTOTYPE = 1 << 15;
+        /// Embedded 8-bit `ElementsKind` field in bits 16..24.
+        const ELEMENTS_BITS = 0xff << 16;
+        const PROPERTIES_DICTIONARY = 1 << 24;
+        const IMMUTABLE_PROTO = 1 << 25;
+        /// Date instances carry a [[DateValue]] in their first value slot.
+        const DATE = 1 << 26;
+        /// Error instances carry [[ErrorData]] (the `"Error"` builtin tag).
+        const ERROR = 1 << 27;
+        const BOUND = 1 << 28;
+        /// Arguments exotic object: slots[0] is `[[ParameterMap]]`.
+        const ARGUMENTS = 1 << 29;
+        /// The prototype slot is a Self-style parent-pair list.
+        const MULTI_PARENT = 1 << 30;
+        /// Some parent in the list is callable (monotonic).
+        const CALLABLE_PARENT = 1 << 31;
+        /// Normal keyed access `[]` is overridden.
+        const INDEXABLE = 1 << 32;
+
+        /// Flags indicating hidden VM internal slots stored in `Object::slots[0..k]`.
+        const INTERNAL_SLOTS = Self::CALLABLE.bits()
+            | Self::CLASS_CONSTRUCTOR.bits()
+            | Self::BOUND.bits()
+            | Self::ARGUMENTS.bits()
+            | Self::PRIMITIVE_WRAPPER.bits()
+            | Self::DATE.bits()
+            | Self::ERROR.bits();
+    }
+}
 
 impl MapKind {
-    pub const NONE: MapKind = MapKind(0);
-
-    // Core layout and receiver capability bits (0..7).
-    const BIT_RECEIVER: u64 = 1 << 0;
-    const BIT_OBJECT_LAYOUT: u64 = 1 << 1;
-    const BIT_ARRAY: u64 = 1 << 2;
-    const BIT_PROXY: u64 = 1 << 3;
-    const BIT_ODDBALL: u64 = 1 << 4;
-    const BIT_CUSTOM_CALLABLE: u64 = 1 << 5;
-    const BIT_SUBTYPE: u64 = 1 << 6;
-
-    /// Receiver with non-`Object` Rust layout (e.g. `AtomicI64Object`, `AtomicRefObject`).
-    pub const RECEIVER: MapKind = MapKind(Self::BIT_RECEIVER);
-    /// Ordinary JS/Kette `Object` receiver.
-    pub const OBJECT: MapKind = MapKind(Self::BIT_RECEIVER | Self::BIT_OBJECT_LAYOUT);
-    /// ECMAScript Array exotic object (`Object` layout + array length semantics).
-    pub const ARRAY: MapKind =
-        MapKind(Self::BIT_RECEIVER | Self::BIT_OBJECT_LAYOUT | Self::BIT_ARRAY);
-    /// ECMAScript Proxy exotic object (`ProxyObject` layout).
-    pub const PROXY: MapKind = MapKind(Self::BIT_RECEIVER | Self::BIT_PROXY);
-    /// Sentinel / oddball heap value (`undefined`, `null`, booleans, the hole; `Object` layout, not a receiver).
-    pub const ODDBALL: MapKind = MapKind(Self::BIT_OBJECT_LAYOUT | Self::BIT_ODDBALL);
-    /// Subtype with `Object` prefix layout plus extra trailing Rust fields (e.g. `CValue`, `ThreadObject`).
-    pub const OBJECT_SUBTYPE: MapKind =
-        MapKind(Self::BIT_RECEIVER | Self::BIT_OBJECT_LAYOUT | Self::BIT_SUBTYPE);
-    /// Callable that dispatches via `ObjectVtable::call_target` / `callable_info`.
-    pub const CUSTOM_CALLABLE: MapKind = MapKind(Self::BIT_CUSTOM_CALLABLE);
-
-    pub const EXTENDABLE: MapKind = MapKind(1 << 8);
-    pub const CALLABLE: MapKind = MapKind(1 << 9);
-    pub const CONSTRUCTOR: MapKind = MapKind(1 << 10);
-    pub const PRIMITIVE_WRAPPER: MapKind = MapKind(1 << 12);
-    pub const CLASS_CONSTRUCTOR: MapKind = MapKind(1 << 13);
-    /// Date instances carry a [[DateValue]] in their first value slot.
-    pub const DATE: MapKind = MapKind(1 << 26);
-    /// Error instances carry [[ErrorData]] (the `"Error"` builtin tag).
-    pub const ERROR: MapKind = MapKind(1 << 27);
-    pub const BOUND: MapKind = MapKind(1 << 28);
-    /// Arguments exotic object: slots[0] is `[[ParameterMap]]`.
-    pub const ARGUMENTS: MapKind = MapKind(1 << 29);
-
-    /// Flags indicating hidden VM internal slots stored in `Object::slots[0..k]`.
-    pub const INTERNAL_SLOTS: MapKind = MapKind(
-        Self::CALLABLE.0
-            | Self::CLASS_CONSTRUCTOR.0
-            | Self::BOUND.0
-            | Self::ARGUMENTS.0
-            | Self::PRIMITIVE_WRAPPER.0
-            | Self::DATE.0
-            | Self::ERROR.0,
-    );
-
-    pub const UTF8: MapKind = MapKind(1 << 11);
-    pub const LATIN1: MapKind = MapKind(1 << 14);
-    pub const PROTOTYPE: MapKind = MapKind(1 << 15);
-
     pub const ELEMENTS_SHIFT: u32 = 16;
-    pub const ELEMENTS_MASK: u64 = 0xff << Self::ELEMENTS_SHIFT;
-    pub const PROPERTIES_DICTIONARY: MapKind = MapKind(1 << 24);
-    pub const IMMUTABLE_PROTO: MapKind = MapKind(1 << 25);
-    /// The prototype slot is a Self-style parent-pair list.
-    pub const MULTI_PARENT: MapKind = MapKind(1 << 30);
-    /// Some parent in the list is callable (monotonic).
-    pub const CALLABLE_PARENT: MapKind = MapKind(1 << 31);
-    /// normal keyed access [] is overriden
-    pub const INDEXABLE: MapKind = MapKind(1 << 32);
+    pub const ELEMENTS_MASK: u64 = Self::ELEMENTS_BITS.bits();
 
+    const PLAIN_MASK: u64 = Self::BIT_RECEIVER.bits()
+        | Self::BIT_OBJECT_LAYOUT.bits()
+        | Self::BIT_ARRAY.bits()
+        | Self::BIT_PROXY.bits()
+        | Self::BIT_ODDBALL.bits()
+        | Self::BIT_SUBTYPE.bits();
+
+    const EXOTIC_MASK: u64 =
+        Self::PLAIN_MASK | Self::ARGUMENTS.bits() | Self::PRIMITIVE_WRAPPER.bits();
+
+    #[inline(always)]
     pub const fn new(bits: u64) -> Self {
-        Self(bits)
-    }
-
-    pub const fn bits(self) -> u64 {
-        self.0
-    }
-
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    pub const fn without(self, other: Self) -> Self {
-        Self(self.0 & !other.0)
-    }
-
-    pub const fn contains(self, flags: Self) -> bool {
-        self.0 & flags.0 == flags.0
+        Self::from_bits_retain(bits)
     }
 
     #[inline(always)]
     pub const fn is_extendable(self) -> bool {
-        self.0 & Self::EXTENDABLE.0 != 0
+        self.contains(Self::EXTENDABLE)
     }
 
     #[inline(always)]
     pub const fn has_object_layout(self) -> bool {
-        self.0 & Self::BIT_OBJECT_LAYOUT != 0
+        self.contains(Self::BIT_OBJECT_LAYOUT)
     }
 
     #[inline(always)]
     pub const fn is_array(self) -> bool {
-        self.0 & Self::BIT_ARRAY != 0
-    }
-
-    #[inline(always)]
-    pub const fn is_subtype(self) -> bool {
-        self.0 & Self::BIT_SUBTYPE != 0
+        self.contains(Self::BIT_ARRAY)
     }
 
     #[inline(always)]
     pub const fn is_custom_callable(self) -> bool {
-        self.0 & Self::BIT_CUSTOM_CALLABLE != 0
+        self.contains(Self::BIT_CUSTOM_CALLABLE)
     }
-
-    const PLAIN_MASK: u64 = Self::BIT_RECEIVER
-        | Self::BIT_OBJECT_LAYOUT
-        | Self::BIT_ARRAY
-        | Self::BIT_PROXY
-        | Self::BIT_ODDBALL
-        | Self::BIT_SUBTYPE;
-
-    const EXOTIC_MASK: u64 = Self::PLAIN_MASK | Self::ARGUMENTS.0 | Self::PRIMITIVE_WRAPPER.0;
 
     /// Plain `Object` map (exact `Object` struct, not an Array or subtype).
     #[inline(always)]
     pub const fn is_plain_object(self) -> bool {
-        self.0 & Self::PLAIN_MASK == Self::OBJECT.0
+        self.bits() & Self::PLAIN_MASK == Self::OBJECT.bits()
     }
 
     /// Plain `Object` or `Array` map (exact `Object` struct, not a subtype/Proxy/Oddball).
     #[inline(always)]
     pub const fn is_plain_object_or_array(self) -> bool {
-        (self.0 & (Self::PLAIN_MASK & !Self::BIT_ARRAY)) == Self::OBJECT.0
+        (self.bits() & (Self::PLAIN_MASK & !Self::BIT_ARRAY.bits())) == Self::OBJECT.bits()
     }
 
     /// Fast check for plain `Object` maps with no exotic MOP hooks.
     #[inline(always)]
     pub const fn is_ordinary_object(self) -> bool {
-        self.0 & Self::EXOTIC_MASK == Self::OBJECT.0
+        self.bits() & Self::EXOTIC_MASK == Self::OBJECT.bits()
     }
 
     /// Whether values with this map participate in property lookup.
     #[inline(always)]
     pub const fn is_receiver(self) -> bool {
-        self.0 & Self::BIT_RECEIVER != 0
+        self.contains(Self::BIT_RECEIVER)
     }
 
     #[inline(always)]
     pub const fn is_oddball(self) -> bool {
-        self.0 & Self::BIT_ODDBALL != 0
+        self.contains(Self::BIT_ODDBALL)
     }
 
     /// Whether this map is a Proxy.
     #[inline(always)]
     pub const fn is_proxy(self) -> bool {
-        self.0 & Self::BIT_PROXY != 0
+        self.contains(Self::BIT_PROXY)
     }
 
     /// The indexed-elements storage kind.
     #[inline(always)]
     pub const fn elements(self) -> ElementsKind {
-        match ((self.0 & Self::ELEMENTS_MASK) >> Self::ELEMENTS_SHIFT) as u8 {
+        match ((self.bits() & Self::ELEMENTS_MASK) >> Self::ELEMENTS_SHIFT) as u8 {
             0 => ElementsKind::Packed,
             1 => ElementsKind::Holey,
             2 => ElementsKind::PackedDouble,
@@ -584,7 +553,9 @@ impl MapKind {
 
     #[inline(always)]
     pub const fn with_elements(self, elements: ElementsKind) -> Self {
-        Self((self.0 & !Self::ELEMENTS_MASK) | ((elements as u64) << Self::ELEMENTS_SHIFT))
+        Self::from_bits_retain(
+            (self.bits() & !Self::ELEMENTS_MASK) | ((elements as u64) << Self::ELEMENTS_SHIFT),
+        )
     }
 
     #[inline(always)]
@@ -604,108 +575,106 @@ impl MapKind {
 
     #[inline(always)]
     pub const fn is_properties_dictionary(self) -> bool {
-        self.0 & Self::PROPERTIES_DICTIONARY.0 != 0
+        self.contains(Self::PROPERTIES_DICTIONARY)
     }
 
     #[inline(always)]
     pub const fn is_prototype(self) -> bool {
-        self.0 & Self::PROTOTYPE.0 != 0
+        self.contains(Self::PROTOTYPE)
     }
 
     /// Whether this map carries the immutable-prototype exotic bit.
     #[inline(always)]
     pub const fn is_immutable_prototype(self) -> bool {
-        self.0 & Self::IMMUTABLE_PROTO.0 != 0
+        self.contains(Self::IMMUTABLE_PROTO)
     }
 
     #[inline(always)]
     pub const fn is_callable(self) -> bool {
-        self.0 & Self::CALLABLE.0 != 0
+        self.contains(Self::CALLABLE)
     }
 
     #[inline(always)]
     pub const fn is_constructor(self) -> bool {
-        self.0 & Self::CONSTRUCTOR.0 != 0
+        self.contains(Self::CONSTRUCTOR)
     }
 
     #[inline(always)]
     pub const fn is_indexable(self) -> bool {
-        self.0 & Self::INDEXABLE.0 != 0
+        self.contains(Self::INDEXABLE)
     }
 
     #[inline(always)]
     pub const fn is_class_constructor(self) -> bool {
-        self.0 & Self::CLASS_CONSTRUCTOR.0 != 0
+        self.contains(Self::CLASS_CONSTRUCTOR)
     }
 
     #[inline(always)]
     pub const fn is_error(self) -> bool {
-        self.0 & Self::ERROR.0 != 0
+        self.contains(Self::ERROR)
     }
 
     #[inline(always)]
     pub const fn has_internal_slots(self) -> bool {
-        self.0 & Self::INTERNAL_SLOTS.0 != 0
+        self.intersects(Self::INTERNAL_SLOTS)
     }
 
     #[inline(always)]
     pub const fn is_bound(self) -> bool {
-        self.0 & Self::BOUND.0 != 0
+        self.contains(Self::BOUND)
     }
 
     #[inline(always)]
     pub const fn is_arguments(self) -> bool {
-        self.0 & Self::ARGUMENTS.0 != 0
+        self.contains(Self::ARGUMENTS)
     }
 }
 
-/// Descriptor flags. Data values live in the object's slots (the descriptor
-/// holds a Smi offset); accessors embed an `AccessorPair` or an `AccessorInfo`
-/// in the descriptor. Writability is the WRITABLE attribute bit — there is no
-/// separate const kind.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct SlotFlags(u64);
+bitflags! {
+    /// Descriptor flags. Data values live in the object's slots (the descriptor
+    /// holds a Smi offset); accessors embed an `AccessorPair` or an `AccessorInfo`
+    /// in the descriptor. Writability is the WRITABLE attribute bit — there is no
+    /// separate const kind.
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    pub struct SlotFlags: u64 {
+        const ACCESSOR = 1 << 0;
+        const WRITABLE = 1 << 1;
+        const CONFIGURABLE = 1 << 2;
+        const ENUMERABLE = 1 << 3;
+
+        /// Plain data slot: no attributes set.
+        const VALUE = 0;
+        /// Default data slot: writable, enumerable, configurable.
+        const DATA = Self::WRITABLE.bits() | Self::CONFIGURABLE.bits() | Self::ENUMERABLE.bits();
+        /// Builtin method slot: writable, non-enumerable, configurable.
+        const METHOD = Self::WRITABLE.bits() | Self::CONFIGURABLE.bits();
+    }
+}
 
 impl SlotFlags {
-    pub const ACCESSOR: SlotFlags = SlotFlags(1 << 0);
-    pub const WRITABLE: SlotFlags = SlotFlags(1 << 1);
-    pub const CONFIGURABLE: SlotFlags = SlotFlags(1 << 2);
-    pub const ENUMERABLE: SlotFlags = SlotFlags(1 << 3);
-
-    /// Plain data slot: no attributes set.
-    pub const VALUE: SlotFlags = SlotFlags(0);
-    /// Default data slot: writable, enumerable, configurable.
-    pub const DATA: SlotFlags =
-        SlotFlags(Self::WRITABLE.0 | Self::CONFIGURABLE.0 | Self::ENUMERABLE.0);
-    /// Builtin method slot: writable, non-enumerable, configurable.
-    pub const METHOD: SlotFlags = SlotFlags(Self::WRITABLE.0 | Self::CONFIGURABLE.0);
-
+    #[inline(always)]
     pub const fn new(bits: u64) -> Self {
-        Self(bits)
+        Self::from_bits_retain(bits)
     }
 
-    pub const fn bits(self) -> u64 {
-        self.0
-    }
-
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
+    #[inline(always)]
     pub const fn is_accessor(self) -> bool {
-        self.0 & Self::ACCESSOR.0 != 0
+        self.contains(Self::ACCESSOR)
     }
 
+    #[inline(always)]
     pub const fn is_writable(self) -> bool {
-        self.0 & Self::WRITABLE.0 != 0
+        self.contains(Self::WRITABLE)
     }
 
+    #[inline(always)]
     pub const fn is_configurable(self) -> bool {
-        self.0 & Self::CONFIGURABLE.0 != 0
+        self.contains(Self::CONFIGURABLE)
     }
 
+    #[inline(always)]
     pub const fn is_enumerable(self) -> bool {
-        self.0 & Self::ENUMERABLE.0 != 0
+        self.contains(Self::ENUMERABLE)
     }
 }
 
@@ -745,10 +714,8 @@ impl<'a> Value<'a> {
             }
             return None;
         }
-        let obj = self.as_heap_object()?;
-        let vtable = obj.map(heap).vtable();
-        if core::ptr::eq(vtable, DenseString::VTABLE) {
-            let flat = unsafe { obj.cast_unchecked::<DenseString>() };
+        let obj = self.as_heap_object()?.with_map(heap);
+        if let Some(flat) = obj.cast::<DenseString>() {
             if let Some(i) = StringRef::Flat(flat).canonical_index(heap)
                 && i < u32::MAX as usize
             {
@@ -756,29 +723,23 @@ impl<'a> Value<'a> {
             }
             return Some(Key::Name(flat.into()));
         }
-        classify_non_dense_key(heap, obj, vtable)
+        classify_non_dense_key(heap, obj)
     }
 }
 
 #[cold]
 #[inline(never)]
-fn classify_non_dense_key<'a>(
-    heap: &'a Heap,
-    obj: HeapRef<'a, HeapObject>,
-    vtable: &'static ObjectVtable,
-) -> Option<Key<'a>> {
-    if core::ptr::eq(vtable, Symbol::VTABLE) {
-        let s = unsafe { obj.cast_unchecked::<Symbol>() };
+fn classify_non_dense_key<'a>(heap: &'a Heap, obj: WithMap<'a>) -> Option<Key<'a>> {
+    if let Some(s) = obj.cast::<Symbol>() {
         return Some(Key::Name(s.into()));
     }
-    if core::ptr::eq(vtable, Atom::VTABLE) {
-        let atom = unsafe { obj.cast_unchecked::<Atom>() };
+    if let Some(atom) = obj.cast::<Atom>() {
         return Some(Key::Name(atom.into()));
     }
-    let s = if core::ptr::eq(vtable, Utf8String::VTABLE) {
-        StringRef::Utf8(unsafe { obj.cast_unchecked::<Utf8String>() })
-    } else if core::ptr::eq(vtable, ExternalString::VTABLE) {
-        StringRef::External(unsafe { obj.cast_unchecked::<ExternalString>() })
+    let s = if let Some(u) = obj.cast::<Utf8String>() {
+        StringRef::Utf8(u)
+    } else if let Some(e) = obj.cast::<ExternalString>() {
+        StringRef::External(e)
     } else {
         return None;
     };

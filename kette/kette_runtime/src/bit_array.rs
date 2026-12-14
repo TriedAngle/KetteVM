@@ -1,10 +1,8 @@
-use crate::objects::CustomHash;
-use crate::objects::hash::mix;
-use crate::{
-    Dynamic, EdgeVisitable, GcAlloc, GcObject, GcSlot, Handle, Header, Heap, HeapRef, Map,
-    ObjectVtable, Smi, Visitor,
-};
 use core::alloc::Layout;
+use vm_core::{
+    CustomHash, EdgeVisitable, GcAlloc, GcObject, GcSlot, Handle, Header, Heap, HeapRef, Map,
+    ObjectVtable, Smi, Visitor, mix_hash,
+};
 
 /// Immutable bit string: inline bytes or a view into an inline root.
 /// Bits are MSB-first.
@@ -13,17 +11,19 @@ pub struct BitArray {
     pub header: Header,
     pub bit_offset: Smi,
     pub bit_len: Smi,
-    /// Smi sentinel for inline values, root for views.
-    pub origin: GcSlot<Dynamic>,
+    /// None for inline values, root for views.
+    pub origin: GcSlot<Option<BitArray>>,
     pub values: [u8; 0],
 }
 
 pub enum BitArrayInit<'a> {
     Inline {
+        map: Handle<'a, Map>,
         bytes: &'a [u8],
         bit_len: usize,
     },
     View {
+        map: Handle<'a, Map>,
         origin: Handle<'a, BitArray>,
         bit_offset: usize,
         bit_len: usize,
@@ -62,7 +62,7 @@ impl BitArray {
 
     #[inline(always)]
     pub fn origin<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, BitArray>> {
-        self.origin.get(heap).get_as::<BitArray>(heap)
+        self.origin.get(heap)
     }
 
     /// Inline payload of the root. The slice covers `ceil(bit_len/8)` bytes.
@@ -106,12 +106,8 @@ impl BitArray {
         }
         out
     }
-}
-
-impl<'a> HeapRef<'a, BitArray> {
     /// The inline root this value selects bits from.
-    pub fn root(self, heap: &'a Heap) -> HeapRef<'a, BitArray> {
-        let mut current = self;
+    pub fn root<'a>(mut current: HeapRef<'a, Self>, heap: &'a Heap) -> HeapRef<'a, Self> {
         while let Some(origin) = current.origin(heap) {
             current = origin;
         }
@@ -122,15 +118,15 @@ impl<'a> HeapRef<'a, BitArray> {
 impl CustomHash for BitArray {
     fn custom_hash(&self, heap: &Heap) -> u32 {
         let len = self.bit_len();
-        let mut hash = mix(len as u64 ^ 0x51ed_270b) as u64;
+        let mut hash = mix_hash(len as u64 ^ 0x51ed_270b) as u64;
         let mut index = 0;
         while index < len {
             let take = (len - index).min(63);
             let chunk = self.read_bits(heap, index, take);
-            hash = mix(hash ^ chunk ^ index as u64) as u64;
+            hash = mix_hash(hash ^ chunk ^ index as u64) as u64;
             index += take;
         }
-        mix(hash)
+        mix_hash(hash)
     }
 }
 
@@ -160,14 +156,16 @@ impl GcAlloc for BitArray {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header
-            .map
-            .init_value(heap.known().bit_array_map.get(heap));
         match config {
-            BitArrayInit::Inline { bytes, bit_len } => {
+            BitArrayInit::Inline {
+                map,
+                bytes,
+                bit_len,
+            } => {
+                self.header.map.init_value(map.get(heap));
                 self.bit_offset = Smi::new(0);
                 self.bit_len = Smi::new(*bit_len as i64);
-                self.origin.set(heap, &*self, Smi::new(0).into_value());
+                self.origin.clear(heap);
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         bytes.as_ptr(),
@@ -177,13 +175,15 @@ impl GcAlloc for BitArray {
                 }
             }
             BitArrayInit::View {
+                map,
                 origin,
                 bit_offset,
                 bit_len,
             } => {
+                self.header.map.init_value(map.get(heap));
                 self.bit_offset = Smi::new(*bit_offset as i64);
                 self.bit_len = Smi::new(*bit_len as i64);
-                self.origin.set(heap, &*self, origin.get(heap).erase());
+                self.origin.set(heap, &*self, Some(origin.get(heap)));
             }
         }
     }

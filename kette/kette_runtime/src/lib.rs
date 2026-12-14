@@ -11,12 +11,21 @@ use vm_core::{
     intrinsics::declare_globals, key_hash, request_shutdown, tools::KetteTools,
 };
 
+pub mod bit_array;
 pub mod bitops;
 pub mod byteops;
 pub mod ops;
 pub mod process;
+pub mod range;
 pub mod range_ops;
 pub mod textops;
+
+vm_core::define_roots! {
+    pub struct KetteKnown {
+        pub bit_array_map: Map,
+        pub range_map: Map,
+    }
+}
 
 /// The Kette runtime: its state is the runtime itself (one instance per VM).
 #[derive(Default)]
@@ -33,11 +42,13 @@ pub struct KetteRuntime {
     pub define_in_place_from: NativeIndex,
     pub publish_flat_module: NativeIndex,
     pub realm: vm_core::Realm,
+    pub known: KetteKnown,
 }
 
 impl EdgeVisitable for KetteRuntime {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
         self.realm.visit_edges(visitor);
+        self.known.visit_edges(visitor);
     }
 }
 
@@ -47,6 +58,12 @@ impl Runtime for KetteRuntime {
 
     fn realm(&self) -> Option<&vm_core::Realm> {
         Some(&self.realm)
+    }
+
+    fn range_bounds(&self, heap: &Heap, value: Value<'_>) -> Option<(i64, i64, bool)> {
+        value
+            .get_as::<range::Range>(heap)
+            .map(|r| (r.start(), r.end(), r.inclusive()))
     }
 
     fn compile(
@@ -688,7 +705,6 @@ impl Runtime for KetteRuntime {
                 ],
             );
 
-            let bit_array_map = heap.known().bit_array_map.get_handle(heap, &scope);
             let proto_map = heap.allocate_handle::<Map>(
                 MapInit::object(
                     MapKind::OBJECT.union(MapKind::EXTENDABLE),
@@ -699,11 +715,14 @@ impl Runtime for KetteRuntime {
             );
             let bit_prototype =
                 scope.handle(heap.new_object(&scope, proto_map, HandleSlice::EMPTY));
-            bit_array_map.get(heap).prototype.set(
-                heap,
-                bit_array_map.get(heap),
-                bit_prototype.get(heap).erase(),
+            let bit_array_map = heap.allocate_handle::<Map>(
+                MapInit::for_type::<bit_array::BitArray>(MapKind::NONE, &[], bit_prototype.erase()),
+                &scope,
             );
+            state
+                .known
+                .bit_array_map
+                .init_value(bit_array_map.get(heap));
             install_methods(
                 thread_vm,
                 heap,
@@ -741,7 +760,6 @@ impl Runtime for KetteRuntime {
                 PropertyDescriptor::data(bit_module.erase()),
             );
 
-            let range_map = heap.known().range_map.get_handle(heap, &scope);
             let range_proto_map = heap.allocate_handle::<Map>(
                 MapInit::object(
                     MapKind::OBJECT.union(MapKind::EXTENDABLE),
@@ -752,11 +770,11 @@ impl Runtime for KetteRuntime {
             );
             let range_prototype =
                 scope.handle(heap.new_object(&scope, range_proto_map, HandleSlice::EMPTY));
-            range_map.get(heap).prototype.set(
-                heap,
-                range_map.get(heap),
-                range_prototype.get(heap).erase(),
+            let range_map = heap.allocate_handle::<Map>(
+                MapInit::for_type::<range::Range>(MapKind::NONE, &[], range_prototype.erase()),
+                &scope,
             );
+            state.known.range_map.init_value(range_map.get(heap));
             install_methods(
                 thread_vm,
                 heap,

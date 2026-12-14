@@ -1,8 +1,8 @@
-use crate::{
-    AtomicGcSlot, EdgeVisitable, GcAlloc, GcObject, GcSlot, Header, Heap, Map, ObjectVtable, Smi,
-    Visitor,
-};
 use core::alloc::Layout;
+use vm_core::{
+    AtomicGcSlot, EdgeVisitable, GcAlloc, GcObject, GcSlot, Handle, Header, Heap, IdentityHash,
+    Map, ObjectVtable, Smi, Visitor,
+};
 
 #[repr(C)]
 pub struct Range {
@@ -14,7 +14,8 @@ pub struct Range {
     pub identity_hash: AtomicGcSlot<Smi>,
 }
 
-pub struct RangeInit {
+pub struct RangeInit<'a> {
+    pub map: Handle<'a, Map>,
     pub start: i64,
     pub end: i64,
     pub current: i64,
@@ -83,6 +84,13 @@ impl Range {
     }
 }
 
+impl IdentityHash for Range {
+    #[inline]
+    fn identity_hash_slot(&self) -> &AtomicGcSlot<Smi> {
+        &self.identity_hash
+    }
+}
+
 static RANGE_VTABLE: ObjectVtable =
     ObjectVtable::leaf::<Range>("Range", Some(Layout::new::<Range>())).with_hash::<Range>();
 
@@ -98,7 +106,7 @@ unsafe impl GcObject for Range {
 }
 
 impl GcAlloc for Range {
-    type Init<'a> = RangeInit;
+    type Init<'a> = RangeInit<'a>;
     const VTABLE: &'static ObjectVtable = &RANGE_VTABLE;
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
@@ -106,7 +114,7 @@ impl GcAlloc for Range {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header.map.init_value(heap.known().range_map.get(heap));
+        self.header.map.init_value(config.map.get(heap));
         self.start = Smi::new(config.start);
         self.end = Smi::new(config.end);
         self.current.set_smi(Smi::new(config.current));

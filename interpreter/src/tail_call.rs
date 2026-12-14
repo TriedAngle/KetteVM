@@ -629,14 +629,10 @@ pub extern "rust-preserve-none" fn throw_dispatch<'h, const STRIDE: usize>(
         let handled = if ctx.state().termination().is_some() {
             None
         } else {
-            let callable = ctx
-                .stack()
+            ctx.stack()
                 .frame_header(base)
-                .callable_slot()
-                .get(ctx.heap());
-            callable
-                .get_as::<Object>(ctx.heap())
-                .and_then(|obj| obj.callable_info(ctx.heap()))
+                .callable(ctx.heap())
+                .callable_info(ctx.heap())
                 .and_then(|info| info.handlers.get(ctx.heap()))
                 .and_then(|handlers| handlers.lookup(pc))
         };

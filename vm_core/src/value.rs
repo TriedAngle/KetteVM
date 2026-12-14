@@ -293,11 +293,6 @@ impl<'h, T: GcObject> HeapRef<'h, T> {
         }
     }
 
-    #[inline(always)]
-    pub fn as_object_ptr(self) -> *const T {
-        self.ptr.as_ptr()
-    }
-
     /// Reference with the full heap-borrow lifetime `'h`.
     #[inline(always)]
     pub fn as_ref(self) -> &'h T {
@@ -385,6 +380,41 @@ impl<'h> HeapRef<'h, HeapObject> {
     #[inline(always)]
     pub fn is<T: GcObject>(self, heap: &Heap) -> bool {
         T::matches_map(self.map(heap).as_ref())
+    }
+
+    /// Pair `self` with its already-loaded `Map` for zero-cost, safe multi-type
+    /// dispatch without repeating `map(heap)` loads.
+    #[inline(always)]
+    pub fn with_map(self, heap: &'h Heap) -> WithMap<'h> {
+        WithMap {
+            obj: self,
+            map: self.map(heap),
+        }
+    }
+}
+
+/// A heap object paired with its proven `Map`. Constructible only via
+/// [`HeapRef::with_map`], so `cast::<T>()` is safe with zero extra loads.
+#[derive(Copy, Clone)]
+pub struct WithMap<'h> {
+    obj: HeapRef<'h, HeapObject>,
+    map: HeapRef<'h, Map>,
+}
+
+impl<'h> WithMap<'h> {
+    #[inline(always)]
+    pub fn object(self) -> HeapRef<'h, HeapObject> {
+        self.obj
+    }
+
+    #[inline(always)]
+    pub fn map(self) -> HeapRef<'h, Map> {
+        self.map
+    }
+
+    #[inline(always)]
+    pub fn cast<T: GcObject>(self) -> Option<HeapRef<'h, T>> {
+        T::matches_map(self.map.as_ref()).then(|| unsafe { self.obj.cast_unchecked::<T>() })
     }
 }
 
@@ -808,7 +838,7 @@ impl<'h, T> MaybeWeakVal<'h, T> {
     };
 
     #[inline(always)]
-    pub unsafe fn from_raw_unchecked(raw: RawValue) -> Self {
+    pub const unsafe fn from_raw_unchecked(raw: RawValue) -> Self {
         Self {
             raw,
             _anchor: PhantomData,

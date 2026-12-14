@@ -215,11 +215,7 @@ pub fn op_load_hole(frame: Frame) {
 
 #[handler(LoadNewTarget)]
 pub fn op_load_new_target(frame: Frame) {
-    let val = frame
-        .regs()
-        .frame_header()
-        .new_target_slot()
-        .get(frame.ctx().heap());
+    let val = frame.regs().frame_header().new_target(frame.ctx().heap());
     frame.set_acc(val);
     next!()
 }
@@ -240,8 +236,8 @@ pub fn op_load_current_closure(frame: Frame) {
     let val = frame
         .regs()
         .frame_header()
-        .callable_slot()
-        .get(frame.ctx().heap());
+        .callable(frame.ctx().heap())
+        .erase();
     frame.set_acc(val);
     next!()
 }
@@ -402,9 +398,7 @@ pub fn op_load_own_slot_or_hole(frame: Frame) {
         if let Some(dict) = object.property_dictionary(heap) {
             if let Some(entry) = dict.find(heap, name) {
                 let details = dict.details_at(heap, entry);
-                if details & vm_core::DETAILS_ENUMERABLE != 0
-                    && details & vm_core::DETAILS_ACCESSOR == 0
-                {
+                if details.is_enumerable() && !details.is_accessor() {
                     result = dict.value_at(heap, entry);
                 }
             }
@@ -433,8 +427,8 @@ pub fn op_own_slot_count(frame: Frame) {
             if let Some(dict) = object.property_dictionary(heap) {
                 let mut count = 0;
                 dict.for_each_entry(heap, |name, _, details, _| {
-                    if details & vm_core::DETAILS_ENUMERABLE != 0
-                        && details & vm_core::DETAILS_ACCESSOR == 0
+                    if details.is_enumerable()
+                        && !details.is_accessor()
                         && name.as_index().is_none()
                     {
                         count += 1;
@@ -537,9 +531,7 @@ pub fn op_load_indexed_or_hole(frame: Frame) {
             if let Some(dict) = object.property_dictionary(heap) {
                 if let Some(entry) = dict.find(heap, name) {
                     let details = dict.details_at(heap, entry);
-                    if details & vm_core::DETAILS_ENUMERABLE != 0
-                        && details & vm_core::DETAILS_ACCESSOR == 0
-                    {
+                    if details.is_enumerable() && !details.is_accessor() {
                         found = dict.value_at(heap, entry);
                     }
                 }

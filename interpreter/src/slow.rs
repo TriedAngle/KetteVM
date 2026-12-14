@@ -9,10 +9,9 @@ use vm_core::{
     DefineRequest, DenseString, Dynamic, Errors, FixedArray, GetRequest, Handle, HandleScope, Heap,
     HeapRef, Hint, Hit, HostCtx, InlineCache, Key, LanguageMode, LoadProbe, LoadRecord, Lookup,
     LookupMode, MissMode, Name, Object, ParentMode, PartialDescriptor, PropertyDescriptor,
-    Prototype, Proxy, ProxyObject, Range, Realm, SetApplied, SetRequest, Site, SlotName, Smi,
-    StoreKind, StoreOp, StoreProbe, StoreSemantics, StringRef, ThreadState, Thrown, VM, Value,
-    VmError, bail, extend_lifetime, global_lexical_get, global_lexical_get_in, global_lexical_set,
-    global_lexical_set_in, record_global_lexical,
+    Prototype, Proxy, ProxyObject, Realm, SetApplied, SetRequest, Site, SlotName, Smi, StoreKind,
+    StoreOp, StoreProbe, StoreSemantics, StringRef, ThreadState, Thrown, VM, Value, VmError, bail,
+    extend_lifetime, global_lexical_get, global_lexical_set, record_global_lexical,
 };
 
 #[cfg(all(feature = "fast", feature = "star_fusion"))]
@@ -980,16 +979,13 @@ pub fn slow_indexed_load(frame: Frame) {
     let fb = frame.unsigned::<1>();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
-    let realm = frame.ctx().realm();
+    let runtime = frame.ctx().runtime();
+    let realm = runtime.realm();
     let v = state.handle_scope(|scope| {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let raw_key = scope.handle(frame.acc());
         let heap = frame.ctx().heap_mut();
-        let bounds = raw_key.get(heap).get_as::<Range>(heap).map(|range| {
-            let range = range.as_ref();
-            (range.start(), range.end(), range.inclusive())
-        });
-        if let Some((start, end, inclusive)) = bounds
+        if let Some((start, end, inclusive)) = runtime.range_bounds(heap, raw_key.get(heap))
             && let Some(result) = array_slice(&mut *heap, &scope, recv, start, end, inclusive)
         {
             return Ok(match result {
@@ -1027,16 +1023,13 @@ pub fn slow_keyed_load_reg(frame: Frame) {
     let fb = frame.unsigned::<2>();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
-    let realm = frame.ctx().realm();
+    let runtime = frame.ctx().runtime();
+    let realm = runtime.realm();
     let v = state.handle_scope(|scope| {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let raw_key = scope.handle(frame.regs().get(frame.signed::<1>(), frame.ctx().heap()));
         let heap = frame.ctx().heap_mut();
-        let bounds = raw_key.get(heap).get_as::<Range>(heap).map(|range| {
-            let range = range.as_ref();
-            (range.start(), range.end(), range.inclusive())
-        });
-        if let Some((start, end, inclusive)) = bounds
+        if let Some((start, end, inclusive)) = runtime.range_bounds(heap, raw_key.get(heap))
             && let Some(result) = array_slice(&mut *heap, &scope, recv, start, end, inclusive)
         {
             return Ok(match result {
@@ -1334,7 +1327,7 @@ pub fn global_load_body<'a>(
         let global_value = scope.handle(global_handle.get(heap).erase());
         let name_value = name.get(heap).erase();
         let realm_table = realm.map(|realm| realm.script_context_table.get(heap));
-        let lexical = match global_lexical_get_in(realm_table, heap, name_value) {
+        let lexical = match global_lexical_get(realm_table, heap, name_value) {
             Ok(Some((value, binding))) => Some((scope.handle(value), binding)),
             Ok(None) => None,
             Err(err) => bail!(heap, state, err),
@@ -2111,7 +2104,7 @@ pub fn slow_store_global(frame: Frame) {
             .erase();
         let name_value = name.get(heap).erase();
         let realm_table = realm.map(|realm| realm.script_context_table.get(heap));
-        match global_lexical_set_in(realm_table, heap, name_value, value.get(heap)) {
+        match global_lexical_set(realm_table, heap, name_value, value.get(heap)) {
             Ok(Some(binding)) => {
                 if let Some(vector) = state.stack().frame_header(base).feedback(heap) {
                     record_global_lexical(

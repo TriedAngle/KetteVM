@@ -2,8 +2,8 @@ use crate::ffi::memory;
 use crate::ffi::{FfiError, FfiResult, FfiState, TypeId, TypeKind, signature_may_reenter};
 use crate::{
     CValue, CValueFlags, CValueInit, CallableInfoInit, CallableInfoObject, DenseString,
-    FixedByteArray, ForeignLibrary, FunctionKind, Handle, HandleScope, Heap, TypeInfo, Utf8String,
-    mode_from_strict,
+    FixedByteArray, ForeignLibrary, FunctionKind, Handle, HandleScope, Heap, LanguageMode,
+    TypeInfo, Utf8String,
 };
 
 impl FfiState {
@@ -142,7 +142,7 @@ impl FfiState {
             let source = value.get(heap);
             (
                 (source.address() as usize).wrapping_add(delta) as *mut u8,
-                source.flags().without(CValueFlags::OWNED),
+                source.flags().difference(CValueFlags::OWNED),
                 source.storage(heap),
                 source.library(heap),
                 ty.get(heap).value_map(heap),
@@ -328,7 +328,7 @@ impl FfiState {
         let callable = heap.allocate_handle::<CallableInfoObject>(
             CallableInfoInit::Native {
                 index: trampoline,
-                mode: mode_from_strict(true),
+                mode: LanguageMode::Strict,
             },
             scope,
         );

@@ -1,7 +1,6 @@
 pub mod array;
 pub mod atom;
 pub mod atomic;
-pub mod bit_array;
 pub mod byte_array;
 pub mod callable;
 pub mod cell;
@@ -15,12 +14,10 @@ pub mod feedback;
 pub mod ffi_objects;
 pub mod float;
 pub mod hash;
-mod js_array;
 pub mod map;
 pub mod object;
 pub mod prototype_info;
 pub mod proxy;
-mod range;
 pub mod script_context;
 pub mod string;
 pub mod symbol;
@@ -30,7 +27,6 @@ pub mod transition_array;
 pub use array::{FixedArray, HoleArrayInit, WeakFixedArray, WeakFixedArrayInit};
 pub use atom::Atom;
 pub use atomic::{AtomicI64Object, AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit};
-pub use bit_array::{BitArray, BitArrayInit};
 pub use byte_array::FixedByteArray;
 pub use callable::{
     CallableInfoInit, CallableInfoObject, FunctionData, FunctionDataVal, FunctionKind,
@@ -38,24 +34,20 @@ pub use callable::{
 pub use cell::{Cell, CellInit};
 pub use code::{Code, CodeInit};
 pub use context::{
-    ContextInit, ContextObject, HandlerEntry, HandlerEntryInit, HandlerTable, HandlerTableInit,
-    INFO_GLOBAL, INFO_MODE_MASK, MODE_CLASS, MODE_CONST, MODE_LET, MODE_VAR, SCOPE_DECLARATION,
-    SCOPE_REPL, SCOPE_SCRIPT, ScopeInfo, ScopeInfoInit, info_is_immutable, info_is_lexical,
-    info_mode,
+    BindingMode, ContextInit, ContextObject, HandlerEntry, HandlerEntryInit, HandlerTable,
+    HandlerTableInit, INFO_GLOBAL, INFO_MODE_MASK, ScopeFlags, ScopeInfo, ScopeInfoInit,
+    info_is_immutable, info_is_lexical,
 };
 pub use data_handler::{DataHandler, DataHandlerInit};
 pub use dictionary_name::{NameDictionary, NameDictionaryInit};
-pub use dictionary_number::{
-    DETAILS_ACCESSOR, DETAILS_CONFIGURABLE, DETAILS_DATA, DETAILS_ENUMERABLE, DETAILS_WRITABLE,
-    NumberDictionary, NumberDictionaryInit,
-};
+pub use dictionary_number::{NumberDictionary, NumberDictionaryInit};
 pub use feedback::{CallHit, CallProbe, CallRecord, FeedbackVector, FeedbackVectorInit, SiteRead};
 pub use ffi_objects::{
-    CValue, CValueFlags, CValueInit, FLAG_VARIADIC, ForeignLibrary, ForeignLibraryInit, TypeFields,
+    CValue, CValueFlags, CValueInit, ForeignLibrary, ForeignLibraryInit, TypeFields, TypeFlags,
     TypeInfo, TypeInfoInit,
 };
 pub use float::Float;
-pub use hash::key_hash;
+pub use hash::{IdentityHash, key_hash, mix as mix_hash};
 pub use map::{
     AccessorInfo, AccessorInfoInit, AccessorPair, ElementsKind, Key, Map, MapInit, MapKind,
     SlotDescriptor, SlotFlags,
@@ -63,7 +55,6 @@ pub use map::{
 pub use object::{ArgumentsCreate, CallTarget, Object, ObjectInit, ObjectRawInit, ObjectSlotsInit};
 pub use prototype_info::PrototypeInfo;
 pub use proxy::{ProxyInit, ProxyObject};
-pub use range::{Range, RangeInit};
 pub use script_context::{
     GlobalLexicalBinding, GlobalLexicalProbe, NameToIndexHashTable, NameToIndexHashTableInit,
     ScriptContextTable, ScriptContextTableInit, probe_global_lexical, record_global_lexical,

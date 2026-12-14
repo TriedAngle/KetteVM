@@ -6,12 +6,13 @@ use vm::{
     ContextObject, DataHandler, DataHandlerInit, DefaultInterpreter, DenseString, Dynamic,
     Encoding, ExternalString, ExternalStringInit, FeedbackVector, FeedbackVectorInit, FixedArray,
     FixedByteArray, Float, ForeignLibrary, ForeignLibraryInit, Handle, HandleSlice,
-    HandlerEntryInit, HandlerTable, HandlerTableInit, HeapObject, HeapPtr, HeapRef, Map, MapInit,
-    MapKind, MaybeWeakVal, NameToIndexHashTable, NameToIndexHashTableInit, NativeIndex,
-    NumberDictionary, NumberDictionaryInit, PrototypeInfo, ProxyInit, ProxyObject, RawCell,
-    RawValue, RuntimeId, ScopeInfo, ScopeInfoInit, ScriptContextTable, ScriptContextTableInit, Smi,
-    Symbol, ThreadKind, ThreadObject, ThreadObjectInit, ThreadStatus, TypeInfo, TypeInfoInit,
-    Utf8String, VM, Value, Visitor, VmCore, WEAK_PTR, WeakFixedArray, WeakFixedArrayInit,
+    HandlerEntryInit, HandlerTable, HandlerTableInit, HeapObject, HeapPtr, HeapRef, LanguageMode,
+    Map, MapInit, MapKind, MaybeWeakVal, NameToIndexHashTable, NameToIndexHashTableInit,
+    NativeIndex, NumberDictionary, NumberDictionaryInit, PrototypeInfo, ProxyInit, ProxyObject,
+    RawCell, RawValue, RuntimeId, ScopeInfo, ScopeInfoInit, ScriptContextTable,
+    ScriptContextTableInit, Smi, Symbol, ThreadKind, ThreadObject, ThreadObjectInit, ThreadStatus,
+    TypeFlags, TypeInfo, TypeInfoInit, Utf8String, VM, Value, Visitor, VmCore, WEAK_PTR,
+    WeakFixedArray, WeakFixedArrayInit,
 };
 
 struct Visited(Vec<usize>);
@@ -468,7 +469,7 @@ fn every_object_kind_visits_its_entire_layout() {
         let callable_info = heap.allocate_handle::<CallableInfoObject>(
             CallableInfoInit::Native {
                 index: NativeIndex(0),
-                mode: 0,
+                mode: LanguageMode::Sloppy,
             },
             &scope,
         );
@@ -507,7 +508,7 @@ fn every_object_kind_visits_its_entire_layout() {
                 id: TypeId::from_i64(999),
                 size: 8,
                 align: 8,
-                flags: 0,
+                flags: TypeFlags::empty(),
                 name: Some(type_name),
                 pointee: Some(u8_handle.clone()),
                 element: Some(u8_handle.clone()),

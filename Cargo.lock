@@ -103,6 +103,7 @@ dependencies = [
 name = "core_std"
 version = "0.1.0"
 dependencies = [
+ "bitflags",
  "libc",
  "vm_core",
 ]
@@ -377,6 +378,7 @@ dependencies = [
 name = "kette_compiler"
 version = "0.1.0"
 dependencies = [
+ "bitflags",
  "bytecode",
  "kette_parser",
  "kette_syntax",
@@ -1318,6 +1320,7 @@ dependencies = [
 name = "vm_core"
 version = "0.1.0"
 dependencies = [
+ "bitflags",
  "bytecode",
  "heap_api",
  "libc",

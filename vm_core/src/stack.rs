@@ -203,13 +203,13 @@ const META_IS_CONSTRUCT_BIT: u64 = 1 << 54;
 /// `anchor - 1`.
 #[repr(C)]
 pub struct FrameHeader {
-    meta: Register,
-    saved_pc: Register,
-    feedback: Register,
-    code: Register,
-    new_target: Register,
-    context: Register,
-    callable: Register,
+    meta: Register<Smi>,
+    saved_pc: Register<Smi>,
+    feedback: Register<Option<FeedbackVector>>,
+    code: Register<Code>,
+    new_target: Register<Dynamic>,
+    context: Register<ContextObject>,
+    callable: Register<Object>,
 }
 
 const _: () = assert!(
@@ -253,47 +253,24 @@ impl FrameHeader {
         self.meta_bits() & META_IS_CONSTRUCT_BIT != 0
     }
 
-    /// The callable slot, for in-place reads/writes by callers that
-    /// cannot route through [`Self::callable`].
     #[inline(always)]
-    pub fn callable_slot(&self) -> &Register {
-        &self.callable
-    }
-
-    /// The `new.target` slot, for in-place reads/writes by callers that
-    /// cannot route through [`Self::new_target`].
-    #[inline(always)]
-    pub fn new_target_slot(&self) -> &Register {
-        &self.new_target
+    pub fn new_target<'h>(&self, heap: &'h Heap) -> Value<'h> {
+        self.new_target.get(heap)
     }
 
     #[inline(always)]
     pub fn callable<'h>(&self, heap: &'h Heap) -> HeapRef<'h, Object> {
-        unsafe {
-            self.callable
-                .get(heap)
-                .as_heap_object()
-                .unwrap_unchecked()
-                .cast_unchecked::<Object>()
-        }
+        self.callable.get(heap)
     }
 
     #[inline(always)]
     pub fn context<'h>(&self, heap: &'h Heap) -> HeapRef<'h, ContextObject> {
-        let raw = self.context.raw();
-        debug_assert!(raw.is_strong_ptr());
-        let ctx = unsafe {
-            HeapRef::from_non_null(core::ptr::NonNull::new_unchecked(
-                raw.raw_addr() as *mut ContextObject
-            ))
-        };
-        debug_assert!(ctx.upcast().is::<ContextObject>(heap));
-        ctx
+        self.context.get(heap)
     }
 
     #[inline(always)]
     pub fn set_context(&self, context: HeapRef<'_, ContextObject>) {
-        self.context.store(context.erase());
+        self.context.set_object(context);
     }
 
     #[inline(always)]
@@ -307,14 +284,8 @@ impl FrameHeader {
     }
 
     #[inline(always)]
-    pub fn code<'h>(&self, _heap: &'h Heap) -> HeapRef<'h, Code> {
-        let raw = self.code.raw();
-        debug_assert!(raw.is_strong_ptr());
-        unsafe {
-            HeapRef::from_non_null(core::ptr::NonNull::new_unchecked(
-                raw.raw_addr() as *mut Code
-            ))
-        }
+    pub fn code<'h>(&self, heap: &'h Heap) -> HeapRef<'h, Code> {
+        self.code.get(heap)
     }
 
     #[inline(always)]
@@ -332,11 +303,8 @@ impl FrameHeader {
     }
 
     #[inline(always)]
-    pub fn feedback<'h>(&self, _heap: &'h Heap) -> Option<HeapRef<'h, FeedbackVector>> {
-        let raw = self.feedback.raw();
-        let ptr = core::ptr::NonNull::new(raw.raw_addr() as *mut FeedbackVector)?;
-        debug_assert!(raw.is_strong_ptr());
-        Some(unsafe { HeapRef::from_non_null(ptr) })
+    pub fn feedback<'h>(&self, heap: &'h Heap) -> Option<HeapRef<'h, FeedbackVector>> {
+        self.feedback.get(heap)
     }
 
     /// The suspended caller's anchor, encoded resume pc (negative iff the call
@@ -603,9 +571,12 @@ impl Stack {
     }
 
     pub fn super_constructor<'h>(&self, heap: &'h Heap, base: usize) -> Option<Value<'h>> {
-        let callable = self.frame_header(base).callable_slot().get(heap);
-        let obj = callable.as_heap_object()?;
-        let proto = obj.map(heap).prototype.get(heap);
+        let proto = self
+            .frame_header(base)
+            .callable(heap)
+            .map(heap)
+            .prototype
+            .get(heap);
         let proto_obj = proto.as_heap_object()?;
         proto_obj.map(heap).kind().is_constructor().then_some(proto)
     }
@@ -830,9 +801,9 @@ impl Stack {
         );
         let _ = heap;
         let saved_pc = if cross_runtime {
-            Smi::new(!(caller.pc as i64)).into_value()
+            Smi::new(!(caller.pc as i64))
         } else {
-            Smi::new(caller.pc as i64).into_value()
+            Smi::new(caller.pc as i64)
         };
         let meta = FrameHeader::pack_meta(
             register_count,
@@ -840,20 +811,16 @@ impl Stack {
             count,
             caller.instr_size as usize,
             is_construct,
-        )
-        .into_value();
+        );
         let header = unsafe {
             FrameHeader {
-                meta: Register::from_value(meta),
-                saved_pc: Register::from_value(saved_pc),
-                feedback: Register::from_value(match callee.info.feedback(heap) {
-                    Some(fb) => fb.erase(),
-                    None => Smi::new(0).into_value(),
-                }),
-                code: Register::from_value(callee.code.erase()),
+                meta: Register::new_smi(meta),
+                saved_pc: Register::new_smi(saved_pc),
+                feedback: Register::new(heap, callee.info.feedback(heap)),
+                code: Register::new_object(callee.code),
                 new_target: Register::from_value(new_target),
-                context: Register::from_value(callee.context.erase()),
-                callable: Register::from_value(callee.callable.erase()),
+                context: Register::new_object(callee.context),
+                callable: Register::new_object(callee.callable),
             }
         };
         unsafe {

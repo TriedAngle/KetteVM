@@ -39,11 +39,6 @@ impl DataHandler {
         Smi::new(self.smi_handler as i64)
     }
 
-    #[inline]
-    pub fn validity_cell<'a>(&self, heap: &'a Heap) -> MaybeWeakVal<'a, Cell> {
-        self.validity_cell.get(heap)
-    }
-
     #[inline(always)]
     pub fn is_cell_valid(&self, heap: &Heap) -> bool {
         self.validity_cell

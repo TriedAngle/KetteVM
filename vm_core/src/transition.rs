@@ -239,13 +239,13 @@ impl Transition {
             }
             Edit::Prototype(proto) => {
                 prototype = proto;
-                kind = kind.without(MapKind::CALLABLE_PARENT.union(MapKind::MULTI_PARENT));
+                kind = kind.difference(MapKind::CALLABLE_PARENT | MapKind::MULTI_PARENT);
                 if proto.get(heap).get_as::<FixedArray>(heap).is_some() {
                     kind = kind.union(MapKind::MULTI_PARENT);
                 }
             }
             Edit::Elements(elements) => kind = kind.with_elements(elements),
-            Edit::PreventExtensions => kind = kind.without(MapKind::EXTENDABLE),
+            Edit::PreventExtensions => kind = kind.difference(MapKind::EXTENDABLE),
             Edit::Replace { .. } | Edit::Remove { .. } => {}
         }
         let target = heap.allocate_handle::<Map>(

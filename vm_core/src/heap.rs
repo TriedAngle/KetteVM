@@ -383,12 +383,6 @@ impl<T: GcType> AtomicGcSlot<T> {
         self.store_word(raw.to_bits(), order);
     }
 
-    /// Store into an off-heap root slot (always scanned, no generational barrier).
-    #[inline(always)]
-    pub fn store_root(&self, heap: &Heap, value: T::Anchored<'_>) {
-        self.store_word(T::encode(value, heap).to_bits(), Ordering::Release);
-    }
-
     #[inline(always)]
     pub fn init_raw(&self, raw: RawValue) {
         self.store_word(raw.to_bits(), Ordering::Relaxed);
@@ -550,46 +544,123 @@ impl AtomicGcSlot<MaybeWeak<Smi>> {
 }
 
 #[repr(transparent)]
-pub struct Register(Cell<Word>);
+pub struct Register<T: GcType = Dynamic> {
+    cell: Cell<Word>,
+    _phantom: PhantomData<T>,
+}
 
-impl Register {
+impl<T: GcType> Register<T> {
+    /// # Safety
+    /// The returned register must live inside a GC-visited root container
+    /// (such as `Stack`, `FrameHeader`, `ThreadState`, or `HandleData`).
     #[inline(always)]
-    pub unsafe fn from_value(v: Value<'_>) -> Self {
-        Self(Cell::new(v.raw().to_bits()))
+    pub unsafe fn new(heap: &Heap, value: T::Anchored<'_>) -> Self {
+        let raw = T::encode(value, heap);
+        debug_assert!(!raw.is_weak_ptr(), "weak value stored into a register");
+        Self {
+            cell: Cell::new(raw.to_bits()),
+            _phantom: PhantomData,
+        }
     }
 
     #[inline(always)]
-    pub fn get<'h>(&self, _heap: &'h Heap) -> Value<'h> {
-        unsafe { Value::from_raw_unchecked(RawValue::from_bits(self.0.get())) }
+    pub fn get<'h>(&self, heap: &'h Heap) -> T::Anchored<'h> {
+        unsafe { T::decode(self.raw(), heap) }
     }
 
     #[inline(always)]
-    pub fn read_smi(&self) -> Smi {
-        let raw = RawValue::from_bits(self.0.get());
-        debug_assert!(raw.is_smi(), "register holds a Smi");
-        Smi::new((raw.to_bits() as i64) >> 1)
+    pub fn set(&self, heap: &Heap, value: T::Anchored<'_>) {
+        let raw = T::encode(value, heap);
+        debug_assert!(!raw.is_weak_ptr(), "weak value stored into a register");
+        self.cell.set(raw.to_bits());
     }
 
     #[inline(always)]
     pub fn raw(&self) -> RawValue {
-        RawValue::from_bits(self.0.get())
+        RawValue::from_bits(self.cell.get())
+    }
+
+    #[inline(always)]
+    pub fn as_cell(&self) -> &Cell<Word> {
+        &self.cell
+    }
+}
+
+impl Register<Smi> {
+    /// # Safety
+    /// The returned register must live inside a GC-visited root container.
+    #[inline(always)]
+    pub unsafe fn new_smi(value: Smi) -> Self {
+        Self {
+            cell: Cell::new(value.encode().to_bits()),
+            _phantom: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn read_smi(&self) -> Smi {
+        let raw = RawValue::from_bits(self.cell.get());
+        debug_assert!(raw.is_smi(), "register holds a Smi");
+        Smi::new((raw.to_bits() as i64) >> 1)
+    }
+}
+
+impl<T: GcObject> Register<T> {
+    /// # Safety
+    /// The returned register must live inside a GC-visited root container.
+    #[inline(always)]
+    pub unsafe fn new_object(value: HeapRef<'_, T>) -> Self {
+        Self {
+            cell: Cell::new(value.raw().to_bits()),
+            _phantom: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_object(&self, value: HeapRef<'_, T>) {
+        self.cell.set(value.raw().to_bits());
+    }
+}
+
+impl<T: GcObject> Register<Option<T>> {
+    /// # Safety
+    /// The returned register must live inside a GC-visited root container.
+    #[inline(always)]
+    pub unsafe fn new_none() -> Self {
+        Self {
+            cell: Cell::new(0),
+            _phantom: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_some(&self, value: HeapRef<'_, T>) {
+        self.cell.set(value.raw().to_bits());
+    }
+}
+
+impl Register<Dynamic> {
+    /// # Safety
+    /// The returned register must live inside a GC-visited root container.
+    #[inline(always)]
+    pub unsafe fn from_value(v: Value<'_>) -> Self {
+        debug_assert!(!v.raw().is_weak_ptr(), "weak value stored into a register");
+        Self {
+            cell: Cell::new(v.raw().to_bits()),
+            _phantom: PhantomData,
+        }
     }
 
     #[inline(always)]
     pub fn as_ref<'h>(&self, _heap: &'h Heap) -> &'h RawValue {
-        unsafe { &*self.0.as_ptr().cast::<RawValue>() }
+        unsafe { &*self.cell.as_ptr().cast::<RawValue>() }
     }
 
     #[inline(always)]
     pub fn store<'h>(&self, v: impl Into<Value<'h>>) {
         let v = v.into();
         debug_assert!(!v.raw().is_weak_ptr(), "weak value stored into a register");
-        self.0.set(v.raw().to_bits());
-    }
-
-    #[inline(always)]
-    pub fn as_cell(&self) -> &Cell<Word> {
-        &self.0
+        self.cell.set(v.raw().to_bits());
     }
 }
 

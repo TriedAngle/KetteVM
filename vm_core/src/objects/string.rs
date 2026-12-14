@@ -259,18 +259,15 @@ pub enum StringRef<'a> {
 impl<'a> StringRef<'a> {
     #[inline]
     pub fn try_from(heap: &'a Heap, value: Value<'a>) -> Option<Self> {
-        let obj = value.as_heap_object()?;
-        let vtable = obj.map(heap).vtable();
-        if core::ptr::eq(vtable, DenseString::VTABLE) {
-            return Some(Self::Flat(unsafe { obj.cast_unchecked::<DenseString>() }));
+        let obj = value.as_heap_object()?.with_map(heap);
+        if let Some(s) = obj.cast::<DenseString>() {
+            return Some(Self::Flat(s));
         }
-        if core::ptr::eq(vtable, Utf8String::VTABLE) {
-            return Some(Self::Utf8(unsafe { obj.cast_unchecked::<Utf8String>() }));
+        if let Some(s) = obj.cast::<Utf8String>() {
+            return Some(Self::Utf8(s));
         }
-        if core::ptr::eq(vtable, ExternalString::VTABLE) {
-            return Some(Self::External(unsafe {
-                obj.cast_unchecked::<ExternalString>()
-            }));
+        if let Some(s) = obj.cast::<ExternalString>() {
+            return Some(Self::External(s));
         }
         None
     }
@@ -294,13 +291,6 @@ impl<'a> StringRef<'a> {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    pub fn flat(&self) -> Option<HeapRef<'a, DenseString>> {
-        match *self {
-            Self::Flat(s) => Some(s),
-            _ => None,
-        }
     }
 
     pub fn data(&self, heap: &'a Heap) -> Option<StringData<'a>> {

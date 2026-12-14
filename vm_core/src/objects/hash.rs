@@ -1,7 +1,7 @@
 use crate::objects::CustomHash;
 use crate::{
     Atom, AtomicGcSlot, DenseString, ExternalString, Float, GcAlloc, Heap, Object, ProxyObject,
-    Range, RawValue, Smi, Symbol, Utf8String, Value,
+    RawValue, Smi, Symbol, Utf8String, Value,
 };
 use core::sync::atomic::Ordering;
 
@@ -18,30 +18,23 @@ pub fn key_hash(heap: &Heap, value: Value<'_>) -> u32 {
     let Some(obj) = value.as_heap_object() else {
         return 0;
     };
-    let map = obj.map(heap);
-    if map.kind().has_object_layout() {
-        // Safety: `OBJECT_LAYOUT` guarantees the `Object` prefix (includes `Array`, `CValue`, `ThreadObject`, etc.).
-        let base = unsafe { obj.cast_unchecked::<Object>() };
+    let obj = obj.with_map(heap);
+    if let Some(base) = obj.cast::<Object>() {
         return base.get_or_create_identity_hash(heap);
     }
-    let vtable = map.vtable();
-    if core::ptr::eq(vtable, Float::VTABLE) {
-        let f = unsafe { obj.cast_unchecked::<Float>() };
+    if let Some(f) = obj.cast::<Float>() {
         return number_hash(f.value);
     }
-    if core::ptr::eq(vtable, DenseString::VTABLE) {
-        let s = unsafe { obj.cast_unchecked::<DenseString>() };
+    if let Some(s) = obj.cast::<DenseString>() {
         return mix(s.hash(heap) as u64);
     }
-    if core::ptr::eq(vtable, Utf8String::VTABLE) {
-        let s = unsafe { obj.cast_unchecked::<Utf8String>() };
+    if let Some(s) = obj.cast::<Utf8String>() {
         return mix(s.hash(heap) as u64);
     }
-    if core::ptr::eq(vtable, ExternalString::VTABLE) {
-        let s = unsafe { obj.cast_unchecked::<ExternalString>() };
+    if let Some(s) = obj.cast::<ExternalString>() {
         return mix(s.hash(heap) as u64);
     }
-    obj.custom_hash(heap).unwrap_or(0)
+    obj.object().custom_hash(heap).unwrap_or(0)
 }
 
 pub trait IdentityHash {
@@ -77,7 +70,7 @@ macro_rules! impl_identity_hash {
     };
 }
 
-impl_identity_hash!(Object, ProxyObject, Symbol, Atom, Range);
+impl_identity_hash!(Object, ProxyObject, Symbol, Atom);
 
 impl<T: GcAlloc + IdentityHash> CustomHash for T {
     #[inline]

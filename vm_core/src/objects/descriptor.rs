@@ -242,6 +242,26 @@ impl<'s> From<&PropertyDescriptor<'s>> for PartialDescriptor<'s> {
     }
 }
 
+fn descriptor_field<'s>(
+    vm: &VM,
+    heap: &mut Heap,
+    state: &ThreadState,
+    scope: &'s HandleScope<'_>,
+    attrs: Handle<'_, Dynamic>,
+    name: Handle<'_, Dynamic>,
+) -> Result<Option<Handle<'s, Dynamic>>> {
+    if !Object::has_property(vm, heap, state, attrs, name)? {
+        return Ok(None);
+    }
+    let value = scope.handle(Object::get_property(
+        vm,
+        heap,
+        state,
+        crate::GetRequest::new(attrs, name),
+    )?);
+    Ok(Some(value))
+}
+
 impl Object {
     pub fn to_property_descriptor<'s>(
         vm: &VM,
@@ -293,29 +313,7 @@ impl Object {
             configurable: configurable.map(|v| v.get(heap).is_truthy(heap)),
         })
     }
-}
 
-fn descriptor_field<'s>(
-    vm: &VM,
-    heap: &mut Heap,
-    state: &ThreadState,
-    scope: &'s HandleScope<'_>,
-    attrs: Handle<'_, Dynamic>,
-    name: Handle<'_, Dynamic>,
-) -> Result<Option<Handle<'s, Dynamic>>> {
-    if !Object::has_property(vm, heap, state, attrs, name)? {
-        return Ok(None);
-    }
-    let value = scope.handle(Object::get_property(
-        vm,
-        heap,
-        state,
-        crate::GetRequest::new(attrs, name),
-    )?);
-    Ok(Some(value))
-}
-
-impl Object {
     /// FromPropertyDescriptor (ES 6.2.6.4): descriptor object with present fields.
     pub fn from_property_descriptor<'s>(
         heap: &mut Heap,

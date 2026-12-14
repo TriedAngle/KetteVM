@@ -1,5 +1,5 @@
 use crate::{
-    AtomicGcSlot, EdgeVisitable, GcAlloc, GcObject, Header, Heap, HeapRef, Map, ObjectVtable, Smi,
+    AtomicGcSlot, EdgeVisitable, GcAlloc, GcObject, Header, Heap, HeapRef, Map, ObjectVtable,
     Visitor, WeakFixedArray,
 };
 use core::alloc::Layout;
@@ -7,12 +7,8 @@ use core::alloc::Layout;
 #[repr(C)]
 pub struct PrototypeInfo {
     pub header: Header,
-    /// Weak dependent maps; RCU-published, `users_len` entries are claimed.
-    pub prototype_users: AtomicGcSlot<Option<WeakFixedArray>>,
-    /// Claimed entries in `prototype_users`, written under the registry lock.
-    pub users_len: AtomicGcSlot<Smi>,
-    /// This map's slot in its prototype's registry, or `UNREGISTERED`.
-    pub registry_slot: AtomicGcSlot<Smi>,
+    /// Weak dependent maps; RCU-published.
+    pub prototype_users: AtomicGcSlot<Option<WeakFixedArray<Map>>>,
 }
 
 // Safety: all mutable fields on `PrototypeInfo` are atomic slots.
@@ -20,26 +16,8 @@ unsafe impl Send for PrototypeInfo {}
 unsafe impl Sync for PrototypeInfo {}
 
 impl PrototypeInfo {
-    pub const UNREGISTERED: i64 = -1;
-
-    pub fn prototype_users<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, WeakFixedArray>> {
+    pub fn prototype_users<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, WeakFixedArray<Map>>> {
         self.prototype_users.get(heap)
-    }
-
-    pub fn users_len(&self) -> usize {
-        self.users_len.load_smi_acquire().value() as usize
-    }
-
-    pub fn set_users_len(&self, _heap: &Heap, len: usize) {
-        self.users_len.store_smi(Smi::new(len as i64));
-    }
-
-    pub fn registry_slot(&self) -> i64 {
-        self.registry_slot.load_smi_relaxed().value()
-    }
-
-    pub fn set_registry_slot(&self, slot: usize) {
-        self.registry_slot.store_smi(Smi::new(slot as i64));
     }
 }
 
@@ -70,8 +48,6 @@ impl GcAlloc for PrototypeInfo {
             .map
             .init_value(heap.known().prototype_info_map.get(heap));
         self.prototype_users.clear(heap);
-        self.users_len.store_smi(Smi::new(0));
-        self.registry_slot.store_smi(Smi::new(Self::UNREGISTERED));
     }
 
     fn layout(&self) -> Layout {

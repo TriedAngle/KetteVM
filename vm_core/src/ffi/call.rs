@@ -460,7 +460,7 @@ impl FfiState {
             let view = self.view(heap, scope, value, ty, offset);
             // A field or element view is storage, not a pointer.
             let tagged = view.get(heap);
-            tagged.set_flags(heap, tagged.flags().without(CValueFlags::POINTER));
+            tagged.set_flags(heap, tagged.flags().difference(CValueFlags::POINTER));
             return Ok(ValueRead::View(view));
         }
         let base = value.get(heap).base(heap)?;
