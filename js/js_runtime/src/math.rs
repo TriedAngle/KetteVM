@@ -1,7 +1,7 @@
 //! ES 22.1 (Math): function properties of the Math namespace object.
 
 use std::{sync::atomic::AtomicU64, sync::atomic::Ordering};
-use vm_core::{Args, CallInfo, Heap, HostCtx, Object, Result, Tagged, ThreadState, VM, Value};
+use vm_core::{Args, BaseObject, CallInfo, Heap, HostCtx, Result, ThreadState, VM, Value};
 
 use crate::register_natives;
 
@@ -59,7 +59,7 @@ fn numeric_arg_cold(
 ) -> Result<f64> {
     state.handle_scope(|scope| {
         let arg = scope.handle(args.get(heap, i));
-        Object::to_numeric(vm, heap, state, arg)
+        BaseObject::to_numeric(vm, heap, state, arg)
     })
 }
 
@@ -82,7 +82,7 @@ fn math_unary<'a>(
     state: &'a ThreadState,
     args: Args,
     f: impl Fn(f64) -> f64,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let x = arg_as_f64(vm, heap, state, args, 0)?;
     Ok(heap.new_number(f(x)))
 }
@@ -97,20 +97,16 @@ fn math_integral<'a>(
     state: &'a ThreadState,
     args: Args,
     f: impl Fn(f64) -> f64,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     if let Some(bits) = args.get(heap, 0).smi_bits() {
-        return Ok(Tagged::from_smi_bits(bits).erase());
+        return Ok(Value::from_smi_bits(bits));
     }
     math_unary(vm, heap, state, args, f)
 }
 
 /// `Math.sqrt(x)` (ES 22.1.2.29): ToNumber, then the IEEE-754 square root
 /// (NaN/negative input → NaN, ±0 → ±0).
-fn math_sqrt<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn math_sqrt<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -118,11 +114,7 @@ fn math_sqrt<'a>(
 }
 
 /// `Math.log(x)` (ES 22.1.2.15): natural logarithm.
-fn math_log<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn math_log<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -130,11 +122,7 @@ fn math_log<'a>(
 }
 
 /// `Math.pow(base, exponent)` (ES 22.1.2.20).
-fn math_pow<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn math_pow<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -157,11 +145,7 @@ fn js_round(x: f64) -> f64 {
 
 /// `Math.sin(x)`
 /// [ES 22.1.2.30](https://tc39.es/ecma262/#sec-math.sin)
-fn math_sin<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn math_sin<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -170,11 +154,7 @@ fn math_sin<'a>(
 
 /// `Math.cos(x)`
 /// [ES 22.1.2.12](https://tc39.es/ecma262/#sec-math.cos)
-fn math_cos<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn math_cos<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -183,11 +163,7 @@ fn math_cos<'a>(
 
 /// `Math.tan(x)`
 /// [ES 22.1.2.33](https://tc39.es/ecma262/#sec-math.tan)
-fn math_tan<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn math_tan<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -196,11 +172,7 @@ fn math_tan<'a>(
 
 /// `Math.asin(x)`
 /// [ES 22.1.2.4](https://tc39.es/ecma262/#sec-math.asin)
-fn math_asin<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn math_asin<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -209,11 +181,7 @@ fn math_asin<'a>(
 
 /// `Math.acos(x)`
 /// [ES 22.1.2.2](https://tc39.es/ecma262/#sec-math.acos)
-fn math_acos<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn math_acos<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -222,11 +190,7 @@ fn math_acos<'a>(
 
 /// `Math.atan(x)`
 /// [ES 22.1.2.6](https://tc39.es/ecma262/#sec-math.atan)
-fn math_atan<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn math_atan<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -235,11 +199,7 @@ fn math_atan<'a>(
 
 /// `Math.atan2(y, x)`
 /// [ES 22.1.2.8](https://tc39.es/ecma262/#sec-math.atan2)
-fn math_atan2<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn math_atan2<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -249,11 +209,7 @@ fn math_atan2<'a>(
 }
 
 /// `Math.abs(x)` (ES 22.1.2.1).
-fn math_abs<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn math_abs<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -261,11 +217,7 @@ fn math_abs<'a>(
 }
 
 /// `Math.floor(x)` (ES 22.1.2.11).
-fn math_floor<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn math_floor<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -273,11 +225,7 @@ fn math_floor<'a>(
 }
 
 /// `Math.ceil(x)` (ES 22.1.2.2).
-fn math_ceil<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn math_ceil<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -285,11 +233,7 @@ fn math_ceil<'a>(
 }
 
 /// `Math.trunc(x)` (ES 22.1.2.31).
-fn math_trunc<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn math_trunc<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -297,11 +241,7 @@ fn math_trunc<'a>(
 }
 
 /// `Math.round(x)` (ES 22.1.2.24).
-fn math_round<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn math_round<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -311,7 +251,7 @@ fn math_round<'a>(
 /// Shared body of `Math.min`/`Math.max`: ToNumber every argument; any NaN
 /// argument (or no argument at all) decides the result per spec.
 #[inline]
-fn math_minmax<'a>(ctx: HostCtx<'a>, args: Args, min: bool) -> vm_core::Result<Tagged<'a, Value>> {
+fn math_minmax<'a>(ctx: HostCtx<'a>, args: Args, min: bool) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -338,20 +278,12 @@ fn math_minmax<'a>(ctx: HostCtx<'a>, args: Args, min: bool) -> vm_core::Result<T
 }
 
 /// `Math.min(...args)` (ES 22.1.2.14).
-fn math_min<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn math_min<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     math_minmax(ctx, args, true)
 }
 
 /// `Math.max(...args)` (ES 22.1.2.13).
-fn math_max<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn math_max<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     math_minmax(ctx, args, false)
 }
 
@@ -361,7 +293,7 @@ fn math_random<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let bits = random_bits() >> 11;
     Ok(ctx
         .heap

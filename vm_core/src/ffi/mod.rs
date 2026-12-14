@@ -13,37 +13,36 @@ pub use callback::callback;
 pub use error::{FfiError, FfiResult};
 pub use ty::{Abi, TypeError, TypeId, TypeKind, TypeRegistry};
 
-use crate::bootstrap::smi_slot;
 use crate::objects::FLAG_VARIADIC;
 use crate::{
-    AccessorInfo, AccessorInfoInit, DenseString, EdgeVisitable, FixedArray, GcSlot, Handle,
-    HandleScope, Heap, Map, MapInit, MapKind, NativeIndex, Object, SharedVM, SlotFlags, Smi,
-    Tagged, TypeInfo, TypeInfoInit, VM, Visitor,
+    AccessorInfo, AccessorInfoInit, BaseObject, DenseString, EdgeVisitable, FixedArray, GcSlot,
+    Handle, HandleScope, Heap, HeapRef, Map, MapInit, MapKind, NativeIndex, SharedVM, SlotFlags,
+    Smi, TypeInfo, TypeInfoInit, VM, Visitor,
 };
 use libffi::middle::{Cif, Type};
 use std::sync::Mutex;
 use std::sync::Weak;
 
 pub struct FfiTypes {
-    slots: [GcSlot<TypeInfo>; TypeKind::BUILTIN_COUNT],
+    slots: [GcSlot<Option<TypeInfo>>; TypeKind::BUILTIN_COUNT],
 }
 
 impl FfiTypes {
     pub fn uninit() -> Self {
         Self {
-            slots: std::array::from_fn(|_| smi_slot::<TypeInfo>()),
+            slots: std::array::from_fn(|_| GcSlot::new_none()),
         }
     }
 
-    pub fn get<'a>(&self, heap: &'a Heap, id: TypeId) -> Option<Tagged<'a, TypeInfo>> {
-        self.slots.get(id.index()).map(|slot| slot.get(heap))
+    pub fn get<'h>(&self, heap: &'h Heap, id: TypeId) -> Option<HeapRef<'h, TypeInfo>> {
+        self.slots.get(id.index()).and_then(|slot| slot.get(heap))
     }
 
-    pub fn set(&self, id: TypeId, ty: Tagged<TypeInfo>) {
+    pub fn set(&self, id: TypeId, ty: HeapRef<'_, TypeInfo>) {
         self.slots
             .get(id.index())
             .expect("builtin FFI type id")
-            .init_tagged(ty);
+            .init_some(ty);
     }
 
     pub fn visit_edges(&self, visitor: &mut dyn Visitor) {
@@ -61,7 +60,7 @@ pub struct ClosureEntry {
     pub result: GcSlot<TypeInfo>,
     /// Result bytes to zero before the guest runs; 0 for `void`.
     pub result_size: usize,
-    pub callback: GcSlot<Object>,
+    pub callback: GcSlot<BaseObject>,
 }
 
 /// The `userdata` libffi hands to the trampoline.
@@ -172,7 +171,7 @@ impl FfiState {
             );
             heap.known()
                 .ffi_types
-                .set(TypeId::from_i64(index as i64), ty.as_tagged(heap));
+                .set(TypeId::from_i64(index as i64), ty.get(heap));
         }
     }
 
@@ -192,7 +191,7 @@ impl FfiState {
     /// Build the per-type map with one native accessor per named field.
     fn ensure_value_map(&self, heap: &mut Heap, scope: &HandleScope<'_>, ty: &Handle<TypeInfo>) {
         let (kind, fields, already) = {
-            let info = ty.as_tagged(heap);
+            let info = ty.get(heap);
             (
                 info.kind(),
                 info.fields(heap),
@@ -226,13 +225,13 @@ impl FfiState {
         let mut descriptors = Vec::with_capacity(entries.len());
         for (name, field_ty, offset) in entries {
             let slot_name = {
-                let erased = name.as_tagged(heap).erase();
+                let erased = name.get(heap).erase();
                 scope.handle(erased.as_name())
             };
             let data = {
                 let values = [
-                    Smi::new(offset as i64).into_tagged(),
-                    field_ty.as_tagged(heap).erase(),
+                    Smi::new(offset as i64).into_value(),
+                    field_ty.get(heap).erase(),
                 ];
                 let staged = scope.stage(&values);
                 heap.allocate_handle::<FixedArray>(staged, scope)
@@ -268,7 +267,7 @@ impl FfiState {
             },
             scope,
         );
-        ty.as_tagged(heap).set_value_map(heap, map.as_tagged(heap));
+        ty.get(heap).set_value_map(heap, map.get(heap));
     }
 }
 
@@ -364,7 +363,7 @@ impl CallPlan {
         let mut plans = Vec::with_capacity(params.len());
         let mut offset = 0;
         for param in params {
-            let ty = param.as_tagged(heap);
+            let ty = param.get(heap);
             lowered.push(lower(heap, ty)?);
             let kind = param_kind(heap, ty)?;
             let slot = match kind {
@@ -377,7 +376,7 @@ impl CallPlan {
             };
             plans.push(ParamPlan { kind, offset: slot });
         }
-        let result_ty = result.as_tagged(heap);
+        let result_ty = result.get(heap);
         let result_void = result_ty.kind() == TypeKind::Void;
         let (lowered_result, result_offset, buffer_len) = if result_void {
             (Type::void(), offset, offset)
@@ -401,7 +400,7 @@ impl CallPlan {
 }
 
 /// Build the cif of a function type, lowering its parameters and result.
-pub fn cif_for_signature(heap: &Heap, signature: Tagged<TypeInfo>) -> FfiResult<Cif> {
+pub fn cif_for_signature(heap: &Heap, signature: HeapRef<'_, TypeInfo>) -> FfiResult<Cif> {
     let params = signature
         .params(heap)
         .ok_or(FfiError::NotAFunction(signature.id()))?;
@@ -433,7 +432,7 @@ fn build_cif(lowered: Vec<Type>, fixed: usize, result: Type, variadic: bool) -> 
 /// Whether a call to this function type can invoke guest code (a callback
 /// passed directly or inside a pointer/aggregate). Variadic signatures are
 /// conservatively reentrant.
-pub fn signature_may_reenter(heap: &Heap, signature: Tagged<TypeInfo>) -> bool {
+pub fn signature_may_reenter(heap: &Heap, signature: HeapRef<'_, TypeInfo>) -> bool {
     if signature.flags() & FLAG_VARIADIC != 0 {
         return true;
     }
@@ -443,7 +442,7 @@ pub fn signature_may_reenter(heap: &Heap, signature: Tagged<TypeInfo>) -> bool {
     (0..params.len()).any(|index| type_has_function(heap, params.at(heap, index)))
 }
 
-fn type_has_function(heap: &Heap, ty: Tagged<TypeInfo>) -> bool {
+fn type_has_function(heap: &Heap, ty: HeapRef<'_, TypeInfo>) -> bool {
     match ty.kind() {
         TypeKind::Function => true,
         TypeKind::Pointer => ty
@@ -459,7 +458,7 @@ fn type_has_function(heap: &Heap, ty: Tagged<TypeInfo>) -> bool {
     }
 }
 
-pub fn param_kind(heap: &Heap, ty: Tagged<TypeInfo>) -> FfiResult<ParamKind> {
+pub fn param_kind(heap: &Heap, ty: HeapRef<'_, TypeInfo>) -> FfiResult<ParamKind> {
     Ok(match ty.kind() {
         TypeKind::Pointer => {
             let pointee = ty.pointee(heap).ok_or(FfiError::UnsupportedType(ty.id()))?;
@@ -477,7 +476,7 @@ pub fn param_kind(heap: &Heap, ty: Tagged<TypeInfo>) -> FfiResult<ParamKind> {
     })
 }
 
-fn lower(heap: &Heap, ty: Tagged<TypeInfo>) -> FfiResult<Type> {
+fn lower(heap: &Heap, ty: HeapRef<'_, TypeInfo>) -> FfiResult<Type> {
     // libffi cannot represent a zero-size aggregate, and C gives zero-size
     // objects no by-value ABI: a zero-length array is only usable as a struct
     // field, where it contributes no bytes and is not part of the ABI shape.

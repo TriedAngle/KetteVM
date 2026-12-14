@@ -4,10 +4,11 @@ use bytecode::{FunctionId, SourceMode, disassemble, disassemble_function};
 
 use crate::materialize::Materialize;
 use crate::{
-    Args, CallInfo, CallableInfoObject, Errors, FixedArray, Handle, HandleScope, HandleSlice, Heap,
-    HostCtx, Map, MapInit, MapKind, NativeIndex, Object, PropertyDescriptor, RawCell, Result, Smi,
-    SourceFunction, SourceUnit, StringInterner, StringRef, Tagged, ThreadState, Thrown, VM, Value,
-    VmError, WeakFixedArray, WellKnown, eval_global_context, ic, ic::handler_kind_name,
+    Args, BaseObject, CallInfo, CallableInfoObject, Dynamic, Errors, FixedArray, Handle,
+    HandleScope, HandleSlice, Heap, HostCtx, Map, MapInit, MapKind, Name, NativeIndex,
+    PropertyDescriptor, RawCell, RawValue, Result, Smi, SourceFunction, SourceUnit, StringInterner,
+    StringRef, ThreadState, Thrown, VM, Value, VmError, WeakFixedArray, WellKnown,
+    eval_global_context, ic, ic::handler_kind_name,
 };
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -28,31 +29,27 @@ pub fn request_shutdown(vm: &VM, heap: &mut Heap, state: &ThreadState) -> Thrown
 }
 
 impl KetteTools {
-    pub fn force_minor_gc<'a>(
-        ctx: HostCtx<'a>,
+    pub fn force_minor_gc<'h>(
+        ctx: HostCtx<'h>,
         _call: CallInfo<'_>,
         _args: Args,
-    ) -> Result<Tagged<'a, Value>> {
+    ) -> Result<Value<'h>> {
         let HostCtx { vm, heap, .. } = ctx;
         heap.collect_minor();
         Ok(vm.known().undefined.get(heap).erase())
     }
 
-    pub fn force_major_gc<'a>(
-        ctx: HostCtx<'a>,
+    pub fn force_major_gc<'h>(
+        ctx: HostCtx<'h>,
         _call: CallInfo<'_>,
         _args: Args,
-    ) -> Result<Tagged<'a, Value>> {
+    ) -> Result<Value<'h>> {
         let HostCtx { vm, heap, .. } = ctx;
         heap.collect();
         Ok(vm.known().undefined.get(heap).erase())
     }
 
-    pub fn shutdown<'a>(
-        ctx: HostCtx<'a>,
-        _call: CallInfo<'_>,
-        _args: Args,
-    ) -> Result<Tagged<'a, Value>> {
+    pub fn shutdown<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, _args: Args) -> Result<Value<'h>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
@@ -62,11 +59,7 @@ impl KetteTools {
     /// Indirect eval: compile `source` as `language` in a fresh lexical
     /// scope. Free names resolve through the global environment; only
     /// explicit `globalThis` writes persist.
-    pub fn eval<'a>(
-        ctx: HostCtx<'a>,
-        _call: CallInfo<'_>,
-        args: Args,
-    ) -> Result<Tagged<'a, Value>> {
+    pub fn eval<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> Result<Value<'h>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
@@ -107,11 +100,7 @@ impl KetteTools {
 
     /// REPL eval: compile in `Repl` mode so top-level declarations become
     /// globals of the running image.
-    pub fn eval_repl<'a>(
-        ctx: HostCtx<'a>,
-        _call: CallInfo<'_>,
-        args: Args,
-    ) -> Result<Tagged<'a, Value>> {
+    pub fn eval_repl<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> Result<Value<'h>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
@@ -157,11 +146,7 @@ impl KetteTools {
 
     /// Compile `(language, source[, function])` and return its bytecode.
     /// Without a function index, prints every function in the program.
-    pub fn bytecode<'a>(
-        ctx: HostCtx<'a>,
-        _call: CallInfo<'_>,
-        args: Args,
-    ) -> Result<Tagged<'a, Value>> {
+    pub fn bytecode<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> Result<Value<'h>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
@@ -209,7 +194,7 @@ impl KetteTools {
             }
         };
         let text = if args.len() > 2 {
-            let Some(index) = args.get_handle(heap, 2).as_tagged(heap).to_i64() else {
+            let Some(index) = args.get_handle(heap, 2).get(heap).to_i64() else {
                 return Err(Errors::throw_with(
                     heap,
                     state,
@@ -234,18 +219,14 @@ impl KetteTools {
         };
         Ok(state.handle_scope(|scope| {
             let text = vm.interner().intern_str(heap, &scope, &text);
-            text.as_tagged(heap).erase()
+            text.get(heap).erase()
         }))
     }
 
     /// Read `path` and run it as an isolated file unit, inferring the
     /// language from the `.ktt` / `.js` extension. Relative paths resolve
     /// against the current process directory.
-    pub fn eval_file<'a>(
-        ctx: HostCtx<'a>,
-        _call: CallInfo<'_>,
-        args: Args,
-    ) -> Result<Tagged<'a, Value>> {
+    pub fn eval_file<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> Result<Value<'h>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
@@ -303,11 +284,7 @@ impl KetteTools {
     /// `KetteTools.sendTarget(path, start, end)` — resolve a method send
     /// from the live inline caches. Returns `[state, unit, hash, targets]`,
     /// where each target is `[name, unit, start, end, kind]`.
-    pub fn send_target<'a>(
-        ctx: HostCtx<'a>,
-        _call: CallInfo<'_>,
-        args: Args,
-    ) -> Result<Tagged<'a, Value>> {
+    pub fn send_target<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> Result<Value<'h>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
@@ -319,7 +296,7 @@ impl KetteTools {
                 "sendTarget expects a path string",
             ));
         };
-        let Some(start) = args.get_handle(heap, 1).as_tagged(heap).to_i64() else {
+        let Some(start) = args.get_handle(heap, 1).get(heap).to_i64() else {
             return Err(Errors::throw_with(
                 heap,
                 state,
@@ -327,7 +304,7 @@ impl KetteTools {
                 "sendTarget expects a byte start",
             ));
         };
-        let Some(end) = args.get_handle(heap, 2).as_tagged(heap).to_i64() else {
+        let Some(end) = args.get_handle(heap, 2).get(heap).to_i64() else {
             return Err(Errors::throw_with(
                 heap,
                 state,
@@ -352,11 +329,11 @@ impl KetteTools {
                     let unit = vm.interner().intern_str(heap, &scope, &target.unit);
                     let kind = vm.interner().intern_str(heap, &scope, &target.kind);
                     let values = [
-                        name.as_tagged(heap).erase(),
-                        unit.as_tagged(heap).erase(),
-                        Smi::new(target.start as i64).into_tagged(),
-                        Smi::new(target.end as i64).into_tagged(),
-                        kind.as_tagged(heap).erase(),
+                        name.get(heap).erase(),
+                        unit.get(heap).erase(),
+                        Smi::new(target.start as i64).into_value(),
+                        Smi::new(target.end as i64).into_value(),
+                        kind.get(heap).erase(),
                     ];
                     let staged = scope.stage(&values);
                     targets.push(scope.handle(heap.new_array(&scope, staged)));
@@ -364,10 +341,10 @@ impl KetteTools {
                 let staged = scope.stage_handles(&targets);
                 let targets = scope.handle(heap.new_array(&scope, staged));
                 let values = [
-                    state_text.as_tagged(heap).erase(),
-                    unit_text.as_tagged(heap).erase(),
-                    hash_text.as_tagged(heap).erase(),
-                    targets.as_tagged(heap).erase(),
+                    state_text.get(heap).erase(),
+                    unit_text.get(heap).erase(),
+                    hash_text.get(heap).erase(),
+                    targets.get(heap).erase(),
                 ];
                 let staged = scope.stage(&values);
                 heap.new_array(&scope, staged).erase()
@@ -377,10 +354,10 @@ impl KetteTools {
                 let empty = vm.interner().intern_str(heap, &scope, "");
                 let targets = scope.handle(heap.new_array(&scope, HandleSlice::EMPTY));
                 let values = [
-                    state_text.as_tagged(heap).erase(),
-                    empty.as_tagged(heap).erase(),
-                    empty.as_tagged(heap).erase(),
-                    targets.as_tagged(heap).erase(),
+                    state_text.get(heap).erase(),
+                    empty.get(heap).erase(),
+                    empty.get(heap).erase(),
+                    targets.get(heap).erase(),
                 ];
                 let staged = scope.stage(&values);
                 heap.new_array(&scope, staged).erase()
@@ -389,11 +366,7 @@ impl KetteTools {
     }
 
     /// `KetteTools.unitText(name)` — latest source text for a compile unit.
-    pub fn unit_text<'a>(
-        ctx: HostCtx<'a>,
-        _call: CallInfo<'_>,
-        args: Args,
-    ) -> Result<Tagged<'a, Value>> {
+    pub fn unit_text<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> Result<Value<'h>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
@@ -416,16 +389,12 @@ impl KetteTools {
             .unwrap_or_default();
         Ok(state.handle_scope(|scope| {
             let text = vm.interner().intern_str(heap, &scope, &text);
-            text.as_tagged(heap).erase()
+            text.get(heap).erase()
         }))
     }
 
     /// `KetteTools.unitHash(name)` — source hash of the latest unit.
-    pub fn unit_hash<'a>(
-        ctx: HostCtx<'a>,
-        _call: CallInfo<'_>,
-        args: Args,
-    ) -> Result<Tagged<'a, Value>> {
+    pub fn unit_hash<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> Result<Value<'h>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
@@ -450,16 +419,12 @@ impl KetteTools {
             let text = vm
                 .interner()
                 .intern_str(heap, &scope, &format!("{hash:016x}"));
-            text.as_tagged(heap).erase()
+            text.get(heap).erase()
         }))
     }
 
     /// `KetteTools.unitNames()` — names of the live compile units.
-    pub fn unit_names<'a>(
-        ctx: HostCtx<'a>,
-        _call: CallInfo<'_>,
-        _args: Args,
-    ) -> Result<Tagged<'a, Value>> {
+    pub fn unit_names<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, _args: Args) -> Result<Value<'h>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
@@ -473,7 +438,7 @@ impl KetteTools {
             let mut entries = Vec::with_capacity(names.len());
             for name in &names {
                 let text = vm.interner().intern_str(heap, &scope, name);
-                entries.push(scope.handle(text.as_tagged(heap).erase()));
+                entries.push(scope.handle(text.get(heap).erase()));
             }
             let staged = scope.stage_handles(&entries);
             heap.new_array(&scope, staged).erase()
@@ -482,11 +447,11 @@ impl KetteTools {
 
     /// `KetteTools.setSourceInfo(mode)` — set the source policy for units
     /// compiled later. Accepted modes are "omit", "lazy", and "complete".
-    pub fn set_source_info<'a>(
-        ctx: HostCtx<'a>,
+    pub fn set_source_info<'h>(
+        ctx: HostCtx<'h>,
         _call: CallInfo<'_>,
         args: Args,
-    ) -> Result<Tagged<'a, Value>> {
+    ) -> Result<Value<'h>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
@@ -522,25 +487,25 @@ impl KetteTools {
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
         info: Handle<'_, CallableInfoObject>,
-    ) -> Handle<'s, Value> {
-        let Some(feedback) = info.as_tagged(heap).feedback(heap) else {
+    ) -> Handle<'s, Dynamic> {
+        let Some(feedback) = info.get(heap).feedback(heap) else {
             return scope.handle(heap.new_array(scope, HandleSlice::EMPTY).erase());
         };
         let vector = scope.handle(feedback);
-        let sites = vector.as_tagged(heap).len() / 2;
+        let sites = vector.get(heap).len() / 2;
         let null = scope.handle(heap.known().null.get(heap).erase());
         let mut entries = Vec::with_capacity(sites);
         for site in 0..sites {
-            let pair = vector.as_tagged(heap).read_pair(heap, site * 2);
+            let pair = vector.get(heap).read_pair(heap, site * 2);
             let handler = pair.handler.as_strong();
             let (handler_kind, handler_handle) = if pair.handler.is_cleared()
-                || handler.is_some_and(|value| value.ptr_eq(heap.known().the_hole.get(heap)))
+                || handler.is_some_and(|value| value == heap.known().the_hole.get(heap))
             {
                 ("none", null)
             } else if let Some(word) = pair.handler.to_i64() {
                 (
                     handler_kind_name(word & 0xff),
-                    scope.handle(Smi::new(word >> 8).into_tagged()),
+                    scope.handle(Smi::new(word >> 8).into_value()),
                 )
             } else if let Some(strong) = handler {
                 ("object", scope.handle(identity(strong)))
@@ -551,13 +516,13 @@ impl KetteTools {
                 ("cleared", null)
             } else if pair.state.is_weak_ptr() {
                 match pair.state.as_strong() {
-                    Some(map) => ("mono", scope.handle(identity(map.erase()))),
+                    Some(map) => ("mono", scope.handle(identity(map))),
                     None => ("cleared", null),
                 }
             } else if let Some(strong) = pair.state.as_strong() {
-                if strong.ptr_eq(heap.known().the_hole.get(heap)) {
+                if strong == heap.known().the_hole.get(heap) {
                     ("unset", null)
-                } else if strong.ptr_eq(heap.known().megamorphic_symbol.get(heap)) {
+                } else if strong == heap.known().megamorphic_symbol.get(heap) {
                     ("megamorphic", null)
                 } else if let Some(pairs) = strong.get_as::<WeakFixedArray>(heap) {
                     let staged = {
@@ -565,15 +530,15 @@ impl KetteTools {
                         for i in 0..pairs.len() {
                             let entry = pairs.get(heap, i);
                             let value = if let Some(word) = entry.to_i64() {
-                                Smi::new(word >> 8).into_tagged()
+                                Smi::new(word >> 8).into_value()
                             } else if let Some(value) = entry.as_strong() {
-                                if value.ptr_eq(heap.known().the_hole.get(heap)) {
-                                    null.as_tagged(heap)
+                                if value == heap.known().the_hole.get(heap) {
+                                    null.get(heap)
                                 } else {
                                     identity(value)
                                 }
                             } else {
-                                null.as_tagged(heap)
+                                null.get(heap)
                             };
                             values.push(value);
                         }
@@ -589,10 +554,10 @@ impl KetteTools {
             let state_kind = vm.interner().intern_str(heap, scope, state_kind);
             let handler_kind = vm.interner().intern_str(heap, scope, handler_kind);
             let words = [
-                state_kind.as_tagged(heap).erase(),
-                state_handle.as_tagged(heap).erase(),
-                handler_kind.as_tagged(heap).erase(),
-                handler_handle.as_tagged(heap).erase(),
+                state_kind.get(heap).erase(),
+                state_handle.get(heap),
+                handler_kind.get(heap).erase(),
+                handler_handle.get(heap),
             ];
             let staged = scope.stage(&words);
             entries.push(scope.handle(heap.new_array(scope, staged)));
@@ -601,11 +566,11 @@ impl KetteTools {
         scope.handle(heap.new_array(scope, staged).erase())
     }
 
-    pub fn read_feedback_vector<'a>(
-        ctx: HostCtx<'a>,
+    pub fn read_feedback_vector<'h>(
+        ctx: HostCtx<'h>,
         _call: CallInfo<'_>,
         args: Args,
-    ) -> Result<Tagged<'a, Value>> {
+    ) -> Result<Value<'h>> {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
@@ -620,8 +585,8 @@ impl KetteTools {
         state.handle_scope(|scope| {
             let Some(object) = args
                 .get_handle(heap, 0)
-                .as_tagged(heap)
-                .get_as::<Object>(heap)
+                .get(heap)
+                .get_as::<BaseObject>(heap)
             else {
                 return Err(Errors::throw_with(
                     heap,
@@ -638,7 +603,7 @@ impl KetteTools {
                     "readFeedbackVector expects a function",
                 ));
             };
-            Ok(Self::feedback_snapshot(vm, heap, &scope, scope.handle(info)).as_tagged(heap))
+            Ok(Self::feedback_snapshot(vm, heap, &scope, scope.handle(info)).get(heap))
         })
     }
 
@@ -678,10 +643,10 @@ impl KetteTools {
             ("unitHash", natives[12]),
         ];
         for (name, index) in methods {
-            let method = Object::native_function(heap, scope, index, 0);
+            let method = BaseObject::native_function(heap, scope, index, 0);
             let name_str = interner.intern_str(heap, scope, name);
-            let method_name = scope.handle(name_str.as_tagged(heap));
-            Object::define_own_property_ordinary(
+            let method_name = scope.handle(Name::from(name_str.get(heap)));
+            BaseObject::define_own_property_ordinary(
                 heap,
                 scope,
                 tools,
@@ -691,8 +656,8 @@ impl KetteTools {
         }
 
         let primitives_name = interner.intern_str(heap, scope, "primitives");
-        let primitives_name = scope.handle(primitives_name.as_tagged(heap));
-        Object::define_own_property_ordinary(
+        let primitives_name = scope.handle(Name::from(primitives_name.get(heap)));
+        BaseObject::define_own_property_ordinary(
             heap,
             scope,
             tools,
@@ -701,8 +666,8 @@ impl KetteTools {
         );
 
         let name_str = interner.intern_str(heap, scope, "KetteTools");
-        let name = scope.handle(name_str.as_tagged(heap));
-        Object::define_own_property_ordinary(
+        let name = scope.handle(Name::from(name_str.get(heap)));
+        BaseObject::define_own_property_ordinary(
             heap,
             scope,
             global,
@@ -711,27 +676,26 @@ impl KetteTools {
         );
     }
 
-    /// The object holding VM/runtime primitive namespaces.
     pub fn primitives<'s>(
         heap: &mut Heap,
         interner: &StringInterner,
         scope: &'s HandleScope<'_>,
-    ) -> Option<Handle<'s, Object>> {
+    ) -> Option<Handle<'s, BaseObject>> {
         let global = heap.known().global_object.get_handle(heap, scope);
         let tools_name = interner.intern_str(heap, scope, "KetteTools");
-        let tools = Object::get_data_property(
+        let tools = BaseObject::get_data_property(
             heap,
-            global.as_tagged(heap).erase(),
-            tools_name.as_tagged(heap).erase(),
+            global.get(heap).erase(),
+            tools_name.get(heap).erase(),
         );
-        let tools = scope.handle(tools.as_heap_object()?);
+        let tools = scope.handle(tools.get_as::<BaseObject>(heap)?);
         let primitives_name = interner.intern_str(heap, scope, "primitives");
-        let primitives = Object::get_data_property(
+        let primitives = BaseObject::get_data_property(
             heap,
-            tools.as_tagged(heap).erase(),
-            primitives_name.as_tagged(heap).erase(),
+            tools.get(heap).erase(),
+            primitives_name.get(heap).erase(),
         );
-        Some(scope.handle(primitives.as_heap_object()?))
+        Some(scope.handle(primitives.get_as::<BaseObject>(heap)?))
     }
 }
 
@@ -797,7 +761,7 @@ fn query_send(
     if word == 0 {
         return Some(result);
     }
-    let value = unsafe { Tagged::<Value>::from_value_unchecked(Value::from_bits(word)) };
+    let value = unsafe { Value::from_raw_unchecked(RawValue::from_bits(word)) };
     let Some(callables) = value.get_as::<FixedArray>(heap) else {
         return Some(result);
     };
@@ -825,9 +789,7 @@ fn query_send(
                 result.state = "mono";
                 result.targets.push(target);
             }
-        } else if site.state.is_strong_ptr()
-            && !site.state.ptr_eq(heap.known().the_hole.get(heap).erase())
-        {
+        } else if site.state.is_strong_ptr() && site.state != heap.known().the_hole.get(heap) {
             result.state = "mega";
         }
     }
@@ -848,12 +810,8 @@ fn query_send(
     Some(result)
 }
 
-fn query_target(
-    units: &[SourceUnit],
-    heap: &Heap,
-    value: Tagged<'_, Value>,
-) -> Option<QueryTarget> {
-    let object = value.as_heap_object()?;
+fn query_target(units: &[SourceUnit], heap: &Heap, value: Value<'_>) -> Option<QueryTarget> {
+    let object = value.get_as::<BaseObject>(heap)?;
     let info = object.callable_info(heap)?;
     let unit_id = info.source_unit();
     let start = info.source_start();
@@ -861,7 +819,7 @@ fn query_target(
     let name = StringRef::try_from(heap, info.name.get(heap))
         .map(|name| name.to_rust_string(heap))
         .unwrap_or_default();
-    if unit_id <= 0 {
+    if unit_id == 0 {
         return Some(QueryTarget {
             name,
             unit: String::new(),
@@ -872,36 +830,36 @@ fn query_target(
     }
     let unit = units
         .iter()
-        .find(|unit| unit.id == unit_id as u32)
+        .find(|unit| unit.id == unit_id)
         .map(|unit| unit.name.clone())
         .unwrap_or_default();
     Some(QueryTarget {
         name,
         unit,
-        start: start.max(0) as u32,
-        end: end.max(start) as u32,
+        start,
+        end: end.max(start),
         kind: "bytecode".to_string(),
     })
 }
 
-fn identity(value: Tagged<'_, Value>) -> Tagged<'static, Value> {
-    Smi::new(value.raw_addr() as i64).into_tagged()
+fn identity<'h>(value: Value<'_>) -> Value<'h> {
+    Smi::new(value.raw_addr() as i64).into_value()
 }
 
 fn string_arg(heap: &Heap, args: Args, index: usize) -> Option<String> {
-    StringRef::try_from(heap, args.get_handle(heap, index).as_tagged(heap))
+    StringRef::try_from(heap, args.get_handle(heap, index).get(heap))
         .map(|text| text.to_rust_string(heap))
 }
 
-fn eval_source<'a>(
-    vm: &'a VM,
-    heap: &'a mut Heap,
-    state: &'a ThreadState,
+fn eval_source<'h>(
+    vm: &'h VM,
+    heap: &'h mut Heap,
+    state: &'h ThreadState,
     language: &str,
     source: &str,
     mode: bytecode::SourceMode,
     name: &str,
-) -> Result<Tagged<'a, Value>> {
+) -> Result<Value<'h>> {
     let Some(info) = vm.eval_language(language) else {
         return Err(Errors::throw_with(
             heap,
@@ -954,7 +912,7 @@ fn eval_source<'a>(
             }));
         }
         let value = result?;
-        Ok(scope.handle(value).as_tagged(heap))
+        Ok(scope.handle(value).get(heap))
     });
     vm.register_unit(unit);
     result

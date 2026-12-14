@@ -5,9 +5,9 @@
 //! Kette and JS string representations.
 
 use crate::{
-    Args, Atom, CallInfo, DenseString, Errors, Float, Handle, HandleScope, HandleSlice, Heap,
-    HostCtx, Map, MapInit, MapKind, NativeIndex, Object, PropertyDescriptor, Result, Smi,
-    StringInterner, StringRef, Symbol, Tagged, ThreadState, VM, Value, VmError, bail,
+    Args, Atom, BaseObject, CallInfo, DenseString, Dynamic, Errors, Float, Handle, HandleScope,
+    HandleSlice, Heap, HostCtx, Map, MapInit, MapKind, NativeIndex, PropertyDescriptor, Result,
+    Smi, StringInterner, StringRef, Symbol, ThreadState, VM, Value, VmError, bail,
 };
 
 type ParseResult<T> = std::result::Result<T, String>;
@@ -16,16 +16,12 @@ type ParseResult<T> = std::result::Result<T, String>;
 /// [ES 25.5.1](https://tc39.es/ecma262/#sec-json.parse)
 /// Parses one JSON text; strings are normalized to UTF-8 first.
 // TODO: the reviver argument is not implemented.
-pub fn parse_native<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> Result<Tagged<'a, Value>> {
+pub fn parse_native<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> Result<Value<'h>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let value = args.get_handle(heap, 0);
-    let Some(string) = StringRef::try_from(heap, value.as_tagged(heap)) else {
+    let Some(string) = StringRef::try_from(heap, value.get(heap)) else {
         bail!(
             heap,
             state,
@@ -47,7 +43,7 @@ pub fn parse_native<'a>(
             parser.parse()
         };
         match parsed {
-            Ok(value) => Ok(value.as_tagged(heap).erase()),
+            Ok(value) => Ok(value.get(heap)),
             Err(message) => Err(Errors::throw_with(
                 heap,
                 state,
@@ -63,23 +59,23 @@ pub fn parse_native<'a>(
 /// Serializes a value; output is compact.
 // TODO: replacer and space are not implemented.
 // TODO: toJSON and Proxy ownKeys semantics are not implemented.
-pub fn stringify_native<'a>(
-    ctx: HostCtx<'a>,
+pub fn stringify_native<'h>(
+    ctx: HostCtx<'h>,
     _call: CallInfo<'_>,
     args: Args,
-) -> Result<Tagged<'a, Value>> {
+) -> Result<Value<'h>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let value = args.get_handle(heap, 0);
     state.handle_scope(|scope| {
-        let value = scope.handle(value.as_tagged(heap).erase());
+        let value = scope.handle(value.get(heap));
         let mut stack = Vec::new();
         match stringify_value(vm, heap, state, &scope, value, &mut stack, 0) {
             Ok(None) => Ok(vm.known().undefined.get(heap).erase()),
             Ok(Some(text)) => {
                 let text = vm.interner().intern_str(heap, &scope, &text);
-                Ok(text.as_tagged(heap).erase())
+                Ok(text.get(heap).erase())
             }
             Err(message) => {
                 let error = if message.starts_with("circular") {
@@ -103,7 +99,7 @@ struct Parser<'i, 'h, 's, 'd> {
 }
 
 impl<'i, 'h, 's, 'd> Parser<'i, 'h, 's, 'd> {
-    fn parse(&mut self) -> ParseResult<Handle<'s, Value>> {
+    fn parse(&mut self) -> ParseResult<Handle<'s, Dynamic>> {
         self.skip_whitespace();
         let value = self.value()?;
         self.skip_whitespace();
@@ -113,7 +109,7 @@ impl<'i, 'h, 's, 'd> Parser<'i, 'h, 's, 'd> {
         Ok(value)
     }
 
-    fn value(&mut self) -> ParseResult<Handle<'s, Value>> {
+    fn value(&mut self) -> ParseResult<Handle<'s, Dynamic>> {
         self.skip_whitespace();
         let Some(byte) = self.peek() else {
             return self.fail("unexpected end of input");
@@ -124,7 +120,7 @@ impl<'i, 'h, 's, 'd> Parser<'i, 'h, 's, 'd> {
             b'"' => {
                 let text = self.string()?;
                 let string = DenseString::from_utf8(self.heap, self.scope, &text);
-                Ok(self.scope.handle(string.as_tagged(self.heap).erase()))
+                Ok(string.erase())
             }
             b't' => {
                 self.literal("true")?;
@@ -152,7 +148,7 @@ impl<'i, 'h, 's, 'd> Parser<'i, 'h, 's, 'd> {
         }
     }
 
-    fn object(&mut self) -> ParseResult<Handle<'s, Value>> {
+    fn object(&mut self) -> ParseResult<Handle<'s, Dynamic>> {
         self.depth += 1;
         if self.depth > 512 {
             return self.fail("nesting is too deep");
@@ -176,14 +172,12 @@ impl<'i, 'h, 's, 'd> Parser<'i, 'h, 's, 'd> {
             }
             let value = self.value()?;
             let key = self.vm.interner().intern_str(self.heap, self.scope, &key);
-            let key = self
-                .scope
-                .handle(key.as_tagged(self.heap).erase().as_name());
+            let key = self.scope.handle(key.get(self.heap).erase().as_name());
             let object_value = self
                 .scope
-                .cast::<Object>(self.heap, object.as_tagged(self.heap).erase())
-                .expect("JSON object is an object");
-            if !Object::define_own_property_ordinary(
+                .cast::<BaseObject>(self.heap, object.get(self.heap))
+                .expect("JSON object is a BaseObject");
+            if !BaseObject::define_own_property_ordinary(
                 self.heap,
                 self.scope,
                 object_value,
@@ -207,13 +201,13 @@ impl<'i, 'h, 's, 'd> Parser<'i, 'h, 's, 'd> {
         }
     }
 
-    fn array(&mut self) -> ParseResult<Handle<'s, Value>> {
+    fn array(&mut self) -> ParseResult<Handle<'s, Dynamic>> {
         self.depth += 1;
         if self.depth > 512 {
             return self.fail("nesting is too deep");
         }
         self.pos += 1;
-        let mut values: Vec<Handle<'s, Value>> = Vec::new();
+        let mut values: Vec<Handle<'s, Dynamic>> = Vec::new();
         self.skip_whitespace();
         if self.consume(b']') {
             self.depth -= 1;
@@ -392,7 +386,7 @@ impl<'i, 'h, 's, 'd> Parser<'i, 'h, 's, 'd> {
         }
     }
 
-    fn new_object(&mut self) -> Handle<'s, Value> {
+    fn new_object(&mut self) -> Handle<'s, Dynamic> {
         let prototype = self
             .heap
             .known()
@@ -421,32 +415,32 @@ fn stringify_value<'s, 'd>(
     heap: &mut Heap,
     state: &ThreadState,
     scope: &'s HandleScope<'d>,
-    value: Handle<'s, Value>,
-    stack: &mut Vec<Handle<'s, Value>>,
+    value: Handle<'s, Dynamic>,
+    stack: &mut Vec<Handle<'s, Dynamic>>,
     depth: usize,
 ) -> ParseResult<Option<String>> {
     if depth > 512 {
         return Err("nesting is too deep".to_string());
     }
-    let raw = value.as_tagged(heap);
+    let raw = value.get(heap);
     let known = heap.known();
-    if raw.ptr_eq(known.undefined.get(heap)) {
+    if raw == known.undefined.get(heap) {
         return Ok(None);
     }
-    if raw.ptr_eq(known.null.get(heap)) {
+    if raw == known.null.get(heap) {
         return Ok(Some("null".to_string()));
     }
-    if raw.ptr_eq(known.true_object.get(heap)) {
+    if raw == known.true_object.get(heap) {
         return Ok(Some("true".to_string()));
     }
-    if raw.ptr_eq(known.false_object.get(heap)) {
+    if raw == known.false_object.get(heap) {
         return Ok(Some("false".to_string()));
     }
-    if let Some(smi) = Smi::decode(raw.raw()) {
+    if let Some(smi) = raw.as_smi() {
         return Ok(Some(smi.value().to_string()));
     }
     if let Some(float) = raw.get_as::<Float>(heap) {
-        let number = float.value.get();
+        let number = float.value;
         if !number.is_finite() {
             return Ok(Some("null".to_string()));
         }
@@ -466,21 +460,25 @@ fn stringify_value<'s, 'd>(
         let units = string.to_units(heap);
         return Ok(Some(quote_units(&units)));
     }
-    if Object::is_array(heap, raw) == Some(true) {
-        if stack.iter().any(|open| open.as_tagged(heap).ptr_eq(raw)) {
+    if BaseObject::is_array(heap, raw) == Some(true) {
+        if stack.iter().any(|open| open.get(heap).ptr_eq(raw)) {
             return Err("circular structure".to_string());
         }
         stack.push(value);
-        let object = raw.as_heap_object().expect("array is an object");
-        let length = object.as_ref().length();
+        let length = match raw.get_as::<BaseObject>(heap) {
+            Some(object) => object.length() as u64,
+            None => BaseObject::length_of_array_like(vm, heap, state, scope, value)
+                .map_err(|error| format!("cannot read array length: {error:?}"))?,
+        };
         let mut out = String::from("[");
         for index in 0..length {
             if index > 0 {
                 out.push(',');
             }
-            let key = scope.handle(Smi::new(index as i64).into_tagged());
-            let child = Object::get_property(vm, heap, state, crate::GetRequest::new(value, key))
-                .map_err(|error| format!("cannot read array element: {error:?}"))?;
+            let key = scope.handle(Smi::new(index as i64).into_value());
+            let child =
+                BaseObject::get_property(vm, heap, state, crate::GetRequest::new(value, key))
+                    .map_err(|error| format!("cannot read array element: {error:?}"))?;
             let child = scope.handle(child);
             match stringify_value(vm, heap, state, scope, child, stack, depth + 1)? {
                 Some(text) => out.push_str(&text),
@@ -494,20 +492,20 @@ fn stringify_value<'s, 'd>(
     if raw.is_callable(heap) {
         return Ok(None);
     }
-    if raw.as_heap_object().is_some() {
-        if stack.iter().any(|open| open.as_tagged(heap).ptr_eq(raw)) {
+    if raw.as_object().is_some() {
+        if stack.iter().any(|open| open.get(heap).ptr_eq(raw)) {
             return Err("circular structure".to_string());
         }
         stack.push(value);
-        let keys = Object::own_property_keys(vm, heap, state, scope, value)
+        let keys = BaseObject::own_property_keys(vm, heap, state, scope, value)
             .map_err(|error| format!("cannot enumerate properties: {error:?}"))?;
         let mut members = Vec::new();
         for key in keys {
-            let key_value = key.as_tagged(heap);
+            let key_value = key.get(heap);
             if key_value.get_as::<Symbol>(heap).is_some() {
                 continue;
             }
-            let key_text = if let Some(smi) = Smi::decode(key_value.raw()) {
+            let key_text = if let Some(smi) = key_value.as_smi() {
                 smi.value().to_string()
             } else if let Some(atom) = key_value.get_as::<Atom>(heap) {
                 StringRef::try_from(heap, atom.name(heap).erase())
@@ -518,13 +516,14 @@ fn stringify_value<'s, 'd>(
             } else {
                 continue;
             };
-            let own = Object::get_own_property(vm, heap, state, scope, value, key)
+            let own = BaseObject::get_own_property(vm, heap, state, scope, value, key)
                 .map_err(|error| format!("cannot read property: {error:?}"))?;
             if !own.is_some_and(|property| property.is_enumerable()) {
                 continue;
             }
-            let child = Object::get_property(vm, heap, state, crate::GetRequest::new(value, key))
-                .map_err(|error| format!("cannot read property: {error:?}"))?;
+            let child =
+                BaseObject::get_property(vm, heap, state, crate::GetRequest::new(value, key))
+                    .map_err(|error| format!("cannot read property: {error:?}"))?;
             let child = scope.handle(child);
             if let Some(text) = stringify_value(vm, heap, state, scope, child, stack, depth + 1)? {
                 members.push(format!("{}:{}", quote(&key_text), text));
@@ -555,27 +554,27 @@ pub fn install(
     );
     let json = scope.handle(heap.new_object(scope, map, HandleSlice::EMPTY));
     for (name, index, length) in [("parse", parse, 2u32), ("stringify", stringify, 3)] {
-        let function = Object::native_function(heap, scope, index, length);
+        let function = BaseObject::native_function(heap, scope, index, length);
         let key = interner.intern_str(heap, scope, name);
-        let key = scope.handle(key.as_tagged(heap).erase().as_name());
-        Object::define_own_property_ordinary(
+        let key = scope.handle(key.get(heap).erase().as_name());
+        BaseObject::define_own_property_ordinary(
             heap,
             scope,
             json,
             key,
-            PropertyDescriptor::method(scope.handle(function.as_tagged(heap).erase())),
+            PropertyDescriptor::method(function.erase()),
         );
     }
     let global = heap.known().global_object.get_handle(heap, scope);
     let key = interner.intern_str(heap, scope, "JSON");
-    let key = scope.handle(key.as_tagged(heap).erase().as_name());
-    Object::define_own_property_ordinary(
+    let key = scope.handle(key.get(heap).erase().as_name());
+    BaseObject::define_own_property_ordinary(
         heap,
         scope,
         global,
         key,
         PropertyDescriptor::Data {
-            value: scope.handle(json.as_tagged(heap).erase()),
+            value: json.erase(),
             writable: true,
             enumerable: false,
             configurable: true,

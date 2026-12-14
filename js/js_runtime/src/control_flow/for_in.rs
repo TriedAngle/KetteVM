@@ -1,8 +1,8 @@
 use crate::JSRuntime;
 use js_compiler::native::NativeIds;
 use vm_core::{
-    Args, CallInfo, DenseString, FixedArray, Handle, HandleScope, Heap, HostCtx, Object, Result,
-    Smi, StringRef, Symbol, Tagged, ThreadState, VM, Value, VmError, bail, proxy::Proxy,
+    Args, BaseObject, CallInfo, DenseString, Dynamic, FixedArray, Handle, HandleScope, Heap,
+    HostCtx, Result, Smi, StringRef, Symbol, ThreadState, VM, Value, VmError, bail, proxy::Proxy,
 };
 
 register_natives! {
@@ -25,17 +25,17 @@ pub fn for_in_enumerate<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let known = &ctx.runtime::<JSRuntime>().known;
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let subject = args.get_handle(heap, 0);
-    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
-        if subject.as_tagged(heap).is_nullish(heap) {
+    state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
+        if subject.get(heap).is_nullish(heap) {
             return Ok(vm.known().undefined.get(heap).erase());
         }
-        let Some(level) = for_in_initial_level(heap, subject.as_tagged(heap)) else {
+        let Some(level) = for_in_initial_level(heap, subject.get(heap)) else {
             return Ok(vm.known().undefined.get(heap).erase());
         };
         let level = scope.handle(level);
@@ -45,9 +45,9 @@ pub fn for_in_enumerate<'a>(
         let empty = vm.known().empty_fixed_array.get(heap);
         let map = known.for_in_enumerator_map.get_handle(heap, &scope);
         let words = [
-            level.as_tagged(heap).erase(),
-            keys.as_tagged(heap).erase(),
-            Smi::new(0).into_tagged(),
+            level.get(heap),
+            keys.get(heap).erase(),
+            Smi::new(0).into_value(),
             empty.erase(),
         ];
         let staged = scope.stage(&words);
@@ -58,10 +58,7 @@ pub fn for_in_enumerate<'a>(
 
 /// Level 0: the subject itself (a string keeps its virtual index keys), or
 /// the intrinsic prototype for the other primitives.
-fn for_in_initial_level<'a>(
-    heap: &'a Heap,
-    subject: Tagged<'a, Value>,
-) -> Option<Tagged<'a, Value>> {
+fn for_in_initial_level<'a>(heap: &'a Heap, subject: Value<'a>) -> Option<Value<'a>> {
     if StringRef::from_receiver(heap, subject).is_some() {
         return Some(subject);
     }
@@ -78,12 +75,12 @@ fn for_in_level_keys<'s>(
     heap: &mut Heap,
     state: &ThreadState,
     scope: &'s HandleScope<'_>,
-    level: Handle<'_, Value>,
-) -> Result<Vec<Handle<'s, Value>>> {
-    let own = Object::own_property_keys(vm, heap, state, scope, level)?;
-    let mut keys: Vec<Handle<'s, Value>> = Vec::with_capacity(own.len());
+    level: Handle<'_, Dynamic>,
+) -> Result<Vec<Handle<'s, Dynamic>>> {
+    let own = BaseObject::own_property_keys(vm, heap, state, scope, level)?;
+    let mut keys: Vec<Handle<'s, Dynamic>> = Vec::with_capacity(own.len());
     for key in own {
-        let key = key.as_tagged(heap);
+        let key = key.get(heap);
         if key.get_as::<Symbol>(heap).is_some() {
             continue;
         }
@@ -111,31 +108,28 @@ pub fn for_in_next<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let enumerator = args.get_handle(heap, 0);
     state.handle_scope(|scope| {
-        if enumerator
-            .as_tagged(heap)
-            .ptr_eq(vm.known().undefined.get(heap))
-        {
+        if enumerator.get(heap) == vm.known().undefined.get(heap) {
             return Ok(vm.known().undefined.get(heap).erase());
         }
-        let Some(enumerator) = scope.cast::<Object>(heap, enumerator.as_tagged(heap)) else {
+        let Some(enumerator) = scope.cast::<BaseObject>(heap, enumerator.get(heap)) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         loop {
             let keys = enumerator
-                .as_tagged(heap)
+                .get(heap)
                 .slots(heap)
                 .at(heap, FOR_IN_KEYS)
                 .get_as::<FixedArray>(heap)
                 .expect("for-in keys slot");
             let index = Smi::decode(
                 enumerator
-                    .as_tagged(heap)
+                    .get(heap)
                     .slots(heap)
                     .at(heap, FOR_IN_INDEX)
                     .raw(),
@@ -151,25 +145,20 @@ pub fn for_in_next<'a>(
                 continue;
             }
             let key = scope.handle(keys.at(heap, index));
-            enumerator.as_tagged(heap).slots(heap).set(
+            enumerator.get(heap).slots(heap).set(
                 heap,
                 FOR_IN_INDEX,
-                Smi::new(index as i64 + 1).into_tagged(),
+                Smi::new(index as i64 + 1).into_value(),
             );
-            let level = scope.handle(
-                enumerator
-                    .as_tagged(heap)
-                    .slots(heap)
-                    .at(heap, FOR_IN_LEVEL),
-            );
+            let level = scope.handle(enumerator.get(heap).slots(heap).at(heap, FOR_IN_LEVEL));
 
             let visited = enumerator
-                .as_tagged(heap)
+                .get(heap)
                 .slots(heap)
                 .at(heap, FOR_IN_VISITED)
                 .get_as::<FixedArray>(heap)
                 .expect("for-in visited slot");
-            let raw = key.as_tagged(heap).raw();
+            let raw = key.get(heap).raw();
             if visited
                 .as_slice()
                 .iter()
@@ -178,31 +167,31 @@ pub fn for_in_next<'a>(
                 continue;
             }
 
-            let Some(own) = Object::get_own_property(vm, heap, state, &scope, level, key)? else {
+            let Some(own) = BaseObject::get_own_property(vm, heap, state, &scope, level, key)?
+            else {
                 continue;
             };
             // register yielded and shadowing keys, each at most once
             let previous = enumerator
-                .as_tagged(heap)
+                .get(heap)
                 .slots(heap)
                 .at(heap, FOR_IN_VISITED)
                 .get_as::<FixedArray>(heap)
                 .expect("for-in visited slot");
-            let mut registered: Vec<Tagged<'_, Value>> = previous
+            let mut registered: Vec<Value<'_>> = previous
                 .as_slice()
                 .iter()
                 .map(|slot| slot.get(heap))
                 .collect();
-            registered.push(key.as_tagged(heap));
+            registered.push(key.get(heap));
             let staged = scope.stage(&registered);
             let table = heap.allocate_handle::<FixedArray>(staged, &scope);
-            enumerator.as_tagged(heap).slots(heap).set(
-                heap,
-                FOR_IN_VISITED,
-                table.as_tagged(heap).erase(),
-            );
+            enumerator
+                .get(heap)
+                .slots(heap)
+                .set(heap, FOR_IN_VISITED, table.get(heap).erase());
             if own.is_enumerable() {
-                return Ok(key.as_tagged(heap));
+                return Ok(key.get(heap));
             }
         }
     })
@@ -215,14 +204,9 @@ fn for_in_advance(
     heap: &mut Heap,
     state: &ThreadState,
     scope: &HandleScope<'_>,
-    enumerator: Handle<'_, Object>,
+    enumerator: Handle<'_, BaseObject>,
 ) -> Result<bool> {
-    let level = scope.handle(
-        enumerator
-            .as_tagged(heap)
-            .slots(heap)
-            .at(heap, FOR_IN_LEVEL),
-    );
+    let level = scope.handle(enumerator.get(heap).slots(heap).at(heap, FOR_IN_LEVEL));
     let Some(proto) = for_in_next_level(vm, heap, state, level)? else {
         return Ok(false);
     };
@@ -230,10 +214,10 @@ fn for_in_advance(
     let keys = for_in_level_keys(vm, heap, state, scope, proto)?;
     let staged = scope.stage_handles(&keys);
     let keys = heap.allocate_handle::<FixedArray>(staged, scope);
-    let slots = enumerator.as_tagged(heap).slots(heap);
-    slots.set(heap, FOR_IN_LEVEL, proto.as_tagged(heap).erase());
-    slots.set(heap, FOR_IN_KEYS, keys.as_tagged(heap).erase());
-    slots.set(heap, FOR_IN_INDEX, Smi::new(0).into_tagged());
+    let slots = enumerator.get(heap).slots(heap);
+    slots.set(heap, FOR_IN_LEVEL, proto.get(heap));
+    slots.set(heap, FOR_IN_KEYS, keys.get(heap).erase());
+    slots.set(heap, FOR_IN_INDEX, Smi::new(0).into_value());
     Ok(true)
 }
 
@@ -243,32 +227,32 @@ fn for_in_next_level<'a>(
     vm: &VM,
     heap: &'a mut Heap,
     state: &ThreadState,
-    level: Handle<'_, Value>,
-) -> Result<Option<Tagged<'a, Value>>> {
-    if level.as_tagged(heap).is_primitive(heap) {
-        return Ok(level.as_tagged(heap).primitive_prototype(heap));
+    level: Handle<'_, Dynamic>,
+) -> Result<Option<Value<'a>>> {
+    if level.get(heap).is_primitive(heap) {
+        return Ok(level.get(heap).primitive_prototype(heap));
     }
     if level
-        .as_tagged(heap)
+        .get(heap)
         .get_as::<vm_core::ProxyObject>(heap)
         .is_some()
     {
         return state.handle_scope(|scope| {
             let proxy = scope
-                .cast::<vm_core::ProxyObject>(heap, level.as_tagged(heap))
+                .cast::<vm_core::ProxyObject>(heap, level.get(heap))
                 .expect("checked proxy");
             let null = heap.known().null.get(heap).raw();
             let proto = Proxy::get_prototype_of(vm, heap, state, &scope, proxy)?;
-            let proto = proto.as_tagged(heap);
+            let proto = proto.get(heap);
             Ok((proto.raw() != null).then_some(proto))
         });
     }
-    let Some(object) = level.as_tagged(heap).as_heap_object() else {
+    let Some(object) = level.get(heap).as_base_object(heap) else {
         return Ok(None);
     };
     let proto = object.prototype(heap);
     let known = heap.known();
-    if proto.ptr_eq(known.the_hole.get(heap)) || proto.ptr_eq(known.null.get(heap)) {
+    if proto == known.the_hole.get(heap) || proto == known.null.get(heap) {
         return Ok(None);
     }
     Ok(proto.get_as::<FixedArray>(heap).is_none().then_some(proto))

@@ -2,11 +2,12 @@
 use crate::JSRuntime;
 use js_compiler::native::NativeIds;
 use vm_core::{
-    Args, ArgumentsCreate, CallInfo, ContextObject, Convert, DenseString, Errors, FixedArray,
-    Handle, HandleScope, HandleSlice, Heap, Hit, HostCtx, Key, LanguageMode, Lookup, LookupMode,
-    Object, PartialDescriptor, PropertyDescriptor, Result, Runtime, SlotName, Smi, StoreSemantics,
-    StringData, StringOwn, Symbol, Tagged, ThreadState, VM, Value, VmError, bail, extend_lifetime,
-    frame_context_value, info_is_immutable, info_is_lexical, intrinsics, materialize::Materialize,
+    Args, ArgumentsCreate, BaseObject, CallInfo, ContextObject, Convert, DenseString, Dynamic,
+    Errors, FixedArray, Handle, HandleScope, HandleSlice, Heap, HeapRef, Hit, HostCtx, Key,
+    LanguageMode, Lookup, LookupMode, Name, PartialDescriptor, PropertyDescriptor, Result, Runtime,
+    SlotName, Smi, StoreSemantics, StringData, StringOwn, Symbol, ThreadState, VM, Value, VmError,
+    bail, extend_lifetime, frame_context_value, info_is_immutable, info_is_lexical, intrinsics,
+    materialize::Materialize,
 };
 
 mod for_in;
@@ -66,7 +67,7 @@ fn require_object_coercible<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
     let nullish = args.get(heap, 0).is_nullish(heap);
     if nullish {
@@ -82,7 +83,7 @@ fn delete_property_operator<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -100,15 +101,15 @@ fn delete_property_operator<'a>(
     state.handle_scope(|scope| {
         // ToObject(ref.[[Base]]) runs before the key's ToPropertyKey, so a
         // nullish base throws without coercing a computed key
-        if target.as_tagged(heap).is_nullish(heap) {
+        if target.get(heap).is_nullish(heap) {
             bail!(heap, state, VmError::InvalidOperandType);
         }
 
-        let key = Object::to_property_key(vm, heap, state, raw_key)?;
+        let key = BaseObject::to_property_key(vm, heap, state, raw_key)?;
         let key = scope.handle(key);
         // proxies run their `deleteProperty` trap (ES 20.2.5.4); the
         // returned boolean flows through the strict handling below
-        let ok = match Object::delete_property(vm, heap, state, target, key.erase()) {
+        let ok = match BaseObject::delete_property(vm, heap, state, target, key.erase()) {
             Ok(ok) => ok,
             Err(err) => return Err(err),
         };
@@ -126,7 +127,7 @@ fn delete_identifier_sloppy<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -137,12 +138,12 @@ fn delete_identifier_sloppy<'a>(
             Ok(Some(DynamicBinding::Slot(_))) => Ok(false),
             // an eval-declared binding lives on a context extension object
             Ok(Some(DynamicBinding::Extension { holder, .. })) => {
-                Object::delete_property(vm, heap, state, holder, name)
+                BaseObject::delete_property(vm, heap, state, holder, name)
             }
             // unresolved: the global object's own property decides
             Ok(None) => {
                 let global = vm.known().global_object.get_handle(heap, &scope).erase();
-                Object::delete_property(vm, heap, state, global, name)
+                BaseObject::delete_property(vm, heap, state, global, name)
             }
             Err(err) => Err(err),
         }
@@ -157,7 +158,7 @@ fn delete_super_property<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
     Err(Errors::throw(heap, state, VmError::UninitializedVariable))
 }
@@ -169,7 +170,7 @@ fn has_property<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -177,13 +178,13 @@ fn has_property<'a>(
     let obj = args.get_handle(heap, 1);
     // a non-Object right operand is a TypeError, thrown before the key is
     // coerced
-    if !obj.as_tagged(heap).is_object(heap) {
+    if !obj.get(heap).is_object(heap) {
         bail!(heap, state, VmError::InvalidOperandType);
     }
-    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
-        let key = Object::to_property_key(vm, heap, state, key)?;
+    state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
+        let key = BaseObject::to_property_key(vm, heap, state, key)?;
         let key = scope.handle(key);
-        let has = Object::has_property(vm, heap, state, obj, key.erase())?;
+        let has = BaseObject::has_property(vm, heap, state, obj, key.erase())?;
         Ok(Convert::boolean(heap, has))
     })
 }
@@ -195,7 +196,7 @@ fn copy_data_properties<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -207,55 +208,50 @@ fn copy_data_properties<'a>(
     // across the copy (getters run user code)
     let target = args.get_handle(heap, n - 2);
     let source = args.get_handle(heap, n - 1);
-    if source.as_tagged(heap).is_nullish(heap) {
-        return Ok(target.as_tagged(heap));
+    if source.get(heap).is_nullish(heap) {
+        return Ok(target.get(heap));
     }
-    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
+    state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         // the compiler passes property keys; the ABI hands them over raw
         let mut excluded: Vec<Handle<'_, SlotName>> = Vec::with_capacity(n - 2);
         for i in 0..n - 2 {
-            let key = Object::to_property_key(vm, heap, state, args.get_handle(heap, i))?;
+            let key = BaseObject::to_property_key(vm, heap, state, args.get_handle(heap, i))?;
             excluded.push(scope.handle(key));
         }
         let target = scope
-            .cast::<Object>(heap, target.as_tagged(heap))
+            .cast::<BaseObject>(heap, target.get(heap))
             .expect("copy target is an object");
-        let keys = Object::own_property_keys(vm, heap, state, &scope, source)?;
+        let keys = BaseObject::own_property_keys(vm, heap, state, &scope, source)?;
         for key in keys {
-            let name = scope.handle(key.as_tagged(heap).as_name());
-            if excluded
-                .iter()
-                .any(|e| e.as_tagged(heap).ptr_eq(name.as_tagged(heap)))
-            {
+            let name = scope.handle(key.get(heap).as_name());
+            if excluded.iter().any(|e| e.get(heap) == name.get(heap)) {
                 continue;
             }
             // [[GetOwnProperty]] is re-read per key: an earlier getter may
             // have deleted or hidden a later key
-            let enumerable = match Lookup::find_value(
-                heap,
-                source.as_tagged(heap),
-                key.as_tagged(heap),
-                LookupMode::Own,
-            ) {
-                Hit::Property(p) => p.flags.is_enumerable(),
-                Hit::StringOwn { own, .. } => matches!(own, StringOwn::Index(_)),
-                Hit::Proxy(_) => Object::get_own_property(vm, heap, state, &scope, source, key)?
-                    .is_some_and(|d| d.is_enumerable()),
-                Hit::Parent { .. } | Hit::Miss => false,
-            };
+            let enumerable =
+                match Lookup::find_value(heap, source.get(heap), key.get(heap), LookupMode::Own) {
+                    Hit::Property(p) => p.flags.is_enumerable(),
+                    Hit::StringOwn { own, .. } => matches!(own, StringOwn::Index(_)),
+                    Hit::Proxy(_) => {
+                        BaseObject::get_own_property(vm, heap, state, &scope, source, key)?
+                            .is_some_and(|d| d.is_enumerable())
+                    }
+                    Hit::Parent { .. } | Hit::Miss => false,
+                };
             if !enumerable {
                 continue;
             }
-            let value = scope.handle(Object::get_property(
+            let value = scope.handle(BaseObject::get_property(
                 vm,
                 heap,
                 state,
                 vm_core::GetRequest::new(source, key),
             )?);
             // CreateDataPropertyOrThrow
-            let target_value = scope.handle(target.as_tagged(heap).erase());
-            let name_value = scope.handle(name.as_tagged(heap).erase());
-            Object::define_property_or_throw(
+            let target_value = scope.handle(target.get(heap).erase());
+            let name_value = scope.handle(name.get(heap).erase());
+            BaseObject::define_property_or_throw(
                 vm,
                 heap,
                 state,
@@ -267,7 +263,7 @@ fn copy_data_properties<'a>(
                 },
             )?;
         }
-        Ok(target.as_tagged(heap).erase())
+        Ok(target.get(heap).erase())
     })
 }
 
@@ -276,16 +272,14 @@ fn create_private_name<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm: _, heap, state, ..
     } = ctx;
     Ok(state.handle_scope(|scope| {
         let description = args.get(heap, 1);
         let description = scope.cast::<DenseString>(heap, description);
-        Symbol::new(heap, &scope, description)
-            .as_tagged(heap)
-            .erase()
+        Symbol::new(heap, &scope, description).get(heap).erase()
     }))
 }
 
@@ -294,7 +288,7 @@ fn private_get<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
     let obj = args.get(heap, 0);
     let key = args.get(heap, 1);
@@ -309,33 +303,27 @@ fn private_set<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
     let obj = args.get_handle(heap, 0);
     let key = args.get_handle(heap, 1);
     let value = args.get_handle(heap, 2);
-    match obj.as_tagged(heap).private_find(heap, key.as_tagged(heap)) {
-        Some(slot) => {
-            slot.set(heap, obj.as_tagged(heap), value.as_tagged(heap));
-            Ok(value.as_tagged(heap))
-        }
-        None => Err(Errors::throw(heap, state, VmError::InvalidOperandType)),
+    if obj
+        .get(heap)
+        .private_set(heap, key.get(heap), value.get(heap))
+    {
+        Ok(value.get(heap))
+    } else {
+        Err(Errors::throw(heap, state, VmError::InvalidOperandType))
     }
 }
 
 /// `#x in obj`: (key, obj) -> bool (own private presence only).
-fn private_in<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn private_in<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, .. } = ctx;
     let key = args.get_handle(heap, 0);
     let obj = args.get_handle(heap, 1);
-    let has = obj
-        .as_tagged(heap)
-        .private_find(heap, key.as_tagged(heap))
-        .is_some();
+    let has = obj.get(heap).private_find(heap, key.get(heap)).is_some();
     Ok(Convert::boolean(heap, has))
 }
 
@@ -345,24 +333,22 @@ fn set_class_fields<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
     let ctor = args.get_handle(heap, 0);
     let fields = args.get_handle(heap, 1);
     let mut ok = false;
-    if let Some(obj) = ctor.as_tagged(heap).as_heap_object() {
+    if let Some(obj) = ctor.get(heap).as_base_object(heap) {
         let slots = obj.slots(heap);
         if obj.map(heap).kind().is_class_constructor() && slots.len() >= 3 {
-            slots
-                .element_slot(2)
-                .set(heap, ctor.as_tagged(heap), fields.as_tagged(heap));
+            slots.set(heap, 2, fields.get(heap));
             ok = true;
         }
     }
     if !ok {
         bail!(heap, state, VmError::InvalidOperandType);
     }
-    Ok(ctor.as_tagged(heap))
+    Ok(ctor.get(heap))
 }
 
 /// InitializeInstanceElements (ES 7.3.33): (ctor, instance) -> instance.
@@ -372,14 +358,14 @@ fn init_instance_fields<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let ctor = args.get_handle(heap, 0);
     let instance = args.get_handle(heap, 1);
-    state.handle_scope(|scope| -> vm_core::Result<Tagged<'a, Value>> {
-        let Some(obj) = ctor.as_tagged(heap).as_heap_object() else {
+    state.handle_scope(|scope| -> vm_core::Result<Value<'a>> {
+        let Some(obj) = ctor.get(heap).as_base_object(heap) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         let slots = obj.slots(heap);
@@ -387,33 +373,33 @@ fn init_instance_fields<'a>(
             bail!(heap, state, VmError::InvalidOperandType);
         }
         let fields = slots.at(heap, 2);
-        if fields.ptr_eq(vm.known().undefined.get(heap)) {
-            return Ok(instance.as_tagged(heap));
+        if fields == vm.known().undefined.get(heap) {
+            return Ok(instance.get(heap));
         }
         // root the field list across the initializer calls below
         let fields = scope.handle(fields);
         let count = fields
-            .as_tagged(heap)
-            .as_heap_object()
+            .get(heap)
+            .as_base_object(heap)
             .map(|o| o.length())
             .unwrap_or(0);
         let mut i = 0;
         while i + 1 < count {
             let raw_key = fields
-                .as_tagged(heap)
-                .as_heap_object()
+                .get(heap)
+                .as_base_object(heap)
                 .and_then(|o| o.element_value(heap, i))
                 .unwrap_or_else(|| vm.known().undefined.get(heap).erase());
             // computed keys need ToPropertyKey canonicalization
-            let key = Object::to_property_key(vm, heap, state, scope.handle(raw_key))?;
+            let key = BaseObject::to_property_key(vm, heap, state, scope.handle(raw_key))?;
             let key = scope.handle(key);
             // recompute the initializer after the coercion (it allocated)
             let init = fields
-                .as_tagged(heap)
-                .as_heap_object()
+                .get(heap)
+                .as_base_object(heap)
                 .and_then(|o| o.element_value(heap, i + 1))
                 .unwrap_or_else(|| vm.known().undefined.get(heap).erase());
-            let inst = instance.as_tagged(heap);
+            let inst = instance.get(heap);
             let call_args = scope.stage(&[inst]);
             let value = scope.handle(HostCtx::enter(
                 vm,
@@ -424,9 +410,9 @@ fn init_instance_fields<'a>(
                 call_args,
                 None,
             )?);
-            let key_value = scope.handle(key.as_tagged(heap).erase());
-            let instance_h = scope.handle(instance.as_tagged(heap));
-            Object::define_property_or_throw(
+            let key_value = scope.handle(key.get(heap).erase());
+            let instance_h = scope.handle(instance.get(heap));
+            BaseObject::define_property_or_throw(
                 vm,
                 heap,
                 state,
@@ -439,19 +425,19 @@ fn init_instance_fields<'a>(
             )?;
             i += 2;
         }
-        Ok(instance.as_tagged(heap))
+        Ok(instance.get(heap))
     })
 }
 
 /// Where a dynamically resolved (direct eval) name lives.
 enum DynamicBinding<'s> {
     /// An environment-record slot (possibly the hole): not deletable.
-    Slot(Handle<'s, Value>),
+    Slot(Handle<'s, Dynamic>),
     /// A property of a context extension object, created by a sloppy eval
     /// declaration: deletable (ES 19.2.1.3 CreateMutableBinding(..., true)).
     Extension {
-        holder: Handle<'s, Value>,
-        value: Handle<'s, Value>,
+        holder: Handle<'s, Dynamic>,
+        value: Handle<'s, Dynamic>,
     },
 }
 
@@ -462,7 +448,7 @@ fn dynamic_lookup_frame<'s>(
     heap: &mut Heap,
     state: &ThreadState,
     scope: &'s HandleScope<'_>,
-    name: Handle<'_, Value>,
+    name: Handle<'_, Dynamic>,
 ) -> Result<Option<DynamicBinding<'s>>> {
     let Some(context) = frame_context_value(state, heap) else {
         unreachable!("no active frame");
@@ -476,7 +462,7 @@ fn dynamic_lookup_frame<'s>(
             && let Some((i, _)) = ctx
                 .scope_info
                 .get(heap)
-                .context_slot_index(heap, name.as_tagged(heap))
+                .context_slot_index(heap, name.get(heap))
         {
             return Ok(Some(DynamicBinding::Slot(
                 scope.handle(ctx.slots.get(heap).as_ref().element_slot(i).get(heap)),
@@ -494,7 +480,7 @@ fn dynamic_lookup_frame<'s>(
             Some(outer) => context = outer,
             None => {
                 let table = heap.known().script_context_table.get(heap);
-                let Some(found) = table.lookup(heap, name.as_tagged(heap)) else {
+                let Some(found) = table.lookup(heap, name.get(heap)) else {
                     return Ok(None);
                 };
                 let context = table.context(heap, found.context_index);
@@ -518,13 +504,13 @@ fn dynamic_lookup_frame<'s>(
 fn extension_property<'s>(
     heap: &Heap,
     scope: &'s HandleScope<'_>,
-    extension: Tagged<'_, Object>,
-    name: Handle<'_, Value>,
-) -> Option<Handle<'s, Value>> {
+    extension: HeapRef<'_, BaseObject>,
+    name: Handle<'_, Dynamic>,
+) -> Option<Handle<'s, Dynamic>> {
     match vm_core::Lookup::find_value(
         heap,
         extension.erase(),
-        name.as_tagged(heap),
+        name.get(heap),
         vm_core::LookupMode::Own,
     ) {
         vm_core::Hit::Miss => None,
@@ -540,10 +526,7 @@ fn extension_property<'s>(
 /// The current frame's super constructor and new.target (direct
 /// super() calls, ES 15.4.3): the running closure's [[Prototype]] must
 /// be a constructor.
-fn frame_super_parts<'a>(
-    heap: &'a Heap,
-    state: &ThreadState,
-) -> Option<(Tagged<'a, Value>, Tagged<'a, Value>)> {
+fn frame_super_parts<'a>(heap: &'a Heap, state: &ThreadState) -> Option<(Value<'a>, Value<'a>)> {
     if !state.is_frame_active() {
         return None;
     }
@@ -559,15 +542,15 @@ fn frame_super_parts<'a>(
 /// accessor pair) as undefined instead of throwing.
 fn get_property_lenient<'a>(
     ctx: HostCtx<'a>,
-    receiver: Handle<'_, Value>,
-    name: Handle<'_, Value>,
-) -> vm_core::Result<Tagged<'a, Value>> {
+    receiver: Handle<'_, Dynamic>,
+    name: Handle<'_, Dynamic>,
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     Ok(extend_lifetime!(
         heap,
-        Object::get_property(vm, heap, state, vm_core::GetRequest::new(receiver, name))?
+        BaseObject::get_property(vm, heap, state, vm_core::GetRequest::new(receiver, name))?
     ))
 }
 
@@ -581,7 +564,7 @@ fn set_function_name<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -591,7 +574,7 @@ fn set_function_name<'a>(
     // name construction allocates (interning): the closure stays rooted
     // in its argument handle across it
     state.handle_scope(|scope| {
-        let key = Object::to_property_key(vm, heap, state, raw_key)?;
+        let key = BaseObject::to_property_key(vm, heap, state, raw_key)?;
         // root the name: the tagged result anchors the `&mut` borrow
         let key = scope.handle(key).erase();
         // a Symbol key contributes "[description]", any other key is
@@ -601,17 +584,17 @@ fn set_function_name<'a>(
             2 => b"set ".iter().map(|&b| b as u16).collect(),
             _ => Vec::new(),
         };
-        if let Some(symbol) = key.as_tagged(heap).get_as::<Symbol>(heap) {
+        if let Some(symbol) = key.get(heap).get_as::<Symbol>(heap) {
             units.push('[' as u16);
             let description = scope.handle(symbol.as_ref().description(heap));
-            if let Some(description) = description.as_tagged(heap).get_as::<DenseString>(heap) {
+            if let Some(description) = description.get(heap).get_as::<DenseString>(heap) {
                 description.as_ref().data(heap).write_units(&mut units);
             }
             units.push(']' as u16);
         } else {
             let text = scope.handle(Convert::to_string(vm, heap, state, &scope, key)?);
             let text = text
-                .as_tagged(heap)
+                .get(heap)
                 .get_as::<DenseString>(heap)
                 .expect("ToString yields a string");
             text.as_ref().data(heap).write_units(&mut units);
@@ -620,18 +603,18 @@ fn set_function_name<'a>(
             .interner()
             .intern(heap, &scope, StringData::Utf16(&units))
             .erase();
-        let Some(fn_obj) = scope.cast::<Object>(heap, fn_value.as_tagged(heap)) else {
+        let Some(fn_obj) = scope.cast::<BaseObject>(heap, fn_value.get(heap)) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         let name_key = vm.known().strings.name.get_handle(heap, &scope);
         // the closure's own placeholder is never writable nor an accessor,
         // so only explicit member defines match here
-        let fn_value = scope.handle(fn_obj.as_tagged(heap).erase());
-        let explicit = match Object::get_own_property_ordinary(
+        let fn_value = scope.handle(fn_obj.get(heap).erase());
+        let explicit = match BaseObject::get_own_property_ordinary(
             heap,
             &scope,
             fn_value,
-            scope.handle(name_key.as_tagged(heap).erase()),
+            scope.handle(name_key.get(heap).erase()),
         ) {
             Some(PropertyDescriptor::Data { writable, .. }) => writable,
             Some(PropertyDescriptor::Accessor { .. }) => true,
@@ -640,7 +623,7 @@ fn set_function_name<'a>(
         let defined = if explicit {
             true
         } else {
-            Object::define_own_property_ordinary(
+            BaseObject::define_own_property_ordinary(
                 heap,
                 &scope,
                 fn_obj,
@@ -656,7 +639,7 @@ fn set_function_name<'a>(
         if !defined {
             bail!(heap, state, VmError::InvalidOperandType);
         }
-        Ok(fn_value.as_tagged(heap))
+        Ok(fn_value.get(heap))
     })
 }
 
@@ -668,7 +651,7 @@ fn install_accessor<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -679,17 +662,17 @@ fn install_accessor<'a>(
     // the key coercion allocates: target and closure stay rooted in
     // their argument handles across it
     state.handle_scope(|scope| {
-        let key = Object::to_property_key(vm, heap, state, raw_key)?;
+        let key = BaseObject::to_property_key(vm, heap, state, raw_key)?;
         // root the name: the tagged result anchors the `&mut` borrow
         let key = scope.handle(key);
         let is_getter = flags & 1 != 0;
         let enumerable = flags & bytecode::PropertyFlags::DontEnum.bits() == 0;
         // ES 7.3.5 ToPropertyDescriptor target: Type(O) must be Object
-        if target.as_tagged(heap).is_primitive(heap) {
+        if target.get(heap).is_primitive(heap) {
             bail!(heap, state, VmError::InvalidOperandType);
         }
-        let target_h = scope.handle(target.as_tagged(heap));
-        let closure_h = scope.handle(closure.as_tagged(heap));
+        let target_h = scope.handle(target.get(heap));
+        let closure_h = scope.handle(closure.get(heap));
         let partial = PartialDescriptor {
             get: is_getter.then_some(closure_h),
             set: (!is_getter).then_some(closure_h),
@@ -697,7 +680,7 @@ fn install_accessor<'a>(
             configurable: Some(true),
             ..PartialDescriptor::default()
         };
-        Object::define_property_or_throw(
+        BaseObject::define_property_or_throw(
             vm,
             heap,
             state,
@@ -708,7 +691,7 @@ fn install_accessor<'a>(
                 descriptor: partial,
             },
         )?;
-        Ok(closure.as_tagged(heap))
+        Ok(closure.get(heap))
     })
 }
 
@@ -717,18 +700,18 @@ fn set_prototype<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
+    state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let obj = args.get_handle(heap, 0);
         let proto = args.get_handle(heap, 1);
         let obj_ref = scope
-            .cast::<Object>(heap, obj.as_tagged(heap))
+            .cast::<BaseObject>(heap, obj.get(heap))
             .expect("obj is an object");
-        if let Err(err) = Object::set_prototype_ordinary(heap, &scope, obj_ref, proto) {
+        if let Err(err) = BaseObject::set_prototype_ordinary(heap, &scope, obj_ref, proto) {
             bail!(heap, state, err);
         }
-        Ok(obj.as_tagged(heap))
+        Ok(obj.get(heap))
     })
 }
 
@@ -738,20 +721,20 @@ fn throw_if_not_constructor_or_null<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let v = args.get_handle(heap, 0);
     let null = vm.known().null.get(heap);
-    let ok = v.as_tagged(heap) == null
-        || v.as_tagged(heap)
-            .as_heap_object()
+    let ok = v.get(heap) == null
+        || v.get(heap)
+            .as_object()
             .is_some_and(|obj| obj.map(heap).kind().is_constructor());
     if !ok {
         bail!(heap, state, VmError::InvalidOperandType);
     }
-    Ok(v.as_tagged(heap))
+    Ok(v.get(heap))
 }
 
 /// superCtor.prototype validation: (value) -> value, TypeError unless the
@@ -760,17 +743,17 @@ fn throw_if_not_object_or_null<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let v = args.get_handle(heap, 0);
     let null = vm.known().null.get(heap);
-    let ok = v.as_tagged(heap) == null || !v.as_tagged(heap).is_primitive(heap);
+    let ok = v.get(heap) == null || !v.get(heap).is_primitive(heap);
     if !ok {
         bail!(heap, state, VmError::InvalidOperandType);
     }
-    Ok(v.as_tagged(heap))
+    Ok(v.get(heap))
 }
 
 /// [[ThisBindingStatus]] guard of derived constructors (ES 10.2.2):
@@ -779,16 +762,16 @@ fn throw_super_not_called_if_hole<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let v = args.get_handle(heap, 0);
-    if v.as_tagged(heap) == vm.known().the_hole.get(heap) {
+    if v.get(heap) == vm.known().the_hole.get(heap) {
         // "Must call super constructor before accessing 'this'"
         bail!(heap, state, VmError::UninitializedVariable);
     }
-    Ok(v.as_tagged(heap))
+    Ok(v.get(heap))
 }
 
 /// InitializeThisBinding guard (ES 10.2.2): (value) -> value,
@@ -797,16 +780,16 @@ fn throw_super_already_called_if_not_hole<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let v = args.get_handle(heap, 0);
-    if v.as_tagged(heap) != vm.known().the_hole.get(heap) {
+    if v.get(heap) != vm.known().the_hole.get(heap) {
         // "Super constructor may only be called once"
         bail!(heap, state, VmError::UninitializedVariable);
     }
-    Ok(v.as_tagged(heap))
+    Ok(v.get(heap))
 }
 
 /// The shared ConstructSuper tail: construct `callee` with `new_target`,
@@ -814,32 +797,32 @@ fn throw_super_already_called_if_not_hole<'a>(
 /// return value; the exception sentinel escapes when user code threw.
 fn construct_super_construct<'a>(
     ctx: HostCtx<'a>,
-    callee: Handle<'_, Value>,
-    new_target: Handle<'_, Value>,
-    args: &[Handle<'_, Value>],
-) -> vm_core::Result<Tagged<'a, Value>> {
+    callee: Handle<'_, Dynamic>,
+    new_target: Handle<'_, Dynamic>,
+    args: &[Handle<'_, Dynamic>],
+) -> vm_core::Result<Value<'a>> {
     let runtime = ctx.runtime;
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
-        let new_target_tagged = new_target.as_tagged(heap);
-        if new_target_tagged.ptr_eq(vm.known().undefined.get(heap))
-            || new_target_tagged.ptr_eq(vm.known().the_hole.get(heap))
+        let new_target_tagged = new_target.get(heap);
+        if new_target_tagged == vm.known().undefined.get(heap)
+            || new_target_tagged == vm.known().the_hole.get(heap)
         {
             // not inside a [[Construct]]: reachable via an arrow that escaped
             // the constructor
             bail!(heap, state, VmError::InvalidOperandType);
         }
         let derived = callee
-            .as_tagged(heap)
-            .as_heap_object()
+            .get(heap)
+            .as_base_object(heap)
             .and_then(|obj| obj.callable_info(heap))
             .is_some_and(|info| info.function_kind().is_derived_class_constructor());
-        let Some(callee) = scope.cast::<Object>(heap, callee.as_tagged(heap)) else {
+        let Some(callee) = scope.cast::<BaseObject>(heap, callee.get(heap)) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
-        let Some(new_target) = scope.cast::<Object>(heap, new_target.as_tagged(heap)) else {
+        let Some(new_target) = scope.cast::<BaseObject>(heap, new_target.get(heap)) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         let (receiver, allocated) = if derived {
@@ -851,7 +834,8 @@ fn construct_super_construct<'a>(
             // the receiver must stay rooted across the callee call:
             // a primitive return falls back to it after the call
             // allocated (and possibly moved it)
-            let r = Object::create_construct_receiver_value(vm, heap, state, new_target.erase())?;
+            let r =
+                BaseObject::create_construct_receiver_value(vm, heap, state, new_target.erase())?;
             (scope.handle(r), true)
         };
         let mut args_v = Vec::with_capacity(args.len() + 1);
@@ -867,16 +851,16 @@ fn construct_super_construct<'a>(
             call_args,
             Some(new_target.erase()),
         )?);
-        if result.as_tagged(heap).is_primitive(heap) {
+        if result.get(heap).is_primitive(heap) {
             if allocated {
-                Ok(receiver.as_tagged(heap))
+                Ok(receiver.get(heap))
             } else {
                 // a derived constructor returned a primitive: only
                 // reachable via `return <primitive>` (ES 9.2.2.1)
                 Err(Errors::throw(heap, state, VmError::InvalidOperandType))
             }
         } else {
-            Ok(result.as_tagged(heap))
+            Ok(result.get(heap))
         }
     })
 }
@@ -887,7 +871,7 @@ fn construct_super<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm,
         runtime,
@@ -901,7 +885,8 @@ fn construct_super<'a>(
         // keep the resolved parts rooted across the construct below
         let callee = scope.handle(callee);
         let new_target = scope.handle(new_target);
-        let arg_words: Vec<Handle<'_, Value>> = args.iter(heap).map(|t| scope.handle(t)).collect();
+        let arg_words: Vec<Handle<'_, Dynamic>> =
+            args.iter(heap).map(|t| scope.handle(t)).collect();
         construct_super_construct(
             HostCtx::new(vm, runtime, heap, state),
             callee,
@@ -917,7 +902,7 @@ fn construct_super_all_args<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm,
         runtime,
@@ -937,7 +922,7 @@ fn construct_super_all_args<'a>(
         let argc = state.stack().argc(base).saturating_sub(1);
         // params descend below the frame anchor: read them one by one in
         // argument order (formal j at operand -(j+1))
-        let arg_words: Vec<Handle<'_, Value>> = (1..=argc)
+        let arg_words: Vec<Handle<'_, Dynamic>> = (1..=argc)
             .map(|j| scope.handle(state.stack().reg(heap, base, j as i32)))
             .collect();
         construct_super_construct(
@@ -956,7 +941,7 @@ fn construct_super_via<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm,
         runtime,
@@ -970,18 +955,18 @@ fn construct_super_via<'a>(
     state.handle_scope(|scope| {
         let closure = args.get_handle(heap, n - 2);
         let new_target = args.get_handle(heap, n - 1);
-        let Some(obj) = closure.as_tagged(heap).as_heap_object() else {
+        let Some(obj) = closure.get(heap).as_base_object(heap) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         let proto = obj.prototype(heap);
-        let Some(proto_obj) = proto.as_heap_object() else {
+        let Some(proto_obj) = proto.as_object() else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         if !proto_obj.map(heap).kind().is_constructor() {
             bail!(heap, state, VmError::InvalidOperandType);
         }
         let callee = scope.handle(proto);
-        let arg_words: Vec<Handle<'_, Value>> =
+        let arg_words: Vec<Handle<'_, Dynamic>> =
             (0..n - 2).map(|i| args.get_handle(heap, i)).collect();
         construct_super_construct(
             HostCtx::new(vm, runtime, heap, state),
@@ -999,7 +984,7 @@ fn load_dynamic_name<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -1007,15 +992,13 @@ fn load_dynamic_name<'a>(
     state.handle_scope(|scope| {
         let found = dynamic_lookup_frame(heap, state, &scope, name)?;
         match found {
-            Some(DynamicBinding::Slot(slot))
-                if !slot.as_tagged(heap).ptr_eq(vm.known().the_hole.get(heap)) =>
-            {
-                Ok(slot.as_tagged(heap))
+            Some(DynamicBinding::Slot(slot)) if slot.get(heap) != vm.known().the_hole.get(heap) => {
+                Ok(slot.get(heap))
             }
             Some(DynamicBinding::Slot(_)) => {
                 Err(Errors::throw(heap, state, VmError::UninitializedVariable))
             }
-            Some(DynamicBinding::Extension { value, .. }) => Ok(value.as_tagged(heap)),
+            Some(DynamicBinding::Extension { value, .. }) => Ok(value.get(heap)),
             None => {
                 // unresolved: fall back to a global object property
                 let global = vm.known().global_object.get_handle(heap, &scope).erase();
@@ -1036,7 +1019,7 @@ fn store_dynamic_name<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -1063,7 +1046,7 @@ fn store_dynamic_name<'a>(
                 && let Some((i, info)) = ctx
                     .scope_info
                     .get(heap)
-                    .context_slot_index(heap, name.as_tagged(heap))
+                    .context_slot_index(heap, name.get(heap))
             {
                 let slot = ctx.slots.get(heap).as_ref().element_slot(i);
                 if slot.get(heap) == heap.known().the_hole.get(heap).erase() {
@@ -1072,8 +1055,8 @@ fn store_dynamic_name<'a>(
                 if info_is_immutable(info) {
                     bail!(heap, state, VmError::ConstAssign);
                 }
-                slot.set(heap, ctx.erase(), value.as_tagged(heap));
-                return Ok(value.as_tagged(heap));
+                ctx.slots.get(heap).set(heap, i, value.get(heap));
+                return Ok(value.get(heap));
             }
             if let Some(extension) = ctx.extension.get(heap)
                 && extension_property(heap, &scope, extension, name).is_some()
@@ -1089,7 +1072,7 @@ fn store_dynamic_name<'a>(
             .known()
             .script_context_table
             .get(heap)
-            .lookup(heap, name.as_tagged(heap))
+            .lookup(heap, name.get(heap))
         {
             let ctx = heap
                 .known()
@@ -1103,12 +1086,14 @@ fn store_dynamic_name<'a>(
             if info_is_immutable(found.info) {
                 bail!(heap, state, VmError::ConstAssign);
             }
-            slot.set(heap, ctx.erase(), value.as_tagged(heap));
-            return Ok(value.as_tagged(heap));
+            ctx.slots
+                .get(heap)
+                .set(heap, found.slot_index, value.get(heap));
+            return Ok(value.get(heap));
         }
 
-        let key = scope.handle(name.as_tagged(heap).erase());
-        Object::set_property(
+        let key = scope.handle(name.get(heap));
+        BaseObject::set_property(
             vm,
             heap,
             state,
@@ -1122,7 +1107,7 @@ fn store_dynamic_name<'a>(
                 mode: mode,
             },
         )?;
-        Ok(value.as_tagged(heap))
+        Ok(value.get(heap))
     })
 }
 
@@ -1130,23 +1115,21 @@ fn store_repl_global_init<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
     let value = args.get_handle(heap, 0);
     let name = args.get_handle(heap, 1);
     state.handle_scope(|_scope| {
         let table = heap.known().script_context_table.get(heap);
-        let Some(found) = table.lookup(heap, name.as_tagged(heap)) else {
+        let Some(found) = table.lookup(heap, name.get(heap)) else {
             bail!(heap, state, VmError::UninitializedVariable);
         };
         let context = table.context(heap, found.context_index);
         context
             .slots
             .get(heap)
-            .as_ref()
-            .element_slot(found.slot_index)
-            .set(heap, context.erase(), value.as_tagged(heap));
-        Ok(value.as_tagged(heap))
+            .set(heap, found.slot_index, value.get(heap));
+        Ok(value.get(heap))
     })
 }
 
@@ -1156,23 +1139,23 @@ fn resolve_direct_eval<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let js = &ctx.runtime::<JSRuntime>();
     let ids = &js.ids;
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let callee = args.get_handle(heap, 0);
-    if callee.as_tagged(heap) != js.known.eval_function.get(heap).erase() {
-        return Ok(callee.as_tagged(heap).erase());
+    if callee.get(heap) != js.known.eval_function.get(heap).erase() {
+        return Ok(callee.get(heap));
     }
     let source = args.get_handle(heap, 1);
     let Some(text) = source
-        .as_tagged(heap)
+        .get(heap)
         .get_as::<DenseString>(heap)
         .map(|s| s.to_rust_string(heap))
     else {
-        return Ok(callee.as_tagged(heap).erase());
+        return Ok(callee.get(heap));
     };
     let strict = state.is_frame_active()
         && state
@@ -1210,7 +1193,7 @@ fn resolve_direct_eval<'a>(
             None,
         )
         .0
-        .as_tagged(heap)
+        .get(heap)
         .erase())
     })
 }
@@ -1220,7 +1203,7 @@ fn validate_eval_binding<'s>(
     heap: &mut Heap,
     state: &ThreadState,
     scope: &'s HandleScope<'_>,
-    name: Handle<'_, Value>,
+    name: Handle<'_, Dynamic>,
     is_function: bool,
 ) -> Result<Handle<'s, ContextObject>> {
     let Some(context) = frame_context_value(state, heap) else {
@@ -1231,7 +1214,7 @@ fn validate_eval_binding<'s>(
     };
     loop {
         let scope_info = context.scope_info.get(heap);
-        if let Some((_, info)) = scope_info.context_slot_index(heap, name.as_tagged(heap))
+        if let Some((_, info)) = scope_info.context_slot_index(heap, name.get(heap))
             && info_is_lexical(info)
         {
             bail!(heap, state, VmError::InvalidDeclaration);
@@ -1247,11 +1230,11 @@ fn validate_eval_binding<'s>(
     let Some(context) = scope.cast::<ContextObject>(heap, context.erase()) else {
         unreachable!("invalid context chain");
     };
-    let ctx = context.as_tagged(heap);
+    let ctx = context.get(heap);
     if let Some((_, info)) = ctx
         .scope_info
         .get(heap)
-        .context_slot_index(heap, name.as_tagged(heap))
+        .context_slot_index(heap, name.get(heap))
     {
         if info_is_lexical(info) {
             bail!(heap, state, VmError::InvalidDeclaration);
@@ -1268,7 +1251,7 @@ fn validate_eval_binding<'s>(
             .known()
             .script_context_table
             .get(heap)
-            .lookup(heap, name.as_tagged(heap))
+            .lookup(heap, name.get(heap))
             .is_some()
         {
             bail!(heap, state, VmError::InvalidDeclaration);
@@ -1286,29 +1269,25 @@ fn validate_eval_binding<'s>(
 
 fn declare_eval_binding<'a>(
     ctx: HostCtx<'a>,
-    name: Handle<'_, Value>,
-    value: Option<Handle<'_, Value>>,
-) -> vm_core::Result<Tagged<'a, Value>> {
+    name: Handle<'_, Dynamic>,
+    value: Option<Handle<'_, Dynamic>>,
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
         let context = validate_eval_binding(vm, heap, state, &scope, name, value.is_some())?;
-        let ctx = context.as_tagged(heap);
+        let ctx = context.get(heap);
         if let Some((slot, info)) = ctx
             .scope_info
             .get(heap)
-            .context_slot_index(heap, name.as_tagged(heap))
+            .context_slot_index(heap, name.get(heap))
         {
             if info_is_lexical(info) {
                 bail!(heap, state, VmError::InvalidDeclaration);
             }
             if let Some(value) = value {
-                ctx.slots.get(heap).as_ref().element_slot(slot).set(
-                    heap,
-                    ctx.erase(),
-                    value.as_tagged(heap),
-                );
+                ctx.slots.get(heap).set(heap, slot, value.get(heap));
             }
             return Ok(vm.known().undefined.get(heap).erase());
         }
@@ -1317,11 +1296,11 @@ fn declare_eval_binding<'a>(
             && extension_property(heap, &scope, extension, name).is_some()
         {
             if let Some(value) = value {
-                let Some(extension) = scope.cast::<Object>(heap, extension.erase()) else {
+                let Some(extension) = scope.cast::<BaseObject>(heap, extension.erase()) else {
                     bail!(heap, state, VmError::InvalidOperandType);
                 };
-                let key = scope.handle(name.as_tagged(heap).as_name());
-                let defined = Object::define_own_property_ordinary(
+                let key = scope.handle(name.get(heap).as_name());
+                let defined = BaseObject::define_own_property_ordinary(
                     heap,
                     &scope,
                     extension,
@@ -1354,21 +1333,20 @@ fn declare_eval_binding<'a>(
                 let extension = heap
                     .new_object(&scope, map, HandleSlice::EMPTY)
                     .as_handle(&scope);
-                let ctx = context.as_tagged(heap);
-                ctx.extension
-                    .set(heap, ctx.erase(), extension.as_tagged(heap));
+                let ctx = context.get(heap);
+                ctx.extension.set(heap, ctx, Some(extension.get(heap)));
                 extension
             }
         };
         let target = scope
-            .cast::<Object>(heap, extension.as_tagged(heap).erase())
+            .cast::<BaseObject>(heap, extension.get(heap).erase())
             .expect("context extension is an object");
-        let key = scope.handle(name.as_tagged(heap).as_name());
+        let key = scope.handle(name.get(heap).as_name());
         let value = match value {
             Some(value) => value,
             None => vm.known().undefined.get_handle(heap, &scope).erase(),
         };
-        let defined = Object::define_own_property_ordinary(
+        let defined = BaseObject::define_own_property_ordinary(
             heap,
             &scope,
             target,
@@ -1386,17 +1364,17 @@ fn validate_eval_declarations<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let declarations = args.get_handle(heap, 0);
     state.handle_scope(|scope| {
-        let Some(meta) = scope.cast::<FixedArray>(heap, declarations.as_tagged(heap)) else {
+        let Some(meta) = scope.cast::<FixedArray>(heap, declarations.get(heap)) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         let Some((vars, funcs, _)) =
-            intrinsics::read_global_declarations(heap, &scope, meta.as_tagged(heap))
+            intrinsics::read_global_declarations(heap, &scope, meta.get(heap))
         else {
             bail!(heap, state, VmError::InvalidGlobalDeclarations);
         };
@@ -1414,7 +1392,7 @@ fn declare_eval_var<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let name = args.get_handle(ctx.heap, 0);
     declare_eval_binding(ctx, name, None)
 }
@@ -1423,7 +1401,7 @@ fn declare_eval_function<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let name = args.get_handle(ctx.heap, 0);
     let value = args.get_handle(ctx.heap, 1);
     declare_eval_binding(ctx, name, Some(value))
@@ -1433,7 +1411,7 @@ fn throw_const_assign_error<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
     Err(Errors::throw(heap, state, VmError::ConstAssign))
 }
@@ -1448,7 +1426,7 @@ fn create_arguments<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let known = &ctx.runtime::<JSRuntime>().known;
     let HostCtx {
         vm, heap, state, ..
@@ -1460,7 +1438,7 @@ fn create_arguments<'a>(
         }
         let base = state.frame_base();
         let argc = state.stack().argc(base).saturating_sub(1); // receiver included
-        let values: Vec<Handle<'_, Value>> = (0..argc)
+        let values: Vec<Handle<'_, Dynamic>> = (0..argc)
             .map(|i| scope.handle(state.stack().reg(heap, base, (i + 1) as i32)))
             .collect();
         let function = scope.handle(state.stack().callable(heap, base).erase());
@@ -1472,7 +1450,7 @@ fn create_arguments<'a>(
             else {
                 bail!(heap, state, VmError::InvalidOperandType);
             };
-            let mut entries: Vec<Handle<'_, Value>> =
+            let mut entries: Vec<Handle<'_, Dynamic>> =
                 Vec::with_capacity(1 + (args.len().saturating_sub(1) / 2) * 2);
             entries.push(scope.handle(context.erase()));
             let mut i = 1;
@@ -1480,8 +1458,8 @@ fn create_arguments<'a>(
                 let index = args.get(heap, i).to_i64().unwrap_or(-1);
                 let slot = args.get(heap, i + 1).to_i64().unwrap_or(-1);
                 if index >= 0 && slot >= 0 && (index as usize) < argc {
-                    entries.push(scope.handle(Smi::new(index).into_tagged()));
-                    entries.push(scope.handle(Smi::new(slot).into_tagged()));
+                    entries.push(scope.handle(Smi::new(index).into_value()));
+                    entries.push(scope.handle(Smi::new(slot).into_value()));
                 }
                 i += 2;
             }
@@ -1490,11 +1468,11 @@ fn create_arguments<'a>(
             None
         };
         let iterator_symbol = known.iterator_symbol.get_handle(heap, &scope);
-        let iterator_name: Tagged<'_, SlotName> = iterator_symbol.as_tagged(heap).into();
+        let iterator_name: Name<'_> = iterator_symbol.get(heap).into();
         let iterator_key = scope.handle(iterator_name);
         let iterator = known.array_values.get_handle(heap, &scope).erase();
         let throw_type_error = vm.known().throw_type_error.get_handle(heap, &scope).erase();
-        Ok(Object::create_arguments(
+        Ok(BaseObject::create_arguments(
             heap,
             &scope,
             ArgumentsCreate {
@@ -1518,37 +1496,34 @@ fn super_get_property<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let home = args.get_handle(heap, 0);
     let recv = args.get_handle(heap, 1);
     let raw_key = args.get_handle(heap, 2);
-    if recv
-        .as_tagged(heap)
-        .ptr_eq(vm.known().the_hole.get(heap).erase())
-    {
+    if recv.get(heap).ptr_eq(vm.known().the_hole.get(heap).erase()) {
         // super.x before super() in a derived constructor
         bail!(heap, state, VmError::UninitializedVariable);
     }
     // the key coercion allocates: home/recv stay rooted in their
     // argument handles across it
-    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
-        let key = Object::to_property_key(vm, heap, state, raw_key)?;
+    state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
+        let key = BaseObject::to_property_key(vm, heap, state, raw_key)?;
         // root the name: the tagged result anchors the `&mut` borrow
         let key = scope.handle(key);
         let proto = home
-            .as_tagged(heap)
-            .as_heap_object()
+            .get(heap)
+            .as_base_object(heap)
             .map(|o| o.prototype(heap));
         let name = match key
-            .as_tagged(heap)
+            .get(heap)
             .erase()
             .classify_key(heap)
             .expect("property keys are classifiable")
         {
-            Key::Element(i) => Tagged::from(Smi::new(i as i64)),
+            Key::Element(i) => Name::from(Smi::new(i as i64)),
             Key::Name(name) => name,
         };
         let Some(proto) = proto else {
@@ -1556,7 +1531,7 @@ fn super_get_property<'a>(
         };
         let start = scope.handle(proto);
         let key = scope.handle(name.erase());
-        let result = scope.handle(Object::get_property(
+        let result = scope.handle(BaseObject::get_property(
             vm,
             heap,
             state,
@@ -1565,7 +1540,7 @@ fn super_get_property<'a>(
                 ..vm_core::GetRequest::new(start, key)
             },
         )?);
-        Ok(result.as_tagged(heap).erase())
+        Ok(result.get(heap))
     })
 }
 
@@ -1577,7 +1552,7 @@ fn super_set_property<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -1586,16 +1561,13 @@ fn super_set_property<'a>(
     let raw_key = args.get_handle(heap, 2);
     let value = args.get_handle(heap, 3);
     let semantics_flag = args.get(heap, 4).to_i64().map(|v| v as u32).unwrap_or(0);
-    if recv
-        .as_tagged(heap)
-        .ptr_eq(vm.known().the_hole.get(heap).erase())
-    {
+    if recv.get(heap).ptr_eq(vm.known().the_hole.get(heap).erase()) {
         bail!(heap, state, VmError::UninitializedVariable);
     }
     // the key coercion allocates: home/recv/value stay rooted in their
     // argument handles across it
-    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
-        let key = Object::to_property_key(vm, heap, state, raw_key)?;
+    state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
+        let key = BaseObject::to_property_key(vm, heap, state, raw_key)?;
         // root the name: the tagged result anchors the `&mut` borrow
         let key = scope.handle(key);
         let semantics = if semantics_flag & bytecode::SUPER_STORE_WRITE_THROUGH != 0 {
@@ -1604,14 +1576,14 @@ fn super_set_property<'a>(
             StoreSemantics::Shadow
         };
         let proto = home
-            .as_tagged(heap)
-            .as_heap_object()
+            .get(heap)
+            .as_base_object(heap)
             .map(|o| o.prototype(heap));
         let start = match proto {
             Some(proto) => scope.handle(proto),
             None => recv,
         };
-        Object::set_property(
+        BaseObject::set_property(
             vm,
             heap,
             state,
@@ -1625,6 +1597,6 @@ fn super_set_property<'a>(
                 mode: LanguageMode::Strict,
             },
         )?;
-        Ok(value.as_tagged(heap))
+        Ok(value.get(heap))
     })
 }

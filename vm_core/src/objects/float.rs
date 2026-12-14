@@ -1,10 +1,20 @@
-use crate::{EdgeVisitable, Header, Heap, HeapObject, HeapObjectRaw, ObjectKind, Visitor};
-use core::{alloc::Layout, cell::Cell};
+use crate::{
+    EdgeVisitable, GcObject, Header, Heap, HeapObject, HeapObjectRaw, ObjectKind, Visitor,
+};
+use core::alloc::Layout;
 
 #[repr(C)]
 pub struct Float {
     pub header: Header,
-    pub value: Cell<f64>,
+    pub value: f64,
+}
+
+unsafe impl GcObject for Float {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::Float as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
+    }
 }
 
 impl HeapObject for Float {
@@ -17,12 +27,8 @@ impl HeapObject for Float {
 
     #[inline]
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header.map.init(heap.known().float_map.get(heap));
-        self.value.set(*config);
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
+        self.header.map.init_raw(heap.known().float_map.raw());
+        self.value = *config;
     }
 
     fn layout(&self) -> Layout {
@@ -37,10 +43,10 @@ impl HeapObjectRaw for Float {
         Layout::new::<Self>()
     }
 
-    #[inline]
+    #[inline(always)]
     fn init_raw_fields(&mut self, heap: &Heap, value: &Self::RawInit<'_>) {
-        self.header.map.init(heap.known().float_map.get(heap));
-        self.value.set(*value);
+        self.header.map.init_raw(heap.known().float_map.raw());
+        self.value = *value;
     }
 }
 

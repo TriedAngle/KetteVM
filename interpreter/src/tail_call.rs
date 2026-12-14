@@ -4,8 +4,8 @@ use crate::{FloatReg, Frame, RootsArg};
 use bytecode::Opcode;
 use handler_derive::{handler, handler_tail_call, tail_call_table};
 use vm_core::{
-    Acc, CallTarget, Callee, Ctx, EntryFn, ErasedRuntimeState, Errors, FrameMeta, Handle,
-    HandleSlice, Heap, Interpreter, NativeIndex, Object, Ops, Regs, Result, Tagged, Termination,
+    Acc, BaseObject, CallTarget, Callee, Ctx, Dynamic, EntryFn, ErasedRuntimeState, Errors,
+    FrameMeta, Handle, HandleSlice, Heap, Interpreter, NativeIndex, Ops, Regs, Result, Termination,
     ThreadState, Thrown, VM, Value, VmError, bail,
 };
 
@@ -244,7 +244,7 @@ macro_rules! call_enter {
             become h(p, regs, acc, $ctx, $table, $roots, $float)
         }
         let regs = $ctx.regs();
-        let acc = Acc::set($roots.undefined.get($ctx.heap()).erase());
+        let acc = Acc::set($roots.undefined.get_value($ctx.heap()));
         let entry = $ctx.code_ptr();
         let h = $table.get(unsafe { *entry });
         become h(entry, regs, acc, $ctx, $table, $roots, $float)
@@ -414,16 +414,16 @@ pub static TABLE: DispatchTable = DispatchTable {
 
 // --- entry ---
 
-fn enter<'a, 't>(
-    vm: &'a VM,
+fn enter<'h, 't>(
+    vm: &'h VM,
     runtime: &'t dyn ErasedRuntimeState,
-    heap: &'a mut Heap,
-    state: &'a ThreadState,
-    callable: Handle<'_, Object>,
+    heap: &'h mut Heap,
+    state: &'h ThreadState,
+    callable: Handle<'_, BaseObject>,
     args: HandleSlice<'_>,
-    new_target: Option<Handle<'a, Value>>,
+    new_target: Option<Handle<'h, Dynamic>>,
 ) -> Result<Acc> {
-    match callable.as_tagged(heap).erase().call_target(heap) {
+    match callable.get(heap).erase().call_target(heap) {
         None => bail!(heap, state, VmError::NotCallable),
         // the proxy dispatch above already intercepted these
         // proxy and bound-function calls are intercepted before `execute`
@@ -452,7 +452,7 @@ fn enter<'a, 't>(
             }
             let stack = state.stack();
             let new_target_value = match &new_target {
-                Some(nt) => nt.as_tagged(heap).erase(),
+                Some(nt) => nt.get(heap),
                 None => vm.known().undefined.get(heap).erase(),
             };
             #[cfg(feature = "jit")]
@@ -473,7 +473,7 @@ fn enter<'a, 't>(
                     context: context.erase(),
                 },
                 new_target_value,
-                args.as_tagged(),
+                args.as_values(),
             ) {
                 Some(frame) => frame,
                 None => {
@@ -496,7 +496,7 @@ fn enter<'a, 't>(
             let table = TableArg::new(&TABLE);
             let roots = RootsArg::new(vm.known());
 
-            let acc = Acc::set(roots.undefined.get(ctx.heap()).erase());
+            let acc = Acc::set(roots.undefined.get_value(ctx.heap()));
             let acc = table.get(unsafe { *ip })(
                 ip,
                 regs,
@@ -511,15 +511,15 @@ fn enter<'a, 't>(
     }
 }
 
-pub fn execute<'a, 't>(
+pub fn execute<'h, 't>(
     vm: &VM,
     runtime: &'t dyn ErasedRuntimeState,
-    heap: &'a mut Heap,
+    heap: &'h mut Heap,
     state: &ThreadState,
-    callable: Handle<'_, Object>,
+    callable: Handle<'_, BaseObject>,
     args: HandleSlice<'_>,
-    new_target: Option<Handle<'_, Value>>,
-) -> Result<Tagged<'a, Value>> {
+    new_target: Option<Handle<'_, Dynamic>>,
+) -> Result<Value<'h>> {
     if state.rust_stack_exhausted() {
         bail!(heap, state, VmError::StackOverflow);
     }
@@ -534,7 +534,7 @@ pub fn execute<'a, 't>(
         let acc = enter(vm, runtime, heap, state, callable, args, new_target)?;
         if state.park_pending() {
             let rooted = scope.handle(acc.get(heap));
-            return Ok(rooted.as_tagged(heap));
+            return Ok(rooted.get(heap));
         }
         let threw = acc.is_exception();
 
@@ -555,11 +555,7 @@ pub fn execute<'a, 't>(
 }
 
 /// Continue a parked task at `resume_pc` on its live frame.
-pub fn resume<'a>(
-    vm: &'a VM,
-    heap: &'a mut Heap,
-    state: &'a ThreadState,
-) -> Result<Tagged<'a, Value>> {
+pub fn resume<'h>(vm: &'h VM, heap: &'h mut Heap, state: &'h ThreadState) -> Result<Value<'h>> {
     let stack = state.stack();
     state.enter_execute();
     let result = state.handle_scope(|scope| {
@@ -586,7 +582,7 @@ pub fn resume<'a>(
         drop(ctx);
         if state.park_pending() {
             let rooted = scope.handle(acc.get(heap));
-            return Ok(rooted.as_tagged(heap));
+            return Ok(rooted.get(heap));
         }
         let threw = acc.is_exception();
         stack.set_top(0);
@@ -644,7 +640,7 @@ pub extern "rust-preserve-none" fn throw_dispatch<'h, const STRIDE: usize>(
                 .callable_slot()
                 .get(ctx.heap());
             callable
-                .as_heap_object()
+                .get_as::<BaseObject>(ctx.heap())
                 .and_then(|obj| obj.callable_info(ctx.heap()))
                 .and_then(|info| info.handlers.get(ctx.heap()))
                 .and_then(|handlers| handlers.lookup(pc))
@@ -652,7 +648,7 @@ pub extern "rust-preserve-none" fn throw_dispatch<'h, const STRIDE: usize>(
         if let Some(handler_pc) = handled {
             let ex = ctx
                 .state()
-                .take_pending_exception_tagged(ctx.heap())
+                .take_pending_exception_value(ctx.heap())
                 .expect("pending exception must be set while unwinding");
             let acc = Acc::set(ex);
             dispatch_frame!(handler_pc, acc, ctx, table, roots, float)
@@ -718,7 +714,7 @@ fn op_return(frame: Frame) {
             .frame_header(frame.ctx().frame_base())
             .new_target_slot()
             .get(heap);
-        new_target != roots.undefined.get(heap).erase()
+        new_target != roots.undefined.get_value(heap)
     };
 
     if constructing {
@@ -726,7 +722,7 @@ fn op_return(frame: Frame) {
         let val = frame.acc();
         if val.is_primitive(heap) {
             let this_val = frame.regs().get(0, heap);
-            if this_val == roots.the_hole.get(heap).erase() {
+            if this_val == roots.the_hole.get_value(heap) {
                 // a derived constructor escaped without initializing `this`
                 let caller = frame.ctx().stack().pop_frame(frame.ctx().frame_base());
                 frame.ctx().switch_frame(caller.base);
@@ -937,7 +933,7 @@ fn op_call_function0(frame: Frame) {
         frame.unsigned::<1>(),
         frame.signed::<0>(),
         callee,
-        roots.undefined.get(frame.ctx().heap()).erase(),
+        roots.undefined.get_value(frame.ctx().heap()),
         &[],
     );
     call_enter!(result, pc)
@@ -955,7 +951,7 @@ fn op_call_function1(frame: Frame) {
         frame.unsigned::<2>(),
         frame.signed::<0>(),
         callee,
-        roots.undefined.get(frame.ctx().heap()).erase(),
+        roots.undefined.get_value(frame.ctx().heap()),
         &[arg0][..1],
     );
     call_enter!(result, pc)
@@ -974,7 +970,7 @@ fn op_call_function2(frame: Frame) {
         frame.unsigned::<3>(),
         frame.signed::<0>(),
         callee,
-        roots.undefined.get(frame.ctx().heap()).erase(),
+        roots.undefined.get_value(frame.ctx().heap()),
         &[arg0, arg1][..2],
     );
     call_enter!(result, pc)
@@ -999,7 +995,7 @@ fn op_construct(frame: Frame) {
     ) {
         Ok(ConstructStart::Frame) => {
             let regs = frame.ctx().regs();
-            let acc = Acc::set(roots.undefined.get(frame.ctx().heap()).erase());
+            let acc = Acc::set(roots.undefined.get_value(frame.ctx().heap()));
             let entry = frame.ctx().code_ptr();
             let h = table.get(unsafe { *entry });
             become h(entry, regs, acc, frame.ctx(), table, roots, float)

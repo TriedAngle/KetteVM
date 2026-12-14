@@ -5,8 +5,8 @@ use crate::ffi::{
 };
 
 use crate::{
-    CValue, CValueFlags, CValueInit, CallTarget, ErasedRuntimeState, GcSlot, Handle, HandleScope,
-    Heap, Object, RuntimeId, ThreadState, TypeInfo, VM, Value,
+    BaseObject, CValue, CValueFlags, CValueInit, CallTarget, Dynamic, ErasedRuntimeState, GcSlot,
+    Handle, HandleScope, Heap, RuntimeId, ThreadState, TypeInfo, VM,
 };
 use core::cell::Cell;
 use libffi::middle::Closure;
@@ -92,9 +92,9 @@ pub fn callback<'s>(
     heap: &mut Heap,
     scope: &'s HandleScope<'_>,
     signature: &Handle<TypeInfo>,
-    guest: &Handle<Value>,
+    guest: &Handle<Dynamic>,
 ) -> FfiResult<Handle<'s, CValue>> {
-    let info = signature.as_tagged(heap);
+    let info = signature.get(heap);
     if info.kind() != TypeKind::Function {
         return Err(FfiError::NotAFunction(info.id()));
     }
@@ -105,8 +105,8 @@ pub fn callback<'s>(
     let params = info.params(heap).ok_or(FfiError::NotAFunction(info.id()))?;
     let result = info.result(heap).ok_or(FfiError::NotAFunction(info.id()))?;
     let callback = guest
-        .as_tagged(heap)
-        .get_as::<Object>(heap)
+        .get(heap)
+        .get_as::<BaseObject>(heap)
         .ok_or(FfiError::NotCallable)?;
     if callback.map(heap).kind().is_bound() {
         return Err(FfiError::InvalidArgument(
@@ -114,7 +114,7 @@ pub fn callback<'s>(
         ));
     }
     // parameters the signature never supplies would always be `undefined`
-    if let Some(CallTarget::Bytecode { info, .. }) = guest.as_tagged(heap).call_target(heap) {
+    if let Some(CallTarget::Bytecode { info, .. }) = guest.get(heap).call_target(heap) {
         let declared = info.formal_parameter_count();
         if declared > params.len() {
             return Err(FfiError::ArgCount {
@@ -124,16 +124,14 @@ pub fn callback<'s>(
         }
     }
     let entry: &'static ClosureEntry = Box::leak(Box::new(ClosureEntry {
-        // Safety: every value is live and the entry is not shared yet, so
-        // there is no old-to-young edge to record.
-        params: unsafe { GcSlot::from_value(params.raw()) },
-        result: unsafe { GcSlot::from_value(result.raw()) },
+        params: GcSlot::new(params),
+        result: GcSlot::new(result),
         result_size: if result.kind() == TypeKind::Void {
             0
         } else {
             result.size()
         },
-        callback: unsafe { GcSlot::from_value(callback.raw()) },
+        callback: GcSlot::new(callback),
     }));
     let userdata: &'static EntryPtr = Box::leak(Box::new(EntryPtr {
         entry,
@@ -180,27 +178,21 @@ fn invoke(
         return;
     }
     state.handle_scope(|scope| {
-        let params = entry.params.root_handle();
-        let count = params.as_tagged(heap).len() + 1;
+        let params = scope.handle(entry.params.get(heap));
+        let callback = scope.handle(entry.callback.get(heap));
+        let count = params.get(heap).len() + 1;
         let staged = scope.stage_values(heap, count, |index, heap| {
             if index == 0 {
                 return heap.known().undefined.get(heap).erase();
             }
-            let ty = params.as_tagged(heap).at(heap, index - 1);
+            let ty = params.get(heap).at(heap, index - 1);
             let pointer = unsafe { *args.add(index - 1) as *const u8 };
             // Safety: libffi passes a pointer to a `size`-byte argument.
             let bytes = unsafe { core::slice::from_raw_parts(pointer, ty.size()) };
             let ty = scope.handle(ty);
             ffi.read_value(heap, &scope, &ty, bytes, None)
         });
-        let value = vm.execute(
-            runtime,
-            &mut *heap,
-            state,
-            entry.callback.root_handle(),
-            staged,
-            None,
-        );
+        let value = vm.execute(runtime, &mut *heap, state, callback, staged, None);
         let Ok(value) = value else {
             state.set_callback_threw();
             return;
@@ -211,7 +203,7 @@ fn invoke(
             return;
         }
         let out = unsafe { core::slice::from_raw_parts_mut(result as *mut u8, result_ty.size()) };
-        if encode_value(heap, result_ty, value.as_tagged(heap), out).is_err() {
+        if encode_value(heap, result_ty, value.get(heap), out).is_err() {
             state.set_callback_threw();
         }
     });

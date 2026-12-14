@@ -1,11 +1,9 @@
 //! Prototype chain tracking, validity cells, cycle detection, and invalidation.
-//!
-//! Dependent maps live in `PrototypeInfo.prototype_users` as immutable
-//! `WeakFixedArray`s published via CAS (no global lock).
 
 use crate::{
-    Cell, CellInit, FixedArray, Handle, HandleScope, Heap, Map, MapKind, Object, ObjectKind,
-    PrototypeInfo, Smi, Tagged, Value, WeakFixedArray, WeakFixedArrayInit,
+    BaseObject, Cell, CellInit, Dynamic, FixedArray, Handle, HandleScope, Heap, HeapRef, Map,
+    MapKind, MaybeWeakVal, ObjectKind, PrototypeInfo, Smi, Value, WeakFixedArray,
+    WeakFixedArrayInit,
 };
 use core::sync::atomic::Ordering;
 
@@ -13,22 +11,18 @@ pub struct Prototype;
 
 /// Validity guard for caching across a map's prototype chain.
 pub enum ChainGuard<'s> {
-    /// Null/empty prototype chain — safe to cache without a validity cell.
     Empty,
-    /// Ordinary prototype chain guarded by a shared validity cell.
     Cell(Handle<'s, Cell>),
-    /// A `Proxy` or non-trackable object sits on the chain — do not cache.
     Uncacheable,
 }
 
 impl Prototype {
-    /// Get or create the validity guard for `map`'s prototype chain.
     pub fn chain_guard<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
         map: Handle<'s, Map>,
     ) -> ChainGuard<'s> {
-        let map_ref = map.as_tagged(heap);
+        let map_ref = map.get(heap);
         if map_ref.is_multi_parent() {
             return multi_parent_guard(heap, scope, map);
         }
@@ -44,8 +38,8 @@ impl Prototype {
             };
             scope.handle(obj.map(heap))
         };
-        holder.as_tagged(heap).mark_prototype(heap);
-        if holder.as_tagged(heap).is_multi_parent() {
+        holder.get(heap).mark_prototype(heap);
+        if holder.get(heap).is_multi_parent() {
             return multi_parent_guard(heap, scope, holder);
         }
         if !register_single_chain(heap, scope, holder) {
@@ -54,37 +48,33 @@ impl Prototype {
         ChainGuard::Cell(publish_valid_cell(heap, scope, holder))
     }
 
-    /// Attach `map`'s chain validity cell (or sentinel for empty chains) onto `map`.
-    /// Returns `false` if the chain contains a `Proxy` or non-trackable prototype.
     pub fn attach_chain_cell(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
         map: Handle<'_, Map>,
     ) -> bool {
-        let map = scope.handle(map.as_tagged(heap));
+        let map = scope.handle(map.get(heap));
         match Self::chain_guard(heap, scope, map) {
             ChainGuard::Empty => {
-                map.as_tagged(heap).set_validity_cell_sentinel(heap);
+                map.get(heap).set_validity_cell_sentinel(heap);
                 true
             }
             ChainGuard::Cell(cell) => {
-                map.as_tagged(heap)
-                    .set_validity_cell(heap, cell.as_tagged(heap));
+                map.get(heap).set_validity_cell(heap, cell.get(heap));
                 true
             }
             ChainGuard::Uncacheable => false,
         }
     }
 
-    /// Register a multi-parent map with every ancestor map in its closure.
     pub fn register_multi_parent(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
         map: Handle<'_, Map>,
     ) -> bool {
-        let map = scope.handle(map.as_tagged(heap));
+        let map = scope.handle(map.get(heap));
         let mut parents: Vec<Handle<'_, Map>> = Vec::new();
-        if !collect_parent_maps(heap, scope, map.as_tagged(heap), &mut parents) {
+        if !collect_parent_maps(heap, scope, map.get(heap), &mut parents) {
             return false;
         }
         let mut visited: Vec<usize> = Vec::new();
@@ -92,24 +82,23 @@ impl Prototype {
         while i < parents.len() {
             let parent = parents[i];
             i += 1;
-            let id = parent.as_tagged(heap).raw_addr() as usize;
+            let id = parent.get(heap).raw_addr() as usize;
             if visited.contains(&id) {
                 continue;
             }
             visited.push(id);
-            parent.as_tagged(heap).mark_prototype(heap);
+            parent.get(heap).mark_prototype(heap);
             let info = get_or_create_info(heap, scope, parent);
             register_user(heap, info, map);
-            if !collect_parent_maps(heap, scope, parent.as_tagged(heap), &mut parents) {
+            if !collect_parent_maps(heap, scope, parent.get(heap), &mut parents) {
                 return false;
             }
         }
         true
     }
 
-    /// Invalidate dependent chains and propagate `propagate` flags if non-empty.
     #[inline]
-    pub fn invalidate(heap: &Heap, map: Tagged<'_, Map>, propagate: MapKind) {
+    pub fn invalidate(heap: &Heap, map: HeapRef<'_, Map>, propagate: MapKind) {
         if !map.is_prototype() {
             return;
         }
@@ -117,19 +106,18 @@ impl Prototype {
     }
 
     #[inline]
-    pub fn element_mutated(heap: &Heap, obj: Tagged<'_, Object>) {
+    pub fn element_mutated(heap: &Heap, obj: HeapRef<'_, BaseObject>) {
         Self::invalidate(heap, obj.map(heap), MapKind::NONE);
     }
 
     #[inline]
-    pub fn element_mutated_kind(heap: &Heap, obj: Tagged<'_, Object>, kind: MapKind) {
+    pub fn element_mutated_kind(heap: &Heap, obj: HeapRef<'_, BaseObject>, kind: MapKind) {
         if kind.is_prototype() {
             invalidate_cold(heap, obj.map(heap), MapKind::NONE);
         }
     }
 
-    /// Whether `start` reaches `this` through single or multi-parent chains.
-    pub fn has_cycle(heap: &Heap, this: Tagged<'_, Value>, start: Tagged<'_, Value>) -> bool {
+    pub fn has_cycle(heap: &Heap, this: Value<'_>, start: Value<'_>) -> bool {
         let mut stack = vec![start];
         let mut visited: Vec<usize> = Vec::new();
         while let Some(word) = stack.pop() {
@@ -150,16 +138,15 @@ impl Prototype {
                     stack.push(pairs.at(heap, i));
                     i += 2;
                 }
-            } else if let Some(obj) = word.as_heap_object() {
-                stack.push(obj.prototype(heap));
+            } else if let Some(obj) = word.as_object() {
+                stack.push(obj.map(heap).prototype.get(heap));
             }
         }
         false
     }
 
-    /// Whether no prototype reachable from `map` holds indexed elements.
-    pub fn chain_has_no_elements(heap: &Heap, map: Tagged<'_, Map>) -> bool {
-        fn check(heap: &Heap, word: Tagged<'_, Value>, depth: usize) -> bool {
+    pub fn chain_has_no_elements(heap: &Heap, map: HeapRef<'_, Map>) -> bool {
+        fn check(heap: &Heap, word: Value<'_>, depth: usize) -> bool {
             if depth == 0 {
                 return false;
             }
@@ -176,7 +163,7 @@ impl Prototype {
                 }
                 return true;
             }
-            let Some(obj) = word.get_as::<Object>(heap) else {
+            let Some(obj) = word.get_as::<BaseObject>(heap) else {
                 return false;
             };
             let map = obj.map(heap);
@@ -210,7 +197,7 @@ impl Prototype {
 
 #[cold]
 #[inline(never)]
-fn invalidate_cold(heap: &Heap, map: Tagged<'_, Map>, propagate: MapKind) {
+fn invalidate_cold(heap: &Heap, map: HeapRef<'_, Map>, propagate: MapKind) {
     if let Some(cell) = map.published_validity_cell(heap)
         && cell.is_valid(heap)
     {
@@ -229,21 +216,21 @@ fn invalidate_cold(heap: &Heap, map: Tagged<'_, Map>, propagate: MapKind) {
     });
 }
 
-fn is_nullish_or_hole(heap: &Heap, word: Tagged<'_, Value>) -> bool {
+fn is_nullish_or_hole(heap: &Heap, word: Value<'_>) -> bool {
     if !word.is_strong_ptr() {
         return true;
     }
     let known = heap.known();
-    word.ptr_eq(known.null.get(heap).erase())
-        || word.ptr_eq(known.undefined.get(heap).erase())
-        || word.ptr_eq(known.the_hole.get(heap).erase())
+    word == known.null.get(heap)
+        || word == known.undefined.get(heap)
+        || word == known.the_hole.get(heap)
 }
 
-fn trackable_prototype<'h>(heap: &'h Heap, word: Tagged<'h, Value>) -> Option<Tagged<'h, Object>> {
+fn trackable_prototype<'h>(heap: &'h Heap, word: Value<'h>) -> Option<HeapRef<'h, BaseObject>> {
     if is_nullish_or_hole(heap, word) {
         return None;
     }
-    let obj = word.get_as::<Object>(heap)?;
+    let obj = word.get_as::<BaseObject>(heap)?;
     obj.map(heap).kind().kind().is_receiver().then_some(obj)
 }
 
@@ -252,19 +239,19 @@ fn publish_valid_cell<'s>(
     scope: &'s HandleScope<'_>,
     holder: Handle<'s, Map>,
 ) -> Handle<'s, Cell> {
-    if let Some(cell) = holder.as_tagged(heap).published_validity_cell(heap)
+    if let Some(cell) = holder.get(heap).published_validity_cell(heap)
         && cell.is_valid(heap)
     {
         return cell.as_handle(scope);
     }
     let fresh = heap.allocate_handle::<Cell>(
         CellInit {
-            value: Smi::new(1).into_tagged().as_maybe_weak(),
+            value: MaybeWeakVal::from_smi(Smi::new(1)),
         },
         scope,
     );
     loop {
-        let holder_ref = holder.as_tagged(heap);
+        let holder_ref = holder.get(heap);
         let slot = holder_ref.prototype_validity_cell.as_raw();
         let expected = slot.load_atomic(Ordering::Acquire);
         if let Some(cell) = holder_ref.published_validity_cell(heap)
@@ -273,7 +260,7 @@ fn publish_valid_cell<'s>(
         {
             return cell.as_handle(scope);
         }
-        let fresh_ref = fresh.as_tagged(heap);
+        let fresh_ref = fresh.get(heap);
         if slot
             .compare_exchange(
                 expected,
@@ -283,7 +270,7 @@ fn publish_valid_cell<'s>(
             )
             .is_ok()
         {
-            heap.write_barrier(holder_ref.erase(), slot, fresh_ref.erase());
+            heap.write_barrier(holder_ref, slot, fresh_ref.erase());
             return fresh;
         }
     }
@@ -294,7 +281,7 @@ fn multi_parent_guard<'s>(
     scope: &'s HandleScope<'_>,
     map: Handle<'s, Map>,
 ) -> ChainGuard<'s> {
-    if let Some(cell) = map.as_tagged(heap).published_validity_cell(heap)
+    if let Some(cell) = map.get(heap).published_validity_cell(heap)
         && cell.is_valid(heap)
     {
         return ChainGuard::Cell(cell.as_handle(scope));
@@ -308,14 +295,14 @@ fn multi_parent_guard<'s>(
 fn collect_parent_maps<'s>(
     heap: &Heap,
     scope: &'s HandleScope<'_>,
-    map: Tagged<'_, Map>,
+    map: HeapRef<'_, Map>,
     out: &mut Vec<Handle<'s, Map>>,
 ) -> bool {
-    let push_one = |word: Tagged<'_, Value>, out: &mut Vec<Handle<'s, Map>>| -> bool {
+    let push_one = |word: Value<'_>, out: &mut Vec<Handle<'s, Map>>| -> bool {
         if is_nullish_or_hole(heap, word) {
             return false;
         }
-        let Some(obj) = word.as_heap_object() else {
+        let Some(obj) = word.as_object() else {
             return false;
         };
         let kind = obj.map(heap).kind();
@@ -350,19 +337,19 @@ fn get_or_create_info<'s>(
     scope: &'s HandleScope<'_>,
     map: Handle<'s, Map>,
 ) -> Handle<'s, PrototypeInfo> {
-    if let Some(info) = map.as_tagged(heap).try_get_prototype_info(heap) {
+    if let Some(info) = map.get(heap).try_get_prototype_info(heap) {
         return info.as_handle(scope);
     }
     let fresh = heap.allocate_handle::<PrototypeInfo>((), scope);
     loop {
-        let map_ref = map.as_tagged(heap);
-        let expected = map_ref.prototype_info.load_word(heap);
+        let map_ref = map.get(heap);
+        let expected = map_ref.prototype_info.load_word(Ordering::Acquire);
         if let Some(winner) = map_ref.prototype_info.decode(heap, expected) {
             return winner.as_handle(scope);
         }
         if map_ref
             .prototype_info
-            .publish(heap, map_ref.erase(), expected, fresh.as_tagged(heap))
+            .publish(heap, map_ref, expected, fresh.get(heap))
             .is_ok()
         {
             return fresh;
@@ -378,35 +365,34 @@ fn register_single_chain<'s>(
     let mut current = holder;
     let mut visited: Vec<usize> = Vec::new();
     loop {
-        let id = current.as_tagged(heap).raw_addr() as usize;
+        let id = current.get(heap).raw_addr() as usize;
         if visited.contains(&id) {
             return false;
         }
         visited.push(id);
-        let proto = current.as_tagged(heap).prototype.get(heap);
+        let proto = current.get(heap).prototype.get(heap);
         if is_nullish_or_hole(heap, proto) {
             return true;
         }
-        if current.as_tagged(heap).is_multi_parent() {
+        if current.get(heap).is_multi_parent() {
             return Prototype::register_multi_parent(heap, scope, holder);
         }
         let Some(proto_obj) = trackable_prototype(heap, proto) else {
             return false;
         };
         let proto_map = scope.handle(proto_obj.map(heap));
-        proto_map.as_tagged(heap).mark_prototype(heap);
+        proto_map.get(heap).mark_prototype(heap);
         let info = get_or_create_info(heap, scope, proto_map);
         register_user(heap, info, current);
         current = proto_map;
     }
 }
 
-/// Lock-free RCU append of weak `child` to `info.prototype_users`.
 fn register_user(heap: &mut Heap, info: Handle<'_, PrototypeInfo>, child: Handle<'_, Map>) {
     loop {
         let live = {
-            let info_ref = info.as_tagged(heap);
-            let child_word = child.as_tagged(heap).erase();
+            let info_ref = info.get(heap);
+            let child_word = child.get(heap).erase();
             match info_ref.prototype_users(heap) {
                 None => 0,
                 Some(users) => {
@@ -424,12 +410,12 @@ fn register_user(heap: &mut Heap, info: Handle<'_, PrototypeInfo>, child: Handle
             }
         };
         let published = heap.allocate_token_enter_heap(
-            WeakFixedArray::<Value>::layout_for(live + 1),
+            WeakFixedArray::<Dynamic>::layout_for(live + 1),
             |token, heap| {
-                let info_ref = info.as_tagged(heap);
-                let expected = info_ref.prototype_users.load_word(heap);
+                let info_ref = info.get(heap);
+                let expected = info_ref.prototype_users.load_word(Ordering::Acquire);
                 let current = info_ref.prototype_users.decode(heap, expected);
-                let child_word = child.as_tagged(heap).erase();
+                let child_word = child.get(heap).erase();
                 let mut words = Vec::with_capacity(live + 1);
                 if let Some(users) = current {
                     for i in 0..users.len() {
@@ -451,7 +437,7 @@ fn register_user(heap: &mut Heap, info: Handle<'_, PrototypeInfo>, child: Handle
                 token.discard_remaining();
                 info_ref
                     .prototype_users
-                    .publish(heap, info_ref.erase(), expected, arr)
+                    .publish(heap, info_ref, expected, arr)
                     .is_ok()
             },
         );
@@ -463,9 +449,9 @@ fn register_user(heap: &mut Heap, info: Handle<'_, PrototypeInfo>, child: Handle
 
 fn walk_dependents(
     heap: &Heap,
-    map: Tagged<'_, Map>,
+    map: HeapRef<'_, Map>,
     path: &mut Vec<usize>,
-    visit: &mut impl FnMut(Tagged<'_, Map>, bool),
+    visit: &mut impl FnMut(HeapRef<'_, Map>, bool),
 ) {
     let id = map.raw_addr() as usize;
     if path.contains(&id) {

@@ -1,4 +1,6 @@
-use crate::{Heap, Map, MaybeWeak, STRONG_PTR, SlotName, TAG_MASK, Tagged, Value, key_hash};
+use crate::{
+    Dynamic, Heap, HeapRef, Map, MaybeWeakVal, Name, RawValue, STRONG_PTR, TAG_MASK, key_hash,
+};
 use structures::TwoLevelCache;
 
 const PRIMARY: usize = 4096;
@@ -26,12 +28,12 @@ impl StubCache {
         self.table.clear();
     }
 
-    pub fn lookup<'a>(
-        heap: &'a Heap,
-        name: Tagged<'a, SlotName>,
-        map: Tagged<'a, Map>,
-    ) -> Option<Tagged<'a, MaybeWeak<Value>>> {
-        if !is_old(heap, name.erase().raw()) || !is_old(heap, map.erase().raw()) {
+    pub fn lookup<'h>(
+        heap: &'h Heap,
+        name: Name<'h>,
+        map: HeapRef<'h, Map>,
+    ) -> Option<MaybeWeakVal<'h, Dynamic>> {
+        if !is_old(heap, name.raw()) || !is_old(heap, map.raw()) {
             return None;
         }
         let (primary, secondary) = offsets(heap, name, map);
@@ -45,20 +47,16 @@ impl StubCache {
             .unwrap()
             .table
             .get(&key, primary, secondary)?;
-        // Safety: cached handler word; the table is cleared at full GC.
-        Some(unsafe { Tagged::from_maybe_weak_unchecked(Value::from_bits(word)) })
+        Some(unsafe { MaybeWeakVal::from_raw_unchecked(RawValue::from_bits(word)) })
     }
 
     pub fn record(
         heap: &Heap,
-        name: Tagged<'_, SlotName>,
-        map: Tagged<'_, Map>,
-        handler: Tagged<'_, MaybeWeak<Value>>,
+        name: Name<'_>,
+        map: HeapRef<'_, Map>,
+        handler: MaybeWeakVal<'_, Dynamic>,
     ) {
-        if !is_old(heap, name.erase().raw())
-            || !is_old(heap, map.erase().raw())
-            || !is_old(heap, handler.raw())
-        {
+        if !is_old(heap, name.raw()) || !is_old(heap, map.raw()) || !is_old(heap, handler.raw()) {
             return;
         }
         let (primary, secondary) = offsets(heap, name, map);
@@ -81,7 +79,7 @@ impl Default for StubCache {
     }
 }
 
-fn offsets(heap: &Heap, name: Tagged<'_, SlotName>, map: Tagged<'_, Map>) -> (usize, usize) {
+fn offsets(heap: &Heap, name: Name<'_>, map: HeapRef<'_, Map>) -> (usize, usize) {
     let name_word = name.raw().to_bits();
     let map_word = map.raw().to_bits();
     let hash = key_hash(heap, name.erase()) as u64;
@@ -91,10 +89,10 @@ fn offsets(heap: &Heap, name: Tagged<'_, SlotName>, map: Tagged<'_, Map>) -> (us
     (primary, secondary)
 }
 
-fn is_old(heap: &Heap, value: Value) -> bool {
+fn is_old(heap: &Heap, value: RawValue) -> bool {
     if !value.is_ptr() {
         return true;
     }
-    let strong = Value::from_bits((value.to_bits() & !TAG_MASK) | STRONG_PTR);
+    let strong = RawValue::from_bits((value.to_bits() & !TAG_MASK) | STRONG_PTR);
     !heap.is_young(strong)
 }

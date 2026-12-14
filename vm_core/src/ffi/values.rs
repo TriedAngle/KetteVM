@@ -24,7 +24,7 @@ impl FfiState {
         let char_ty = scope.handle(char_ty);
         let ty = self.types.array_of(heap, scope, &char_ty, text.len() + 1)?;
         let value = self.value(heap, scope, &ty)?;
-        let base = value.as_tagged(heap).base(heap)?;
+        let base = value.get(heap).base(heap)?;
         let mut bytes = Vec::with_capacity(text.len() + 1);
         bytes.extend_from_slice(text.as_bytes());
         bytes.push(0);
@@ -51,7 +51,7 @@ impl FfiState {
             .types
             .array_of(heap, scope, &char_ty, units.len() + 1)?;
         let value = self.value(heap, scope, &ty)?;
-        let base = value.as_tagged(heap).base(heap)?;
+        let base = value.get(heap).base(heap)?;
         let mut bytes = Vec::with_capacity((units.len() + 1) * 2);
         for unit in units {
             bytes.extend_from_slice(&unit.to_ne_bytes());
@@ -103,7 +103,7 @@ impl FfiState {
         ty: &Handle<TypeInfo>,
     ) -> FfiResult<Handle<'s, CValue>> {
         let (id, layout, map) = {
-            let info = ty.as_tagged(heap);
+            let info = ty.get(heap);
             (info.id(), info.object_layout(), info.value_map(heap))
         };
         let layout = layout.ok_or(FfiError::NotAnObject(id))?;
@@ -139,13 +139,13 @@ impl FfiState {
         delta: usize,
     ) -> Handle<'s, CValue> {
         let (address, flags, storage, library, map) = {
-            let source = value.as_tagged(heap);
+            let source = value.get(heap);
             (
                 (source.address() as usize).wrapping_add(delta) as *mut u8,
                 source.flags().without(CValueFlags::OWNED),
                 source.storage(heap),
                 source.library(heap),
-                ty.as_tagged(heap).value_map(heap),
+                ty.get(heap).value_map(heap),
             )
         };
         let storage = storage.map(|storage| scope.handle(storage));
@@ -176,14 +176,13 @@ impl FfiState {
             return Err(FfiError::InvalidArgument("negative pointer offset"));
         }
         let (ty, stride) = {
-            let info = value.as_tagged(heap).c_type(heap);
-            let stride = if info.as_ref().kind() == TypeKind::Array {
-                info.as_ref()
-                    .element(heap)
+            let info = value.get(heap).c_type(heap);
+            let stride = if info.kind() == TypeKind::Array {
+                info.element(heap)
                     .map(|element| element.size())
                     .unwrap_or(1)
             } else {
-                info.as_ref().size()
+                info.size()
             };
             (info, stride.max(1))
         };
@@ -211,21 +210,21 @@ impl FfiState {
         scope: &'s HandleScope<'_>,
         value: &Handle<CValue>,
     ) -> FfiResult<Handle<'s, CValue>> {
-        if value.as_tagged(heap).is_pointer() {
+        if value.get(heap).is_pointer() {
             return Err(FfiError::InvalidArgument(
                 "cannot copy a C pointer; read through it first",
             ));
         }
         let ty = {
-            let ty = value.as_tagged(heap).c_type(heap);
+            let ty = value.get(heap).c_type(heap);
             scope.handle(ty)
         };
         let copy = self.value(heap, scope, &ty)?;
         let (source, size) = {
-            let source = value.as_tagged(heap).base(heap)?;
-            (source, ty.as_tagged(heap).size())
+            let source = value.get(heap).base(heap)?;
+            (source, ty.get(heap).size())
         };
-        let destination = copy.as_tagged(heap).base(heap)?;
+        let destination = copy.get(heap).base(heap)?;
         memory::copy_bytes(source, destination, size);
         Ok(copy)
     }
@@ -239,32 +238,26 @@ impl FfiState {
         value: &Handle<CValue>,
     ) -> FfiResult<Handle<'s, CValue>> {
         let (expected, actual) = {
-            let source = value.as_tagged(heap);
-            (ty.as_tagged(heap).id(), source.c_type(heap).id())
+            let source = value.get(heap);
+            (ty.get(heap).id(), source.c_type(heap).id())
         };
-        let same = value
-            .as_tagged(heap)
-            .c_type(heap)
-            .ptr_eq(ty.as_tagged(heap));
-        let void = value.as_tagged(heap).c_type(heap).kind() == TypeKind::Void;
+        let same = value.get(heap).c_type(heap).ptr_eq(ty.get(heap));
+        let void = value.get(heap).c_type(heap).kind() == TypeKind::Void;
         if !same && !void {
             return Err(FfiError::MismatchedType {
                 expected,
                 found: actual,
             });
         }
-        value.as_tagged(heap).check_live(heap)?;
-        let map = ty
-            .as_tagged(heap)
-            .value_map(heap)
-            .map(|map| scope.handle(map));
-        let storage = value.as_tagged(heap).storage(heap).map(|s| scope.handle(s));
-        let library = value.as_tagged(heap).library(heap).map(|l| scope.handle(l));
+        value.get(heap).check_live(heap)?;
+        let map = ty.get(heap).value_map(heap).map(|map| scope.handle(map));
+        let storage = value.get(heap).storage(heap).map(|s| scope.handle(s));
+        let library = value.get(heap).library(heap).map(|l| scope.handle(l));
         Ok(heap.allocate_handle::<CValue>(
             CValueInit {
                 ty: ty.clone(),
                 map,
-                address: value.as_tagged(heap).address(),
+                address: value.get(heap).address(),
                 flags: CValueFlags::NONE,
                 storage,
                 library,
@@ -282,11 +275,8 @@ impl FfiState {
         ty: &Handle<TypeInfo>,
         bytes: &Handle<FixedByteArray>,
     ) -> Handle<'s, CValue> {
-        let address = bytes.as_tagged(heap).as_ptr() as *mut u8;
-        let map = ty
-            .as_tagged(heap)
-            .value_map(heap)
-            .map(|map| scope.handle(map));
+        let address = bytes.get(heap).as_ptr() as *mut u8;
+        let map = ty.get(heap).value_map(heap).map(|map| scope.handle(map));
         heap.allocate_handle::<CValue>(
             CValueInit {
                 ty: ty.clone(),
@@ -303,7 +293,7 @@ impl FfiState {
 
     /// Release external storage owned by `value`; idempotent.
     pub fn free_value(&self, heap: &Heap, value: &Handle<CValue>) -> FfiResult<()> {
-        let value = value.as_tagged(heap);
+        let value = value.get(heap);
         if value.is_dead() {
             return Ok(());
         }
@@ -324,7 +314,7 @@ impl FfiState {
         target: &Handle<CValue>,
         library: &Handle<ForeignLibrary>,
     ) -> FfiResult<Handle<'s, CValue>> {
-        let info = signature.as_tagged(heap);
+        let info = signature.get(heap);
         if info.kind() != TypeKind::Function {
             return Err(FfiError::NotAFunction(info.id()));
         }
@@ -343,18 +333,15 @@ impl FfiState {
             scope,
         );
         callable
-            .as_tagged(heap)
+            .get(heap)
             .set_metadata_full(heap, None, arity, arity, FunctionKind::Normal);
         let map = heap.known().c_function_map.get_handle(heap, scope);
-        let storage = target
-            .as_tagged(heap)
-            .storage(heap)
-            .map(|s| scope.handle(s));
+        let storage = target.get(heap).storage(heap).map(|s| scope.handle(s));
         Ok(heap.allocate_handle::<CValue>(
             CValueInit {
                 ty: signature.clone(),
                 map: Some(map),
-                address: target.as_tagged(heap).address(),
+                address: target.get(heap).address(),
                 flags: CValueFlags::NONE,
                 storage,
                 library: Some(library.clone()),

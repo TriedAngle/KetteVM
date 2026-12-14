@@ -2,7 +2,7 @@ use crate::ffi::CallPlan;
 use crate::ffi::{FfiError, FfiResult};
 use crate::objects::FLAG_VARIADIC;
 use crate::{
-    Atom, EdgeVisitable, FixedArray, Handle, HandleScope, Heap, MaybeWeakGcSlot, Smi, Tagged,
+    Atom, EdgeVisitable, FixedArray, GcSlot, Handle, HandleScope, Heap, HeapRef, MaybeWeak, Smi,
     TypeInfo, TypeInfoInit, VM, Value, Visitor,
 };
 use core::alloc::Layout;
@@ -189,9 +189,13 @@ enum TypeKey {
 }
 
 struct RegistryInner {
-    types: HashMap<TypeId, MaybeWeakGcSlot<TypeInfo>>,
+    types: HashMap<TypeId, GcSlot<MaybeWeak<TypeInfo>>>,
     interned: HashMap<TypeKey, TypeId>,
 }
+
+// Safety: access is serialized by the enclosing `Mutex` and GC visits the weak
+// slots only during stop-the-world.
+unsafe impl Send for RegistryInner {}
 
 /// Owns every C type and interns the structural ones.
 ///
@@ -220,7 +224,7 @@ impl TypeRegistry {
             .len()
     }
 
-    pub fn get<'a>(&self, heap: &'a Heap, id: TypeId) -> Option<Tagged<'a, TypeInfo>> {
+    pub fn get<'h>(&self, heap: &'h Heap, id: TypeId) -> Option<HeapRef<'h, TypeInfo>> {
         if id.index() < TypeKind::BUILTIN_COUNT {
             return heap.known().ffi_types.get(heap, id);
         }
@@ -246,7 +250,7 @@ impl TypeRegistry {
         if let Some(slot) = inner.types.get(&id)
             && let Some(ty) = slot.get(heap).as_strong()
         {
-            return Some(ty.as_handle(scope));
+            return Some(scope.handle(ty));
         }
         inner.interned.remove(key);
         inner.types.remove(&id);
@@ -268,14 +272,12 @@ impl TypeRegistry {
             if let Some(slot) = inner.types.get(&existing)
                 && let Some(found) = slot.get(heap).as_strong()
             {
-                return Some(found.as_handle(scope));
+                return Some(scope.handle(found));
             }
             inner.interned.remove(&key);
             inner.types.remove(&existing);
         }
-        inner
-            .types
-            .insert(id, MaybeWeakGcSlot::new_weak(ty.as_tagged(heap)));
+        inner.types.insert(id, GcSlot::new_weak(ty.get(heap)));
         inner.interned.insert(key, id);
         None
     }
@@ -286,7 +288,7 @@ impl TypeRegistry {
         scope: &'s HandleScope<'_>,
         pointee: &Handle<TypeInfo>,
     ) -> Handle<'s, TypeInfo> {
-        let pointee_id = pointee.as_tagged(heap).id();
+        let pointee_id = pointee.get(heap).id();
         let key = TypeKey::Pointer(pointee_id);
         if let Some(existing) = self.probe(heap, scope, &key) {
             return existing;
@@ -323,14 +325,14 @@ impl TypeRegistry {
         element: &Handle<TypeInfo>,
         len: usize,
     ) -> Result<Handle<'s, TypeInfo>, TypeError> {
-        let element_layout = require_object(element.as_tagged(heap))?;
+        let element_layout = require_object(element.get(heap))?;
         let size = element_layout
             .size()
             .checked_mul(len)
             .ok_or(TypeError::SizeOverflow)?;
         let layout = Layout::from_size_align(size, element_layout.align())
             .map_err(|_| TypeError::SizeOverflow)?;
-        let key = TypeKey::Array(element.as_tagged(heap).id(), len);
+        let key = TypeKey::Array(element.get(heap).id(), len);
         if let Some(existing) = self.probe(heap, scope, &key) {
             return Ok(existing);
         }
@@ -368,17 +370,14 @@ impl TypeRegistry {
         variadic: bool,
     ) -> FfiResult<Handle<'s, TypeInfo>> {
         for param in params {
-            require_object(param.as_tagged(heap)).map_err(FfiError::from)?;
+            require_object(param.get(heap)).map_err(FfiError::from)?;
         }
-        if result.as_tagged(heap).kind() != TypeKind::Void {
-            require_object(result.as_tagged(heap)).map_err(FfiError::from)?;
+        if result.get(heap).kind() != TypeKind::Void {
+            require_object(result.get(heap)).map_err(FfiError::from)?;
         }
         let key = TypeKey::Function {
-            params: params
-                .iter()
-                .map(|param| param.as_tagged(heap).id())
-                .collect(),
-            result: result.as_tagged(heap).id(),
+            params: params.iter().map(|param| param.get(heap).id()).collect(),
+            result: result.get(heap).id(),
             variadic,
             abi: Abi::C,
         };
@@ -387,10 +386,7 @@ impl TypeRegistry {
         }
         let plan = CallPlan::new(heap, params, result, variadic)?;
         let id = self.reserve_id();
-        let values: Vec<Tagged<TypeInfo>> =
-            params.iter().map(|param| param.as_tagged(heap)).collect();
-        let staged = scope.stage(&values);
-        drop(values);
+        let staged = scope.stage_handles(params);
         let params_array = heap.allocate_handle::<FixedArray<TypeInfo>>(staged, scope);
         let raw = Box::into_raw(Box::new(plan));
         let ty = heap.allocate_handle::<TypeInfo>(
@@ -440,12 +436,12 @@ impl TypeRegistry {
         base: &Handle<TypeInfo>,
         variants: &[(Handle<'_, Atom>, i64)],
     ) -> FfiResult<Handle<'s, TypeInfo>> {
-        let base_layout = require_object(base.as_tagged(heap)).map_err(FfiError::from)?;
+        let base_layout = require_object(base.get(heap)).map_err(FfiError::from)?;
         let id = self.reserve_id();
-        let mut pairs: Vec<Tagged<Value>> = Vec::with_capacity(variants.len() * 2);
+        let mut pairs: Vec<Value<'_>> = Vec::with_capacity(variants.len() * 2);
         for (atom, value) in variants {
-            pairs.push(atom.as_tagged(heap).erase());
-            pairs.push(Smi::new(*value).into_tagged());
+            pairs.push(atom.get(heap).erase());
+            pairs.push(Smi::new(*value).into_value());
         }
         let pairs = scope.stage(&pairs);
         let fields = heap.allocate_handle::<FixedArray>(pairs, scope);
@@ -471,7 +467,7 @@ impl TypeRegistry {
             .lock()
             .expect("ffi type registry poisoned")
             .types
-            .insert(id, MaybeWeakGcSlot::new_weak(ty.as_tagged(heap)));
+            .insert(id, GcSlot::new_weak(ty.get(heap)));
         let _ = vm;
         Ok(ty)
     }
@@ -487,7 +483,7 @@ impl TypeRegistry {
     ) -> FfiResult<Handle<'s, TypeInfo>> {
         let mut layouts = Vec::with_capacity(fields.len());
         for (field_name, ty) in fields {
-            let layout = require_object(ty.as_tagged(heap)).map_err(FfiError::from)?;
+            let layout = require_object(ty.get(heap)).map_err(FfiError::from)?;
             layouts.push((field_name.map(str::to_string), layout));
         }
         let (field_layouts, layout) = layout_fields(layouts, union).map_err(FfiError::from)?;
@@ -498,11 +494,7 @@ impl TypeRegistry {
                     .iter()
                     .zip(&field_layouts)
                     .map(|((field_name, ty), (_, offset))| {
-                        (
-                            field_name.map(str::to_string),
-                            ty.as_tagged(heap).id(),
-                            *offset,
-                        )
+                        (field_name.map(str::to_string), ty.get(heap).id(), *offset)
                     })
                     .collect(),
             },
@@ -512,11 +504,7 @@ impl TypeRegistry {
                     .iter()
                     .zip(&field_layouts)
                     .map(|((field_name, ty), (_, offset))| {
-                        (
-                            field_name.map(str::to_string),
-                            ty.as_tagged(heap).id(),
-                            *offset,
-                        )
+                        (field_name.map(str::to_string), ty.get(heap).id(), *offset)
                     })
                     .collect(),
             },
@@ -532,15 +520,15 @@ impl TypeRegistry {
             );
         }
         let type_name = name.map(|name| vm.interner().intern_str(heap, scope, name));
-        let mut values: Vec<Tagged<Value>> = Vec::with_capacity(fields.len() * 3);
+        let mut values: Vec<Value<'_>> = Vec::with_capacity(fields.len() * 3);
         for (index, ((_, ty), (_, offset))) in fields.iter().zip(&field_layouts).enumerate() {
             let name_value = match &name_handles[index] {
-                Some(name) => name.as_tagged(heap).erase(),
+                Some(name) => name.get(heap).erase(),
                 None => heap.known().the_hole.get(heap).erase(),
             };
             values.push(name_value);
-            values.push(ty.as_tagged(heap).erase());
-            values.push(Smi::new(*offset as i64).into_tagged());
+            values.push(ty.get(heap).erase());
+            values.push(Smi::new(*offset as i64).into_value());
         }
         let staged = scope.stage(&values);
         drop(values);
@@ -597,7 +585,7 @@ impl fmt::Debug for TypeRegistry {
     }
 }
 
-fn require_object(ty: Tagged<TypeInfo>) -> Result<Layout, TypeError> {
+fn require_object(ty: HeapRef<'_, TypeInfo>) -> Result<Layout, TypeError> {
     if ty.kind() == TypeKind::Void {
         return Err(TypeError::VoidField);
     }

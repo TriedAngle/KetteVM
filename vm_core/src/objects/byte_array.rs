@@ -1,17 +1,16 @@
-use crate::{EdgeVisitable, GcSlot, Header, Heap, HeapObject, ObjectKind, Smi, Visitor};
+use crate::{EdgeVisitable, GcObject, Header, Heap, HeapObject, ObjectKind, Smi, Visitor};
 use core::{alloc::Layout, cell::UnsafeCell};
 
 #[repr(C)]
 pub struct FixedByteArray {
     pub header: Header,
-    pub size: GcSlot<Smi>,
+    pub size: Smi,
     pub values: [UnsafeCell<u8>; 0],
 }
 
 impl FixedByteArray {
     pub fn layout_for(len: usize) -> Layout {
-        // The payload is 16-byte aligned so VM-owned C data can store any
-        // supported C aggregate directly in a byte array.
+        // 16-byte aligned payload so VM-owned C data can store any C aggregate directly.
         let values_layout = Layout::from_size_align(len, 16).expect("values layout");
         let (layout, _) = Layout::new::<Self>()
             .extend(values_layout)
@@ -21,7 +20,7 @@ impl FixedByteArray {
 
     #[inline(always)]
     pub fn len(&self) -> usize {
-        self.size.to_smi().value() as usize
+        self.size.value() as usize
     }
 
     #[inline(always)]
@@ -57,6 +56,14 @@ impl FixedByteArray {
     }
 }
 
+unsafe impl GcObject for FixedByteArray {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::FixedByteArray as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
+    }
+}
+
 impl HeapObject for FixedByteArray {
     const KIND: ObjectKind = ObjectKind::FixedByteArray;
     type Init<'a> = &'a [u8];
@@ -66,16 +73,13 @@ impl HeapObject for FixedByteArray {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        let host = self.tagged(heap);
-        self.header.map.init(heap.known().byte_array_map.get(heap));
-        self.size.set(heap, host, Smi::new(config.len() as i64));
-        for (i, b) in config.iter().enumerate() {
-            self.set(i, *b);
+        self.header
+            .map
+            .init_value(heap.known().byte_array_map.get(heap));
+        self.size = Smi::new(config.len() as i64);
+        unsafe {
+            core::ptr::copy_nonoverlapping(config.as_ptr(), self.data_ptr(), config.len());
         }
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
     }
 
     fn layout(&self) -> Layout {

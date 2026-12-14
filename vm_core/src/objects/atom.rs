@@ -1,6 +1,6 @@
 use crate::{
-    AtomicGcSlot, DenseString, EdgeVisitable, FixedArray, GcSlot, Handle, HandleScope, Header,
-    Heap, HeapObject, ObjectKind, Smi, Tagged, Visitor,
+    AtomicGcSlot, DenseString, EdgeVisitable, FixedArray, GcObject, Handle, HandleScope, Header,
+    Heap, HeapObject, HeapRef, ObjectKind, Smi, Visitor,
 };
 use core::alloc::Layout;
 
@@ -9,7 +9,7 @@ use core::alloc::Layout;
 pub struct Atom {
     pub header: Header,
     /// The canonical interned name, without the leading `:`.
-    pub name: GcSlot<DenseString>,
+    pub name: AtomicGcSlot<DenseString>,
     /// Stable intern order used by atom switches.
     pub id: Smi,
     pub identity_hash: AtomicGcSlot<Smi>,
@@ -25,7 +25,7 @@ impl Atom {
         heap.allocate_handle::<Atom>((name, id), scope)
     }
 
-    pub fn name<'a>(&self, heap: &'a Heap) -> Tagged<'a, DenseString> {
+    pub fn name<'a>(&self, heap: &'a Heap) -> HeapRef<'a, DenseString> {
         self.name.get(heap)
     }
 
@@ -40,24 +40,19 @@ impl Atom {
         name: Handle<'_, DenseString>,
     ) -> Handle<'s, Atom> {
         let registry = heap.known().atom_registry.get(heap);
-        for index in (0..registry.as_ref().len()).step_by(2) {
-            let Some(existing) = registry
-                .as_ref()
-                .at(heap, index)
-                .get_as::<DenseString>(heap)
-            else {
+        for index in (0..registry.len()).step_by(2) {
+            let Some(existing) = registry.at(heap, index).get_as::<DenseString>(heap) else {
                 continue;
             };
-            if existing.as_ref().content_eq(heap, name.as_tagged(heap)) {
+            if existing.content_eq(heap, name.get(heap)) {
                 return registry
-                    .as_ref()
                     .at(heap, index + 1)
                     .get_as::<Atom>(heap)
                     .map(|atom| scope.handle(atom))
                     .expect("atom registry pair");
             }
         }
-        let id = (registry.as_ref().len() / 2) as u32;
+        let id = (registry.len() / 2) as u32;
         let atom = Atom::new(heap, scope, name, id);
         register_atom(heap, scope, name, atom);
         atom
@@ -73,6 +68,14 @@ impl Atom {
     }
 }
 
+unsafe impl GcObject for Atom {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::Atom as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
+    }
+}
+
 impl HeapObject for Atom {
     const KIND: ObjectKind = ObjectKind::Atom;
     type Init<'a> = (Handle<'a, DenseString>, u32);
@@ -82,17 +85,12 @@ impl HeapObject for Atom {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        let host = self.tagged(heap);
         self.header
             .map
-            .set(heap, host, heap.known().atom_map.get(heap));
-        self.name.set(heap, host, config.0.as_tagged(heap));
+            .set(heap, &*self, heap.known().atom_map.get(heap));
+        self.name.set(heap, &*self, config.0.get(heap));
         self.id = Smi::new(config.1 as i64);
-        self.identity_hash.store_word(0);
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
+        self.identity_hash.store_smi(Smi::new(0));
     }
 
     fn layout(&self) -> Layout {
@@ -103,7 +101,7 @@ impl HeapObject for Atom {
 impl EdgeVisitable for Atom {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
         visitor.visit_atomic(self.header.map.as_raw());
-        visitor.visit(self.name.as_raw());
+        visitor.visit_atomic(self.name.as_raw());
     }
 }
 
@@ -113,22 +111,15 @@ fn register_atom(
     name: Handle<'_, DenseString>,
     atom: Handle<'_, Atom>,
 ) {
-    let length = heap.known().atom_registry.get(heap).as_ref().len();
+    let length = heap.known().atom_registry.get(heap).len();
     let table: Handle<'_, FixedArray> = heap.allocate_hole_array(length + 2).as_handle(scope);
     let registry = heap.known().atom_registry.get(heap);
     for index in 0..length {
-        table
-            .as_tagged(heap)
-            .as_ref()
-            .set(heap, index, registry.as_ref().at(heap, index));
+        table.get(heap).set(heap, index, registry.at(heap, index));
     }
+    table.get(heap).set(heap, length, name.get(heap).erase());
     table
-        .as_tagged(heap)
-        .as_ref()
-        .set(heap, length, name.as_tagged(heap).erase());
-    table
-        .as_tagged(heap)
-        .as_ref()
-        .set(heap, length + 1, atom.as_tagged(heap).erase());
-    heap.known().atom_registry.init(table.as_tagged(heap));
+        .get(heap)
+        .set(heap, length + 1, atom.get(heap).erase());
+    heap.known().atom_registry.init_value(table.get(heap));
 }

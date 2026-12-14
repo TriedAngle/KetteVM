@@ -1,6 +1,6 @@
 use vm_core::{
-    Args, CallInfo, Convert, DenseString, Errors, Handle, HandleScope, Heap, HostCtx, Map, Object,
-    Tagged, ThreadState, VM, Value, VmError, bail,
+    Args, BaseObject, CallInfo, Convert, DenseString, Dynamic, Errors, Handle, HandleScope, Heap,
+    HostCtx, Map, ThreadState, VM, Value, VmError, bail,
 };
 
 use crate::register_natives;
@@ -24,7 +24,7 @@ fn error_constructor<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -40,7 +40,7 @@ fn eval_error_constructor<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -56,7 +56,7 @@ fn range_error_constructor<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -72,7 +72,7 @@ fn reference_error_constructor<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -88,7 +88,7 @@ fn syntax_error_constructor<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -104,7 +104,7 @@ fn type_error_constructor<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -120,7 +120,7 @@ fn uri_error_constructor<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -136,16 +136,16 @@ fn make_error<'a>(
     heap: &'a mut Heap,
     state: &ThreadState,
     scope: &HandleScope<'_>,
-    new_target: Option<Handle<'_, Value>>,
+    new_target: Option<Handle<'_, Dynamic>>,
     map: Handle<'_, Map>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let message = args.get_handle(heap, 0);
     let options = args.get_handle(heap, 1);
     let error = scope.handle(Errors::create(
         vm, heap, state, new_target, map, message, options,
     )?);
-    Ok(error.as_tagged(heap).erase())
+    Ok(error.get(heap))
 }
 
 /// `Error.isError ( arg )`
@@ -155,11 +155,11 @@ fn error_is_error<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, .. } = ctx;
     let arg = args.get(heap, 0);
     let is_error = arg
-        .as_heap_object()
+        .as_base_object(heap)
         .is_some_and(|object| object.map(heap).kind().is_error());
     Ok(Convert::boolean(heap, is_error))
 }
@@ -171,13 +171,13 @@ fn error_to_string<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
-        let receiver = scope.handle(call.receiver.as_tagged(heap));
-        if receiver.as_tagged(heap).is_primitive(heap) {
+        let receiver = scope.handle(call.receiver.get(heap));
+        if receiver.get(heap).is_primitive(heap) {
             bail!(heap, state, VmError::InvalidOperandType);
         }
         let name_key = vm.known().strings.name.get_handle(heap, &scope).erase();
@@ -194,16 +194,16 @@ fn error_to_string<'a>(
             message_key,
             message_default,
         )?;
-        if name.as_tagged(heap).is_empty_string(heap) {
-            return Ok(message.as_tagged(heap).erase());
+        if name.get(heap).is_empty_string(heap) {
+            return Ok(message.get(heap));
         }
-        if message.as_tagged(heap).is_empty_string(heap) {
-            return Ok(name.as_tagged(heap).erase());
+        if message.get(heap).is_empty_string(heap) {
+            return Ok(name.get(heap));
         }
         let separator = vm.interner().intern_str(heap, &scope, ": ").erase();
         let head = DenseString::concat(heap, &scope, name, separator);
         Ok(DenseString::concat(heap, &scope, head.erase(), message)
-            .as_tagged(heap)
+            .get(heap)
             .erase())
     })
 }
@@ -214,18 +214,18 @@ fn string_property<'s>(
     heap: &mut Heap,
     state: &ThreadState,
     scope: &'s HandleScope<'_>,
-    receiver: Handle<'_, Value>,
-    key: Handle<'_, Value>,
-    default: Handle<'s, Value>,
-) -> vm_core::Result<Handle<'s, Value>> {
-    let value = scope.handle(Object::get_property(
+    receiver: Handle<'_, Dynamic>,
+    key: Handle<'_, Dynamic>,
+    default: Handle<'s, Dynamic>,
+) -> vm_core::Result<Handle<'s, Dynamic>> {
+    let value = scope.handle(BaseObject::get_property(
         vm,
         heap,
         state,
         vm_core::GetRequest::new(receiver, key),
     )?);
-    if value.as_tagged(heap) == vm.known().undefined.get(heap) {
+    if value.get(heap) == vm.known().undefined.get(heap) {
         return Ok(default);
     }
-    Ok(scope.handle(Object::to_string(vm, heap, state, value)?))
+    Ok(scope.handle(BaseObject::to_string(vm, heap, state, value)?))
 }

@@ -1,5 +1,5 @@
 use mark_sweep::{MarkSweep, MarkSweepConfig};
-use vm::{DefaultInterpreter, STRONG_PTR, Smi, Tagged, Thread, VM, Value, WEAK_PTR};
+use vm::{DefaultInterpreter, RawValue, STRONG_PTR, Smi, Thread, VM, Value, WEAK_PTR};
 
 fn test_vm() -> Thread {
     VM::new::<MarkSweep, DefaultInterpreter>(MarkSweepConfig::default())
@@ -13,16 +13,16 @@ mod value {
     #[test]
     fn bits_roundtrip() {
         for bits in [0, 1, 2, 3, u64::MAX] {
-            assert_eq!(Value::from_bits(bits).to_bits(), bits);
+            assert_eq!(RawValue::from_bits(bits).to_bits(), bits);
         }
     }
 
     #[test]
     fn raw_addr_clears_tag_bits() {
-        assert_eq!(Value::from_bits(0x1000).raw_addr(), 0x1000);
-        assert_eq!(Value::from_bits(0x1001).raw_addr(), 0x1000);
-        assert_eq!(Value::from_bits(0x1002).raw_addr(), 0x1000);
-        assert_eq!(Value::from_bits(0x1003).raw_addr(), 0x1000);
+        assert_eq!(RawValue::from_bits(0x1000).raw_addr(), 0x1000);
+        assert_eq!(RawValue::from_bits(0x1001).raw_addr(), 0x1000);
+        assert_eq!(RawValue::from_bits(0x1002).raw_addr(), 0x1000);
+        assert_eq!(RawValue::from_bits(0x1003).raw_addr(), 0x1000);
     }
 
     #[test]
@@ -65,8 +65,8 @@ mod smi {
     #[test]
     fn decode_rejects_pointers() {
         let (strong, weak) = (
-            Value::from_bits(0x1000 | STRONG_PTR),
-            Value::from_bits(0x1000 | WEAK_PTR),
+            RawValue::from_bits(0x1000 | STRONG_PTR),
+            RawValue::from_bits(0x1000 | WEAK_PTR),
         );
         assert_eq!(Smi::decode(strong), None);
         assert_eq!(Smi::decode(weak), None);
@@ -78,18 +78,18 @@ mod debug {
 
     #[test]
     fn value_formats_smi() {
-        assert_eq!(format!("{:?}", Smi::new(-7).encode()), "Value(Smi(-7))");
-        assert_eq!(format!("{:?}", Smi::new(0).encode()), "Value(Smi(0))");
+        assert_eq!(format!("{:?}", Smi::new(-7).encode()), "RawValue(Smi(-7))");
+        assert_eq!(format!("{:?}", Smi::new(0).encode()), "RawValue(Smi(0))");
     }
 
     #[test]
     fn value_formats_pointers() {
         let (strong, weak) = (
-            Value::from_bits(0x1000 | STRONG_PTR),
-            Value::from_bits(0x1000 | WEAK_PTR),
+            RawValue::from_bits(0x1000 | STRONG_PTR),
+            RawValue::from_bits(0x1000 | WEAK_PTR),
         );
-        assert_eq!(format!("{:?}", strong), "Value(Strong(0x1000))");
-        assert_eq!(format!("{:?}", weak), "Value(Weak(0x1000))");
+        assert_eq!(format!("{:?}", strong), "RawValue(Strong(0x1000))");
+        assert_eq!(format!("{:?}", weak), "RawValue(Weak(0x1000))");
     }
 
     #[test]
@@ -104,11 +104,11 @@ mod tagged {
     #[test]
     fn from_smi_roundtrip() {
         let smi = Smi::new(-3);
-        let tagged = Tagged::<Smi>::from_smi(smi);
+        let value = smi.into_value();
 
-        assert!(tagged.is_smi());
-        assert!(!tagged.is_ptr());
-        assert_eq!(Smi::decode(tagged.raw()), Some(smi));
+        assert!(value.is_smi());
+        assert!(!value.is_ptr());
+        assert_eq!(Smi::decode(value.raw()), Some(smi));
     }
 
     #[test]
@@ -116,13 +116,13 @@ mod tagged {
         let mut thread = test_vm();
         thread.handle_scope(|vm, heap, _, scope| {
             let interned = vm.interner().intern_str(heap, &scope, "x");
-            let tagged = interned.as_tagged(heap);
+            let obj = interned.get(heap);
+            let val = obj.erase();
 
-            assert!(tagged.is_ptr());
-            assert!(tagged.is_strong_ptr());
-            assert!(!tagged.is_weak_ptr());
-            assert!(!tagged.is_smi());
-            assert_eq!(tagged.erase().raw(), tagged.raw());
+            assert!(val.is_ptr());
+            assert!(val.is_strong_ptr());
+            assert!(!val.is_smi());
+            assert_eq!(val.raw(), obj.raw());
         });
     }
 
@@ -131,7 +131,7 @@ mod tagged {
         let mut thread = test_vm();
         thread.handle_scope(|vm, heap, _, scope| {
             let interned = vm.interner().intern_str(heap, &scope, "x");
-            let strong = interned.as_tagged(heap);
+            let strong = interned.get(heap);
 
             let weak = strong.as_weak();
             assert!(weak.raw().is_weak_ptr());
@@ -149,30 +149,28 @@ mod tagged {
     #[test]
     fn erase_and_into_preserve_bits() {
         let smi = Smi::new(7);
-        let tagged = Tagged::<Smi>::from_smi(smi);
+        let value = Value::from(smi);
 
-        let erased: Value = tagged.raw();
+        let erased: RawValue = value.raw();
         assert_eq!(erased, smi.encode());
         assert!(erased.is_smi());
     }
 
     #[test]
     fn ptr_eq_compares_bits() {
-        let a = Tagged::<Smi>::from_smi(Smi::new(1));
-        let b = Tagged::<Smi>::from_smi(Smi::new(1));
-        let c = Tagged::<Smi>::from_smi(Smi::new(2));
+        let a = Smi::new(1).into_value();
+        let b = Smi::new(1).into_value();
+        let c = Smi::new(2).into_value();
 
         assert!(a.ptr_eq(b));
         assert!(!a.ptr_eq(c));
     }
 
     #[test]
-    fn debug_formats_type_and_value() {
-        let tagged = Tagged::<Smi>::from_smi(Smi::new(3));
-        let s = format!("{:?}", tagged);
+    fn debug_formats_value() {
+        let value = Smi::new(3).into_value();
+        let s = format!("{:?}", value);
 
-        assert!(s.starts_with("Tagged("));
-        assert!(s.contains("Smi"));
-        assert!(s.contains("Value(Smi(3))"));
+        assert!(s.contains("Smi(3)"));
     }
 }

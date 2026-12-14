@@ -2,28 +2,28 @@
 //! `ToPropertyDescriptor` / `FromPropertyDescriptor`).
 
 use crate::{
-    Convert, Handle, HandleScope, HandleSlice, Heap, Object, Result, SlotFlags, SlotName,
-    ThreadState, VM, Value, VmError, bail,
+    BaseObject, Convert, Dynamic, Handle, HandleScope, HandleSlice, Heap, Result, SlotFlags,
+    SlotName, ThreadState, VM, VmError, bail,
 };
 
 #[derive(Debug, Copy, Clone)]
 pub enum PropertyDescriptor<'s> {
     Data {
-        value: Handle<'s, Value>,
+        value: Handle<'s, Dynamic>,
         writable: bool,
         enumerable: bool,
         configurable: bool,
     },
     Accessor {
-        get: Handle<'s, Value>,
-        set: Handle<'s, Value>,
+        get: Handle<'s, Dynamic>,
+        set: Handle<'s, Dynamic>,
         enumerable: bool,
         configurable: bool,
     },
 }
 
 impl<'s> PropertyDescriptor<'s> {
-    pub const fn data(value: Handle<'s, Value>) -> Self {
+    pub const fn data(value: Handle<'s, Dynamic>) -> Self {
         Self::Data {
             value,
             writable: true,
@@ -32,7 +32,7 @@ impl<'s> PropertyDescriptor<'s> {
         }
     }
 
-    pub const fn method(value: Handle<'s, Value>) -> Self {
+    pub const fn method(value: Handle<'s, Dynamic>) -> Self {
         Self::Data {
             value,
             writable: true,
@@ -41,7 +41,7 @@ impl<'s> PropertyDescriptor<'s> {
         }
     }
 
-    pub const fn non_enumerable(value: Handle<'s, Value>) -> Self {
+    pub const fn non_enumerable(value: Handle<'s, Dynamic>) -> Self {
         Self::Data {
             value,
             writable: false,
@@ -50,7 +50,7 @@ impl<'s> PropertyDescriptor<'s> {
         }
     }
 
-    pub const fn from_flags(value: Handle<'s, Value>, flags: SlotFlags) -> Self {
+    pub const fn from_flags(value: Handle<'s, Dynamic>, flags: SlotFlags) -> Self {
         Self::Data {
             value,
             writable: flags.is_writable(),
@@ -123,23 +123,23 @@ impl<'s> PropertyDescriptor<'s> {
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PartialDescriptor<'s> {
-    pub value: Option<Handle<'s, Value>>,
-    pub get: Option<Handle<'s, Value>>,
-    pub set: Option<Handle<'s, Value>>,
+    pub value: Option<Handle<'s, Dynamic>>,
+    pub get: Option<Handle<'s, Dynamic>>,
+    pub set: Option<Handle<'s, Dynamic>>,
     pub writable: Option<bool>,
     pub enumerable: Option<bool>,
     pub configurable: Option<bool>,
 }
 
 impl<'s> PartialDescriptor<'s> {
-    pub fn value(value: Handle<'s, Value>) -> Self {
+    pub fn value(value: Handle<'s, Dynamic>) -> Self {
         Self {
             value: Some(value),
             ..Self::default()
         }
     }
 
-    pub fn data(value: Handle<'s, Value>) -> Self {
+    pub fn data(value: Handle<'s, Dynamic>) -> Self {
         Self {
             value: Some(value),
             writable: Some(true),
@@ -163,7 +163,7 @@ impl<'s> PartialDescriptor<'s> {
 
     pub fn complete_against(
         &self,
-        undefined: Handle<'s, Value>,
+        undefined: Handle<'s, Dynamic>,
         current: Option<&PropertyDescriptor<'s>>,
     ) -> PropertyDescriptor<'s> {
         let accessor = self.is_accessor_descriptor()
@@ -242,21 +242,21 @@ impl<'s> From<&PropertyDescriptor<'s>> for PartialDescriptor<'s> {
     }
 }
 
-impl Object {
+impl BaseObject {
     pub fn to_property_descriptor<'s>(
         vm: &VM,
         heap: &mut Heap,
         state: &ThreadState,
         scope: &'s HandleScope<'_>,
-        attrs: Handle<'_, Value>,
+        attrs: Handle<'_, Dynamic>,
     ) -> Result<PartialDescriptor<'s>> {
-        if attrs.as_tagged(heap).is_primitive(heap) {
+        if attrs.get(heap).is_primitive(heap) {
             bail!(heap, state, VmError::PropertyDescriptorNotObject);
         }
-        let attrs = scope.handle(attrs.as_tagged(heap));
+        let attrs = scope.handle(attrs.get(heap));
         let strings = &heap.known().strings;
         // ES 6.2.6.4 reads the fields in this exact order.
-        let names: [Handle<'_, Value>; 6] = [
+        let names: [Handle<'_, Dynamic>; 6] = [
             scope.handle(strings.enumerable.get(heap).erase()),
             scope.handle(strings.configurable.get(heap).erase()),
             scope.handle(strings.value.get(heap).erase()),
@@ -265,7 +265,7 @@ impl Object {
             scope.handle(strings.set.get(heap).erase()),
         ];
         let mut read =
-            |name: Handle<'_, Value>| descriptor_field(vm, heap, state, scope, attrs, name);
+            |name: Handle<'_, Dynamic>| descriptor_field(vm, heap, state, scope, attrs, name);
         let enumerable = read(names[0])?;
         let configurable = read(names[1])?;
         let value = read(names[2])?;
@@ -275,8 +275,8 @@ impl Object {
         let undefined = heap.known().undefined.get(heap).erase();
         for half in [get, set] {
             if let Some(h) = half
-                && !h.as_tagged(heap).ptr_eq(undefined)
-                && !h.as_tagged(heap).is_callable(heap)
+                && !h.get(heap).ptr_eq(undefined)
+                && !h.get(heap).is_callable(heap)
             {
                 bail!(heap, state, VmError::AccessorNotCallable);
             }
@@ -288,9 +288,9 @@ impl Object {
             value,
             get,
             set,
-            writable: writable.map(|v| v.as_tagged(heap).is_truthy(heap)),
-            enumerable: enumerable.map(|v| v.as_tagged(heap).is_truthy(heap)),
-            configurable: configurable.map(|v| v.as_tagged(heap).is_truthy(heap)),
+            writable: writable.map(|v| v.get(heap).is_truthy(heap)),
+            enumerable: enumerable.map(|v| v.get(heap).is_truthy(heap)),
+            configurable: configurable.map(|v| v.get(heap).is_truthy(heap)),
         })
     }
 }
@@ -300,13 +300,13 @@ fn descriptor_field<'s>(
     heap: &mut Heap,
     state: &ThreadState,
     scope: &'s HandleScope<'_>,
-    attrs: Handle<'_, Value>,
-    name: Handle<'_, Value>,
-) -> Result<Option<Handle<'s, Value>>> {
-    if !Object::has_property(vm, heap, state, attrs, name)? {
+    attrs: Handle<'_, Dynamic>,
+    name: Handle<'_, Dynamic>,
+) -> Result<Option<Handle<'s, Dynamic>>> {
+    if !BaseObject::has_property(vm, heap, state, attrs, name)? {
         return Ok(None);
     }
-    let value = scope.handle(Object::get_property(
+    let value = scope.handle(BaseObject::get_property(
         vm,
         heap,
         state,
@@ -315,13 +315,13 @@ fn descriptor_field<'s>(
     Ok(Some(value))
 }
 
-impl Object {
+impl BaseObject {
     /// FromPropertyDescriptor (ES 6.2.6.4): descriptor object with present fields.
     pub fn from_property_descriptor<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
         partial: &PartialDescriptor<'_>,
-    ) -> Result<Handle<'s, Value>> {
+    ) -> Result<Handle<'s, Dynamic>> {
         let map = heap.known().object_initial_map.get_handle(heap, scope);
         let obj = heap
             .new_object(scope, map, HandleSlice::EMPTY)
@@ -335,7 +335,7 @@ impl Object {
             scope.handle(s.enumerable.get(heap)),
             scope.handle(s.configurable.get(heap)),
         ];
-        let mut fields: Vec<(Handle<'_, SlotName>, Handle<'_, Value>)> = Vec::new();
+        let mut fields: Vec<(Handle<'_, SlotName>, Handle<'_, Dynamic>)> = Vec::new();
         if let Some(v) = partial.value {
             fields.push((names[0], v));
         }
@@ -355,7 +355,7 @@ impl Object {
             fields.push((names[5], scope.handle(Convert::boolean(heap, b))));
         }
         for (name, value) in fields {
-            Object::define_own_property_ordinary(
+            BaseObject::define_own_property_ordinary(
                 heap,
                 scope,
                 obj,

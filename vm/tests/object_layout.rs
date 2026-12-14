@@ -3,13 +3,13 @@ use vm::ffi::{TypeId, TypeKind};
 use vm::{
     AccessorInfo, AccessorInfoInit, AccessorPair, AtomicI64Object, AtomicI64ObjectInit, CValue,
     CValueInit, CallableInfoInit, CallableInfoObject, Cell, CellInit, Code, CodeInit, ContextInit,
-    ContextObject, DataHandler, DataHandlerInit, DefaultInterpreter, DenseString, Encoding,
-    ExternalString, ExternalStringInit, FeedbackVector, FeedbackVectorInit, FixedArray,
+    ContextObject, DataHandler, DataHandlerInit, DefaultInterpreter, DenseString, Dynamic,
+    Encoding, ExternalString, ExternalStringInit, FeedbackVector, FeedbackVectorInit, FixedArray,
     FixedByteArray, Float, ForeignLibrary, ForeignLibraryInit, Handle, HandleSlice,
-    HandlerEntryInit, HandlerTable, HandlerTableInit, HeapPtr, Map, MapInit, MapKind, MaybeWeak,
+    HandlerEntryInit, HandlerTable, HandlerTableInit, HeapPtr, Map, MapInit, MapKind, MaybeWeakVal,
     NameToIndexHashTable, NameToIndexHashTableInit, NativeIndex, NumberDictionary,
-    NumberDictionaryInit, PrototypeInfo, ProxyInit, ProxyObject, RawCell, RuntimeId, ScopeInfo,
-    ScopeInfoInit, ScriptContextTable, ScriptContextTableInit, Smi, Symbol, Tagged, ThreadKind,
+    NumberDictionaryInit, PrototypeInfo, ProxyInit, ProxyObject, RawCell, RawValue, RuntimeId,
+    ScopeInfo, ScopeInfoInit, ScriptContextTable, ScriptContextTableInit, Smi, Symbol, ThreadKind,
     ThreadObject, ThreadObjectInit, ThreadStatus, TypeInfo, TypeInfoInit, Utf8String, VM, Value,
     Visitor, VmCore, WEAK_PTR, WeakFixedArray, WeakFixedArrayInit, object_layout, visit_object,
 };
@@ -22,16 +22,14 @@ impl Visitor for Visited {
     }
 }
 
-fn weak(value: Handle<'_, Value>) -> Tagged<'static, MaybeWeak<Value>> {
+fn weak(value: Handle<'_, Dynamic>) -> MaybeWeakVal<'static, Dynamic> {
     unsafe {
-        Tagged::<MaybeWeak<Value>>::from_maybe_weak_unchecked(Value::from_bits(
-            value.raw().to_bits() | WEAK_PTR,
-        ))
+        MaybeWeakVal::from_raw_unchecked(RawValue::from_bits(value.raw().to_bits() | WEAK_PTR))
     }
 }
 
-fn strong(value: Handle<'_, Value>) -> Tagged<'static, Value> {
-    unsafe { Tagged::from_value_unchecked(value.raw()) }
+fn strong(value: Handle<'_, Dynamic>) -> Value<'static> {
+    unsafe { Value::from_raw_unchecked(value.raw()) }
 }
 
 macro_rules! assert_edges {
@@ -77,8 +75,8 @@ fn every_object_kind_visits_its_entire_layout() {
             heap.allocate_handle::<AtomicI64Object>(AtomicI64ObjectInit { value: 7 }, &scope);
         assert_edges!(
             "AtomicI64Object",
-            atomic.as_tagged(heap).as_ref(),
-            [atomic.as_tagged(heap).header.map,]
+            atomic.get(heap).as_ref(),
+            [atomic.get(heap).header.map,]
         );
 
         let thread_object = heap.allocate_handle::<ThreadObject>(
@@ -92,7 +90,7 @@ fn every_object_kind_visits_its_entire_layout() {
             &scope,
         );
         {
-            let raw = thread_object.as_tagged(heap).as_ref();
+            let raw = thread_object.get(heap).as_ref();
             assert_edges!(
                 "ThreadObject",
                 raw,
@@ -100,13 +98,8 @@ fn every_object_kind_visits_its_entire_layout() {
                     raw.header.map,
                     raw.slots,
                     raw.elements,
-                    raw.length,
-                    raw.tid,
-                    raw.kind,
                     raw.target,
                     raw.name,
-                    raw.state,
-                    raw.interrupted,
                     raw.exception,
                 ]
             );
@@ -114,19 +107,19 @@ fn every_object_kind_visits_its_entire_layout() {
 
         let object = scope.handle(heap.new_object(&scope, object_map, HandleSlice::EMPTY));
         {
-            let raw = object.as_tagged(heap).as_ref();
+            let raw = object.get(heap).as_ref();
             assert_edges!("Object", raw, [raw.header.map, raw.slots, raw.elements]);
         }
         let array = scope.handle(heap.new_object(&scope, array_map, HandleSlice::EMPTY));
         {
-            let raw = array.as_tagged(heap).as_ref();
+            let raw = array.get(heap).as_ref();
             assert_edges!("Array", raw, [raw.header.map, raw.slots, raw.elements]);
         }
 
-        let values = [Smi::new(1).into_tagged(), Smi::new(2).into_tagged()];
+        let values = [Smi::new(1).into_value(), Smi::new(2).into_value()];
         let fixed = heap.allocate_handle::<FixedArray>(scope.stage(&values), &scope);
         {
-            let raw = fixed.as_tagged(heap).as_ref();
+            let raw = fixed.get(heap).as_ref();
             assert_edges!(
                 "FixedArray",
                 raw,
@@ -142,7 +135,7 @@ fn every_object_kind_visits_its_entire_layout() {
             &scope,
         );
         {
-            let raw = weak_array.as_tagged(heap).as_ref();
+            let raw = weak_array.get(heap).as_ref();
             assert_edges!(
                 "WeakFixedArray",
                 raw,
@@ -153,22 +146,22 @@ fn every_object_kind_visits_its_entire_layout() {
         let bytes = heap.allocate_handle::<FixedByteArray>(b"bytes", &scope);
         assert_edges!(
             "FixedByteArray",
-            bytes.as_tagged(heap).as_ref(),
-            [bytes.as_tagged(heap).header.map,]
+            bytes.get(heap).as_ref(),
+            [bytes.get(heap).header.map,]
         );
 
         let dense = DenseString::from_utf8(heap, &scope, "dense");
         assert_edges!(
             "DenseString",
-            dense.as_tagged(heap).as_ref(),
-            [dense.as_tagged(heap).header.map,]
+            dense.get(heap).as_ref(),
+            [dense.get(heap).header.map,]
         );
 
         let utf8 = Utf8String::from_str(heap, &scope, "utf8");
         assert_edges!(
             "Utf8String",
-            utf8.as_tagged(heap).as_ref(),
-            [utf8.as_tagged(heap).header.map,]
+            utf8.get(heap).as_ref(),
+            [utf8.get(heap).header.map,]
         );
 
         static LATIN1: [u8; 3] = [b'h', b'i', 0];
@@ -183,31 +176,31 @@ fn every_object_kind_visits_its_entire_layout() {
             &scope,
         );
         {
-            let raw = external.as_tagged(heap).as_ref();
+            let raw = external.get(heap).as_ref();
             assert_edges!("ExternalString", raw, [raw.header.map, raw.owner]);
         }
 
         let float = heap.allocate_handle::<Float>(1.5, &scope);
         assert_edges!(
             "Float",
-            float.as_tagged(heap).as_ref(),
-            [float.as_tagged(heap).header.map,]
+            float.get(heap).as_ref(),
+            [float.get(heap).header.map,]
         );
 
         let symbol = Symbol::new(heap, &scope, Some(dense));
         {
-            let raw = symbol.as_tagged(heap).as_ref();
+            let raw = symbol.get(heap).as_ref();
             assert_edges!("Symbol", raw, [raw.header.map, raw.description]);
         }
 
         let cell = heap.allocate_handle::<Cell>(
             CellInit {
-                value: weak(object.erase()),
+                value: MaybeWeakVal::from(Smi::new(0)),
             },
             &scope,
         );
         {
-            let raw = cell.as_tagged(heap).as_ref();
+            let raw = cell.get(heap).as_ref();
             assert_edges!("Cell", raw, [raw.header.map, raw.maybe_value]);
         }
 
@@ -219,14 +212,14 @@ fn every_object_kind_visits_its_entire_layout() {
             &scope,
         );
         {
-            let raw = code.as_tagged(heap).as_ref();
-            assert_edges!("Code", raw, [raw.header.map, raw.size]);
+            let raw = code.get(heap).as_ref();
+            assert_edges!("Code", raw, [raw.header.map]);
         }
 
         let feedback =
             heap.allocate_handle::<FeedbackVector>(FeedbackVectorInit { length: 2 }, &scope);
         {
-            let raw = feedback.as_tagged(heap).as_ref();
+            let raw = feedback.get(heap).as_ref();
             let slot = |i| unsafe { &*raw.slots.as_ptr().add(i) };
             assert_edges!("FeedbackVector", raw, [raw.header.map, slot(0), slot(1),]);
         }
@@ -239,13 +232,13 @@ fn every_object_kind_visits_its_entire_layout() {
         );
         assert_edges!(
             "HandlerTable",
-            handlers.as_tagged(heap).as_ref(),
-            [handlers.as_tagged(heap).header.map,]
+            handlers.get(heap).as_ref(),
+            [handlers.get(heap).header.map,]
         );
 
         let pair = heap.allocate_handle::<AccessorPair>((undefined, undefined), &scope);
         {
-            let raw = pair.as_tagged(heap).as_ref();
+            let raw = pair.get(heap).as_ref();
             assert_edges!("AccessorPair", raw, [raw.header.map, raw.get, raw.set]);
         }
 
@@ -258,23 +251,14 @@ fn every_object_kind_visits_its_entire_layout() {
             &scope,
         );
         {
-            let raw = info.as_tagged(heap).as_ref();
+            let raw = info.get(heap).as_ref();
             assert_edges!("AccessorInfo", raw, [raw.header.map, raw.data]);
         }
 
         let prototype_info = heap.allocate_handle::<PrototypeInfo>((), &scope);
         {
-            let raw = prototype_info.as_tagged(heap).as_ref();
-            assert_edges!(
-                "PrototypeInfo",
-                raw,
-                [
-                    raw.header.map,
-                    raw.prototype_users,
-                    raw.users_len,
-                    raw.registry_slot,
-                ]
-            );
+            let raw = prototype_info.get(heap).as_ref();
+            assert_edges!("PrototypeInfo", raw, [raw.header.map, raw.prototype_users]);
         }
 
         let handler_data = [weak(undefined.clone()), weak(object.erase())];
@@ -287,14 +271,14 @@ fn every_object_kind_visits_its_entire_layout() {
                 token.allocate_handle::<DataHandler>(
                     DataHandlerInit {
                         smi_handler: Smi::new(1),
-                        validity_cell: Some(validity_cell.as_tagged(heap)),
+                        validity_cell: Some(validity_cell.get(heap)),
                         data: &handler_data,
                     },
                     &scope,
                 )
             });
         {
-            let raw = data_handler.as_tagged(heap).as_ref();
+            let raw = data_handler.get(heap).as_ref();
             assert_edges!(
                 "DataHandler",
                 raw,
@@ -310,14 +294,8 @@ fn every_object_kind_visits_its_entire_layout() {
         let dictionary =
             heap.allocate_handle::<NumberDictionary>(NumberDictionaryInit { capacity: 4 }, &scope);
         {
-            let raw = dictionary.as_tagged(heap).as_ref();
-            let mut expected = vec![
-                raw.header.map.as_raw() as *const RawCell as usize,
-                raw.capacity.as_raw() as *const RawCell as usize,
-                raw.nof.as_raw() as *const RawCell as usize,
-                raw.nod.as_raw() as *const RawCell as usize,
-                raw.flags.as_raw() as *const RawCell as usize,
-            ];
+            let raw = dictionary.get(heap).as_ref();
+            let mut expected = vec![raw.header.map.as_raw() as *const RawCell as usize];
             let object = HeapPtr::from_ref(raw).cast::<()>();
             let start = object.addr();
             let size = unsafe { object_layout(object) }.size();
@@ -352,14 +330,12 @@ fn every_object_kind_visits_its_entire_layout() {
             &scope,
         );
         {
-            let raw = scope_info.as_tagged(heap).as_ref();
+            let raw = scope_info.get(heap).as_ref();
             assert_edges!(
                 "ScopeInfo",
                 raw,
                 [
                     raw.header.map,
-                    raw.flags,
-                    raw.local_count,
                     unsafe { &*raw.data.as_ptr().add(0) },
                     unsafe { &*raw.data.as_ptr().add(1) },
                     unsafe { &*raw.data.as_ptr().add(2) },
@@ -377,7 +353,7 @@ fn every_object_kind_visits_its_entire_layout() {
             &scope,
         );
         {
-            let raw = context.as_tagged(heap).as_ref();
+            let raw = context.get(heap).as_ref();
             assert_edges!(
                 "ContextObject",
                 raw,
@@ -396,7 +372,7 @@ fn every_object_kind_visits_its_entire_layout() {
             &scope,
         );
         {
-            let raw = name_index.as_tagged(heap).as_ref();
+            let raw = name_index.get(heap).as_ref();
             let object = HeapPtr::from_ref(raw).cast::<()>();
             let start = object.addr();
             let size = unsafe { object_layout(object) }.size();
@@ -404,15 +380,10 @@ fn every_object_kind_visits_its_entire_layout() {
             unsafe { visit_object(object, &mut visitor) };
             let mut actual = visitor.0;
             actual.sort_unstable();
-            let mut expected = vec![
-                raw.header.map.as_raw() as *const RawCell as usize,
-                raw.capacity.as_raw() as *const RawCell as usize,
-                raw.count.as_raw() as *const RawCell as usize,
-            ];
+            let mut expected = vec![raw.header.map.as_raw() as *const RawCell as usize];
             for i in 0..raw.capacity() {
                 let entry = raw.entry(i);
                 expected.push(entry.name.as_raw() as *const RawCell as usize);
-                expected.push(entry.index.as_raw() as *const RawCell as usize);
             }
             expected.sort_unstable();
             assert_eq!(actual, expected, "edge set: NameToIndexHashTable");
@@ -431,7 +402,7 @@ fn every_object_kind_visits_its_entire_layout() {
             &scope,
         );
         {
-            let raw = script_context.as_tagged(heap).as_ref();
+            let raw = script_context.get(heap).as_ref();
             let object = HeapPtr::from_ref(raw).cast::<()>();
             let start = object.addr();
             let size = unsafe { object_layout(object) }.size();
@@ -441,8 +412,6 @@ fn every_object_kind_visits_its_entire_layout() {
             actual.sort_unstable();
             let mut expected = vec![
                 raw.header.map.as_raw() as *const RawCell as usize,
-                raw.capacity.as_raw() as *const RawCell as usize,
-                raw.length.as_raw() as *const RawCell as usize,
                 raw.names.as_raw() as *const RawCell as usize,
             ];
             for i in 0..raw.capacity() {
@@ -468,7 +437,7 @@ fn every_object_kind_visits_its_entire_layout() {
             &scope,
         );
         {
-            let raw = proxy.as_tagged(heap).as_ref();
+            let raw = proxy.get(heap).as_ref();
             assert_edges!(
                 "ProxyObject",
                 raw,
@@ -486,7 +455,7 @@ fn every_object_kind_visits_its_entire_layout() {
             &scope,
         );
         {
-            let raw = map.as_tagged(heap).as_ref();
+            let raw = map.get(heap).as_ref();
             assert_edges!(
                 "Map",
                 raw,
@@ -509,7 +478,7 @@ fn every_object_kind_visits_its_entire_layout() {
             &scope,
         );
         {
-            let raw = callable_info.as_tagged(heap).as_ref();
+            let raw = callable_info.get(heap).as_ref();
             assert_edges!(
                 "CallableInfoObject",
                 raw,
@@ -532,13 +501,11 @@ fn every_object_kind_visits_its_entire_layout() {
         let u8_handle = scope.handle(u8_ty);
         let type_name = DenseString::from_utf8(heap, &scope, "T");
         let fields = heap.allocate_handle::<FixedArray>(
-            scope.stage(&[undefined.as_tagged(heap), u8_handle.as_tagged(heap).erase()]),
+            scope.stage(&[undefined.get(heap), u8_handle.get(heap).erase()]),
             &scope,
         );
-        let params = heap.allocate_handle::<FixedArray<TypeInfo>>(
-            scope.stage(&[u8_handle.as_tagged(heap)]),
-            &scope,
-        );
+        let params =
+            heap.allocate_handle::<FixedArray<TypeInfo>>(scope.stage_handles(&[u8_handle]), &scope);
         let type_info = heap.allocate_handle::<TypeInfo>(
             TypeInfoInit {
                 kind: TypeKind::Struct,
@@ -557,11 +524,9 @@ fn every_object_kind_visits_its_entire_layout() {
             },
             &scope,
         );
-        type_info
-            .as_tagged(heap)
-            .set_value_map(heap, map.as_tagged(heap));
+        type_info.get(heap).set_value_map(heap, map.get(heap));
         {
-            let raw = type_info.as_tagged(heap).as_ref();
+            let raw = type_info.get(heap).as_ref();
             assert_edges!(
                 "TypeInfo",
                 raw,
@@ -582,7 +547,7 @@ fn every_object_kind_visits_its_entire_layout() {
             CValueInit {
                 ty: type_info.clone(),
                 map: None,
-                address: bytes.as_tagged(heap).as_ptr() as *mut u8,
+                address: bytes.get(heap).as_ptr() as *mut u8,
                 flags: vm::CValueFlags::NONE,
                 storage: Some(bytes.clone()),
                 library: None,
@@ -599,7 +564,7 @@ fn every_object_kind_visits_its_entire_layout() {
             &scope,
         );
         {
-            let raw = library.as_tagged(heap).as_ref();
+            let raw = library.get(heap).as_ref();
             assert_edges!(
                 "ForeignLibrary",
                 raw,
@@ -608,7 +573,7 @@ fn every_object_kind_visits_its_entire_layout() {
         }
 
         {
-            let raw = cvalue.as_tagged(heap).as_ref();
+            let raw = cvalue.get(heap).as_ref();
             assert_edges!(
                 "CValue",
                 raw,
@@ -617,8 +582,6 @@ fn every_object_kind_visits_its_entire_layout() {
                     raw.slots,
                     raw.elements,
                     raw.ty,
-                    raw.address,
-                    raw.flags,
                     raw.storage,
                     raw.library,
                     raw.callable,

@@ -5,14 +5,14 @@ use handler_derive::handler_loop_match as handler;
 #[cfg(feature = "fast")]
 use handler_derive::handler_tail_call as handler;
 use vm_core::{
-    AccessorInfo, AccessorPair, Args, CallInfo, Compare, ContextInit, ContextObject, Convert,
-    DefineRequest, DenseString, Errors, FixedArray, GetRequest, Handle, HandleScope, Heap, Hint,
-    Hit, HostCtx, InlineCache, Key, LanguageMode, LoadRecord, Lookup, LookupMode, MissMode, Object,
-    ParentMode, PartialDescriptor, PropertyDescriptor, Prototype, Proxy, ProxyObject, Range, Realm,
-    SetApplied, SetRequest, Site, SlotName, Smi, StoreKind, StoreOp, StoreProbe, StoreSemantics,
-    StringRef, Tagged, ThreadState, Thrown, VM, Value, VmError, bail, extend_lifetime,
-    global_lexical_get, global_lexical_get_in, global_lexical_set, global_lexical_set_in,
-    record_global_lexical,
+    AccessorInfo, AccessorPair, Args, BaseObject, CallInfo, Compare, ContextInit, ContextObject,
+    Convert, DefineRequest, DenseString, Dynamic, Errors, FixedArray, GetRequest, Handle,
+    HandleScope, Heap, HeapRef, Hint, Hit, HostCtx, InlineCache, Key, LanguageMode, LoadRecord,
+    Lookup, LookupMode, MissMode, Name, ParentMode, PartialDescriptor, PropertyDescriptor,
+    Prototype, Proxy, ProxyObject, Range, Realm, SetApplied, SetRequest, Site, SlotName, Smi,
+    StoreKind, StoreOp, StoreProbe, StoreSemantics, StringRef, ThreadState, Thrown, VM, Value,
+    VmError, bail, extend_lifetime, global_lexical_get, global_lexical_get_in, global_lexical_set,
+    global_lexical_set_in, record_global_lexical,
 };
 
 #[cfg(not(feature = "fast"))]
@@ -32,24 +32,34 @@ pub fn add_body<'a>(
     state: &'a ThreadState,
     scope: &HandleScope<'_>,
     roots: RootsArg<'_>,
-    lhs: Handle<'_, Value>,
-    rhs: Handle<'_, Value>,
-) -> vm_core::Result<Tagged<'a, Value>> {
-    let lhs = scope.handle(Object::to_primitive(vm, heap, state, lhs, Hint::Default)?);
-    let rhs = scope.handle(Object::to_primitive(vm, heap, state, rhs, Hint::Default)?);
-    if StringRef::try_from(heap, lhs.as_tagged(heap)).is_some()
-        || StringRef::try_from(heap, rhs.as_tagged(heap)).is_some()
+    lhs: Handle<'_, Dynamic>,
+    rhs: Handle<'_, Dynamic>,
+) -> vm_core::Result<Value<'a>> {
+    let lhs = scope.handle(BaseObject::to_primitive(
+        vm,
+        heap,
+        state,
+        lhs,
+        Hint::Default,
+    )?);
+    let rhs = scope.handle(BaseObject::to_primitive(
+        vm,
+        heap,
+        state,
+        rhs,
+        Hint::Default,
+    )?);
+    if StringRef::try_from(heap, lhs.get(heap)).is_some()
+        || StringRef::try_from(heap, rhs.get(heap)).is_some()
     {
         let a = scope.handle(Convert::to_string(vm, heap, state, scope, lhs)?);
         let b = scope.handle(Convert::to_string(vm, heap, state, scope, rhs)?);
-        Ok(DenseString::concat(heap, scope, a, b)
-            .as_tagged(heap)
-            .erase())
+        Ok(DenseString::concat(heap, scope, a, b).get(heap).erase())
     } else {
-        let Some(a) = lhs.as_tagged(heap).to_number(heap) else {
+        let Some(a) = lhs.get(heap).to_number(heap) else {
             bail!(heap, state, VmError::CannotConvertToNumber);
         };
-        let Some(b) = rhs.as_tagged(heap).to_number(heap) else {
+        let Some(b) = rhs.get(heap).to_number(heap) else {
             bail!(heap, state, VmError::CannotConvertToNumber);
         };
         // IEEE `-0 + -0` yields +0; the spec demands -0
@@ -69,11 +79,11 @@ pub fn bitwise_body<'a>(
     state: &'a ThreadState,
     roots: RootsArg<'_>,
     kind: u8,
-    lhs: Handle<'_, Value>,
-    rhs: Handle<'_, Value>,
-) -> vm_core::Result<Tagged<'a, Value>> {
-    let a = Object::to_numeric(vm, heap, state, lhs)?;
-    let b = Object::to_numeric(vm, heap, state, rhs)?;
+    lhs: Handle<'_, Dynamic>,
+    rhs: Handle<'_, Dynamic>,
+) -> vm_core::Result<Value<'a>> {
+    let a = BaseObject::to_numeric(vm, heap, state, lhs)?;
+    let b = BaseObject::to_numeric(vm, heap, state, rhs)?;
     let (ai, bi) = (Convert::number_to_int32(a), Convert::number_to_uint32(b));
     // kind: 0 = `|`, 1 = `^`, 2 = `&`, 3 = `<<`, 4 = `>>`, 5 = `>>>`
     let r: i64 = match kind {
@@ -85,7 +95,7 @@ pub fn bitwise_body<'a>(
         // >>>: the uint32 result is always non-negative
         _ => Convert::number_to_uint32(a).wrapping_shr(bi & 31) as i64,
     };
-    Ok(Smi::new(r).into_tagged())
+    Ok(Smi::new(r).into_value())
 }
 
 /// compare cold tail: `cmp` selects the relation (0 = loose `==`,
@@ -98,49 +108,40 @@ pub fn compare_body<'a>(
     scope: &HandleScope<'_>,
     roots: RootsArg<'_>,
     cmp: u8,
-    lhs: Handle<'_, Value>,
-    rhs: Handle<'_, Value>,
-) -> vm_core::Result<Tagged<'a, Value>> {
+    lhs: Handle<'_, Dynamic>,
+    rhs: Handle<'_, Dynamic>,
+) -> vm_core::Result<Value<'a>> {
     let x = lhs;
     let y = rhs;
     if cmp == 1 {
-        let b = Compare::strict_equal(heap, x.as_tagged(heap), y.as_tagged(heap));
+        let b = Compare::strict_equal(heap, x.get(heap), y.get(heap));
         return Ok(Convert::boolean(heap, b));
     }
     let loose = cmp == 0;
-    let x_obj = Compare::is_object_operand(heap, x.as_tagged(heap));
-    let y_obj = Compare::is_object_operand(heap, y.as_tagged(heap));
+    let x_obj = Compare::is_object_operand(heap, x.get(heap));
+    let y_obj = Compare::is_object_operand(heap, y.get(heap));
     if loose && x_obj && y_obj {
-        let b = Compare::strict_equal(heap, x.as_tagged(heap), y.as_tagged(heap));
+        let b = Compare::strict_equal(heap, x.get(heap), y.get(heap));
         return Ok(Convert::boolean(heap, b));
     }
     let hint = if loose { Hint::Default } else { Hint::Number };
     let x = if x_obj {
-        scope.handle(Object::to_primitive(vm, heap, state, x, hint)?)
+        scope.handle(BaseObject::to_primitive(vm, heap, state, x, hint)?)
     } else {
         x
     };
     let y = if y_obj {
-        scope.handle(Object::to_primitive(vm, heap, state, y, hint)?)
+        scope.handle(BaseObject::to_primitive(vm, heap, state, y, hint)?)
     } else {
         y
     };
     let b = match cmp {
-        0 => Some(Compare::equal(
-            heap,
-            &roots,
-            x.as_tagged(heap),
-            y.as_tagged(heap),
-        )),
-        1 => Some(Compare::strict_equal(
-            heap,
-            x.as_tagged(heap),
-            y.as_tagged(heap),
-        )),
-        2 => Compare::less_than(heap, x.as_tagged(heap), y.as_tagged(heap)),
-        3 => Compare::less_than_or_equal(heap, x.as_tagged(heap), y.as_tagged(heap)),
-        4 => Compare::greater_than(heap, x.as_tagged(heap), y.as_tagged(heap)),
-        _ => Compare::greater_than_or_equal(heap, x.as_tagged(heap), y.as_tagged(heap)),
+        0 => Some(Compare::equal(heap, &roots, x.get(heap), y.get(heap))),
+        1 => Some(Compare::strict_equal(heap, x.get(heap), y.get(heap))),
+        2 => Compare::less_than(heap, x.get(heap), y.get(heap)),
+        3 => Compare::less_than_or_equal(heap, x.get(heap), y.get(heap)),
+        4 => Compare::greater_than(heap, x.get(heap), y.get(heap)),
+        _ => Compare::greater_than_or_equal(heap, x.get(heap), y.get(heap)),
     };
     match b {
         Some(v) => Ok(Convert::boolean(heap, v)),
@@ -164,26 +165,26 @@ pub fn incdec_body<'a>(
     roots: RootsArg<'_>,
     base: usize,
     r: i32,
-    old: Handle<'_, Value>,
+    old: Handle<'_, Dynamic>,
     delta: f64,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     // the old value is rooted by the caller; a Smi never moves anyway
-    if let Some(bits) = old.as_tagged(heap).smi_bits() {
+    if let Some(bits) = old.get(heap).smi_bits() {
         let new = heap.new_number((bits >> 1) as f64 + delta);
         Regs::on_stack(state.stack(), base).set(r, new);
-        return Ok(old.as_tagged(heap));
+        return Ok(old.get(heap));
     }
-    let n = Object::to_numeric(vm, heap, state, old)?;
-    let old_num: Handle<'_, Value> =
+    let n = BaseObject::to_numeric(vm, heap, state, old)?;
+    let old_num: Handle<'_, Dynamic> =
         if n.fract() == 0.0 && Smi::in_range(n as i64) && !(n == 0.0 && n.is_sign_negative()) {
-            scope.handle(Smi::new(n as i64).into_tagged())
+            scope.handle(Smi::new(n as i64).into_value())
         } else {
             scope.handle(heap.new_number(n))
         };
     let new = heap.new_number(n + delta);
     // `to_numeric` may have re-entered guest code and moved the stack.
     Regs::on_stack(state.stack(), base).set(r, new);
-    Ok(old_num.as_tagged(heap).erase())
+    Ok(old_num.get(heap))
 }
 
 /// The named-store tail: generic `[[Set]]` (setters, traps, defines),
@@ -197,13 +198,13 @@ pub fn store_named_tail_body<'a>(
     scope: &HandleScope<'_>,
     roots: RootsArg<'_>,
     base: usize,
-    recv: Handle<'_, Value>,
+    recv: Handle<'_, Dynamic>,
     name: Handle<'_, SlotName>,
-    value: Handle<'_, Value>,
+    value: Handle<'_, Dynamic>,
     fb_slot: Option<usize>,
     semantics: StoreSemantics,
     mode: LanguageMode,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     store_named_tail(
         vm, heap, state, scope, roots, base, recv, name, value, fb_slot, semantics, false, mode,
     )
@@ -219,20 +220,20 @@ pub fn store_named_tail<'a>(
     scope: &HandleScope<'_>,
     _roots: RootsArg<'_>,
     base: usize,
-    recv: Handle<'_, Value>,
+    recv: Handle<'_, Dynamic>,
     name: Handle<'_, SlotName>,
-    value: Handle<'_, Value>,
+    value: Handle<'_, Dynamic>,
     fb_slot: Option<usize>,
     semantics: StoreSemantics,
     contextual: bool,
     mode: LanguageMode,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let prev = recv
-        .as_tagged(heap)
-        .as_heap_object()
+        .get(heap)
+        .as_object()
         .map(|o| scope.handle(o.map(heap)));
-    let key = scope.handle(name.as_tagged(heap).erase());
-    let outcome = Object::set_property_with_feedback(
+    let key = scope.handle(name.get(heap).erase());
+    let outcome = BaseObject::set_property_with_feedback(
         vm,
         heap,
         state,
@@ -264,7 +265,7 @@ pub fn store_named_tail<'a>(
             outcome.feedback,
         );
     }
-    Ok(value.as_tagged(heap).erase())
+    Ok(value.get(heap))
 }
 
 // --- arithmetic ---
@@ -309,7 +310,7 @@ macro_rules! numeric_slow {
                 let lhs = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
                 let rhs = scope.handle(frame.acc());
                 let heap = frame.ctx().heap_mut();
-                Object::numeric_op(vm, heap, state, lhs, rhs, |$a, $b| $body)
+                BaseObject::numeric_op(vm, heap, state, lhs, rhs, |$a, $b| $body)
             });
             reenter!(pc, val)
         }
@@ -323,9 +324,9 @@ macro_rules! numeric_slow {
             let state = frame.ctx().state();
             let val = state.handle_scope(|scope| {
                 let lhs = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
-                let rhs = scope.handle(Smi::new(frame.signed::<1>() as i64).into_tagged());
+                let rhs = scope.handle(Smi::new(frame.signed::<1>() as i64).into_value());
                 let heap = frame.ctx().heap_mut();
-                Object::numeric_op(vm, heap, state, lhs, rhs, |$a, $b| $body)
+                BaseObject::numeric_op(vm, heap, state, lhs, rhs, |$a, $b| $body)
             });
             reenter!(pc, val)
         }
@@ -351,10 +352,10 @@ pub fn slow_negate(frame: Frame) {
     let pc = frame.pc();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
-    let val = state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
+    let val = state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let arg = scope.handle(frame.acc());
         let heap = frame.ctx().heap_mut();
-        let n = Object::to_numeric(vm, heap, state, arg)?;
+        let n = BaseObject::to_numeric(vm, heap, state, arg)?;
         Ok(heap.new_number(-n))
     });
     reenter!(pc, val)
@@ -382,7 +383,7 @@ pub fn slow_add_immediate(frame: Frame) {
     let state = frame.ctx().state();
     let v = state.handle_scope(|scope| {
         let lhs = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
-        let rhs = scope.handle(Smi::new(frame.signed::<1>() as i64).into_tagged());
+        let rhs = scope.handle(Smi::new(frame.signed::<1>() as i64).into_value());
         add_body(vm, frame.ctx().heap_mut(), state, &scope, roots, lhs, rhs)
     });
     reenter!(pc, v)
@@ -429,7 +430,7 @@ macro_rules! loc_slow {
                 let rhs = scope.handle(frame.regs().get(frame.signed::<1>(), frame.ctx().heap()));
                 let heap = frame.ctx().heap_mut();
                 let val = if $sub {
-                    Object::numeric_op(vm, heap, state, lhs, rhs, |a, b| a - b)
+                    BaseObject::numeric_op(vm, heap, state, lhs, rhs, |a, b| a - b)
                 } else {
                     add_body(vm, heap, state, &scope, roots, lhs, rhs)
                 };
@@ -473,7 +474,7 @@ macro_rules! bitwise_slow {
             let state = frame.ctx().state();
             let val = state.handle_scope(|scope| {
                 let lhs = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
-                let rhs = scope.handle(Smi::new(frame.signed::<1>() as i64).into_tagged());
+                let rhs = scope.handle(Smi::new(frame.signed::<1>() as i64).into_value());
                 bitwise_body(vm, frame.ctx().heap_mut(), state, roots, $kind, lhs, rhs)
             });
             reenter!(pc, val)
@@ -577,11 +578,11 @@ pub fn slow_instance_of(frame: Frame) {
     let pc = frame.pc();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
-    let val = state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
+    let val = state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let object = scope.handle(frame.acc());
         let callable = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let heap = frame.ctx().heap_mut();
-        let result = Object::instance_of(vm, heap, state, object, callable)?;
+        let result = BaseObject::instance_of(vm, heap, state, object, callable)?;
         Ok(Convert::boolean(heap, result))
     });
     reenter!(pc, val)
@@ -637,7 +638,7 @@ pub fn slow_compare_jump(frame: Frame) {
                         let heap = frame.ctx().heap_mut();
                         let v = scope
                             .handle(compare_body(vm, heap, state, &scope, roots, cmp, lhs, rhs)?);
-                        Ok(v.as_tagged(heap).is_truthy(heap))
+                        Ok(v.get(heap).is_truthy(heap))
                     });
                     match truthy {
                         Ok(b) => b,
@@ -762,19 +763,19 @@ fn load_keyed_body<'a>(
     scope: &HandleScope<'_>,
     base: usize,
     fb: usize,
-    recv: Handle<'_, Value>,
-    key: Handle<'_, Value>,
+    recv: Handle<'_, Dynamic>,
+    key: Handle<'_, Dynamic>,
     fallback: bool,
     or_hole: bool,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     debug_assert!(
         !(fallback && or_hole),
         "the index fallback cannot report holes"
     );
     {
-        let recv = scope.handle(recv.as_tagged(heap).erase());
-        let key = scope.handle(key.as_tagged(heap).erase());
-        if let Some(Key::Element(i)) = key.as_tagged(heap).erase().classify_key(heap) {
+        let recv = scope.handle(recv.get(heap));
+        let key = scope.handle(key.get(heap));
+        if let Some(Key::Element(i)) = key.get(heap).classify_key(heap) {
             if let Some(vector) = state
                 .stack()
                 .frame_header(base)
@@ -788,22 +789,22 @@ fn load_keyed_body<'a>(
                     InlineCache::record_element_load(heap, scope, site, recv, i);
                 }
             }
-            let name = scope.handle(key.as_tagged(heap).erase().as_name());
+            let name = scope.handle(key.get(heap).as_name());
             if realm.is_some()
-                && let Some(s) = StringRef::from_receiver(heap, recv.as_tagged(heap))
+                && let Some(s) = StringRef::from_receiver(heap, recv.get(heap))
                 && let Some(bytes) = s.utf8_bytes(heap)
                 && i < bytes.len()
             {
-                return Ok(Smi::new(bytes[i] as i64).into_tagged());
+                return Ok(Smi::new(bytes[i] as i64).into_value());
             }
             if let Some(unit) = StringRef::index_element(heap, scope, recv, name) {
-                return Ok(scope.handle(unit).as_tagged(heap).erase());
+                return Ok(scope.handle(unit).get(heap));
             }
         }
         if fallback {
             if recv
-                .as_tagged(heap)
-                .as_heap_object()
+                .get(heap)
+                .as_object()
                 .is_some_and(|object| object.map(heap).is_indexable())
             {
                 let name = heap
@@ -812,7 +813,7 @@ fn load_keyed_body<'a>(
                     .index_get
                     .get_handle(heap, scope)
                     .erase();
-                let method = match Object::get_property(
+                let method = match BaseObject::get_property(
                     vm,
                     heap,
                     state,
@@ -825,7 +826,7 @@ fn load_keyed_body<'a>(
                     Err(error) => return Err(Thrown),
                 };
                 let undefined = heap.known().undefined.get_handle(heap, scope).erase();
-                if method.as_tagged(heap) == undefined.as_tagged(heap) {
+                if method.get(heap) == undefined.get(heap) {
                     return Err(Errors::throw_with(
                         heap,
                         state,
@@ -837,14 +838,14 @@ fn load_keyed_body<'a>(
             }
             let hit = Lookup::find_value(
                 heap,
-                recv.as_tagged(heap),
-                key.as_tagged(heap),
+                recv.get(heap),
+                key.get(heap),
                 LookupMode::Chain { realm },
             );
             if matches!(hit, Hit::Miss) {
                 if recv
-                    .as_tagged(heap)
-                    .as_heap_object()
+                    .get(heap)
+                    .as_base_object(heap)
                     .is_some_and(|obj| obj.is_array_exotic(heap))
                 {
                     return Ok(heap.known().undefined.get(heap).erase());
@@ -855,7 +856,7 @@ fn load_keyed_body<'a>(
                     .index_get
                     .get_handle(heap, scope)
                     .erase();
-                let method = match Object::get_property(
+                let method = match BaseObject::get_property(
                     vm,
                     heap,
                     state,
@@ -868,9 +869,8 @@ fn load_keyed_body<'a>(
                     Err(e) => return Err(Thrown),
                 };
                 let undefined = heap.known().undefined.get_handle(heap, scope).erase();
-                if method.as_tagged(heap) != undefined.as_tagged(heap) {
-                    let args =
-                        scope.stage(&[recv.as_tagged(heap).erase(), key.as_tagged(heap).erase()]);
+                if method.get(heap) != undefined.get(heap) {
+                    let args = scope.stage(&[recv.get(heap), key.get(heap)]);
                     return match HostCtx::enter(
                         vm,
                         state.runtime(vm, heap),
@@ -880,14 +880,14 @@ fn load_keyed_body<'a>(
                         args,
                         None,
                     ) {
-                        Ok(v) => Ok(scope.handle(v).as_tagged(heap).erase()),
+                        Ok(v) => Ok(scope.handle(v).get(heap)),
                         Err(Thrown) => Err(Thrown),
                     };
                 }
                 return Ok(heap.known().undefined.get(heap).erase());
             }
         }
-        let out = Object::get_property(
+        let out = BaseObject::get_property(
             vm,
             heap,
             state,
@@ -908,7 +908,7 @@ fn load_keyed_body<'a>(
             Ok(v) => scope.handle(v),
             Err(e) => return Err(Thrown),
         };
-        Ok(out.as_tagged(heap).erase())
+        Ok(out.get(heap))
     }
 }
 
@@ -947,10 +947,10 @@ pub fn slow_keyed_load(frame: Frame) {
         let raw_key = scope.handle(frame.acc());
         let heap = frame.ctx().heap_mut();
         // GetValue's ToObject(base) runs before ToPropertyKey(key)
-        if recv.as_tagged(heap).is_nullish(heap) {
+        if recv.get(heap).is_nullish(heap) {
             bail!(heap, state, VmError::CannotGetPropertyOfNullish);
         }
-        let key = scope.handle(Object::to_property_key(vm, heap, state, raw_key)?);
+        let key = scope.handle(BaseObject::to_property_key(vm, heap, state, raw_key)?);
         load_keyed_body(
             vm,
             heap,
@@ -972,17 +972,17 @@ pub fn slow_keyed_load(frame: Frame) {
 fn array_slice<'a>(
     heap: &'a mut Heap,
     scope: &HandleScope<'_>,
-    recv: Handle<'_, Value>,
+    recv: Handle<'_, Dynamic>,
     start: i64,
     end: i64,
     inclusive: bool,
-) -> Option<Result<Tagged<'a, Value>, VmError>> {
-    let object = recv.as_tagged(heap).as_heap_object()?;
+) -> Option<Result<Value<'a>, VmError>> {
+    let object = recv.get(heap).as_base_object(heap)?;
     let object = scope.handle(object);
-    if !object.as_tagged(heap).is_array_exotic(heap) {
+    if !object.get(heap).is_array_exotic(heap) {
         return None;
     }
-    let length = object.as_tagged(heap).length() as i64;
+    let length = object.get(heap).length() as i64;
     let step = if start <= end { 1 } else { -1 };
     let mut current = start;
     let mut values = Vec::new();
@@ -1002,7 +1002,7 @@ fn array_slice<'a>(
             return Some(Err(VmError::IndexOutOfBounds));
         }
         let value = object
-            .as_tagged(heap)
+            .get(heap)
             .element_value(heap, current as usize)
             .unwrap_or(hole);
         values.push(scope.handle(value));
@@ -1026,7 +1026,7 @@ pub fn slow_indexed_load(frame: Frame) {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let raw_key = scope.handle(frame.acc());
         let heap = frame.ctx().heap_mut();
-        let bounds = raw_key.as_tagged(heap).get_as::<Range>(heap).map(|range| {
+        let bounds = raw_key.get(heap).get_as::<Range>(heap).map(|range| {
             let range = range.as_ref();
             (range.start(), range.end(), range.inclusive())
         });
@@ -1038,10 +1038,10 @@ pub fn slow_indexed_load(frame: Frame) {
                 Err(error) => bail!(heap, state, error),
             });
         }
-        if recv.as_tagged(heap).is_nullish(heap) {
+        if recv.get(heap).is_nullish(heap) {
             bail!(heap, state, VmError::CannotGetPropertyOfNullish);
         }
-        let key = scope.handle(Object::to_property_key(vm, heap, state, raw_key)?);
+        let key = scope.handle(BaseObject::to_property_key(vm, heap, state, raw_key)?);
         load_keyed_body(
             vm,
             heap,
@@ -1073,7 +1073,7 @@ pub fn slow_keyed_load_reg(frame: Frame) {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let raw_key = scope.handle(frame.regs().get(frame.signed::<1>(), frame.ctx().heap()));
         let heap = frame.ctx().heap_mut();
-        let bounds = raw_key.as_tagged(heap).get_as::<Range>(heap).map(|range| {
+        let bounds = raw_key.get(heap).get_as::<Range>(heap).map(|range| {
             let range = range.as_ref();
             (range.start(), range.end(), range.inclusive())
         });
@@ -1086,10 +1086,10 @@ pub fn slow_keyed_load_reg(frame: Frame) {
             });
         }
         // GetValue's ToObject(base) runs before ToPropertyKey(key)
-        if recv.as_tagged(heap).is_nullish(heap) {
+        if recv.get(heap).is_nullish(heap) {
             bail!(heap, state, VmError::CannotGetPropertyOfNullish);
         }
-        let key = scope.handle(Object::to_property_key(vm, heap, state, raw_key)?);
+        let key = scope.handle(BaseObject::to_property_key(vm, heap, state, raw_key)?);
         load_keyed_body(
             vm,
             heap,
@@ -1120,7 +1120,7 @@ pub fn slow_keyed_load_imm(frame: Frame) {
     let v = state.handle_scope(|scope| {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let heap = frame.ctx().heap_mut();
-        let smi = Smi::new(idx as i64).into_tagged();
+        let smi = Smi::new(idx as i64).into_value();
         let key = scope.handle(smi.as_name());
         load_keyed_body(
             vm,
@@ -1165,7 +1165,7 @@ pub fn slow_named_native_getter(frame: Frame) {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let accessor = scope.handle(frame.acc());
         let heap = frame.ctx().heap_mut();
-        let Some(info) = accessor.as_tagged(heap).get_as::<AccessorInfo>(heap) else {
+        let Some(info) = accessor.get(heap).get_as::<AccessorInfo>(heap) else {
             return Ok(heap.known().undefined.get(heap).erase());
         };
         let Some(index) = info.getter() else {
@@ -1209,7 +1209,7 @@ macro_rules! named_load_slow {
             let vm = frame.ctx().vm();
             let state = frame.ctx().state();
             let realm = frame.ctx().realm();
-            let v = state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
+            let v = state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
                 let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
                 let heap = frame.ctx().heap_mut();
                 let name = scope.handle(
@@ -1218,11 +1218,11 @@ macro_rules! named_load_slow {
                         .callable(heap, base)
                         .constant_slot_name(heap, name_idx),
                 );
-                let identity = InlineCache::origin(heap, recv.as_tagged(heap), realm)
+                let identity = InlineCache::origin(heap, recv.get(heap), realm)
                     .map(|(id, _)| scope.handle(id));
                 let holder = match realm {
                     Some(realm) => match recv
-                        .as_tagged(heap)
+                        .get(heap)
                         .primitive_kind(heap)
                         .and_then(|kind| realm.primitive_prototype(heap, kind))
                     {
@@ -1231,7 +1231,7 @@ macro_rules! named_load_slow {
                     },
                     None => recv,
                 };
-                let (out, feedback) = Object::get_property_with_feedback(
+                let (out, feedback) = BaseObject::get_property_with_feedback(
                     vm,
                     heap,
                     state,
@@ -1262,14 +1262,14 @@ macro_rules! named_load_slow {
                         },
                         LoadRecord {
                             identity,
-                            name: scope.handle(name.as_tagged(heap).erase().as_name()),
+                            name: scope.handle(name.get(heap).erase().as_name()),
                             feedback,
                             cache_non_existent: true,
                             guard_map: None,
                         },
                     );
                 }
-                Ok(out.as_tagged(heap).erase())
+                Ok(out.get(heap))
             });
             reenter!(pc, v)
         }
@@ -1289,7 +1289,7 @@ pub fn global_load_body<'a>(
     name_idx: usize,
     fb_slot: usize,
     throws: bool,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     state.handle_scope(|scope| {
         let global = realm
             .map(|realm| realm.global_object.get(heap))
@@ -1300,12 +1300,11 @@ pub fn global_load_body<'a>(
                 .frame_header(base)
                 .constants(heap)
                 .at(heap, name_idx)
-                .erase()
                 .as_name(),
         );
         let global_handle = scope.handle(global);
-        let global_value = scope.handle(global_handle.as_tagged(heap).erase());
-        let name_value = name.as_tagged(heap).erase();
+        let global_value = scope.handle(global_handle.get(heap).erase());
+        let name_value = name.get(heap).erase();
         let realm_table = realm.map(|realm| realm.script_context_table.get(heap));
         let lexical = match global_lexical_get_in(realm_table, heap, name_value) {
             Ok(Some((value, binding))) => Some((scope.handle(value), binding)),
@@ -1323,10 +1322,10 @@ pub fn global_load_body<'a>(
                     binding.info,
                 );
             }
-            return Ok(value.as_tagged(heap).erase());
+            return Ok(value.get(heap));
         }
-        let identity = scope.handle(global_handle.as_tagged(heap).map(heap));
-        let (out, feedback) = match Object::get_property_with_feedback(
+        let identity = scope.handle(global_handle.get(heap).map(heap));
+        let (out, feedback) = match BaseObject::get_property_with_feedback(
             vm,
             heap,
             state,
@@ -1369,7 +1368,7 @@ pub fn global_load_body<'a>(
                 },
             );
         }
-        Ok(out.as_tagged(heap).erase())
+        Ok(out.get(heap))
     })
 }
 
@@ -1432,27 +1431,27 @@ pub fn keyed_store_body<'a>(
     roots: RootsArg<'_>,
     base: usize,
     fb: usize,
-    recv: Handle<'_, Value>,
-    raw_key: Handle<'_, Value>,
-    value: Handle<'_, Value>,
+    recv: Handle<'_, Dynamic>,
+    raw_key: Handle<'_, Dynamic>,
+    value: Handle<'_, Dynamic>,
     semantics: StoreSemantics,
     mode: LanguageMode,
     fallback: bool,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     // PutValue's ToObject(base) runs before ToPropertyKey(key)
-    if recv.as_tagged(heap).is_nullish(heap) {
+    if recv.get(heap).is_nullish(heap) {
         bail!(heap, state, VmError::CannotSetPropertyOfNullish);
     }
-    let key = scope.handle(Object::to_property_key(vm, heap, state, raw_key)?);
+    let key = scope.handle(BaseObject::to_property_key(vm, heap, state, raw_key)?);
     if fallback
         && !recv
-            .as_tagged(heap)
-            .as_heap_object()
+            .get(heap)
+            .as_base_object(heap)
             .is_some_and(|obj| obj.is_array_exotic(heap))
     {
         if recv
-            .as_tagged(heap)
-            .as_heap_object()
+            .get(heap)
+            .as_object()
             .is_some_and(|object| object.map(heap).is_indexable())
         {
             let name = heap
@@ -1461,12 +1460,13 @@ pub fn keyed_store_body<'a>(
                 .index_set
                 .get_handle(heap, scope)
                 .erase();
-            let method = match Object::get_property(vm, heap, state, GetRequest::new(recv, name)) {
-                Ok(value) => scope.handle(value),
-                Err(error) => return Err(Thrown),
-            };
+            let method =
+                match BaseObject::get_property(vm, heap, state, GetRequest::new(recv, name)) {
+                    Ok(value) => scope.handle(value),
+                    Err(error) => return Err(Thrown),
+                };
             let undefined = heap.known().undefined.get_handle(heap, scope).erase();
-            if method.as_tagged(heap) == undefined.as_tagged(heap) {
+            if method.get(heap) == undefined.get(heap) {
                 return Err(Errors::throw_with(
                     heap,
                     state,
@@ -1474,13 +1474,13 @@ pub fn keyed_store_body<'a>(
                     "indexable object has no []= method",
                 ));
             }
-            let key = scope.handle(key.as_tagged(heap).erase());
+            let key = scope.handle(key.get(heap).erase());
             return call_index_set(vm, heap, state, scope, recv, key, value, method);
         }
         let hit = Lookup::find_value(
             heap,
-            recv.as_tagged(heap),
-            key.as_tagged(heap).erase(),
+            recv.get(heap),
+            key.get(heap).erase(),
             LookupMode::Chain { realm: None },
         );
         if matches!(hit, Hit::Miss) {
@@ -1490,20 +1490,17 @@ pub fn keyed_store_body<'a>(
                 .index_set
                 .get_handle(heap, scope)
                 .erase();
-            let method = match Object::get_property(vm, heap, state, GetRequest::new(recv, name)) {
-                Ok(v) => scope.handle(v),
-                Err(e) => return Err(Thrown),
-            };
+            let method =
+                match BaseObject::get_property(vm, heap, state, GetRequest::new(recv, name)) {
+                    Ok(v) => scope.handle(v),
+                    Err(e) => return Err(Thrown),
+                };
             let undefined = heap.known().undefined.get_handle(heap, scope).erase();
-            if method.as_tagged(heap) != undefined.as_tagged(heap) {
-                let args = scope.stage(&[
-                    recv.as_tagged(heap).erase(),
-                    key.as_tagged(heap).erase(),
-                    value.as_tagged(heap).erase(),
-                ]);
+            if method.get(heap) != undefined.get(heap) {
+                let args = scope.stage(&[recv.get(heap), key.get(heap).erase(), value.get(heap)]);
                 match HostCtx::enter(vm, state.runtime(vm, heap), heap, state, method, args, None) {
                     Ok(_) => {
-                        if key.as_tagged(heap).as_index().is_some()
+                        if key.get(heap).as_index().is_some()
                             && let Some(vector) = state
                                 .stack()
                                 .frame_header(base)
@@ -1517,7 +1514,7 @@ pub fn keyed_store_body<'a>(
                                 recv,
                             );
                         }
-                        return Ok(value.as_tagged(heap).erase());
+                        return Ok(value.get(heap));
                     }
                     Err(e) => return Err(Thrown),
                 }
@@ -1527,14 +1524,14 @@ pub fn keyed_store_body<'a>(
     // Fresh array/list construction is the hot no-shadow case: a dense
     // array element can be stored directly without walking the chain.
     if semantics == StoreSemantics::WriteThrough
-        && let Some(i) = key.as_tagged(heap).as_index()
-        && let Some(obj) = recv.as_tagged(heap).as_heap_object()
+        && let Some(i) = key.get(heap).as_index()
+        && let Some(obj) = recv.get(heap).as_base_object(heap)
         && obj.is_array_exotic(heap)
         && obj.map(heap).kind().is_dense_elements()
     {
         let grew = i >= obj.length();
         let obj = scope.handle(obj);
-        Object::store_array_element(heap, scope, &obj, i, &value);
+        BaseObject::store_array_element(heap, scope, &obj, i, &value);
         if let Some(vector) = state
             .stack()
             .frame_header(base)
@@ -1543,15 +1540,15 @@ pub fn keyed_store_body<'a>(
         {
             InlineCache::record_element_store(heap, scope, Site { vector, slot: fb }, recv, grew);
         }
-        return Ok(value.as_tagged(heap).erase());
+        return Ok(value.get(heap));
     }
-    let element = key.as_tagged(heap).as_index();
+    let element = key.get(heap).as_index();
     let grew = element.is_some_and(|i| {
-        recv.as_tagged(heap)
-            .as_heap_object()
+        recv.get(heap)
+            .as_base_object(heap)
             .is_some_and(|obj| obj.is_array_exotic(heap) && i >= obj.length())
     });
-    let applied = match Object::set_property(
+    let applied = match BaseObject::set_property(
         vm,
         heap,
         state,
@@ -1571,8 +1568,8 @@ pub fn keyed_store_body<'a>(
     if !matches!(applied, SetApplied::CallSetter)
         && element.is_some()
         && recv
-            .as_tagged(heap)
-            .as_heap_object()
+            .get(heap)
+            .as_base_object(heap)
             .is_some_and(|obj| obj.is_array_exotic(heap))
         && let Some(vector) = state
             .stack()
@@ -1582,7 +1579,7 @@ pub fn keyed_store_body<'a>(
     {
         InlineCache::record_element_store(heap, scope, Site { vector, slot: fb }, recv, grew);
     }
-    Ok(value.as_tagged(heap).erase())
+    Ok(value.get(heap))
 }
 
 #[handler(StoreKeyedProperty)]
@@ -1683,12 +1680,12 @@ pub fn call_getter<'a>(
     heap: &'a mut Heap,
     state: &'a ThreadState,
     scope: &HandleScope<'_>,
-    receiver: Handle<'_, Value>,
-    getter: Handle<'_, Value>,
-) -> vm_core::Result<Tagged<'a, Value>> {
-    let args = scope.stage(&[receiver.as_tagged(heap).erase()]);
+    receiver: Handle<'_, Dynamic>,
+    getter: Handle<'_, Dynamic>,
+) -> vm_core::Result<Value<'a>> {
+    let args = scope.stage(&[receiver.get(heap)]);
     match HostCtx::enter(vm, state.runtime(vm, heap), heap, state, getter, args, None) {
-        Ok(v) => Ok(scope.handle(v).as_tagged(heap).erase()),
+        Ok(v) => Ok(scope.handle(v).get(heap)),
         Err(e) => Err(Thrown),
     }
 }
@@ -1698,16 +1695,13 @@ pub fn call_index_get<'a>(
     heap: &'a mut Heap,
     state: &'a ThreadState,
     scope: &HandleScope<'_>,
-    receiver: Handle<'_, Value>,
-    key: Handle<'_, Value>,
-    method: Handle<'_, Value>,
-) -> vm_core::Result<Tagged<'a, Value>> {
-    let args = scope.stage(&[
-        receiver.as_tagged(heap).erase(),
-        key.as_tagged(heap).erase(),
-    ]);
+    receiver: Handle<'_, Dynamic>,
+    key: Handle<'_, Dynamic>,
+    method: Handle<'_, Dynamic>,
+) -> vm_core::Result<Value<'a>> {
+    let args = scope.stage(&[receiver.get(heap), key.get(heap)]);
     match HostCtx::enter(vm, state.runtime(vm, heap), heap, state, method, args, None) {
-        Ok(v) => Ok(scope.handle(v).as_tagged(heap).erase()),
+        Ok(v) => Ok(scope.handle(v).get(heap)),
         Err(e) => Err(Thrown),
     }
 }
@@ -1717,18 +1711,14 @@ pub fn call_index_set<'a>(
     heap: &'a mut Heap,
     state: &'a ThreadState,
     scope: &HandleScope<'_>,
-    receiver: Handle<'_, Value>,
-    key: Handle<'_, Value>,
-    value: Handle<'_, Value>,
-    method: Handle<'_, Value>,
-) -> vm_core::Result<Tagged<'a, Value>> {
-    let args = scope.stage(&[
-        receiver.as_tagged(heap).erase(),
-        key.as_tagged(heap).erase(),
-        value.as_tagged(heap).erase(),
-    ]);
+    receiver: Handle<'_, Dynamic>,
+    key: Handle<'_, Dynamic>,
+    value: Handle<'_, Dynamic>,
+    method: Handle<'_, Dynamic>,
+) -> vm_core::Result<Value<'a>> {
+    let args = scope.stage(&[receiver.get(heap), key.get(heap), value.get(heap)]);
     match HostCtx::enter(vm, state.runtime(vm, heap), heap, state, method, args, None) {
-        Ok(_) => Ok(value.as_tagged(heap).erase()),
+        Ok(_) => Ok(value.get(heap)),
         Err(e) => Err(Thrown),
     }
 }
@@ -1736,18 +1726,15 @@ pub fn call_index_set<'a>(
 macro_rules! apply_store_hit {
     ($vm:expr, $heap:expr, $state:expr, $roots:expr, $scope:expr, $recv:expr, $value:expr, $hit:expr, $mode:expr) => {
         match $hit {
-            StoreProbe::Done => Ok($value.as_tagged($heap).erase()),
+            StoreProbe::Done => Ok($value.get($heap)),
             StoreProbe::GrowTransition { target, offset } => {
                 let target = $scope.handle(target);
                 InlineCache::apply_grow_transition($heap, $scope, $recv, target, offset, $value);
-                Ok($value.as_tagged($heap).erase())
+                Ok($value.get($heap))
             }
             StoreProbe::Setter(setter) => {
                 let setter = $scope.handle(setter);
-                let args = $scope.stage(&[
-                    $recv.as_tagged($heap).erase(),
-                    $value.as_tagged($heap).erase(),
-                ]);
+                let args = $scope.stage(&[$recv.get($heap), $value.get($heap)]);
                 let v = HostCtx::enter(
                     $vm,
                     $state.runtime($vm, $heap),
@@ -1757,11 +1744,11 @@ macro_rules! apply_store_hit {
                     args,
                     None,
                 )?;
-                Ok($scope.handle(v).as_tagged($heap).erase())
+                Ok($scope.handle(v).get($heap))
             }
             StoreProbe::NativeSetter { index, info } => {
                 let accessor = $scope.handle(info);
-                let args = $scope.stage(&[$value.as_tagged($heap).erase()]).as_args();
+                let args = $scope.stage(&[$value.get($heap)]).as_args();
                 let info = CallInfo {
                     callee: Some(accessor),
                     receiver: $recv,
@@ -1772,12 +1759,10 @@ macro_rules! apply_store_hit {
                     info,
                     args,
                 )?);
-                if result.as_tagged($heap) == $roots.false_object.get($heap).erase()
-                    && $mode.is_strict()
-                {
+                if result.get($heap) == $roots.false_object.get($heap) && $mode.is_strict() {
                     Err(Errors::throw($heap, $state, VmError::CannotSetProperty))
                 } else {
-                    Ok($value.as_tagged($heap).erase())
+                    Ok($value.get($heap))
                 }
             }
             StoreProbe::Miss => unreachable!(),
@@ -1791,8 +1776,8 @@ macro_rules! cached_store {
             let hit = InlineCache::probe_store(
                 $heap,
                 Site { vector, slot: $fb },
-                $recv.as_tagged($heap),
-                $value.as_tagged($heap),
+                $recv.get($heap),
+                $value.get($heap),
                 $mode,
                 StoreOp::Named(StoreKind::Set),
             );
@@ -1824,7 +1809,6 @@ pub fn slow_store_named(frame: Frame) {
                 .frame_header(base)
                 .constants(heap)
                 .at(heap, name_idx)
-                .erase()
                 .as_name(),
         );
 
@@ -1852,14 +1836,14 @@ pub fn slow_store_named(frame: Frame) {
 fn define_descriptor<'s>(
     heap: &Heap,
     scope: &'s HandleScope<'_>,
-    value: Handle<'_, Value>,
+    value: Handle<'_, Dynamic>,
     flags: u32,
 ) -> PartialDescriptor<'s> {
     let enumerable = flags & PropertyFlags::DontEnum.bits() == 0;
     let configurable = flags & PropertyFlags::DontDelete.bits() == 0;
     if flags & PropertyFlags::Accessor.bits() != 0 {
         let pair = value
-            .as_tagged(heap)
+            .get(heap)
             .get_as::<AccessorPair>(heap)
             .expect("accessor descriptor holds a pair");
         PartialDescriptor {
@@ -1872,7 +1856,7 @@ fn define_descriptor<'s>(
         }
     } else {
         PartialDescriptor {
-            value: Some(scope.handle(value.as_tagged(heap))),
+            value: Some(scope.handle(value.get(heap))),
             get: None,
             set: None,
             writable: Some(flags & PropertyFlags::ReadOnly.bits() == 0),
@@ -1902,7 +1886,6 @@ pub fn slow_define_named_own_property(frame: Frame) {
                 .frame_header(base)
                 .constants(heap)
                 .at(heap, name_idx)
-                .erase()
                 .as_name(),
         );
         let feedback = state
@@ -1911,12 +1894,12 @@ pub fn slow_define_named_own_property(frame: Frame) {
             .feedback(heap)
             .map(|v| scope.handle(v));
         let prev_map = recv
-            .as_tagged(heap)
-            .as_heap_object()
+            .get(heap)
+            .as_object()
             .map(|o| scope.handle(o.map(heap)));
-        let name_value = scope.handle(name.as_tagged(heap).erase());
+        let name_value = scope.handle(name.get(heap).erase());
         let partial = define_descriptor(heap, &scope, value, flags);
-        if let Err(e) = Object::define_property_or_throw(
+        if let Err(e) = BaseObject::define_property_or_throw(
             vm,
             heap,
             state,
@@ -1939,7 +1922,7 @@ pub fn slow_define_named_own_property(frame: Frame) {
                 prev_map,
             );
         }
-        Ok(value.as_tagged(heap).erase())
+        Ok(value.get(heap))
     });
     reenter!(pc, val)
 }
@@ -1953,63 +1936,63 @@ pub fn slow_define_keyed_own_property(frame: Frame) {
     let fb = frame.unsigned::<3>();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
-    let val = state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
+    let val = state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let raw_key = scope.handle(frame.regs().get(frame.signed::<1>(), frame.ctx().heap()));
         let value = scope.handle(frame.acc());
         let heap = frame.ctx().heap_mut();
-        let key = scope.handle(Object::to_property_key(vm, heap, state, raw_key)?);
+        let key = scope.handle(BaseObject::to_property_key(vm, heap, state, raw_key)?);
         let feedback = state
             .stack()
             .frame_header(base)
             .feedback(heap)
             .map(|v| scope.handle(v));
-        let (element_index, is_name) = match key.as_tagged(heap).erase().classify_key(heap) {
+        let (element_index, is_name) = match key.get(heap).erase().classify_key(heap) {
             Some(Key::Element(index)) => (Some(index), false),
             Some(Key::Name(_)) => (None, true),
             None => (None, false),
         };
         let array_element = element_index.filter(|_| {
-            recv.as_tagged(heap)
-                .as_heap_object()
+            recv.get(heap)
+                .as_base_object(heap)
                 .is_some_and(|o| o.is_array_exotic(heap))
         });
         if is_name && let Some(vector) = feedback {
             match InlineCache::probe_store(
                 heap,
                 Site {
-                    vector: vector.as_tagged(heap),
+                    vector: vector.get(heap),
                     slot: fb,
                 },
-                recv.as_tagged(heap),
-                value.as_tagged(heap),
+                recv.get(heap),
+                value.get(heap),
                 LanguageMode::Sloppy,
                 StoreOp::Keyed {
                     kind: StoreKind::DefineOwn,
-                    name: key.as_tagged(heap),
+                    name: key.get(heap),
                 },
             ) {
-                StoreProbe::Done => return Ok(value.as_tagged(heap).erase()),
+                StoreProbe::Done => return Ok(value.get(heap)),
                 StoreProbe::GrowTransition { target, offset } => {
                     let target = scope.handle(target);
                     InlineCache::apply_grow_transition(heap, &scope, recv, target, offset, value);
-                    return Ok(value.as_tagged(heap).erase());
+                    return Ok(value.get(heap));
                 }
                 _ => {}
             }
         }
         let prev_map = recv
-            .as_tagged(heap)
-            .as_heap_object()
+            .get(heap)
+            .as_object()
             .map(|o| scope.handle(o.map(heap)));
         let grew = array_element.is_some_and(|index| {
-            recv.as_tagged(heap)
-                .as_heap_object()
+            recv.get(heap)
+                .as_base_object(heap)
                 .is_some_and(|o| index >= o.length())
         });
-        let key_value = scope.handle(key.as_tagged(heap).erase());
+        let key_value = scope.handle(key.get(heap).erase());
         let partial = define_descriptor(heap, &scope, value, flags);
-        Object::define_property_or_throw(
+        BaseObject::define_property_or_throw(
             vm,
             heap,
             state,
@@ -2028,7 +2011,7 @@ pub fn slow_define_keyed_own_property(frame: Frame) {
                 InlineCache::record_define_own(heap, &scope, site, recv, key, prev_map);
             }
         }
-        Ok(value.as_tagged(heap).erase())
+        Ok(value.get(heap))
     });
     reenter!(pc, val)
 }
@@ -2042,7 +2025,7 @@ pub fn slow_store_in_array_literal(frame: Frame) {
     let fb = frame.unsigned::<2>();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
-    let val = state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
+    let val = state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let value = scope.handle(frame.acc());
         let heap = frame.ctx().heap_mut();
@@ -2052,11 +2035,11 @@ pub fn slow_store_in_array_literal(frame: Frame) {
             .feedback(heap)
             .map(|v| scope.handle(v));
         let grew = recv
-            .as_tagged(heap)
-            .as_heap_object()
+            .get(heap)
+            .as_base_object(heap)
             .is_some_and(|o| o.is_array_exotic(heap) && index >= o.length());
-        let key = scope.handle(Smi::new(index as i64).into_tagged());
-        Object::define_property_or_throw(
+        let key = scope.handle(Smi::new(index as i64).into_value());
+        BaseObject::define_property_or_throw(
             vm,
             heap,
             state,
@@ -2070,7 +2053,7 @@ pub fn slow_store_in_array_literal(frame: Frame) {
         if let Some(vector) = feedback {
             InlineCache::record_element_store(heap, &scope, Site { vector, slot: fb }, recv, grew);
         }
-        Ok(value.as_tagged(heap).erase())
+        Ok(value.get(heap))
     });
     reenter!(pc, val)
 }
@@ -2094,16 +2077,15 @@ pub fn slow_store_global(frame: Frame) {
                 .frame_header(base)
                 .constants(heap)
                 .at(heap, name_idx)
-                .erase()
                 .as_name(),
         );
         let global = realm
             .map(|realm| realm.global_object.get_handle(heap, &scope))
             .unwrap_or_else(|| roots.global_object.get_handle(heap, &scope))
             .erase();
-        let name_value = name.as_tagged(heap).erase();
+        let name_value = name.get(heap).erase();
         let realm_table = realm.map(|realm| realm.script_context_table.get(heap));
-        match global_lexical_set_in(realm_table, heap, name_value, value.as_tagged(heap)) {
+        match global_lexical_set_in(realm_table, heap, name_value, value.get(heap)) {
             Ok(Some(binding)) => {
                 if let Some(vector) = state.stack().frame_header(base).feedback(heap) {
                     record_global_lexical(
@@ -2115,7 +2097,7 @@ pub fn slow_store_global(frame: Frame) {
                         binding.info,
                     );
                 }
-                return Ok(value.as_tagged(heap).erase());
+                return Ok(value.get(heap));
             }
             Ok(None) => {}
             Err(err) => bail!(heap, state, err),
@@ -2124,7 +2106,7 @@ pub fn slow_store_global(frame: Frame) {
             vm, heap, state, roots, &scope, base, fb_slot, global, name, value, mode
         );
         // contextual store: a strict undeclared global raises
-        // ReferenceError inside `Object::set_property`
+        // ReferenceError inside `BaseObject::set_property`
         store_named_tail(
             vm,
             heap,
@@ -2163,7 +2145,6 @@ pub fn slow_store_named_no_shadow(frame: Frame) {
                 .frame_header(base)
                 .constants(heap)
                 .at(heap, name_idx)
-                .erase()
                 .as_name(),
         );
         cached_store!(
@@ -2206,14 +2187,13 @@ pub fn slow_add_parent(frame: Frame) {
                 .frame_header(base)
                 .constants(heap)
                 .at(heap, name_idx)
-                .erase()
                 .as_name(),
         );
-        let Some(receiver) = scope.cast::<Object>(heap, receiver.as_tagged(heap)) else {
+        let Some(receiver) = scope.cast::<BaseObject>(heap, receiver.get(heap)) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
-        Object::add_parent(vm, heap, state, receiver, name, value, ParentMode::Default)?;
-        Ok(value.as_tagged(heap).erase())
+        BaseObject::add_parent(vm, heap, state, receiver, name, value, ParentMode::Default)?;
+        Ok(value.get(heap))
     });
     reenter!(pc, val)
 }
@@ -2229,21 +2209,21 @@ pub fn slow_construct(frame: Frame) {
     let base = frame.ctx().frame_base();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
-    let val = state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
+    let val = state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let callee = scope.handle(frame.regs().get(callee_reg, frame.ctx().heap()));
         let heap = frame.ctx().heap_mut();
-        let Some(obj) = callee.as_tagged(heap).as_heap_object() else {
+        let Some(obj) = callee.get(heap).as_object() else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         if !obj.map(heap).kind().is_constructor() {
             bail!(heap, state, VmError::InvalidOperandType);
         }
         let args = state.stack().args(base, args_base, count);
-        if let Some(proxy) = scope.cast::<ProxyObject>(heap, callee.as_tagged(heap)) {
+        if let Some(proxy) = scope.cast::<ProxyObject>(heap, callee.get(heap)) {
             return Proxy::construct(vm, heap, state, proxy, args, callee);
         }
         if obj.map(heap).kind().is_bound() {
-            let forwarded: Vec<Handle<'_, Value>> = (0..args.len())
+            let forwarded: Vec<Handle<'_, Dynamic>> = (0..args.len())
                 .map(|index| args.get_handle(heap, index))
                 .collect();
             return HostCtx::enter_bound(
@@ -2260,19 +2240,21 @@ pub fn slow_construct(frame: Frame) {
         // it; ordinary and base-class constructors synthesize the receiver
         let derived = obj.map(heap).kind().is_class_constructor()
             && obj
-                .callable_info(heap)
+                .cast::<BaseObject>(heap)
+                .and_then(|o| o.callable_info(heap))
                 .is_some_and(|info| info.function_kind().is_derived_class_constructor());
         let callee_obj = scope
-            .cast::<Object>(heap, callee.as_tagged(heap))
+            .cast::<BaseObject>(heap, callee.get(heap))
             .expect("constructible callee is an object");
         let receiver = if derived {
             roots.the_hole.get_handle(heap, &scope).erase()
         } else {
-            let r = Object::create_construct_receiver_value(vm, heap, state, callee_obj.erase())?;
+            let r =
+                BaseObject::create_construct_receiver_value(vm, heap, state, callee_obj.erase())?;
             scope.handle(r)
         };
-        let mut staged: Vec<Tagged<'_, Value>> = Vec::with_capacity(count + 1);
-        staged.push(receiver.as_tagged(heap).erase());
+        let mut staged: Vec<Value<'_>> = Vec::with_capacity(count + 1);
+        staged.push(receiver.get(heap));
         staged.extend(args.iter(heap));
         let staged = scope.stage(&staged);
         let result = scope.handle(HostCtx::enter(
@@ -2284,13 +2266,13 @@ pub fn slow_construct(frame: Frame) {
             staged,
             Some(callee_obj.erase()),
         )?);
-        if result.as_tagged(heap).is_primitive(heap) {
+        if result.get(heap).is_primitive(heap) {
             if derived {
                 bail!(heap, state, VmError::InvalidOperandType);
             }
-            Ok(receiver.as_tagged(heap).erase())
+            Ok(receiver.get(heap))
         } else {
-            Ok(result.as_tagged(heap).erase())
+            Ok(result.get(heap))
         }
     });
     reenter!(pc, val)

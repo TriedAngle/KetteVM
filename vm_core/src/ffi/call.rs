@@ -4,8 +4,8 @@ use crate::ffi::{
     FfiError, FfiResult, FfiState, ParamKind, ParamPlan, TypeId, TypeKind, param_kind,
 };
 use crate::{
-    Args, Atom, CValue, CValueFlags, CValueInit, Convert, DenseString, ErasedRuntimeState,
-    FixedByteArray, Float, ForeignLibrary, Handle, HandleScope, Heap, Smi, StringRef, Tagged,
+    Args, Atom, CValue, CValueFlags, CValueInit, Convert, DenseString, Dynamic, ErasedRuntimeState,
+    FixedByteArray, Float, ForeignLibrary, Handle, HandleScope, Heap, HeapRef, Smi, StringRef,
     ThreadState, TypeInfo, Utf8String, VM, Value,
 };
 use libffi::middle::{Arg, CodePtr, Ret};
@@ -105,17 +105,17 @@ impl FfiState {
         heap: &mut Heap,
         state: &ThreadState,
         scope: &'s HandleScope<'_>,
-        callee: &Handle<'_, Value>,
+        callee: &Handle<'_, Dynamic>,
         args: Args,
     ) -> FfiResult<RawValue<'s>> {
         let (plan, address) = {
             let function = callee
-                .as_tagged(heap)
+                .get(heap)
                 .get_as::<CValue>(heap)
                 .ok_or(FfiError::NotCallable)?;
             function.check_live(heap)?;
             let signature = function.c_type(heap);
-            (signature.as_ref().plan(), function.address())
+            (signature.plan(), function.address())
         };
         if args.len() != plan.params.len() {
             return Err(FfiError::ArgCount {
@@ -140,7 +140,7 @@ impl FfiState {
 
         let mut scratch = CallScratch::default();
         let mut encode = |index: usize, param: &ParamPlan| -> FfiResult<Arg<'static>> {
-            let value = args.get_handle(heap, index).as_tagged(heap);
+            let value = args.get_handle(heap, index).get(heap);
             let pointer: *const u8 = match param.kind {
                 ParamKind::Aggregate(type_id) => {
                     let value = value
@@ -167,7 +167,7 @@ impl FfiState {
                     let bytes = unsafe { core::slice::from_raw_parts_mut(slot, 8) };
                     encode_scalar(
                         ParamKind::Scalar(base_ty.kind()),
-                        Smi::new(raw).into_tagged(),
+                        Smi::new(raw).into_value(),
                         heap,
                         bytes,
                         Some(&mut scratch),
@@ -222,14 +222,13 @@ impl FfiState {
 
         let result_ty = {
             let function = callee
-                .as_tagged(heap)
+                .get(heap)
                 .get_as::<CValue>(heap)
                 .ok_or(FfiError::NotCallable)?;
             let signature = function.c_type(heap);
             signature
-                .as_ref()
                 .result(heap)
-                .ok_or(FfiError::NotAFunction(signature.as_ref().id()))?
+                .ok_or(FfiError::NotAFunction(signature.id()))?
         };
         let result_size = if plan.result_void {
             0
@@ -249,16 +248,16 @@ impl FfiState {
         })
     }
 
-    pub fn read_value<'a>(
+    pub fn read_value<'h>(
         &self,
-        heap: &'a mut Heap,
+        heap: &'h mut Heap,
         scope: &HandleScope<'_>,
         ty: &Handle<TypeInfo>,
         bytes: &[u8],
         library: Option<&Handle<'_, ForeignLibrary>>,
-    ) -> Tagged<'a, Value> {
+    ) -> Value<'h> {
         let (kind, size, is_enum) = {
-            let info = ty.as_tagged(heap);
+            let info = ty.get(heap);
             if info.kind() == TypeKind::Enum {
                 let base = info
                     .element(heap)
@@ -282,34 +281,34 @@ impl FfiState {
                 TypeKind::I64 => i64::from_ne_bytes(bytes[..8].try_into().unwrap()),
                 _ => unreachable!("enum base is an integer"),
             };
-            return enum_from_int(heap, ty.as_tagged(heap), raw);
+            return enum_from_int(heap, ty.get(heap), raw);
         }
         let value = match kind {
             TypeKind::Void => heap.known().undefined.get(heap).erase(),
             TypeKind::Bool => Convert::boolean(heap, bytes[0] != 0),
-            TypeKind::I8 => Smi::new(bytes[0] as i8 as i64).into_tagged(),
-            TypeKind::U8 | TypeKind::Char => Smi::new(bytes[0] as i64).into_tagged(),
+            TypeKind::I8 => Smi::new(bytes[0] as i8 as i64).into_value(),
+            TypeKind::U8 | TypeKind::Char => Smi::new(bytes[0] as i64).into_value(),
             TypeKind::I16 => {
-                Smi::new(i16::from_ne_bytes(bytes[..2].try_into().unwrap()) as i64).into_tagged()
+                Smi::new(i16::from_ne_bytes(bytes[..2].try_into().unwrap()) as i64).into_value()
             }
             TypeKind::U16 | TypeKind::Char16 => {
-                Smi::new(u16::from_ne_bytes(bytes[..2].try_into().unwrap()) as i64).into_tagged()
+                Smi::new(u16::from_ne_bytes(bytes[..2].try_into().unwrap()) as i64).into_value()
             }
             TypeKind::I32 => {
-                Smi::new(i32::from_ne_bytes(bytes[..4].try_into().unwrap()) as i64).into_tagged()
+                Smi::new(i32::from_ne_bytes(bytes[..4].try_into().unwrap()) as i64).into_value()
             }
             TypeKind::U32 => {
-                Smi::new(u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as i64).into_tagged()
+                Smi::new(u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as i64).into_value()
             }
             TypeKind::I64 => {
                 // TODO: the full i64 range needs BigInt; beyond 2^53 the Float
                 // fallback loses precision.
                 let value = i64::from_ne_bytes(bytes[..8].try_into().unwrap());
                 if Smi::in_range(value) {
-                    Smi::new(value).into_tagged()
+                    Smi::new(value).into_value()
                 } else {
                     heap.allocate_handle::<Float>(value as f64, scope)
-                        .as_tagged(heap)
+                        .get(heap)
                         .erase()
                 }
             }
@@ -318,30 +317,30 @@ impl FfiState {
                 // fallback loses precision.
                 let value = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
                 if value <= Smi::MAX as u64 {
-                    Smi::new(value as i64).into_tagged()
+                    Smi::new(value as i64).into_value()
                 } else {
                     heap.allocate_handle::<Float>(value as f64, scope)
-                        .as_tagged(heap)
+                        .get(heap)
                         .erase()
                 }
             }
             TypeKind::F32 => {
                 let value = f32::from_ne_bytes(bytes[..4].try_into().unwrap()) as f64;
                 heap.allocate_handle::<Float>(value, scope)
-                    .as_tagged(heap)
+                    .get(heap)
                     .erase()
             }
             TypeKind::F64 => {
                 let value = f64::from_ne_bytes(bytes[..8].try_into().unwrap());
                 heap.allocate_handle::<Float>(value, scope)
-                    .as_tagged(heap)
+                    .get(heap)
                     .erase()
             }
             TypeKind::Pointer => {
                 let width = core::mem::size_of::<usize>();
                 let address = usize::from_ne_bytes(bytes[..width].try_into().unwrap()) as *mut u8;
                 let pointee = {
-                    let ty = ty.as_tagged(heap);
+                    let ty = ty.get(heap);
                     ty.pointee(heap).expect("pointer type without pointee")
                 };
                 if pointee.kind() == TypeKind::Char {
@@ -364,20 +363,18 @@ impl FfiState {
                         scope,
                     );
                     if let Some(library) = library {
-                        value
-                            .as_tagged(heap)
-                            .set_library(heap, library.as_tagged(heap));
+                        value.get(heap).set_library(heap, library.get(heap));
                     }
-                    value.as_tagged(heap).erase()
+                    value.get(heap).erase()
                 }
             }
             TypeKind::Struct | TypeKind::Union | TypeKind::Array => {
                 let value = self
                     .value(heap, scope, ty)
                     .expect("C FFI aggregate result allocation");
-                let base = value.as_tagged(heap).base(heap).expect("C value backing");
+                let base = value.get(heap).base(heap).expect("C value backing");
                 memory::copy_in(base, &bytes[..size]);
-                value.as_tagged(heap).erase()
+                value.get(heap).erase()
             }
             TypeKind::Function => heap.known().undefined.get(heap).erase(),
             TypeKind::Enum => unreachable!("enum base selected above"),
@@ -385,13 +382,13 @@ impl FfiState {
         value
     }
 
-    pub fn read_raw<'a>(
+    pub fn read_raw<'h>(
         &self,
-        heap: &'a mut Heap,
+        heap: &'h mut Heap,
         scope: &HandleScope<'_>,
         raw: &RawValue<'_>,
         library: Option<&Handle<'_, ForeignLibrary>>,
-    ) -> Tagged<'a, Value> {
+    ) -> Value<'h> {
         self.read_value(heap, scope, &raw.ty, raw.slot.bytes(), library)
     }
 }
@@ -404,7 +401,7 @@ impl FfiState {
         value: Handle<CValue>,
         name: &str,
     ) -> FfiResult<ValueRead<'s>> {
-        let ty = value.as_tagged(heap).c_type(heap);
+        let ty = value.get(heap).c_type(heap);
         let (field_ty, offset) = field_of(heap, ty, name)?;
         let field_ty = scope.handle(field_ty);
         self.value_read(heap, scope, value, field_ty, offset)
@@ -417,7 +414,7 @@ impl FfiState {
         value: Handle<CValue>,
         index: usize,
     ) -> FfiResult<ValueRead<'s>> {
-        let ty = value.as_tagged(heap).c_type(heap);
+        let ty = value.get(heap).c_type(heap);
         let (element, offset) = element_of(heap, ty, index)?;
         let element = scope.handle(element);
         self.value_read(heap, scope, value, element, offset)
@@ -426,9 +423,9 @@ impl FfiState {
     pub fn value_set_field(
         &self,
         heap: &Heap,
-        value: Tagged<CValue>,
+        value: HeapRef<'_, CValue>,
         name: &str,
-        guest: Tagged<Value>,
+        guest: Value<'_>,
     ) -> FfiResult<()> {
         let ty = value.c_type(heap);
         let (field_ty, offset) = field_of(heap, ty, name)?;
@@ -438,9 +435,9 @@ impl FfiState {
     pub fn value_set_index(
         &self,
         heap: &Heap,
-        value: Tagged<CValue>,
+        value: HeapRef<'_, CValue>,
         index: usize,
-        guest: Tagged<Value>,
+        guest: Value<'_>,
     ) -> FfiResult<()> {
         let ty = value.c_type(heap);
         let (element, offset) = element_of(heap, ty, index)?;
@@ -456,17 +453,17 @@ impl FfiState {
         offset: usize,
     ) -> FfiResult<ValueRead<'s>> {
         let (kind, size) = {
-            let info = ty.as_tagged(heap);
+            let info = ty.get(heap);
             (info.kind(), info.size())
         };
         if matches!(kind, TypeKind::Struct | TypeKind::Union | TypeKind::Array) {
             let view = self.view(heap, scope, value, ty, offset);
             // A field or element view is storage, not a pointer.
-            let tagged = view.as_tagged(heap);
+            let tagged = view.get(heap);
             tagged.set_flags(heap, tagged.flags().without(CValueFlags::POINTER));
             return Ok(ValueRead::View(view));
         }
-        let base = value.as_tagged(heap).base(heap)?;
+        let base = value.get(heap).base(heap)?;
         let mut slot = CallSlot::new(size.max(8));
         memory::copy_out_at(base, offset, &mut slot.bytes_mut()[..size]);
         Ok(ValueRead::Raw(RawValue { slot, ty }))
@@ -476,8 +473,8 @@ impl FfiState {
     pub fn write_typed(
         &self,
         heap: &Heap,
-        ty: Tagged<TypeInfo>,
-        guest: Tagged<Value>,
+        ty: HeapRef<'_, TypeInfo>,
+        guest: Value<'_>,
         out: &mut [u8],
     ) -> FfiResult<()> {
         self.encode_value(heap, ty, guest, out)
@@ -486,8 +483,8 @@ impl FfiState {
     fn encode_value(
         &self,
         heap: &Heap,
-        ty: Tagged<TypeInfo>,
-        guest: Tagged<Value>,
+        ty: HeapRef<'_, TypeInfo>,
+        guest: Value<'_>,
         out: &mut [u8],
     ) -> FfiResult<()> {
         if ty.kind() == TypeKind::Enum {
@@ -495,7 +492,7 @@ impl FfiState {
             let base = ty.element(heap).ok_or(FfiError::UnsupportedType(ty.id()))?;
             return encode_scalar(
                 ParamKind::Scalar(base.kind()),
-                Smi::new(raw).into_tagged(),
+                Smi::new(raw).into_value(),
                 heap,
                 out,
                 None,
@@ -507,10 +504,10 @@ impl FfiState {
     pub fn value_write(
         &self,
         heap: &Heap,
-        value: Tagged<CValue>,
-        ty: Tagged<TypeInfo>,
+        value: HeapRef<'_, CValue>,
+        ty: HeapRef<'_, TypeInfo>,
         offset: usize,
-        guest: Tagged<Value>,
+        guest: Value<'_>,
     ) -> FfiResult<()> {
         let base = value.base(heap)?;
         let size = ty.size();
@@ -530,10 +527,10 @@ impl FfiState {
         value: &Handle<CValue>,
         index: usize,
     ) -> FfiResult<RawValue<'s>> {
-        let element = value.as_tagged(heap).c_type(heap);
-        value.as_tagged(heap).check_live(heap)?;
+        let element = value.get(heap).c_type(heap);
+        value.get(heap).check_live(heap)?;
         let size = element.size();
-        let address = (value.as_tagged(heap).address() as usize)
+        let address = (value.get(heap).address() as usize)
             .checked_add(
                 index
                     .checked_mul(size.max(1))
@@ -554,12 +551,12 @@ impl FfiState {
         heap: &Heap,
         value: &Handle<CValue>,
         index: usize,
-        guest: Tagged<Value>,
+        guest: Value<'_>,
     ) -> FfiResult<()> {
-        let element = value.as_tagged(heap).c_type(heap);
-        value.as_tagged(heap).check_live(heap)?;
+        let element = value.get(heap).c_type(heap);
+        value.get(heap).check_live(heap)?;
         let size = element.size();
-        let address = (value.as_tagged(heap).address() as usize)
+        let address = (value.get(heap).address() as usize)
             .checked_add(
                 index
                     .checked_mul(size.max(1))
@@ -573,11 +570,11 @@ impl FfiState {
     }
 }
 
-fn element_of<'a>(
-    heap: &'a Heap,
-    aggregate: Tagged<'a, TypeInfo>,
+fn element_of<'h>(
+    heap: &'h Heap,
+    aggregate: HeapRef<'h, TypeInfo>,
     index: usize,
-) -> FfiResult<(Tagged<'a, TypeInfo>, usize)> {
+) -> FfiResult<(HeapRef<'h, TypeInfo>, usize)> {
     if aggregate.kind() != TypeKind::Array {
         return Err(FfiError::NotAnArray(aggregate.id()));
     }
@@ -590,11 +587,11 @@ fn element_of<'a>(
     Ok((element, index * element.size()))
 }
 
-fn field_of<'a>(
-    heap: &'a Heap,
-    aggregate: Tagged<'a, TypeInfo>,
+fn field_of<'h>(
+    heap: &'h Heap,
+    aggregate: HeapRef<'h, TypeInfo>,
     name: &str,
-) -> FfiResult<(Tagged<'a, TypeInfo>, usize)> {
+) -> FfiResult<(HeapRef<'h, TypeInfo>, usize)> {
     match aggregate.kind() {
         TypeKind::Struct | TypeKind::Union => aggregate
             .field(heap, name)
@@ -603,11 +600,7 @@ fn field_of<'a>(
     }
 }
 
-fn decode_utf8<'a>(
-    heap: &'a mut Heap,
-    scope: &HandleScope<'_>,
-    address: *const u8,
-) -> Tagged<'a, Value> {
+fn decode_utf8<'h>(heap: &'h mut Heap, scope: &HandleScope<'_>, address: *const u8) -> Value<'h> {
     if address.is_null() {
         return heap.known().null.get(heap).erase();
     }
@@ -615,21 +608,15 @@ fn decode_utf8<'a>(
     let mut bytes = vec![0u8; len];
     memory::copy_out(address, &mut bytes);
     match Utf8String::from_bytes(heap, scope, &bytes) {
-        Some(value) => value.as_tagged(heap).erase(),
+        Some(value) => value.get(heap).erase(),
         None => {
             let text = String::from_utf8_lossy(&bytes);
-            Utf8String::from_str(heap, scope, &text)
-                .as_tagged(heap)
-                .erase()
+            Utf8String::from_str(heap, scope, &text).get(heap).erase()
         }
     }
 }
 
-fn decode_utf16<'a>(
-    heap: &'a mut Heap,
-    scope: &HandleScope<'_>,
-    address: *const u8,
-) -> Tagged<'a, Value> {
+fn decode_utf16<'h>(heap: &'h mut Heap, scope: &HandleScope<'_>, address: *const u8) -> Value<'h> {
     if address.is_null() {
         return heap.known().null.get(heap).erase();
     }
@@ -641,14 +628,14 @@ fn decode_utf16<'a>(
         *unit = u16::from_ne_bytes(bytes);
     }
     DenseString::from_units(heap, scope, &units)
-        .as_tagged(heap)
+        .get(heap)
         .erase()
 }
 
 /// Encode one scalar argument into its slot.
 fn encode_scalar(
     kind: ParamKind,
-    value: Tagged<Value>,
+    value: Value<'_>,
     heap: &Heap,
     out: &mut [u8],
     scratch: Option<&mut CallScratch>,
@@ -699,7 +686,7 @@ fn encode_scalar(
 /// Encode a pointer argument; char pointers also accept strings and bytes.
 fn encode_pointer(
     kind: ParamKind,
-    value: Tagged<Value>,
+    value: Value<'_>,
     heap: &Heap,
     mut scratch: Option<&mut CallScratch>,
 ) -> FfiResult<*mut u8> {
@@ -721,7 +708,7 @@ fn encode_pointer(
         if expected == TypeId::CHAR
             && let Some(bytes) = value.get_as::<FixedByteArray>(heap)
         {
-            return byte_array_argument(bytes.as_ref(), scratch);
+            return byte_array_argument(&bytes, scratch);
         }
     }
     encode_pointer_value(value, heap, Some(expected))
@@ -730,7 +717,7 @@ fn encode_pointer(
 /// Encode a C pointer value, accepting `null`/`undefined`, void pointers and
 /// (for `char *`) matching byte pointers.
 fn encode_pointer_value(
-    value: Tagged<Value>,
+    value: Value<'_>,
     heap: &Heap,
     expected: Option<TypeId>,
 ) -> FfiResult<*mut u8> {
@@ -745,22 +732,21 @@ fn encode_pointer_value(
     pointer.check_live(heap)?;
     let mut actual = pointer.c_type(heap);
     // A `T[n]` value decays to `T *`.
-    if actual.as_ref().kind() == TypeKind::Array {
+    if actual.kind() == TypeKind::Array {
         actual = actual
-            .as_ref()
             .element(heap)
             .ok_or(FfiError::InvalidArgument("array type without element"))?;
     }
     if let Some(expected) = expected {
-        let actual_id = actual.as_ref().id();
+        let actual_id = actual.id();
         let compatible = actual_id == expected
-            || actual.as_ref().kind() == TypeKind::Void
+            || actual.kind() == TypeKind::Void
             || (expected == TypeId::CHAR && (actual_id == TypeId::U8 || actual_id == TypeId::I8))
             || (expected == TypeId::CHAR16 && actual_id == TypeId::U16);
         if !compatible {
             return Err(FfiError::MismatchedType {
                 expected,
-                found: actual.as_ref().id(),
+                found: actual.id(),
             });
         }
     }
@@ -816,8 +802,8 @@ fn utf16_argument(
 /// Encode `guest` as `ty` into `out` (the write path: no call buffer).
 pub fn encode_value(
     heap: &Heap,
-    ty: Tagged<TypeInfo>,
-    guest: Tagged<Value>,
+    ty: HeapRef<'_, TypeInfo>,
+    guest: Value<'_>,
     out: &mut [u8],
 ) -> FfiResult<()> {
     match param_kind(heap, ty)? {
@@ -842,7 +828,7 @@ pub fn encode_value(
     Ok(())
 }
 
-fn enum_to_int(heap: &Heap, ty: Tagged<TypeInfo>, value: Tagged<Value>) -> FfiResult<i64> {
+fn enum_to_int(heap: &Heap, ty: HeapRef<'_, TypeInfo>, value: Value<'_>) -> FfiResult<i64> {
     if let Some(atom) = value.get_as::<Atom>(heap)
         && let Some(fields) = ty.fields(heap)
     {
@@ -861,7 +847,7 @@ fn enum_to_int(heap: &Heap, ty: Tagged<TypeInfo>, value: Tagged<Value>) -> FfiRe
     int_from(heap, value)
 }
 
-fn enum_from_int<'a>(heap: &'a Heap, ty: Tagged<'a, TypeInfo>, raw: i64) -> Tagged<'a, Value> {
+fn enum_from_int<'h>(heap: &'h Heap, ty: HeapRef<'h, TypeInfo>, raw: i64) -> Value<'h> {
     if let Some(fields) = ty.fields(heap) {
         let mut index = 0;
         while index + 1 < fields.len() {
@@ -873,15 +859,15 @@ fn enum_from_int<'a>(heap: &'a Heap, ty: Tagged<'a, TypeInfo>, raw: i64) -> Tagg
             index += 2;
         }
     }
-    Smi::new(raw).into_tagged()
+    Smi::new(raw).into_value()
 }
 
-fn int_from(heap: &Heap, value: Tagged<Value>) -> FfiResult<i64> {
+fn int_from(heap: &Heap, value: Value<'_>) -> FfiResult<i64> {
     if let Some(smi) = value.to_i64() {
         return Ok(smi);
     }
     if let Some(float) = value.get_as::<Float>(heap) {
-        let number = float.value.get();
+        let number = float.value;
         if number.is_finite()
             && number.fract() == 0.0
             && number >= i64::MIN as f64
@@ -893,17 +879,17 @@ fn int_from(heap: &Heap, value: Tagged<Value>) -> FfiResult<i64> {
     Err(FfiError::InvalidArgument("expected an integer"))
 }
 
-fn float_from(heap: &Heap, value: Tagged<Value>) -> FfiResult<f64> {
+fn float_from(heap: &Heap, value: Value<'_>) -> FfiResult<f64> {
     if let Some(smi) = value.to_i64() {
         return Ok(smi as f64);
     }
     if let Some(float) = value.get_as::<Float>(heap) {
-        return Ok(float.value.get());
+        return Ok(float.value);
     }
     Err(FfiError::InvalidArgument("expected a number"))
 }
 
-fn bool_from(heap: &Heap, value: Tagged<Value>) -> FfiResult<bool> {
+fn bool_from(heap: &Heap, value: Value<'_>) -> FfiResult<bool> {
     if value.ptr_eq(heap.known().true_object.get(heap).erase()) {
         return Ok(true);
     }

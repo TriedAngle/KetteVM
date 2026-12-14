@@ -15,8 +15,8 @@
 //! through [`time_clip`].
 use crate::JSRuntime;
 use vm_core::{
-    Args, CallInfo, DenseString, Handle, HandleScope, Heap, Hint, HostCtx, MapKind, Object, Result,
-    Tagged, ThreadState, VM, Value, VmError, bail,
+    Args, BaseObject, CallInfo, DenseString, Dynamic, Handle, HandleScope, Heap, Hint, HostCtx,
+    MapKind, Result, ThreadState, VM, Value, VmError, bail,
 };
 
 use crate::register_natives;
@@ -455,24 +455,20 @@ fn parse_loose(text: &str) -> Option<f64> {
 
 /// `Date.parse(string)` (ES 21.4.3.2): the ISO form plus the formats our
 /// `toGMTString`/`toString` emit. Unparseable input is NaN.
-fn date_parse<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn date_parse<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let arg = args.get_handle(heap, 0);
     // Fast path: a primitive string needs no ToString coercion.
-    if let Some(text) = arg.as_tagged(heap).get_as::<DenseString>(heap) {
+    if let Some(text) = arg.get(heap).get_as::<DenseString>(heap) {
         let text = text.to_rust_string(heap);
         return Ok(heap.new_number(parse_text(&text)));
     }
-    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
-        let s = scope.handle(Object::to_string(vm, heap, state, arg)?);
+    state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
+        let s = scope.handle(BaseObject::to_string(vm, heap, state, arg)?);
         let text = s
-            .as_tagged(heap)
+            .get(heap)
             .get_as::<DenseString>(heap)
             .map(|d| d.to_rust_string(heap))
             .unwrap_or_default();
@@ -487,9 +483,9 @@ fn date_from_value(
     vm: &VM,
     heap: &mut Heap,
     state: &ThreadState,
-    value: Handle<'_, Value>,
+    value: Handle<'_, Dynamic>,
 ) -> Result<f64> {
-    let tagged = value.as_tagged(heap);
+    let tagged = value.get(heap);
     // Fast paths: numbers, strings, and the other primitives need neither
     // ToPrimitive nor a handle scope.
     if let Some(number) = tagged.as_number(heap) {
@@ -510,12 +506,18 @@ fn date_from_value(
         };
     }
     state.handle_scope(|scope| {
-        let value = scope.handle(Object::to_primitive(vm, heap, state, value, Hint::Default)?);
-        if let Some(text) = value.as_tagged(heap).get_as::<DenseString>(heap) {
+        let value = scope.handle(BaseObject::to_primitive(
+            vm,
+            heap,
+            state,
+            value,
+            Hint::Default,
+        )?);
+        if let Some(text) = value.get(heap).get_as::<DenseString>(heap) {
             let text = text.to_rust_string(heap);
             Ok(parse_text(&text))
         } else {
-            match value.as_tagged(heap).to_number(heap) {
+            match value.get(heap).to_number(heap) {
                 Some(number) => Ok(time_clip(number)),
                 None => bail!(heap, state, VmError::CannotConvertToNumber),
             }
@@ -566,15 +568,15 @@ fn component_number(
     vm: &VM,
     heap: &mut Heap,
     state: &ThreadState,
-    value: Handle<'_, Value>,
+    value: Handle<'_, Dynamic>,
 ) -> Result<f64> {
-    if value.as_tagged(heap).is_primitive(heap) {
-        return match value.as_tagged(heap).to_number(heap) {
+    if value.get(heap).is_primitive(heap) {
+        return match value.get(heap).to_number(heap) {
             Some(number) => Ok(number),
             None => bail!(heap, state, VmError::CannotConvertToNumber),
         };
     }
-    Object::to_numeric(vm, heap, state, value)
+    BaseObject::to_numeric(vm, heap, state, value)
 }
 
 fn date_from_components(vm: &VM, heap: &mut Heap, state: &ThreadState, args: Args) -> Result<f64> {
@@ -597,7 +599,7 @@ fn date_constructor<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let known = &ctx.runtime::<JSRuntime>().known;
     let HostCtx {
         vm, heap, state, ..
@@ -609,7 +611,7 @@ fn date_constructor<'a>(
                 .map(|broken| format_date_string(&broken))
                 .unwrap_or_else(|| "Invalid Date".to_string());
             DenseString::from_utf8(heap, &scope, &text)
-                .as_tagged(heap)
+                .get(heap)
                 .erase()
         }));
     };
@@ -621,30 +623,26 @@ fn date_constructor<'a>(
     } else {
         date_from_components(vm, heap, state, args)?
     };
-    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
+    state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let map = known.date_instance_map.get_handle(heap, &scope);
         let time = scope.handle(heap.new_number(time));
-        let slots = scope.stage(&[time.as_tagged(heap)]);
+        let slots = scope.stage(&[time.get(heap)]);
         let object =
-            Object::create_from_constructor(vm, heap, state, &scope, new_target, map, slots)?;
-        Ok(object.as_tagged(heap).erase())
+            BaseObject::create_from_constructor(vm, heap, state, &scope, new_target, map, slots)?;
+        Ok(object.get(heap).erase())
     })
 }
 
 /// `Date.now ( )`
 /// [ES 21.4.3.1](https://tc39.es/ecma262/#sec-date.now)
 /// Returns the current time value in epoch milliseconds.
-fn date_now<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn date_now<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> vm_core::Result<Value<'a>> {
     Ok(ctx.heap.new_number(time_clip(now_millis())))
 }
 
 /// The [[DateValue]] of a receiver, or `None` when it is not a Date.
-fn date_value(heap: &Heap, receiver: Tagged<'_, Value>) -> Option<f64> {
-    let object = receiver.as_heap_object()?;
+fn date_value(heap: &Heap, receiver: Value<'_>) -> Option<f64> {
+    let object = receiver.as_base_object(heap)?;
     if !object.as_ref().map(heap).kind().contains(MapKind::DATE) {
         return None;
     }
@@ -656,9 +654,9 @@ fn date_get_time<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(millis) = date_value(heap, call.receiver.as_tagged(heap)) else {
+    let Some(millis) = date_value(heap, call.receiver.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
     Ok(heap.new_number(millis))
@@ -670,7 +668,7 @@ fn date_value_of<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     date_get_time(ctx, call, args)
 }
 
@@ -707,11 +705,11 @@ impl Field {
 /// Date. `LocalTime` is the identity, so the local and UTC forms coincide.
 fn get_field<'a>(
     ctx: HostCtx<'a>,
-    receiver: Handle<'_, Value>,
+    receiver: Handle<'_, Dynamic>,
     field: Field,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(time) = date_value(heap, receiver.as_tagged(heap)) else {
+    let Some(time) = date_value(heap, receiver.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
     match break_down(time) {
@@ -764,19 +762,16 @@ impl SetSpan {
 fn store_time<'a>(
     heap: &'a mut Heap,
     scope: &HandleScope<'_>,
-    receiver: Handle<'_, Value>,
+    receiver: Handle<'_, Dynamic>,
     time: f64,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let number = scope.handle(heap.new_number(time));
     let object = receiver
-        .as_tagged(heap)
-        .as_heap_object()
+        .get(heap)
+        .as_base_object(heap)
         .expect("a Date receiver is an object");
-    object
-        .as_ref()
-        .slot(heap, 0)
-        .set(heap, object.erase(), number.as_tagged(heap));
-    Ok(number.as_tagged(heap).erase())
+    object.slots(heap).set(heap, 0, number.get(heap));
+    Ok(number.get(heap))
 }
 
 /// Shared body of the component setters (ES 21.4.4.20-21.4.4.26): ToNumber the
@@ -785,15 +780,15 @@ fn store_time<'a>(
 /// that recovers an invalid Date instead of returning NaN.
 fn set_fields<'a>(
     ctx: HostCtx<'a>,
-    receiver: Handle<'_, Value>,
+    receiver: Handle<'_, Dynamic>,
     args: Args,
     span: SetSpan,
     invalid_fills_zero: bool,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let Some(current) = date_value(heap, receiver.as_tagged(heap)) else {
+    let Some(current) = date_value(heap, receiver.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
     let first = span.first();
@@ -837,12 +832,12 @@ fn date_set_time<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let receiver = call.receiver;
-    if date_value(heap, receiver.as_tagged(heap)).is_none() {
+    if date_value(heap, receiver.get(heap)).is_none() {
         bail!(heap, state, VmError::InvalidOperandType);
     }
     let time = time_clip(component_number(vm, heap, state, args.get_handle(heap, 0))?);
@@ -856,9 +851,9 @@ fn date_get_timezone_offset<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(time) = date_value(heap, call.receiver.as_tagged(heap)) else {
+    let Some(time) = date_value(heap, call.receiver.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
     // `(tv - LocalTime(tv)) / msPerMinute` with `LocalTime` the identity.
@@ -872,9 +867,9 @@ fn date_get_year<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(time) = date_value(heap, call.receiver.as_tagged(heap)) else {
+    let Some(time) = date_value(heap, call.receiver.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
     match break_down(time) {
@@ -890,7 +885,7 @@ fn date_get_date<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     get_field(ctx, call.receiver, Field::Date)
 }
 
@@ -901,7 +896,7 @@ fn date_get_day<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     get_field(ctx, call.receiver, Field::WeekDay)
 }
 
@@ -912,7 +907,7 @@ fn date_get_full_year<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     get_field(ctx, call.receiver, Field::Year)
 }
 
@@ -923,7 +918,7 @@ fn date_get_hours<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     get_field(ctx, call.receiver, Field::Hours)
 }
 
@@ -934,7 +929,7 @@ fn date_get_milliseconds<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     get_field(ctx, call.receiver, Field::Milliseconds)
 }
 
@@ -945,7 +940,7 @@ fn date_get_minutes<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     get_field(ctx, call.receiver, Field::Minutes)
 }
 
@@ -956,7 +951,7 @@ fn date_get_month<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     get_field(ctx, call.receiver, Field::Month)
 }
 
@@ -967,7 +962,7 @@ fn date_get_seconds<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     get_field(ctx, call.receiver, Field::Seconds)
 }
 
@@ -978,7 +973,7 @@ fn date_get_utc_date<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     get_field(ctx, call.receiver, Field::Date)
 }
 
@@ -989,7 +984,7 @@ fn date_get_utc_day<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     get_field(ctx, call.receiver, Field::WeekDay)
 }
 
@@ -1000,7 +995,7 @@ fn date_get_utc_full_year<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     get_field(ctx, call.receiver, Field::Year)
 }
 
@@ -1011,7 +1006,7 @@ fn date_get_utc_hours<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     get_field(ctx, call.receiver, Field::Hours)
 }
 
@@ -1022,7 +1017,7 @@ fn date_get_utc_milliseconds<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     get_field(ctx, call.receiver, Field::Milliseconds)
 }
 
@@ -1033,7 +1028,7 @@ fn date_get_utc_minutes<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     get_field(ctx, call.receiver, Field::Minutes)
 }
 
@@ -1044,7 +1039,7 @@ fn date_get_utc_month<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     get_field(ctx, call.receiver, Field::Month)
 }
 
@@ -1055,7 +1050,7 @@ fn date_get_utc_seconds<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     get_field(ctx, call.receiver, Field::Seconds)
 }
 
@@ -1066,7 +1061,7 @@ fn date_set_date<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     set_fields(ctx, call.receiver, args, SetSpan::Date, false)
 }
 
@@ -1077,7 +1072,7 @@ fn date_set_full_year<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     set_fields(ctx, call.receiver, args, SetSpan::Year, true)
 }
 
@@ -1088,7 +1083,7 @@ fn date_set_hours<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     set_fields(ctx, call.receiver, args, SetSpan::Hours, false)
 }
 
@@ -1099,7 +1094,7 @@ fn date_set_milliseconds<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     set_fields(ctx, call.receiver, args, SetSpan::Milliseconds, false)
 }
 
@@ -1110,7 +1105,7 @@ fn date_set_minutes<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     set_fields(ctx, call.receiver, args, SetSpan::Minutes, false)
 }
 
@@ -1121,7 +1116,7 @@ fn date_set_month<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     set_fields(ctx, call.receiver, args, SetSpan::Month, false)
 }
 
@@ -1132,7 +1127,7 @@ fn date_set_seconds<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     set_fields(ctx, call.receiver, args, SetSpan::Seconds, false)
 }
 
@@ -1143,7 +1138,7 @@ fn date_set_utc_date<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     set_fields(ctx, call.receiver, args, SetSpan::Date, false)
 }
 
@@ -1154,7 +1149,7 @@ fn date_set_utc_full_year<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     set_fields(ctx, call.receiver, args, SetSpan::Year, true)
 }
 
@@ -1165,7 +1160,7 @@ fn date_set_utc_hours<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     set_fields(ctx, call.receiver, args, SetSpan::Hours, false)
 }
 
@@ -1176,7 +1171,7 @@ fn date_set_utc_milliseconds<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     set_fields(ctx, call.receiver, args, SetSpan::Milliseconds, false)
 }
 
@@ -1187,7 +1182,7 @@ fn date_set_utc_minutes<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     set_fields(ctx, call.receiver, args, SetSpan::Minutes, false)
 }
 
@@ -1198,7 +1193,7 @@ fn date_set_utc_month<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     set_fields(ctx, call.receiver, args, SetSpan::Month, false)
 }
 
@@ -1209,7 +1204,7 @@ fn date_set_utc_seconds<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     set_fields(ctx, call.receiver, args, SetSpan::Seconds, false)
 }
 
@@ -1220,12 +1215,12 @@ fn date_set_year<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let receiver = call.receiver;
-    let Some(current) = date_value(heap, receiver.as_tagged(heap)) else {
+    let Some(current) = date_value(heap, receiver.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
     let year = component_number(vm, heap, state, args.get_handle(heap, 0))?;
@@ -1249,13 +1244,13 @@ fn date_set_year<'a>(
 /// format it, or emit `invalid` for an invalid Date.
 fn format_with<'a>(
     ctx: HostCtx<'a>,
-    receiver: Handle<'_, Value>,
+    receiver: Handle<'_, Dynamic>,
     _args: Args,
     format: fn(&Broken) -> String,
     invalid: &'static str,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(millis) = date_value(heap, receiver.as_tagged(heap)) else {
+    let Some(millis) = date_value(heap, receiver.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
     let text = match break_down(millis) {
@@ -1264,7 +1259,7 @@ fn format_with<'a>(
     };
     Ok(state.handle_scope(|scope| {
         DenseString::from_utf8(heap, &scope, &text)
-            .as_tagged(heap)
+            .get(heap)
             .erase()
     }))
 }
@@ -1275,9 +1270,9 @@ fn date_to_iso_string<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(millis) = date_value(heap, call.receiver.as_tagged(heap)) else {
+    let Some(millis) = date_value(heap, call.receiver.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
     let Some(broken) = break_down(millis) else {
@@ -1286,7 +1281,7 @@ fn date_to_iso_string<'a>(
     Ok(state.handle_scope(|scope| {
         let text = format_iso(&broken);
         DenseString::from_utf8(heap, &scope, &text)
-            .as_tagged(heap)
+            .get(heap)
             .erase()
     }))
 }
@@ -1296,7 +1291,7 @@ fn date_to_gmt_string<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     format_with(ctx, call.receiver, args, format_gmt, "Invalid Date")
 }
 
@@ -1305,7 +1300,7 @@ fn date_to_string<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     format_with(ctx, call.receiver, args, format_date_string, "Invalid Date")
 }
 
@@ -1315,20 +1310,20 @@ fn date_to_json<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let known = &ctx.runtime::<JSRuntime>().known;
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
         let this = call.receiver;
-        let object = scope.handle(this.as_tagged(heap));
-        let primitive = match Object::to_primitive(vm, heap, state, object, Hint::Number) {
+        let object = scope.handle(this.get(heap));
+        let primitive = match BaseObject::to_primitive(vm, heap, state, object, Hint::Number) {
             Ok(value) => scope.handle(value),
             Err(err) => return Err(err),
         };
         if primitive
-            .as_tagged(heap)
+            .get(heap)
             .as_number(heap)
             .is_some_and(|number| !number.is_finite())
         {
@@ -1336,14 +1331,15 @@ fn date_to_json<'a>(
         }
         let name = known.strings.to_iso_string.get_handle(heap, &scope).erase();
         let method =
-            match Object::get_property(vm, heap, state, vm_core::GetRequest::new(object, name)) {
+            match BaseObject::get_property(vm, heap, state, vm_core::GetRequest::new(object, name))
+            {
                 Ok(value) => scope.handle(value),
                 Err(err) => return Err(err),
             };
-        if !method.as_tagged(heap).is_callable(heap) {
+        if !method.get(heap).is_callable(heap) {
             bail!(heap, state, VmError::InvalidOperandType);
         }
-        let call_args = scope.stage(&[object.as_tagged(heap).erase()]);
+        let call_args = scope.stage(&[object.get(heap)]);
         // Root the call result before dropping the heap borrow it carries:
         // that keeps the error path free of a second `&mut Heap` while the
         // first is still anchored.
@@ -1360,7 +1356,7 @@ fn date_to_json<'a>(
             Err(err) => Err(err),
         };
         match outcome {
-            Ok(value) => Ok(value.as_tagged(heap).erase()),
+            Ok(value) => Ok(value.get(heap)),
             Err(err) => Err(err),
         }
     })

@@ -2,8 +2,8 @@ use kette_runtime::process::split_arguments;
 use mark_sweep::{MarkSweep, MarkSweepConfig};
 use std::{io::Write, path::Path};
 use vm::{
-    Compiler, DefaultInterpreter, Float, Heap, JSRuntime, JavascriptCompiler, KetteCompiler,
-    KetteRuntime, ScriptError, SlotName, Smi, Tagged, Thread, VM, Value, VmCore,
+    BaseObject, Compiler, DefaultInterpreter, Float, Heap, JSRuntime, JavascriptCompiler,
+    KetteCompiler, KetteRuntime, Name, RawValue, ScriptError, Smi, Thread, VM, Value, VmCore,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -237,14 +237,14 @@ fn report_uncaught(thread: &mut Thread) -> bool {
     }
 }
 
-fn show_value(thread: &mut Thread, v: Value) -> String {
+fn show_value(thread: &mut Thread, v: RawValue) -> String {
     if let Some(smi) = Smi::decode(v) {
         return smi.value().to_string();
     }
     thread.handle_scope(|_, heap, _, scope| {
         // Safety: `v` comes from this execution and no collection has run
         // since it was produced.
-        let tagged = unsafe { Tagged::<Value>::from_value_unchecked(v) };
+        let tagged = unsafe { Value::from_raw_unchecked(v) };
         let known = heap.known();
         if tagged == known.undefined.get(heap) {
             return "undefined".into();
@@ -259,7 +259,7 @@ fn show_value(thread: &mut Thread, v: Value) -> String {
             return "false".into();
         }
         if let Some(f) = tagged.get_as::<Float>(heap) {
-            return f.value.get().to_string();
+            return f.value.to_string();
         }
         if let Some(s) = vm::StringRef::try_from(heap, tagged) {
             return s.to_rust_string(heap);
@@ -271,8 +271,8 @@ fn show_value(thread: &mut Thread, v: Value) -> String {
     })
 }
 
-fn error_text(heap: &Heap, scope: &vm::HandleScope<'_>, v: Tagged<'_, Value>) -> Option<String> {
-    v.as_heap_object()?;
+fn error_text(heap: &Heap, scope: &vm::HandleScope<'_>, v: Value<'_>) -> Option<String> {
+    v.as_object()?;
     let known = heap.known();
     let name = error_property(heap, scope, v, known.strings.name.get(heap));
     let message = error_property(heap, scope, v, known.strings.message.get(heap));
@@ -284,13 +284,13 @@ fn error_text(heap: &Heap, scope: &vm::HandleScope<'_>, v: Tagged<'_, Value>) ->
     }
 }
 
-fn error_property<'a>(
-    heap: &'a Heap,
+fn error_property<'h>(
+    heap: &'h Heap,
     _scope: &vm::HandleScope<'_>,
-    v: Tagged<'a, Value>,
-    name: Tagged<'a, SlotName>,
+    v: Value<'h>,
+    name: Name<'h>,
 ) -> Option<String> {
     // error formatting must not run getters or traps
-    let value = vm::Object::get_data_property(heap, v, name.erase());
+    let value = BaseObject::get_data_property(heap, v, name.erase());
     vm::StringRef::try_from(heap, value).map(|s| s.to_rust_string(heap))
 }

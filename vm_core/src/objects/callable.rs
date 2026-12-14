@@ -1,9 +1,9 @@
 #[cfg(feature = "jit")]
 use crate::JitEntry;
 use crate::{
-    Code, DenseString, EdgeVisitable, FeedbackVector, FixedArray, GcSlot, Handle, HandlerTable,
-    Header, Heap, HeapObject, LanguageMode, NativeIndex, ObjectKind, OptionGcSlot, SlotName, Smi,
-    Tagged, Value, Visitor,
+    Code, DenseString, Dynamic, EdgeVisitable, FeedbackVector, FixedArray, GcObject, GcSlot,
+    Handle, HandlerTable, Header, Heap, HeapObject, HeapRef, LanguageMode, Name, NativeIndex,
+    ObjectKind, Smi, Value, Visitor,
 };
 use core::alloc::Layout;
 use core::cell::Cell;
@@ -174,19 +174,18 @@ pub struct CallableInfoObject {
     pub header: Header,
     /// `function_data`: a `Code` for bytecode functions or a `Smi`
     /// native-registry index for native functions.
-    pub function_data: GcSlot<Value>,
+    pub function_data: GcSlot<Dynamic>,
     pub constants: GcSlot<FixedArray>,
-    pub handlers: OptionGcSlot<HandlerTable>,
+    pub handlers: GcSlot<Option<HandlerTable>>,
     /// Inline-cache state for this function's property-access sites;
     /// the hole while the function has no feedback slots.
-    pub feedback: OptionGcSlot<FeedbackVector>,
+    pub feedback: GcSlot<Option<FeedbackVector>>,
     /// Stable JIT publication point; null until the function is compiled.
     /// The entry lives outside the moving heap and is never visited.
     #[cfg(feature = "jit")]
     pub jit_entry: AtomicPtr<JitEntry>,
     pub name: GcSlot,
-    /// Frame facts, language mode, kind and tail-callability. Plain words:
-    /// immutable after publication, and never visited by the collector.
+    /// Frame facts, language mode, kind and tail-callability.
     pub flags: Cell<CallableFlags>,
     /// JS-visible `length`, constructor slot estimate and source unit.
     pub metadata: Cell<CallableMetadata>,
@@ -276,6 +275,14 @@ pub enum CallableInfoInit<'a> {
     Native { index: NativeIndex, mode: u8 },
 }
 
+unsafe impl GcObject for CallableInfoObject {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::CallableInfo as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
+    }
+}
+
 impl HeapObject for CallableInfoObject {
     const KIND: ObjectKind = ObjectKind::CallableInfo;
     type Init<'a> = CallableInfoInit<'a>;
@@ -285,8 +292,9 @@ impl HeapObject for CallableInfoObject {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        let host = self.tagged(heap);
-        self.header.map.init(heap.known().callable_map.get(heap));
+        self.header
+            .map
+            .init_value(heap.known().callable_map.get(heap));
         let empty = heap.known().empty_fixed_array.get(heap);
         match config {
             CallableInfoInit::Bytecode {
@@ -300,9 +308,8 @@ impl HeapObject for CallableInfoObject {
                 source_unit,
                 source_span,
             } => {
-                self.function_data
-                    .set(heap, host, code.as_tagged(heap).erase());
-                self.constants.set(heap, host, constants.as_tagged(heap));
+                self.function_data.set(heap, &*self, code.get(heap).erase());
+                self.constants.set(heap, &*self, constants.get(heap));
                 self.flags.set(CallableFlags::new(
                     *register_count,
                     1,
@@ -316,15 +323,13 @@ impl HeapObject for CallableInfoObject {
                     source_span.start as u32,
                     source_span.end as u32,
                 ));
-                match handlers {
-                    Some(handlers) => self.handlers.set(heap, host, handlers.as_tagged(heap)),
-                    None => self.handlers.clear(heap),
-                }
+                self.handlers
+                    .set(heap, &*self, handlers.map(|h| h.get(heap)));
             }
             CallableInfoInit::Native { index, mode } => {
                 self.function_data
-                    .set(heap, host, Smi::new(index.0 as i64).into_tagged());
-                self.constants.set(heap, host, empty);
+                    .set(heap, &*self, Smi::new(index.0 as i64).into_value());
+                self.constants.set(heap, &*self, empty);
                 self.flags
                     .set(CallableFlags::new(0, 1, FunctionKind::Normal, *mode, false));
                 self.metadata.set(CallableMetadata::new(0, 0, 0));
@@ -336,11 +341,8 @@ impl HeapObject for CallableInfoObject {
         #[cfg(feature = "jit")]
         self.jit_entry
             .store(core::ptr::null_mut(), Ordering::Relaxed);
-        self.name.init(heap.known().the_hole.get(heap).erase());
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
+        self.name
+            .init_value(heap.known().the_hole.get(heap).erase());
     }
 
     fn layout(&self) -> Layout {
@@ -386,7 +388,7 @@ impl CallableInfoObject {
 
     /// The instruction stream when this is a bytecode function.
     #[inline]
-    pub fn code<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, Code>> {
+    pub fn code<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, Code>> {
         self.function_data.get(heap).get_as::<Code>(heap)
     }
 
@@ -454,10 +456,10 @@ impl CallableInfoObject {
     }
 
     /// Bind a name without changing the function's `length`/`kind`.
-    pub fn set_name(&self, heap: &Heap, name: Option<Tagged<'_, Value>>) {
+    pub fn set_name(&self, heap: &Heap, name: Option<Value<'_>>) {
         self.name.set(
             heap,
-            self.tagged(heap),
+            self,
             name.unwrap_or_else(|| heap.known().the_hole.get(heap).erase()),
         );
     }
@@ -465,15 +467,14 @@ impl CallableInfoObject {
     pub fn set_metadata_full(
         &self,
         heap: &Heap,
-        name: Option<Tagged<'_, Value>>,
+        name: Option<Value<'_>>,
         formal_parameter_count: usize,
         formal_length: usize,
         kind: FunctionKind,
     ) {
-        let host = self.tagged(heap);
         self.name.set(
             heap,
-            host,
+            self,
             name.unwrap_or_else(|| heap.known().the_hole.get(heap).erase()),
         );
         self.flags.set(
@@ -487,20 +488,13 @@ impl CallableInfoObject {
     }
 
     /// Replace this callable's data and metadata with `other`'s.
-    pub fn copy_from(&self, heap: &Heap, other: Tagged<CallableInfoObject>) {
-        let host = self.tagged(heap);
+    pub fn copy_from(&self, heap: &Heap, other: HeapRef<'_, CallableInfoObject>) {
         self.function_data
-            .set(heap, host, other.function_data.get(heap));
-        self.constants.set(heap, host, other.constants.get(heap));
-        match other.handlers.get(heap) {
-            Some(handlers) => self.handlers.set(heap, host, handlers),
-            None => self.handlers.clear(heap),
-        }
-        match other.feedback.get(heap) {
-            Some(feedback) => self.feedback.set(heap, host, feedback),
-            None => self.feedback.clear(heap),
-        }
-        self.name.set(heap, host, other.name.get(heap));
+            .set(heap, self, other.function_data.get(heap));
+        self.constants.set(heap, self, other.constants.get(heap));
+        self.handlers.set(heap, self, other.handlers.get(heap));
+        self.feedback.set(heap, self, other.feedback.get(heap));
+        self.name.set(heap, self, other.name.get(heap));
         self.flags.set(other.flags.get());
         self.metadata.set(other.metadata.get());
         self.source_span.set(other.source_span.get());
@@ -511,15 +505,14 @@ impl CallableInfoObject {
 
     /// Attach the (already allocated) inline-cache state.
     pub fn set_feedback(&self, heap: &Heap, vector: Handle<'_, FeedbackVector>) {
-        self.feedback
-            .set(heap, self.tagged(heap), vector.as_tagged(heap));
+        self.feedback.set(heap, self, Some(vector.get(heap)));
     }
 
-    pub fn feedback<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, FeedbackVector>> {
+    pub fn feedback<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, FeedbackVector>> {
         self.feedback.get(heap)
     }
 
-    pub fn name<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, Value>> {
+    pub fn name<'a>(&self, heap: &'a Heap) -> Option<Value<'a>> {
         self.name
             .get(heap)
             .get_as::<DenseString>(heap)
@@ -528,7 +521,7 @@ impl CallableInfoObject {
 
     /// Decode a constant-pool property name.
     // TODO: this must handle also non constants and non interned strings and symbols
-    pub fn constant_slot_name<'a>(&self, heap: &'a Heap, idx: usize) -> Tagged<'a, SlotName> {
+    pub fn constant_slot_name<'a>(&self, heap: &'a Heap, idx: usize) -> Name<'a> {
         let v = self.constants.get(heap).at(heap, idx);
         let name = v
             .get_as::<DenseString>(heap)

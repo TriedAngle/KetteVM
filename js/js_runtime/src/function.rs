@@ -3,9 +3,9 @@
 
 use crate::JSRuntime;
 use vm_core::{
-    Args, CallInfo, ContextObject, DenseString, Handle, HandleScope, HandleSlice, Heap, HostCtx,
-    Object, PropertyDescriptor, Result, Runtime, Smi, Tagged, ThreadState, VM, Value, VmError,
-    bail, extend_lifetime, materialize::Materialize,
+    Args, BaseObject, CallInfo, ContextObject, DenseString, Dynamic, Handle, HandleScope,
+    HandleSlice, Heap, HostCtx, PropertyDescriptor, Result, Runtime, Smi, ThreadState, VM, Value,
+    VmError, bail, extend_lifetime, materialize::Materialize,
 };
 
 use crate::register_natives;
@@ -25,7 +25,7 @@ fn function_constructor<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let ids = &ctx.runtime::<JSRuntime>().ids;
     let HostCtx {
         vm, heap, state, ..
@@ -40,16 +40,15 @@ fn function_constructor<'a>(
         let mut parts: Vec<String> = Vec::with_capacity(args.len());
         for i in 0..args.len() {
             let arg = args.get_handle(heap, i);
-            let text =
-                if i + 1 == args.len() && arg.as_tagged(heap) == vm.known().undefined.get(heap) {
-                    String::new()
-                } else {
-                    let text = scope.handle(Object::to_string(vm, heap, state, arg)?);
-                    text.as_tagged(heap)
-                        .get_as::<DenseString>(heap)
-                        .map(|s| s.to_rust_string(heap))
-                        .unwrap_or_default()
-                };
+            let text = if i + 1 == args.len() && arg.get(heap) == vm.known().undefined.get(heap) {
+                String::new()
+            } else {
+                let text = scope.handle(BaseObject::to_string(vm, heap, state, arg)?);
+                text.get(heap)
+                    .get_as::<DenseString>(heap)
+                    .map(|s| s.to_rust_string(heap))
+                    .unwrap_or_default()
+            };
             parts.push(text);
         }
         let (params, body) = match parts.split_last() {
@@ -65,7 +64,7 @@ fn function_constructor<'a>(
                 bail!(heap, state, VmError::InvalidDeclaration);
             }
         };
-        let Some(context) = scope.cast::<ContextObject>(heap, context.as_tagged(heap)) else {
+        let Some(context) = scope.cast::<ContextObject>(heap, context.get(heap)) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         let closure = Materialize::closure_vm(
@@ -91,7 +90,7 @@ fn function_constructor<'a>(
             Ok(result) => scope.handle(result),
             Err(err) => return Err(err),
         };
-        Ok(result.as_tagged(heap).erase())
+        Ok(result.get(heap))
     })
 }
 
@@ -102,26 +101,26 @@ fn function_to_string<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let function = call.receiver;
-    if !function.as_tagged(heap).is_callable(heap) {
+    if !function.get(heap).is_callable(heap) {
         bail!(heap, state, VmError::InvalidOperandType);
     }
     // TODO: step 2 ([[SourceText]]) is not modelled, so user functions also
     // get the implementation-defined NativeFunction form.
     Ok(state.handle_scope(|scope| {
         let name_key = vm.known().strings.name.get_handle(heap, &scope);
-        let name = match Object::get_own_property_ordinary(
+        let name = match BaseObject::get_own_property_ordinary(
             heap,
             &scope,
             function,
-            scope.handle(name_key.as_tagged(heap).erase()),
+            scope.handle(name_key.get(heap).erase()),
         ) {
             Some(PropertyDescriptor::Data { value, .. }) => value
-                .as_tagged(heap)
+                .get(heap)
                 .get_as::<DenseString>(heap)
                 .map(|s| s.to_rust_string(heap)),
             _ => None,
@@ -131,7 +130,7 @@ fn function_to_string<'a>(
             None => "function () { [native code] }".to_string(),
         };
         DenseString::from_utf8(heap, &scope, &source)
-            .as_tagged(heap)
+            .get(heap)
             .erase()
     }))
 }
@@ -143,12 +142,12 @@ fn function_call<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let function = call.receiver;
-    if !function.as_tagged(heap).is_callable(heap) {
+    if !function.get(heap).is_callable(heap) {
         bail!(heap, state, VmError::InvalidOperandType);
     }
     // the arguments are already exactly (thisArg, ...args)
@@ -174,25 +173,25 @@ fn function_apply<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let function = call.receiver;
-    if !function.as_tagged(heap).is_callable(heap) {
+    if !function.get(heap).is_callable(heap) {
         bail!(heap, state, VmError::InvalidOperandType);
     }
     let this_arg = args.get_handle(heap, 0);
     let arg_array = args.get_handle(heap, 1);
     state.handle_scope(|scope| {
-        let elements = if arg_array.as_tagged(heap).is_nullish(heap) {
+        let elements = if arg_array.get(heap).is_nullish(heap) {
             Vec::new()
         } else {
             create_list_from_array_like(vm, heap, state, &scope, arg_array)?
         };
         let mut call_args = Vec::with_capacity(elements.len() + 1);
-        call_args.push(this_arg.as_tagged(heap));
-        call_args.extend(elements.iter().map(|element| element.as_tagged(heap)));
+        call_args.push(this_arg.get(heap));
+        call_args.extend(elements.iter().map(|element| element.get(heap)));
         let call_args = scope.stage(&call_args);
         let result = match HostCtx::enter(
             vm,
@@ -206,7 +205,7 @@ fn function_apply<'a>(
             Ok(result) => scope.handle(result),
             Err(err) => return Err(err),
         };
-        Ok(result.as_tagged(heap).erase())
+        Ok(result.get(heap))
     })
 }
 
@@ -218,17 +217,17 @@ fn create_list_from_array_like<'s>(
     heap: &mut Heap,
     state: &ThreadState,
     scope: &'s HandleScope<'_>,
-    object: Handle<'_, Value>,
-) -> Result<Vec<Handle<'s, Value>>> {
-    if object.as_tagged(heap).is_primitive(heap) {
+    object: Handle<'_, Dynamic>,
+) -> Result<Vec<Handle<'s, Dynamic>>> {
+    if object.get(heap).is_primitive(heap) {
         bail!(heap, state, VmError::CreateListFromArrayLikeNonObject);
     }
-    let length = Object::length_of_array_like(vm, heap, state, scope, object)?;
+    let length = BaseObject::length_of_array_like(vm, heap, state, scope, object)?;
     let mut elements = Vec::with_capacity(length as usize);
     for index in 0..length {
-        let index = scope.handle(Smi::new(index as i64).into_tagged());
-        let key = scope.handle(Object::to_property_key(vm, heap, state, index)?);
-        let element = scope.handle(Object::get_property(
+        let index = scope.handle(Smi::new(index as i64).into_value());
+        let key = scope.handle(BaseObject::to_property_key(vm, heap, state, index)?);
+        let element = scope.handle(BaseObject::get_property(
             vm,
             heap,
             state,
@@ -246,30 +245,30 @@ fn function_bind<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let target = call.receiver;
-    if !target.as_tagged(heap).is_callable(heap) {
+    if !target.get(heap).is_callable(heap) {
         bail!(heap, state, VmError::InvalidOperandType);
     }
     let this_arg = args.get_handle(heap, 0);
-    let prepend: Vec<Handle<'_, Value>> = (1..args.len())
+    let prepend: Vec<Handle<'_, Dynamic>> = (1..args.len())
         .map(|index| args.get_handle(heap, index))
         .collect();
     let bound_count = prepend.len();
     state.handle_scope(|scope| {
-        let Some(target_object) = target.as_tagged(heap).as_heap_object() else {
+        let Some(target_object) = target.get(heap).as_object() else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         let constructable = target_object.map(heap).kind().is_constructor();
         // BoundFunctionCreate: the [[Prototype]] is the target's
-        let prototype = scope.handle(target_object.as_ref().prototype(heap));
+        let prototype = scope.handle(target_object.map(heap).prototype.get(heap));
         let staged = scope.stage(
             &prepend
                 .iter()
-                .map(|value| value.as_tagged(heap))
+                .map(|value| value.get(heap))
                 .collect::<Vec<_>>(),
         );
         let bound_args = scope.handle(heap.new_array(&scope, staged));
@@ -279,12 +278,12 @@ fn function_bind<'a>(
             vm.known().bound_function_map.get(heap)
         });
         let slots = scope.stage(&[
-            target.as_tagged(heap),
-            this_arg.as_tagged(heap),
-            bound_args.as_tagged(heap).erase(),
+            target.get(heap),
+            this_arg.get(heap),
+            bound_args.get(heap).erase(),
         ]);
         let bound = scope.handle(heap.new_object(&scope, map, slots));
-        if let Err(err) = Object::set_prototype_ordinary(heap, &scope, bound, prototype) {
+        if let Err(err) = BaseObject::set_prototype_ordinary(heap, &scope, bound, prototype) {
             bail!(heap, state, err);
         }
         copy_bound_name_and_length(vm, heap, state, &scope, bound.erase(), target, bound_count)
@@ -301,26 +300,26 @@ fn copy_bound_name_and_length<'a>(
     heap: &'a mut Heap,
     state: &ThreadState,
     scope: &HandleScope<'_>,
-    bound: Handle<'_, Value>,
-    target: Handle<'_, Value>,
+    bound: Handle<'_, Dynamic>,
+    target: Handle<'_, Dynamic>,
     bound_count: usize,
-) -> vm_core::Result<Tagged<'a, Value>> {
-    let Some(bound_object) = scope.cast::<Object>(heap, bound.as_tagged(heap)) else {
+) -> vm_core::Result<Value<'a>> {
+    let Some(bound_object) = scope.cast::<BaseObject>(heap, bound.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
     let length_key = vm.known().strings.length.get_handle(heap, scope);
     let mut length = 0.0;
     // TODO: HasOwnProperty must run the getOwnPropertyDescriptor trap when the
     // target is a proxy; this reads its ordinary own descriptor instead.
-    let has_length = Object::get_own_property_ordinary(
+    let has_length = BaseObject::get_own_property_ordinary(
         heap,
         scope,
         target,
-        scope.handle(length_key.as_tagged(heap).erase()),
+        scope.handle(length_key.get(heap).erase()),
     )
     .is_some();
     if has_length {
-        let target_length = match Object::get_property(
+        let target_length = match BaseObject::get_property(
             vm,
             heap,
             state,
@@ -329,7 +328,7 @@ fn copy_bound_name_and_length<'a>(
             Ok(value) => scope.handle(value),
             Err(err) => return Err(err),
         };
-        if let Some(number) = target_length.as_tagged(heap).as_number(heap) {
+        if let Some(number) = target_length.get(heap).as_number(heap) {
             // ToIntegerOrInfinity, then the bound arguments are subtracted
             length = if number.is_nan() { 0.0 } else { number.trunc() };
             if length != f64::INFINITY {
@@ -338,7 +337,7 @@ fn copy_bound_name_and_length<'a>(
         }
     }
     let length_value = scope.handle(heap.new_number(length));
-    Object::define_own_property_ordinary(
+    BaseObject::define_own_property_ordinary(
         heap,
         scope,
         bound_object,
@@ -346,7 +345,7 @@ fn copy_bound_name_and_length<'a>(
         PropertyDescriptor::non_enumerable(length_value.erase()),
     );
     let name_key = vm.known().strings.name.get_handle(heap, scope);
-    let target_name = match Object::get_property(
+    let target_name = match BaseObject::get_property(
         vm,
         heap,
         state,
@@ -356,17 +355,17 @@ fn copy_bound_name_and_length<'a>(
         Err(err) => return Err(err),
     };
     // SetFunctionName(F, targetName, "bound"); a non-string name adds nothing
-    let name = match target_name.as_tagged(heap).get_as::<DenseString>(heap) {
+    let name = match target_name.get(heap).get_as::<DenseString>(heap) {
         Some(name) => format!("bound {}", name.to_rust_string(heap)),
         None => "bound ".to_string(),
     };
     let name = DenseString::from_utf8(heap, scope, &name);
-    Object::define_own_property_ordinary(
+    BaseObject::define_own_property_ordinary(
         heap,
         scope,
         bound_object,
         name_key,
         PropertyDescriptor::non_enumerable(name.erase()),
     );
-    Ok(bound.as_tagged(heap).erase())
+    Ok(bound.get(heap))
 }

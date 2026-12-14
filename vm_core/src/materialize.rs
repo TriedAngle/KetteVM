@@ -11,15 +11,14 @@
 use crate::SourceUnit;
 
 use crate::{
-    Atom, CallableInfoInit, CallableInfoObject, Code, CodeInit, ContextObject, DenseString,
-    FeedbackVector, FeedbackVectorInit, FixedArray, FixedByteArray, FunctionKind, Handle,
-    HandleScope, HandleSlice, HandlerEntryInit, HandlerTable, HandlerTableInit, Heap, Object,
-    RuntimeId, ScopeInfo, ScopeInfoInit, Smi, StringData, ThreadState, Utf8String, VM, Value,
-    decode_wtf8, mode_from_strict,
+    Atom, BaseObject, CallableInfoInit, CallableInfoObject, Code, CodeInit, ContextObject,
+    DenseString, Dynamic, FeedbackVector, FeedbackVectorInit, FixedArray, FixedByteArray,
+    FunctionKind, Handle, HandleScope, HandleSlice, HandlerEntryInit, HandlerTable,
+    HandlerTableInit, Heap, RuntimeId, ScopeInfo, ScopeInfoInit, Smi, StringData, ThreadState,
+    Utf8String, VM, decode_wtf8, mode_from_strict,
 };
 use bytecode::{AtomSwitchTable, CallableKind, Constant, FunctionId, Program};
 
-/// Namespace for turning compiled programs into VM heap objects.
 pub struct Materialize;
 
 impl Materialize {
@@ -32,7 +31,7 @@ impl Materialize {
         runtime: RuntimeId,
         context: Handle<'s, ContextObject>,
         unit: Option<&SourceUnit>,
-    ) -> (Handle<'s, Object>, Option<Handle<'s, FixedArray>>) {
+    ) -> (Handle<'s, BaseObject>, Option<Handle<'s, FixedArray>>) {
         let _span = trace::info_span!("vm::materialize").entered();
         let unit_id = unit.map_or(0, |unit| unit.id);
         let mut infos: Vec<Option<Handle<'s, CallableInfoObject>>> =
@@ -49,13 +48,10 @@ impl Materialize {
             unit_id,
         );
         let callables = if unit.is_some() {
-            let callables = heap.allocate_hole_array(program.len());
-            let callables = callables.as_handle(scope);
+            let callables = heap.allocate_hole_array(program.len()).as_handle(scope);
             for (fid, info) in infos.iter().enumerate() {
                 if let Some(info) = info {
-                    callables
-                        .as_tagged(heap)
-                        .set(heap, fid, info.as_tagged(heap).erase());
+                    callables.get(heap).set(heap, fid, info.get(heap).erase());
                 }
             }
             Some(callables)
@@ -64,10 +60,7 @@ impl Materialize {
         };
 
         let map = heap.known().function_map.get_handle(heap, scope);
-        let slots = scope.stage(&[
-            info.as_tagged(heap).erase(),
-            context.as_tagged(heap).erase(),
-        ]);
+        let slots = scope.stage(&[info.get(heap).erase(), context.get(heap).erase()]);
         let object = heap.new_object(scope, map, slots).as_handle(scope);
         (object, callables)
     }
@@ -92,12 +85,12 @@ fn materialize_function<'s>(
     let function = program.function(fid);
 
     let constants = program.constants(function);
-    let mut materialized: Vec<Handle<'s, Value>> = Vec::with_capacity(constants.len());
+    let mut materialized: Vec<Handle<'s, Dynamic>> = Vec::with_capacity(constants.len());
     for constant in constants {
         let value = match constant {
             Constant::String(bytes) => intern(heap, state, scope, vm, bytes).erase(),
             Constant::Utf8String(bytes) => match Utf8String::from_bytes(heap, scope, bytes) {
-                Some(text) => scope.handle(text.as_tagged(heap).erase()),
+                Some(text) => text.erase(),
                 None => intern(heap, state, scope, vm, bytes).erase(),
             },
             Constant::Bytes(bytes) => heap
@@ -107,7 +100,7 @@ fn materialize_function<'s>(
                 let name = intern(heap, state, scope, vm, bytes);
                 Atom::intern(heap, scope, name).erase()
             }
-            Constant::Smi(v) => scope.handle(Smi::new(*v)),
+            Constant::Smi(v) => scope.handle(Smi::new(*v).into_value()),
             Constant::Float(f) => scope.handle(heap.new_number(*f)),
             Constant::Callable(child) => {
                 let info = materialize_function(
@@ -116,7 +109,7 @@ fn materialize_function<'s>(
                 info.erase()
             }
             Constant::ScopeInfo(layout) => {
-                let names: Vec<Handle<'s, Value>> = layout
+                let names: Vec<Handle<'s, Dynamic>> = layout
                     .locals
                     .iter()
                     .map(|local| intern(heap, state, scope, vm, &local.name).erase())
@@ -134,12 +127,12 @@ fn materialize_function<'s>(
                 .erase()
             }
             Constant::GlobalDeclarations(decls) => {
-                let mut values: Vec<Handle<'s, Value>> = Vec::new();
-                values.push(scope.handle(Smi::new(decls.vars.len() as i64)));
+                let mut values: Vec<Handle<'s, Dynamic>> = Vec::new();
+                values.push(scope.handle(Smi::new(decls.vars.len() as i64).into_value()));
                 for name in &decls.vars {
                     values.push(intern(heap, state, scope, vm, name).erase());
                 }
-                values.push(scope.handle(Smi::new(decls.funcs.len() as i64)));
+                values.push(scope.handle(Smi::new(decls.funcs.len() as i64).into_value()));
                 for decl in &decls.funcs {
                     values.push(intern(heap, state, scope, vm, &decl.name).erase());
                 }
@@ -172,11 +165,11 @@ fn materialize_function<'s>(
                 .erase(),
             Constant::GlobalObject => heap.known().global_object.get_handle(heap, scope).erase(),
             Constant::SwitchTable(table) => {
-                let mut values: Vec<Handle<'s, Value>> =
+                let mut values: Vec<Handle<'s, Dynamic>> =
                     Vec::with_capacity(table.targets.len() + 1);
-                values.push(scope.handle(Smi::new(table.min)));
+                values.push(scope.handle(Smi::new(table.min).into_value()));
                 for &target in table.targets.iter() {
-                    values.push(scope.handle(Smi::new(target as i64)));
+                    values.push(scope.handle(Smi::new(target as i64).into_value()));
                 }
                 heap.allocate_handle::<FixedArray>(scope.stage_handles(&values), scope)
                     .erase()
@@ -223,9 +216,8 @@ fn materialize_function<'s>(
     );
     #[cfg(feature = "jit")]
     if let Some(entry) = vm.jit().new_entry() {
-        info.as_tagged(heap).attach_jit_entry(entry);
-        // Safety: entries are VM-owned and live until teardown.
-        unsafe { entry.as_ref() }.attach_info(info.as_tagged(heap));
+        info.get(heap).attach_jit_entry(entry);
+        unsafe { entry.as_ref() }.attach_info(info.get(heap));
     }
     if function.feedback_count > 0 {
         let feedback = heap.allocate_handle::<FeedbackVector>(
@@ -234,7 +226,7 @@ fn materialize_function<'s>(
             },
             scope,
         );
-        info.as_tagged(heap).set_feedback(heap, feedback);
+        info.get(heap).set_feedback(heap, feedback);
     }
     let name: Option<Handle<'s, DenseString>> = program
         .name(function)
@@ -250,9 +242,9 @@ fn materialize_function<'s>(
         CallableKind::DerivedClassConstructor => FunctionKind::DerivedClassConstructor,
         CallableKind::DefaultDerivedConstructor => FunctionKind::DefaultDerivedConstructor,
     };
-    info.as_tagged(heap).set_metadata_full(
+    info.get(heap).set_metadata_full(
         heap,
-        name.map(|h| h.as_tagged(heap).erase()),
+        name.map(|h| h.get(heap).erase()),
         function.arity as usize,
         function.length as usize,
         kind,
@@ -276,17 +268,17 @@ fn materialize_atom_switch<'s>(
         .map(|(name, &target)| {
             let name = intern(heap, state, scope, vm, name);
             let atom = Atom::intern(heap, scope, name);
-            (atom.as_tagged(heap).as_ref().id(), target)
+            (atom.get(heap).id(), target)
         })
         .collect();
     entries.sort_by_key(|(id, _)| *id);
     let min = entries.first().map_or(0, |(id, _)| *id);
     let max = entries.last().map_or(0, |(id, _)| *id);
     let range = max.saturating_sub(min) as usize + 1;
-    let mut values: Vec<Handle<'s, Value>> = Vec::new();
+    let mut values: Vec<Handle<'s, Dynamic>> = Vec::new();
     if range <= 1024 && range <= entries.len().saturating_mul(4) {
         values.reserve(range + 2);
-        values.push(scope.handle(Smi::new(min as i64)));
+        values.push(scope.handle(Smi::new(min as i64).into_value()));
         let mut at = 0;
         for offset in 0..range {
             let target = if at < entries.len() && entries[at].0 == min + offset as u32 {
@@ -296,17 +288,17 @@ fn materialize_atom_switch<'s>(
             } else {
                 default
             };
-            values.push(scope.handle(Smi::new(target as i64)));
+            values.push(scope.handle(Smi::new(target as i64).into_value()));
         }
-        values.push(scope.handle(Smi::new(default as i64)));
+        values.push(scope.handle(Smi::new(default as i64).into_value()));
     } else {
         values.reserve(entries.len() * 2 + 3);
-        values.push(scope.handle(Smi::new(-1)));
-        values.push(scope.handle(Smi::new(entries.len() as i64)));
-        values.push(scope.handle(Smi::new(default as i64)));
+        values.push(scope.handle(Smi::new(-1).into_value()));
+        values.push(scope.handle(Smi::new(entries.len() as i64).into_value()));
+        values.push(scope.handle(Smi::new(default as i64).into_value()));
         for (id, target) in entries {
-            values.push(scope.handle(Smi::new(id as i64)));
-            values.push(scope.handle(Smi::new(target as i64)));
+            values.push(scope.handle(Smi::new(id as i64).into_value()));
+            values.push(scope.handle(Smi::new(target as i64).into_value()));
         }
     }
     heap.allocate_handle::<FixedArray>(scope.stage_handles(&values), scope)

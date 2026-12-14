@@ -49,11 +49,11 @@ impl Compiler for KetteCompiler {
 }
 
 pub trait VmEval {
-    fn eval<C: Compiler>(&self, source: &str) -> Result<Value, ScriptError>;
+    fn eval<C: Compiler>(&self, source: &str) -> Result<RawValue, ScriptError>;
 }
 
 impl VmEval for VM {
-    fn eval<C: Compiler>(&self, source: &str) -> Result<Value, ScriptError> {
+    fn eval<C: Compiler>(&self, source: &str) -> Result<RawValue, ScriptError> {
         let mut thread = self.attach();
         thread.eval::<C>(source)
     }

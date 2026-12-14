@@ -1,21 +1,20 @@
 use crate::{
-    Atom, DETAILS_ACCESSOR, DETAILS_DATA, EdgeVisitable, GcSlot, Handle, HandleScope, Header, Heap,
-    HeapObject, Map, MapInit, MapKind, NumberDictionary, Object, ObjectKind, SlotFlags, SlotName,
-    Smi, StringRef, Tagged, Value, Visitor,
+    Atom, BaseObject, DETAILS_ACCESSOR, DETAILS_DATA, Dynamic, EdgeVisitable, GcObject, GcSlot,
+    Handle, HandleScope, Header, Heap, HeapObject, HeapRef, Map, MapInit, MapKind, Name,
+    NumberDictionary, ObjectKind, SlotFlags, SlotName, Smi, StringRef, Value, Visitor,
 };
 use core::alloc::Layout;
 
 /// Sparse named-property store: open-addressing table keyed by `SlotName`.
-/// Entries are `[key | value | details | order]`; `order` is the creation
-/// sequence used by `[[OwnPropertyKeys]]`, and re-added names move to the end.
+/// Entries are `[key | value | details | order]`.
 #[repr(C)]
 pub struct NameDictionary {
     pub header: Header,
-    pub capacity: GcSlot<Smi>,
+    pub capacity: Smi,
     pub nof: GcSlot<Smi>,
     pub nod: GcSlot<Smi>,
     pub next_order: GcSlot<Smi>,
-    pub entries: [GcSlot<Value>; 0],
+    pub entries: [GcSlot<Dynamic>; 0],
 }
 
 pub const NAME_ENTRY_WORDS: usize = 4;
@@ -27,7 +26,7 @@ pub struct NameDictionaryInit {
 impl NameDictionary {
     pub fn layout_for(capacity: usize) -> Layout {
         let entries =
-            Layout::array::<GcSlot<Value>>(capacity * NAME_ENTRY_WORDS).expect("entries layout");
+            Layout::array::<GcSlot<Dynamic>>(capacity * NAME_ENTRY_WORDS).expect("entries layout");
         Layout::new::<Self>()
             .extend(entries)
             .expect("name dictionary layout")
@@ -35,7 +34,7 @@ impl NameDictionary {
     }
 
     pub fn capacity(&self) -> usize {
-        self.capacity.to_smi_unchecked().value() as usize
+        self.capacity.value() as usize
     }
 
     pub fn nof(&self) -> usize {
@@ -50,39 +49,37 @@ impl NameDictionary {
         self.next_order.to_smi_unchecked().value() as usize
     }
 
-    fn entry_ptr(&self, entry: usize) -> *mut GcSlot<Value> {
+    fn entry_ptr(&self, entry: usize) -> *mut GcSlot<Dynamic> {
         debug_assert!(entry < self.capacity());
-        unsafe { self.entries.as_ptr().add(entry * NAME_ENTRY_WORDS) as *mut GcSlot<Value> }
+        unsafe { self.entries.as_ptr().add(entry * NAME_ENTRY_WORDS) as *mut GcSlot<Dynamic> }
     }
 
-    fn key_slot(&self, entry: usize) -> &GcSlot<Value> {
+    fn key_slot(&self, entry: usize) -> &GcSlot<Dynamic> {
         unsafe { &*self.entry_ptr(entry) }
     }
 
-    pub fn value_slot(&self, entry: usize) -> &GcSlot<Value> {
+    pub fn value_slot(&self, entry: usize) -> &GcSlot<Dynamic> {
         unsafe { &*self.entry_ptr(entry).add(1) }
     }
 
-    fn details_slot(&self, entry: usize) -> &GcSlot<Value> {
+    fn details_slot(&self, entry: usize) -> &GcSlot<Dynamic> {
         unsafe { &*self.entry_ptr(entry).add(2) }
     }
 
-    fn order_slot(&self, entry: usize) -> &GcSlot<Value> {
+    fn order_slot(&self, entry: usize) -> &GcSlot<Dynamic> {
         unsafe { &*self.entry_ptr(entry).add(3) }
     }
 
-    fn entry_slots(&self) -> &[GcSlot<Value>] {
+    fn entry_slots(&self) -> &[GcSlot<Dynamic>] {
         let len = self.capacity() * NAME_ENTRY_WORDS;
-        // Safety: the inline storage holds exactly `capacity * ENTRY_WORDS`
-        // slots.
         unsafe { core::slice::from_raw_parts(self.entries.as_ptr(), len) }
     }
 
-    fn key_word<'a>(&self, heap: &'a Heap, entry: usize) -> Tagged<'a, Value> {
+    fn key_word<'a>(&self, heap: &'a Heap, entry: usize) -> Value<'a> {
         self.key_slot(entry).get(heap)
     }
 
-    pub fn value_at<'a>(&self, heap: &'a Heap, entry: usize) -> Tagged<'a, Value> {
+    pub fn value_at<'a>(&self, heap: &'a Heap, entry: usize) -> Value<'a> {
         self.value_slot(entry).get(heap)
     }
 
@@ -101,7 +98,7 @@ impl NameDictionary {
         self.details_at(heap, entry) & DETAILS_ACCESSOR != 0
     }
 
-    pub fn key_at<'a>(&self, heap: &'a Heap, entry: usize) -> Option<Tagged<'a, SlotName>> {
+    pub fn key_at<'a>(&self, heap: &'a Heap, entry: usize) -> Option<Name<'a>> {
         let key = self.key_word(heap, entry);
         if key == heap.known().undefined.get(heap) || key == heap.known().the_hole.get(heap) {
             None
@@ -110,7 +107,7 @@ impl NameDictionary {
         }
     }
 
-    fn hash(heap: &Heap, key: Tagged<'_, SlotName>) -> u32 {
+    fn hash(heap: &Heap, key: Name<'_>) -> u32 {
         let word = key.erase();
         if let Some(i) = word.to_i64() {
             return Self::mix(i as u64);
@@ -126,7 +123,6 @@ impl NameDictionary {
         if let Some(atom) = word.get_as::<Atom>(heap) {
             return Self::mix(atom.name(heap).hash(heap) as u64);
         }
-        // Symbols compare by identity; one bucket keeps the hash stable.
         0
     }
 
@@ -137,8 +133,7 @@ impl NameDictionary {
         (h >> 32) as u32
     }
 
-    /// Probe for `key`; `None` when absent.
-    pub fn find(&self, heap: &Heap, key: Tagged<'_, SlotName>) -> Option<usize> {
+    pub fn find(&self, heap: &Heap, key: Name<'_>) -> Option<usize> {
         let capacity = self.capacity();
         let mask = capacity - 1;
         let mut entry = (Self::hash(heap, key) as usize) & mask;
@@ -156,7 +151,7 @@ impl NameDictionary {
         }
     }
 
-    fn find_insertion(&self, heap: &Heap, key: Tagged<'_, SlotName>) -> usize {
+    fn find_insertion(&self, heap: &Heap, key: Name<'_>) -> usize {
         let capacity = self.capacity();
         let mask = capacity - 1;
         let hole = heap.known().the_hole.get(heap);
@@ -188,75 +183,67 @@ impl NameDictionary {
         nof + needed_free <= capacity
     }
 
-    /// Overwrite the value/details of an existing entry.
-    pub fn set_entry(&self, heap: &Heap, entry: usize, value: Tagged<'_, Value>, details: i64) {
-        let host = self.tagged(heap);
-        self.value_slot(entry).set(heap, host, value);
+    pub fn set_entry(&self, heap: &Heap, entry: usize, value: Value<'_>, details: i64) {
+        self.value_slot(entry).set(heap, self, value);
         self.details_slot(entry)
-            .set(heap, host, Smi::new(details).into_tagged());
+            .set(heap, self, Smi::new(details).into_value());
     }
 
-    /// Insert or overwrite `key`; returns the table to install.
     pub fn insert<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
         dict: &Handle<'s, NameDictionary>,
         key: Handle<'_, SlotName>,
-        value: Handle<'_, Value>,
+        value: Handle<'_, Dynamic>,
         details: i64,
     ) -> Handle<'s, NameDictionary> {
         let current = *dict;
-        if let Some(entry) = current.as_tagged(heap).find(heap, key.as_tagged(heap)) {
+        if let Some(entry) = current.get(heap).find(heap, key.get(heap)) {
             current
-                .as_tagged(heap)
-                .set_entry(heap, entry, value.as_tagged(heap), details);
+                .get(heap)
+                .set_entry(heap, entry, value.get(heap), details);
             return current;
         }
         let table = Self::ensure_capacity(heap, scope, &current);
         {
-            let t = table.as_tagged(heap);
-            let entry = t.find_insertion(heap, key.as_tagged(heap));
-            let host = t.tagged(heap);
+            let t = table.get(heap);
+            let entry = t.find_insertion(heap, key.get(heap));
             let reused_tombstone = t.key_word(heap, entry) == heap.known().the_hole.get(heap);
-            t.key_slot(entry)
-                .set(heap, host, key.as_tagged(heap).erase());
-            t.value_slot(entry).set(heap, host, value.as_tagged(heap));
+            t.key_slot(entry).set(heap, t, key.get(heap).erase());
+            t.value_slot(entry).set(heap, t, value.get(heap));
             t.details_slot(entry)
-                .set(heap, host, Smi::new(details).into_tagged());
+                .set(heap, t, Smi::new(details).into_value());
             let order = t.next_order();
             t.order_slot(entry)
-                .set(heap, host, Smi::new(order as i64).into_tagged());
-            t.next_order.set(heap, host, Smi::new((order + 1) as i64));
+                .set(heap, t, Smi::new(order as i64).into_value());
+            t.next_order.set_smi(Smi::new((order + 1) as i64));
             let nof = t.nof() + 1;
-            t.nof.set(heap, host, Smi::new(nof as i64));
+            t.nof.set_smi(Smi::new(nof as i64));
             if reused_tombstone {
-                t.nod.set(heap, host, Smi::new((t.nod() - 1) as i64));
+                t.nod.set_smi(Smi::new((t.nod() - 1) as i64));
             }
         }
         table
     }
 
-    /// Remove `key` if present (tombstone; no shrink).
-    pub fn delete(&self, heap: &Heap, key: Tagged<'_, SlotName>) -> bool {
+    pub fn delete(&self, heap: &Heap, key: Name<'_>) -> bool {
         let Some(entry) = self.find(heap, key) else {
             return false;
         };
-        let host = self.tagged(heap);
         let hole = heap.known().the_hole.get(heap).erase();
-        self.key_slot(entry).set(heap, host, hole);
-        self.value_slot(entry).set(heap, host, hole);
-        self.details_slot(entry).set(heap, host, hole);
-        self.order_slot(entry).set(heap, host, hole);
-        self.nof.set(heap, host, Smi::new((self.nof() - 1) as i64));
-        self.nod.set(heap, host, Smi::new((self.nod() + 1) as i64));
+        self.key_slot(entry).set(heap, self, hole);
+        self.value_slot(entry).set(heap, self, hole);
+        self.details_slot(entry).set(heap, self, hole);
+        self.order_slot(entry).set(heap, self, hole);
+        self.nof.set_smi(Smi::new((self.nof() - 1) as i64));
+        self.nod.set_smi(Smi::new((self.nod() + 1) as i64));
         true
     }
 
-    /// Iterate live entries in slot order, with their creation order.
     pub fn for_each_entry<'a>(
         &self,
         heap: &'a Heap,
-        mut f: impl FnMut(Tagged<'a, SlotName>, Tagged<'a, Value>, i64, usize),
+        mut f: impl FnMut(Name<'a>, Value<'a>, i64, usize),
     ) {
         for entry in 0..self.capacity() {
             let Some(key) = self.key_at(heap, entry) else {
@@ -276,71 +263,56 @@ impl NameDictionary {
         scope: &'s HandleScope<'_>,
         original: &Handle<'s, NameDictionary>,
     ) -> Handle<'s, NameDictionary> {
-        let source = scope.handle(original.as_tagged(heap));
-        let capacity = source.as_tagged(heap).capacity();
+        let source = scope.handle(original.get(heap));
+        let capacity = source.get(heap).capacity();
         let clone = heap.allocate_handle::<NameDictionary>(NameDictionaryInit { capacity }, scope);
-        let target = clone.as_tagged(heap);
-        let host = target.tagged(heap);
-        target
-            .nof
-            .set(heap, host, Smi::new(source.as_tagged(heap).nof() as i64));
-        target
-            .nod
-            .set(heap, host, Smi::new(source.as_tagged(heap).nod() as i64));
-        target.next_order.set(
-            heap,
-            host,
-            Smi::new(source.as_tagged(heap).next_order() as i64),
-        );
+        let target = clone.get(heap);
+        let src = source.get(heap);
+        target.nof.set_smi(Smi::new(src.nof() as i64));
+        target.nod.set_smi(Smi::new(src.nod() as i64));
+        target.next_order.set_smi(Smi::new(src.next_order() as i64));
         for entry in 0..capacity {
-            target.key_slot(entry).set(
-                heap,
-                host,
-                source.as_tagged(heap).key_slot(entry).get(heap),
-            );
+            target
+                .key_slot(entry)
+                .set(heap, target, src.key_slot(entry).get(heap));
             target
                 .value_slot(entry)
-                .set(heap, host, source.as_tagged(heap).value_at(heap, entry));
+                .set(heap, target, src.value_at(heap, entry));
             target.details_slot(entry).set(
                 heap,
-                host,
-                Smi::new(source.as_tagged(heap).details_at(heap, entry)).into_tagged(),
+                target,
+                Smi::new(src.details_at(heap, entry)).into_value(),
             );
-            target.order_slot(entry).set(
-                heap,
-                host,
-                source.as_tagged(heap).order_slot(entry).get(heap),
-            );
+            target
+                .order_slot(entry)
+                .set(heap, target, src.order_slot(entry).get(heap));
         }
         clone
     }
 
-    fn rehash_into(&self, heap: &Heap, new: Tagged<'_, NameDictionary>) {
+    fn rehash_into(&self, heap: &Heap, new: HeapRef<'_, NameDictionary>) {
         for entry in 0..self.capacity() {
             let Some(key) = self.key_at(heap, entry) else {
                 continue;
             };
             let target = new.find_insertion(heap, key);
-            let host = new.tagged(heap);
-            new.key_slot(target).set(heap, host, key.erase());
+            new.key_slot(target).set(heap, new, key.erase());
             new.value_slot(target)
-                .set(heap, host, self.value_at(heap, entry));
+                .set(heap, new, self.value_at(heap, entry));
             new.details_slot(target).set(
                 heap,
-                host,
-                Smi::new(self.details_at(heap, entry)).into_tagged(),
+                new,
+                Smi::new(self.details_at(heap, entry)).into_value(),
             );
             new.order_slot(target).set(
                 heap,
-                host,
-                Smi::new(self.order_at(heap, entry) as i64).into_tagged(),
+                new,
+                Smi::new(self.order_at(heap, entry) as i64).into_value(),
             );
         }
-        let host = new.tagged(heap);
-        new.nof.set(heap, host, Smi::new(self.nof() as i64));
-        new.nod.set(heap, host, Smi::new(0));
-        new.next_order
-            .set(heap, host, Smi::new(self.next_order() as i64));
+        new.nof.set_smi(Smi::new(self.nof() as i64));
+        new.nod.set_smi(Smi::new(0));
+        new.next_order.set_smi(Smi::new(self.next_order() as i64));
     }
 
     pub fn ensure_capacity<'s>(
@@ -348,32 +320,29 @@ impl NameDictionary {
         scope: &'s HandleScope<'_>,
         dict: &Handle<'s, NameDictionary>,
     ) -> Handle<'s, NameDictionary> {
-        if dict.as_tagged(heap).has_sufficient_capacity(1) {
+        if dict.get(heap).has_sufficient_capacity(1) {
             return *dict;
         }
-        let nof = dict.as_tagged(heap).nof();
+        let nof = dict.get(heap).nof();
         let fresh = heap.allocate_handle::<NameDictionary>(
             NameDictionaryInit {
                 capacity: Self::compute_capacity(nof + 1),
             },
             scope,
         );
-        dict.as_tagged(heap)
-            .rehash_into(heap, fresh.as_tagged(heap));
+        dict.get(heap).rehash_into(heap, fresh.get(heap));
         fresh
     }
 
-    /// Migrate a fast-properties object to a `NameDictionary` backing store.
-    /// Returns the old map so the caller can invalidate dependent prototype chains.
     pub fn migrate_object<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
-        receiver: Handle<'_, Object>,
+        receiver: Handle<'_, BaseObject>,
     ) -> Handle<'s, Map> {
         let (old_map, kind, prototype, rows) = {
-            let obj = receiver.as_tagged(heap);
+            let obj = receiver.get(heap);
             let map = obj.map(heap);
-            let rows: Vec<(Handle<'_, SlotName>, SlotFlags, Handle<'_, Value>)> = map
+            let rows: Vec<(Handle<'_, SlotName>, SlotFlags, Handle<'_, Dynamic>)> = map
                 .descriptors()
                 .iter()
                 .map(|d| {
@@ -411,14 +380,19 @@ impl NameDictionary {
             dict = Self::insert(heap, scope, &dict, *name, *value, flags.bits() as i64);
         }
         let slots = heap.allocate_hole_array(1).as_handle(scope);
-        slots
-            .as_tagged(heap)
-            .set(heap, 0, dict.as_tagged(heap).erase());
-        let obj = receiver.as_tagged(heap);
-        let host = obj.erase();
-        obj.slots.set(heap, host, slots.as_tagged(heap));
-        obj.header.set_map(heap, host, map.as_tagged(heap));
+        slots.get(heap).set(heap, 0, dict.get(heap).erase());
+        let obj = receiver.get(heap);
+        obj.slots.set(heap, obj, slots.get(heap));
+        obj.header.set_map(heap, obj, map.get(heap));
         old_map
+    }
+}
+
+unsafe impl GcObject for NameDictionary {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::NameDictionary as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
     }
 }
 
@@ -431,26 +405,20 @@ impl HeapObject for NameDictionary {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        let host = self.tagged(heap);
         self.header
             .map
-            .init(heap.known().name_dictionary_map.get(heap));
-        self.capacity
-            .set(heap, host, Smi::new(config.capacity as i64));
-        self.nof.set(heap, host, Smi::new(0));
-        self.nod.set(heap, host, Smi::new(0));
-        self.next_order.set(heap, host, Smi::new(0));
+            .init_value(heap.known().name_dictionary_map.get(heap));
+        self.capacity = Smi::new(config.capacity as i64);
+        self.nof.set_smi(Smi::new(0));
+        self.nod.set_smi(Smi::new(0));
+        self.next_order.set_smi(Smi::new(0));
         let undefined = heap.known().undefined.get(heap).erase();
         for entry in 0..config.capacity {
-            self.key_slot(entry).set(heap, host, undefined);
-            self.value_slot(entry).set(heap, host, undefined);
-            self.details_slot(entry).set(heap, host, undefined);
-            self.order_slot(entry).set(heap, host, undefined);
+            self.key_slot(entry).set(heap, &*self, undefined);
+            self.value_slot(entry).set(heap, &*self, undefined);
+            self.details_slot(entry).set(heap, &*self, undefined);
+            self.order_slot(entry).set(heap, &*self, undefined);
         }
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
     }
 
     fn layout(&self) -> Layout {
@@ -461,10 +429,6 @@ impl HeapObject for NameDictionary {
 impl EdgeVisitable for NameDictionary {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
         visitor.visit_atomic(self.header.map.as_raw());
-        visitor.visit(self.capacity.as_raw());
-        visitor.visit(self.nof.as_raw());
-        visitor.visit(self.nod.as_raw());
-        visitor.visit(self.next_order.as_raw());
         for slot in self.entry_slots() {
             visitor.visit(slot.as_raw());
         }

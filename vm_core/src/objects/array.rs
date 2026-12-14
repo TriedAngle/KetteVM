@@ -1,17 +1,17 @@
 use crate::{
-    AtomicMaybeWeakGcSlot, EdgeVisitable, GcSlot, HandleSlice, Header, Heap, HeapObject,
-    HeapObjectRaw, MaybeWeak, MaybeWeakStore, ObjectKind, Smi, Tagged, Value, Visitor,
+    AtomicGcSlot, Dynamic, EdgeVisitable, GcObject, GcSlot, GcType, HandleSlice, Header, Heap,
+    HeapObject, HeapObjectRaw, MaybeWeak, MaybeWeakVal, ObjectKind, Smi, StrongPayload, Visitor,
 };
 use core::alloc::Layout;
 
 #[repr(C)]
-pub struct FixedArray<T = Value> {
+pub struct FixedArray<T: GcType = Dynamic> {
     pub header: Header,
-    pub size: GcSlot<Smi>,
+    pub size: Smi,
     pub values: [GcSlot<T>; 0],
 }
 
-impl<T: 'static> FixedArray<T> {
+impl<T: GcType> FixedArray<T> {
     pub fn layout_for(len: usize) -> Layout {
         let values_layout = Layout::array::<GcSlot<T>>(len).expect("values layout");
         Layout::new::<Self>()
@@ -20,40 +20,52 @@ impl<T: 'static> FixedArray<T> {
             .0
     }
 
+    #[inline(always)]
     pub fn len(&self) -> usize {
-        self.size.to_smi_unchecked().value() as usize
+        self.size.value() as usize
     }
 
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    #[inline(always)]
     pub fn data_ptr(&self) -> *mut GcSlot<T> {
         self.values.as_ptr() as *mut GcSlot<T>
     }
 
+    #[inline(always)]
     pub fn as_slice(&self) -> &[GcSlot<T>] {
         unsafe { core::slice::from_raw_parts(self.data_ptr(), self.len()) }
     }
 
+    #[inline(always)]
     pub fn element_slot(&self, i: usize) -> &GcSlot<T> {
         debug_assert!(i < self.len());
         unsafe { &*self.values.as_ptr().add(i) }
     }
 
-    pub fn at<'a>(&self, heap: &'a Heap, i: usize) -> Tagged<'a, T> {
+    #[inline(always)]
+    pub fn at<'a>(&self, heap: &'a Heap, i: usize) -> T::Anchored<'a> {
         self.element_slot(i).get(heap)
     }
 
-    pub fn set<'a>(&self, heap: &Heap, i: usize, v: impl Into<Tagged<'a, T>>)
-    where
-        T: 'a,
-    {
-        self.element_slot(i).set(heap, self.tagged(heap), v);
+    #[inline(always)]
+    pub fn set(&self, heap: &Heap, i: usize, v: T::Anchored<'_>) {
+        self.element_slot(i).set(heap, self, v);
     }
 }
 
-impl<T: 'static> HeapObject for FixedArray<T> {
+unsafe impl<T: GcType> GcObject for FixedArray<T> {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::FixedArray as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
+    }
+}
+
+impl<T: GcType> HeapObject for FixedArray<T> {
     const KIND: ObjectKind = ObjectKind::FixedArray;
     type Init<'a> = HandleSlice<'a>;
 
@@ -62,21 +74,14 @@ impl<T: 'static> HeapObject for FixedArray<T> {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        let host = self.tagged(heap);
         self.header
             .map
-            .set(heap, host, heap.known().array_map.get(heap));
-        self.size
-            .init_tagged(Tagged::<Smi>::from(Smi::new(config.len() as i64)));
+            .set(heap, &*self, heap.known().array_map.get(heap));
+        self.size = Smi::new(config.len() as i64);
         for (i, v) in config.iter().enumerate() {
-            // Safety: the caller stages words of the array's element type.
-            let v: Tagged<'_, T> = unsafe { v.as_tagged(heap).cast::<T>() };
-            self.element_slot(i).set(heap, host, v);
+            let decoded = unsafe { T::decode(v.raw(), heap) };
+            self.element_slot(i).set(heap, &*self, decoded);
         }
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
     }
 
     fn layout(&self) -> Layout {
@@ -84,32 +89,33 @@ impl<T: 'static> HeapObject for FixedArray<T> {
     }
 }
 
-/// A `FixedArray<Value>` filled with `the_hole`.
+/// A `FixedArray<Dynamic>` filled with `the_hole`.
 pub struct HoleArrayInit {
     pub len: usize,
 }
 
-impl HeapObjectRaw for FixedArray<Value> {
+impl HeapObjectRaw for FixedArray<Dynamic> {
     type RawInit<'a> = HoleArrayInit;
 
     fn layout_for_raw(config: &Self::RawInit<'_>) -> Layout {
-        FixedArray::<Value>::layout_for(config.len)
+        FixedArray::<Dynamic>::layout_for(config.len)
     }
 
+    #[inline(always)]
     fn init_raw_fields(&mut self, heap: &Heap, config: &Self::RawInit<'_>) {
-        self.header.map.init(heap.known().array_map.get(heap));
-        self.size.init_tagged(Smi::new(config.len as i64).into());
-        let fill = heap.known().the_hole.get(heap).raw().to_bits();
+        self.header.map.init_raw(heap.known().array_map.raw());
+        self.size = Smi::new(config.len as i64);
+        let fill = heap.known().the_hole.raw();
         for i in 0..config.len {
-            self.element_slot(i).as_raw().store_raw(fill);
+            self.element_slot(i).init_raw(fill);
         }
     }
 }
 
-impl<T: 'static> EdgeVisitable for FixedArray<T> {
+impl<T: GcType> EdgeVisitable for FixedArray<T> {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
         visitor.visit_atomic(self.header.map.as_raw());
-        let size = self.size.to_smi().value() as usize;
+        let size = self.len();
         for i in 0..size {
             visitor.visit(self.element_slot(i).as_raw());
         }
@@ -117,19 +123,24 @@ impl<T: 'static> EdgeVisitable for FixedArray<T> {
 }
 
 #[repr(C)]
-pub struct WeakFixedArray<T = Value> {
+pub struct WeakFixedArray<T: StrongPayload = Dynamic> {
     pub header: Header,
-    pub size: GcSlot<Smi>,
-    pub values: [AtomicMaybeWeakGcSlot<T>; 0],
+    pub size: Smi,
+    pub values: [AtomicGcSlot<MaybeWeak<T>>; 0],
 }
 
-pub struct WeakFixedArrayInit<'a, T = Value> {
-    pub values: &'a [Tagged<'a, MaybeWeak<T>>],
+// Safety: `size` is immutable after init and every element slot is atomic.
+unsafe impl<T: StrongPayload> Send for WeakFixedArray<T> {}
+unsafe impl<T: StrongPayload> Sync for WeakFixedArray<T> {}
+
+pub struct WeakFixedArrayInit<'a, T: StrongPayload = Dynamic> {
+    pub values: &'a [MaybeWeakVal<'a, T>],
 }
 
-impl<T: 'static> WeakFixedArray<T> {
+impl<T: StrongPayload> WeakFixedArray<T> {
     pub fn layout_for(len: usize) -> Layout {
-        let values_layout = Layout::array::<AtomicMaybeWeakGcSlot<T>>(len).expect("values layout");
+        let values_layout =
+            Layout::array::<AtomicGcSlot<MaybeWeak<T>>>(len).expect("values layout");
         Layout::new::<Self>()
             .extend(values_layout)
             .expect("weak array layout")
@@ -138,47 +149,50 @@ impl<T: 'static> WeakFixedArray<T> {
 
     #[inline(always)]
     pub fn len(&self) -> usize {
-        self.size.to_smi_unchecked().value() as usize
+        self.size.value() as usize
     }
 
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     #[inline(always)]
-    pub fn data_ptr(&self) -> *mut AtomicMaybeWeakGcSlot<T> {
-        self.values.as_ptr() as *mut AtomicMaybeWeakGcSlot<T>
+    pub fn data_ptr(&self) -> *mut AtomicGcSlot<MaybeWeak<T>> {
+        self.values.as_ptr() as *mut AtomicGcSlot<MaybeWeak<T>>
     }
 
     #[inline(always)]
-    pub fn as_slice(&self) -> &[AtomicMaybeWeakGcSlot<T>] {
+    pub fn as_slice(&self) -> &[AtomicGcSlot<MaybeWeak<T>>] {
         unsafe { core::slice::from_raw_parts(self.data_ptr(), self.len()) }
     }
 
     #[inline(always)]
-    pub fn element_slot(&self, i: usize) -> &AtomicMaybeWeakGcSlot<T> {
+    pub fn element_slot(&self, i: usize) -> &AtomicGcSlot<MaybeWeak<T>> {
         debug_assert!(i < self.len());
         unsafe { &*self.values.as_ptr().add(i) }
     }
 
     #[inline(always)]
-    pub fn get<'a>(&self, heap: &'a Heap, i: usize) -> Tagged<'a, MaybeWeak<T>> {
-        self.element_slot(i).get(heap)
+    pub fn get<'a>(&self, heap: &'a Heap, i: usize) -> MaybeWeakVal<'a, T> {
+        self.element_slot(i).get_relaxed(heap)
     }
 
-    /// Stores a strong or maybe-weak word, taking the barrier for live
-    /// references.
     #[inline]
-    pub fn set<'a, V>(&self, heap: &Heap, i: usize, v: V)
-    where
-        V: MaybeWeakStore<'a, T>,
-        T: 'a,
-    {
-        self.element_slot(i).set(heap, self.tagged(heap), v);
+    pub fn set(&self, heap: &Heap, i: usize, v: MaybeWeakVal<'_, T>) {
+        self.element_slot(i).set_relaxed(heap, self, v);
     }
 }
 
-impl<T: 'static> HeapObject for WeakFixedArray<T> {
+unsafe impl<T: StrongPayload> GcObject for WeakFixedArray<T> {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::FixedArray as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
+    }
+}
+
+impl<T: StrongPayload> HeapObject for WeakFixedArray<T> {
     const KIND: ObjectKind = ObjectKind::FixedArray;
     type Init<'a> = WeakFixedArrayInit<'a, T>;
 
@@ -187,17 +201,11 @@ impl<T: 'static> HeapObject for WeakFixedArray<T> {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        let host = self.tagged(heap);
-        self.header.map.init(heap.known().array_map.get(heap));
-        self.size
-            .set(heap, host, Smi::new(config.values.len() as i64));
+        self.header.map.init_value(heap.known().array_map.get(heap));
+        self.size = Smi::new(config.values.len() as i64);
         for (i, v) in config.values.iter().enumerate() {
-            self.element_slot(i).set(heap, host, *v);
+            self.element_slot(i).set_relaxed(heap, &*self, *v);
         }
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
     }
 
     fn layout(&self) -> Layout {
@@ -205,10 +213,10 @@ impl<T: 'static> HeapObject for WeakFixedArray<T> {
     }
 }
 
-impl<T: 'static> EdgeVisitable for WeakFixedArray<T> {
+impl<T: StrongPayload> EdgeVisitable for WeakFixedArray<T> {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
         visitor.visit_atomic(self.header.map.as_raw());
-        let size = self.size.to_smi().value() as usize;
+        let size = self.len();
         for i in 0..size {
             visitor.visit_atomic(self.element_slot(i).as_raw());
         }

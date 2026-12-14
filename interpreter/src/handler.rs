@@ -27,21 +27,21 @@ pub fn op_move(frame: Frame) {
 #[handler(LoadSmi)]
 pub fn op_load_smi(frame: Frame) {
     let imm = frame.signed::<0>();
-    let val = Smi::new(imm as i64).into_tagged();
+    let val = Smi::new(imm as i64).into_value();
     frame.set_acc(val);
     next!()
 }
 
 #[handler(LoadZero)]
 pub fn op_load_zero(frame: Frame) {
-    frame.set_acc(Smi::new(0).into_tagged());
+    frame.set_acc(Smi::new(0).into_value());
     next!()
 }
 
 #[handler(LoadNull)]
 pub fn op_load_null(frame: Frame) {
     let heap = frame.ctx().heap();
-    let val = roots.null.get(heap).erase();
+    let val = roots.null.get_value(heap);
     frame.set_acc(val);
     next!()
 }
@@ -58,7 +58,7 @@ pub fn op_load_constant(frame: Frame) {
 #[handler(LoadUndefined)]
 pub fn op_load_undefined(frame: Frame) {
     let heap = frame.ctx().heap();
-    let v = roots.undefined.get(heap).erase();
+    let v = roots.undefined.get_value(heap);
     frame.set_acc(v);
     next!()
 }
@@ -66,7 +66,7 @@ pub fn op_load_undefined(frame: Frame) {
 #[handler(LoadTrue)]
 pub fn op_load_true(frame: Frame) {
     let heap = frame.ctx().heap();
-    let v = roots.true_object.get(heap).erase();
+    let v = roots.true_object.get_value(heap);
     frame.set_acc(v);
     next!()
 }
@@ -74,7 +74,7 @@ pub fn op_load_true(frame: Frame) {
 #[handler(LoadFalse)]
 pub fn op_load_false(frame: Frame) {
     let heap = frame.ctx().heap();
-    let v = roots.false_object.get(heap).erase();
+    let v = roots.false_object.get_value(heap);
     frame.set_acc(v);
     next!()
 }
@@ -89,12 +89,12 @@ pub fn op_test_type(frame: Frame) {
             let heap = frame.ctx().heap_mut();
             let value = frame.regs().get(frame.signed::<0>(), heap);
             if value
-                .as_heap_object()
-                .is_some_and(|object| object.as_ref().is_array_exotic(heap))
+                .as_base_object(heap)
+                .is_some_and(|object| object.is_array_exotic(heap))
             {
                 return true;
             }
-            let Some(object) = value.as_heap_object() else {
+            let Some(object) = value.as_object() else {
                 return false;
             };
             let object = scope.handle(object);
@@ -104,12 +104,12 @@ pub fn op_test_type(frame: Frame) {
                 .into_array
                 .get_handle(heap, &scope)
                 .erase();
-            Object::has_property(vm, heap, state, object.erase(), name).unwrap_or(false)
+            BaseObject::has_property(vm, heap, state, object.erase(), name).unwrap_or(false)
         });
         frame.set_acc(if same {
-            roots.true_object.get(frame.ctx().heap()).erase()
+            roots.true_object.get_value(frame.ctx().heap())
         } else {
-            roots.false_object.get(frame.ctx().heap()).erase()
+            roots.false_object.get_value(frame.ctx().heap())
         });
         next!()
     }
@@ -118,30 +118,30 @@ pub fn op_test_type(frame: Frame) {
     let ty = frame.regs().get(frame.signed::<1>(), heap);
     let kind = frame.unsigned::<2>();
     let same = if kind == TestTypeKind::Object as usize {
-        value.as_heap_object().is_some()
+        value.as_object().is_some()
             && StringRef::try_from(heap, value).is_none()
-            && !value.ptr_eq(roots.null.get(heap))
-            && !value.ptr_eq(roots.undefined.get(heap))
-            && !value.ptr_eq(roots.true_object.get(heap))
-            && !value.ptr_eq(roots.false_object.get(heap))
+            && value != roots.null.get_value(heap)
+            && value != roots.undefined.get_value(heap)
+            && value != roots.true_object.get_value(heap)
+            && value != roots.false_object.get_value(heap)
     } else if kind == TestTypeKind::Array as usize {
         value
-            .as_heap_object()
-            .is_some_and(|object| object.as_ref().is_array_exotic(heap))
+            .as_base_object(heap)
+            .is_some_and(|object| object.is_array_exotic(heap))
     } else if kind == TestTypeKind::String as usize {
         StringRef::try_from(heap, value).is_some()
     } else if kind == TestTypeKind::Number as usize {
         Smi::decode(value.raw()).is_some() || value.get_as::<Float>(heap).is_some()
     } else if kind == TestTypeKind::Boolean as usize {
-        value.ptr_eq(roots.true_object.get(heap)) || value.ptr_eq(roots.false_object.get(heap))
+        value == roots.true_object.get_value(heap) || value == roots.false_object.get_value(heap)
     } else if kind == TestTypeKind::Null as usize {
-        value.ptr_eq(roots.null.get(heap))
+        value == roots.null.get_value(heap)
     } else if kind == TestTypeKind::Undefined as usize {
-        value.ptr_eq(roots.undefined.get(heap))
+        value == roots.undefined.get_value(heap)
     } else if kind == TestTypeKind::Function as usize {
         value.is_callable(heap)
     } else if kind == TestTypeKind::User as usize {
-        match (value.as_heap_object(), ty.as_heap_object()) {
+        match (value.as_object(), ty.as_object()) {
             (Some(value), Some(ty)) => value.map(heap).ptr_eq(ty.map(heap)),
             _ => false,
         }
@@ -149,11 +149,11 @@ pub fn op_test_type(frame: Frame) {
         false
     };
     let v = if same {
-        roots.true_object.get(heap)
+        roots.true_object.get_value(heap)
     } else {
-        roots.false_object.get(heap)
+        roots.false_object.get_value(heap)
     };
-    frame.set_acc(v.erase());
+    frame.set_acc(v);
     next!()
 }
 
@@ -163,28 +163,40 @@ pub fn op_load_length(frame: Frame) {
     let ctx = frame.ctx();
     let vm = ctx.vm();
     let state = ctx.state();
-    let result = state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
+    let result = state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let heap = ctx.heap_mut();
         let value = frame.regs().get(frame.signed::<0>(), heap);
         if let Some(string) = StringRef::try_from(heap, value) {
-            return Ok(Smi::new(string.len() as i64).into_tagged());
+            return Ok(Smi::new(string.len() as i64).into_value());
         }
-        let Some(object) = value.as_heap_object() else {
-            return Ok(roots.undefined.get(heap).erase());
+        let Some(object) = value.as_object() else {
+            return Ok(roots.undefined.get_value(heap));
         };
         let object = scope.handle(object);
-        if object.as_tagged(heap).as_ref().is_array_exotic(heap) {
-            return Ok(Smi::new(object.as_tagged(heap).as_ref().length() as i64).into_tagged());
+        if let Some(base) = object.get(heap).cast::<BaseObject>(heap)
+            && base.is_array_exotic(heap)
+        {
+            return Ok(Smi::new(base.length() as i64).into_value());
         }
         let length = heap.known().strings.length.get_handle(heap, &scope).erase();
-        if Object::has_property(vm, heap, state, object.erase(), length)? {
-            return Object::get_property(vm, heap, state, GetRequest::new(object.erase(), length));
+        if BaseObject::has_property(vm, heap, state, object.erase(), length)? {
+            return BaseObject::get_property(
+                vm,
+                heap,
+                state,
+                GetRequest::new(object.erase(), length),
+            );
         }
         let size = vm.interner().intern_str(heap, &scope, "size").erase();
-        if Object::has_property(vm, heap, state, object.erase(), size)? {
-            return Object::get_property(vm, heap, state, GetRequest::new(object.erase(), size));
+        if BaseObject::has_property(vm, heap, state, object.erase(), size)? {
+            return BaseObject::get_property(
+                vm,
+                heap,
+                state,
+                GetRequest::new(object.erase(), size),
+            );
         }
-        Ok(roots.undefined.get(heap).erase())
+        Ok(roots.undefined.get_value(heap))
     });
     reenter!(pc, result)
 }
@@ -194,10 +206,10 @@ pub fn op_tail_guard(frame: Frame) {
     let heap = frame.ctx().heap();
     let callee = frame.regs().get(frame.signed::<0>(), heap);
     let current = frame.ctx().stack().callable(heap, frame.ctx().frame_base());
-    let v = if callee.ptr_eq(current) {
-        roots.true_object.get(heap).erase()
+    let v = if callee == current {
+        roots.true_object.get_value(heap)
     } else {
-        roots.false_object.get(heap).erase()
+        roots.false_object.get_value(heap)
     };
     frame.set_acc(v);
     next!()
@@ -206,7 +218,7 @@ pub fn op_tail_guard(frame: Frame) {
 #[handler(LoadHole)]
 pub fn op_load_hole(frame: Frame) {
     let heap = frame.ctx().heap();
-    let v = roots.the_hole.get(heap).erase();
+    let v = roots.the_hole.get_value(heap);
     frame.set_acc(v);
     next!()
 }
@@ -248,8 +260,8 @@ pub fn op_load_current_closure(frame: Frame) {
 }
 
 enum GlobalLoadFast<'a> {
-    Value(Tagged<'a, Value>),
-    Getter(Tagged<'a, Value>),
+    Value(Value<'a>),
+    Getter(Value<'a>),
     Uninitialized,
     Miss,
 }
@@ -258,9 +270,9 @@ enum GlobalLoadFast<'a> {
 #[inline(never)]
 fn global_load_slow<'a>(
     heap: &'a Heap,
-    vector: Option<Tagged<'a, FeedbackVector>>,
+    vector: Option<HeapRef<'a, FeedbackVector>>,
     fb_slot: usize,
-    global: Tagged<'a, Object>,
+    global: HeapRef<'a, BaseObject>,
 ) -> GlobalLoadFast<'a> {
     let Some(vector) = vector else {
         return GlobalLoadFast::Miss;
@@ -356,7 +368,7 @@ pub fn op_load_global_no_throw(frame: Frame) {
 #[inline(never)]
 fn load_named_cold<'a>(
     ctx: &'a Ctx<'_>,
-    recv: Tagged<'a, Value>,
+    recv: Value<'a>,
     name_idx: usize,
     fb: usize,
 ) -> LoadProbe<'a> {
@@ -430,8 +442,8 @@ pub fn op_load_keyed_property(frame: Frame) {
     if let Some(idx) = frame.acc().to_i64()
         && idx >= 0
     {
-        if let Some(obj) = recv.as_heap_object()
-            && let Some(v) = obj.as_ref().element_value_array(heap, idx as usize)
+        if let Some(obj) = recv.as_object()
+            && let Some(v) = obj.element_value_array(heap, idx as usize)
         {
             frame.set_acc(v);
             next!()
@@ -455,9 +467,8 @@ pub fn op_load_own_slot_or_hole(frame: Frame) {
     let name = frame.ctx().constants_ref(heap).at(heap, name_idx).as_name();
     let hole = heap.known().the_hole.get(heap).erase();
     let mut result = hole;
-    if let Some(object) = value.as_heap_object() {
-        let object_ref = object.as_ref();
-        if let Some(dict) = object_ref.property_dictionary(heap) {
+    if let Some(object) = value.as_base_object(heap) {
+        if let Some(dict) = object.property_dictionary(heap) {
             if let Some(entry) = dict.find(heap, name) {
                 let details = dict.details_at(heap, entry);
                 if details & vm_core::DETAILS_ENUMERABLE != 0
@@ -467,10 +478,10 @@ pub fn op_load_own_slot_or_hole(frame: Frame) {
                 }
             }
         } else {
-            for descriptor in object_ref.map(heap).descriptors() {
-                if descriptor.name(heap).ptr_eq(name) {
+            for descriptor in object.map(heap).descriptors() {
+                if descriptor.name(heap) == name {
                     if descriptor.flags().is_enumerable() && !descriptor.flags().is_accessor() {
-                        result = object_ref.slot(heap, descriptor.offset()).get(heap);
+                        result = object.slot(heap, descriptor.offset()).get(heap);
                     }
                     break;
                 }
@@ -486,9 +497,8 @@ pub fn op_own_slot_count(frame: Frame) {
     let heap = frame.ctx().heap();
     let value = frame.regs().get(frame.signed::<0>(), heap);
     let count = value
-        .as_heap_object()
+        .as_base_object(heap)
         .map(|object| {
-            let object = object.as_ref();
             if let Some(dict) = object.property_dictionary(heap) {
                 let mut count = 0;
                 dict.for_each_entry(heap, |name, _, details, _| {
@@ -514,7 +524,7 @@ pub fn op_own_slot_count(frame: Frame) {
             }
         })
         .unwrap_or(0);
-    frame.set_acc(Smi::new(count as i64).into_tagged());
+    frame.set_acc(Smi::new(count as i64).into_value());
     next!()
 }
 
@@ -529,8 +539,8 @@ pub fn op_load_indexed(frame: Frame) {
             && idx >= 0
         {
             element_index = Some(idx as usize);
-            if let Some(obj) = recv.as_heap_object()
-                && let Some(v) = obj.as_ref().element_value_array(heap, idx as usize)
+            if let Some(obj) = recv.as_object()
+                && let Some(v) = obj.element_value_array(heap, idx as usize)
             {
                 frame.set_acc(v);
                 next!()
@@ -586,15 +596,14 @@ pub fn op_load_indexed_or_hole(frame: Frame) {
     let key = frame.acc();
     let result = if let Some(index) = key.to_i64()
         && index >= 0
-        && let Some(object) = recv.as_heap_object()
+        && let Some(object) = recv.as_base_object(heap)
     {
-        if let Some(value) = object.as_ref().element_value(heap, index as usize) {
+        if let Some(value) = object.element_value(heap, index as usize) {
             value
         } else {
             let name = key.as_name();
-            let object_ref = object.as_ref();
             let mut found = hole;
-            if let Some(dict) = object_ref.property_dictionary(heap) {
+            if let Some(dict) = object.property_dictionary(heap) {
                 if let Some(entry) = dict.find(heap, name) {
                     let details = dict.details_at(heap, entry);
                     if details & vm_core::DETAILS_ENUMERABLE != 0
@@ -604,10 +613,10 @@ pub fn op_load_indexed_or_hole(frame: Frame) {
                     }
                 }
             } else {
-                for descriptor in object_ref.map(heap).descriptors() {
-                    if descriptor.name(heap).ptr_eq(name) {
+                for descriptor in object.map(heap).descriptors() {
+                    if descriptor.name(heap) == name {
                         if descriptor.flags().is_enumerable() && !descriptor.flags().is_accessor() {
-                            found = object_ref.slot(heap, descriptor.offset()).get(heap);
+                            found = object.slot(heap, descriptor.offset()).get(heap);
                         }
                         break;
                     }
@@ -631,8 +640,8 @@ pub fn op_load_keyed_property_reg(frame: Frame) {
     if let Some(idx) = key.to_i64()
         && idx >= 0
     {
-        if let Some(obj) = recv.as_heap_object()
-            && let Some(v) = obj.as_ref().element_value_array(heap, idx as usize)
+        if let Some(obj) = recv.as_object()
+            && let Some(v) = obj.element_value_array(heap, idx as usize)
         {
             frame.set_acc(v);
             next!()
@@ -654,8 +663,8 @@ pub fn op_load_element_imm(frame: Frame) {
     let recv = frame.regs().get(frame.signed::<0>(), heap);
     let idx = frame.unsigned::<1>();
     let fb = frame.unsigned::<2>();
-    if let Some(obj) = recv.as_heap_object()
-        && let Some(v) = obj.as_ref().element_value_array(heap, idx)
+    if let Some(obj) = recv.as_object()
+        && let Some(v) = obj.element_value_array(heap, idx)
     {
         frame.set_acc(v);
         next!()
@@ -905,22 +914,22 @@ pub fn op_define_named_own_property(frame: Frame) {
                         heap,
                         Site { vector, slot: fb },
                         recv_v,
-                        value.as_tagged(heap),
+                        value.get(heap),
                         LanguageMode::Sloppy,
                         StoreOp::Named(StoreKind::DefineOwn),
                     )
                 });
                 match hit {
-                    Some(StoreProbe::Done) => return (true, Acc::set(value.as_tagged(heap))),
+                    Some(StoreProbe::Done) => return (true, Acc::set(value.get(heap))),
                     Some(StoreProbe::GrowTransition { target, offset }) => {
                         (scope.handle(recv_v), scope.handle(target), offset)
                     }
-                    _ => return (false, Acc::set(value.as_tagged(heap))),
+                    _ => return (false, Acc::set(value.get(heap))),
                 }
             };
             let heap = frame.ctx().heap_mut();
             InlineCache::apply_grow_transition(heap, &scope, recv, target, offset, value);
-            (true, Acc::set(value.as_tagged(heap)))
+            (true, Acc::set(value.get(heap)))
         });
         frame.set_acc(val.get(frame.ctx().heap()));
         if done {
@@ -989,7 +998,7 @@ pub fn op_add(frame: Frame) {
     if let (Some(a), Some(b)) = (lhs.as_number(h), frame.acc().as_number(h)) {
         let sum = a + b;
         if let Some(s) = Smi::from_f64(sum) {
-            frame.set_acc(s.into_tagged());
+            frame.set_acc(s.into_value());
             next!()
         }
         if let Some(v) = frame.ctx().heap_mut().try_new_float(sum) {
@@ -1015,7 +1024,7 @@ pub fn op_sub(frame: Frame) {
     if let (Some(a), Some(b)) = (lhs.as_number(heap), frame.acc().as_number(heap)) {
         let diff = a - b;
         if let Some(s) = Smi::from_f64(diff) {
-            frame.set_acc(s.into_tagged());
+            frame.set_acc(s.into_value());
             next!()
         }
         if let Some(v) = frame.ctx().heap_mut().try_new_float(diff) {
@@ -1069,7 +1078,7 @@ pub fn op_mul(frame: Frame) {
     if let (Some(a), Some(b)) = (lhs.as_number(heap), frame.acc().as_number(heap)) {
         let product = a * b;
         if let Some(s) = Smi::from_f64(product) {
-            frame.set_acc(s.into_tagged());
+            frame.set_acc(s.into_value());
             next!()
         }
         if let Some(v) = frame.ctx().heap_mut().try_new_float(product) {
@@ -1098,7 +1107,7 @@ pub fn op_div(frame: Frame) {
     if let (Some(a), Some(b)) = (lhs.as_number(heap), frame.acc().as_number(heap)) {
         let quotient = a / b;
         if let Some(s) = Smi::from_f64(quotient) {
-            frame.set_acc(s.into_tagged());
+            frame.set_acc(s.into_value());
             next!()
         }
         if let Some(v) = frame.ctx().heap_mut().try_new_float(quotient) {
@@ -1118,7 +1127,7 @@ pub fn op_mod(frame: Frame) {
     if let (Some(a), Some(b)) = (lhs.to_i64(), frame.acc().to_i64())
         && b != 0
     {
-        let val = Smi::new(a % b).into_tagged();
+        let val = Smi::new(a % b).into_value();
         frame.set_acc(val);
         next!()
     }
@@ -1143,7 +1152,7 @@ pub fn op_negate(frame: Frame) {
     if let Some(a) = frame.acc().as_number(frame.ctx().heap()) {
         let neg = -a;
         if let Some(s) = Smi::from_f64(neg) {
-            frame.set_acc(s.into_tagged());
+            frame.set_acc(s.into_value());
             next!()
         }
         if let Some(v) = frame.ctx().heap_mut().try_new_float(neg) {
@@ -1220,7 +1229,7 @@ pub fn op_add_loc(frame: Frame) {
     if let (Some(a), Some(b)) = (lhs.smi_bits(), rhs.smi_bits())
         && let Some(sum) = a.checked_add(b)
     {
-        let val = Tagged::from_smi_bits(sum);
+        let val = Value::from_smi_bits(sum);
         frame.regs().set(dst, val);
         frame.set_acc(val);
         next!()
@@ -1228,7 +1237,7 @@ pub fn op_add_loc(frame: Frame) {
     if let (Some(a), Some(b)) = (lhs.as_number(heap), rhs.as_number(heap)) {
         let sum = a + b;
         if let Some(s) = Smi::from_f64(sum) {
-            let val = s.into_tagged();
+            let val = s.into_value();
             frame.regs().set(dst, val);
             frame.set_acc(val);
             next!()
@@ -1254,7 +1263,7 @@ pub fn op_sub_loc(frame: Frame) {
     if let (Some(a), Some(b)) = (lhs.smi_bits(), rhs.smi_bits())
         && let Some(diff) = a.checked_sub(b)
     {
-        let val = Tagged::from_smi_bits(diff);
+        let val = Value::from_smi_bits(diff);
         frame.regs().set(dst, val);
         frame.set_acc(val);
         next!()
@@ -1262,7 +1271,7 @@ pub fn op_sub_loc(frame: Frame) {
     if let (Some(a), Some(b)) = (lhs.as_number(heap), rhs.as_number(heap)) {
         let diff = a - b;
         if let Some(s) = Smi::from_f64(diff) {
-            let val = s.into_tagged();
+            let val = s.into_value();
             frame.regs().set(dst, val);
             frame.set_acc(val);
             next!()
@@ -1285,7 +1294,7 @@ pub fn op_bitwise_or(frame: Frame) {
     let heap = frame.ctx().heap();
     let lhs = frame.regs().get(frame.signed::<0>(), heap);
     if let (Some(a), Some(b)) = (lhs.to_i64(), frame.acc().to_i64()) {
-        let val = Smi::new((a as i32 | b as i32) as i64).into_tagged();
+        let val = Smi::new((a as i32 | b as i32) as i64).into_value();
         frame.set_acc(val);
         next!()
     }
@@ -1297,7 +1306,7 @@ pub fn op_bitwise_xor(frame: Frame) {
     let heap = frame.ctx().heap();
     let lhs = frame.regs().get(frame.signed::<0>(), heap);
     if let (Some(a), Some(b)) = (lhs.to_i64(), frame.acc().to_i64()) {
-        let val = Smi::new((a as i32 ^ b as i32) as i64).into_tagged();
+        let val = Smi::new((a as i32 ^ b as i32) as i64).into_value();
         frame.set_acc(val);
         next!()
     }
@@ -1309,7 +1318,7 @@ pub fn op_bitwise_and(frame: Frame) {
     let heap = frame.ctx().heap();
     let lhs = frame.regs().get(frame.signed::<0>(), heap);
     if let (Some(a), Some(b)) = (lhs.to_i64(), frame.acc().to_i64()) {
-        let val = Smi::new((a as i32 & b as i32) as i64).into_tagged();
+        let val = Smi::new((a as i32 & b as i32) as i64).into_value();
         frame.set_acc(val);
         next!()
     }
@@ -1321,7 +1330,7 @@ pub fn op_shift_left(frame: Frame) {
     let heap = frame.ctx().heap();
     let lhs = frame.regs().get(frame.signed::<0>(), heap);
     if let (Some(a), Some(b)) = (lhs.to_i64(), frame.acc().to_i64()) {
-        let val = Smi::new((a as i32).wrapping_shl(b as u32 & 31) as i64).into_tagged();
+        let val = Smi::new((a as i32).wrapping_shl(b as u32 & 31) as i64).into_value();
         frame.set_acc(val);
         next!()
     }
@@ -1333,7 +1342,7 @@ pub fn op_shift_right(frame: Frame) {
     let heap = frame.ctx().heap();
     let lhs = frame.regs().get(frame.signed::<0>(), heap);
     if let (Some(a), Some(b)) = (lhs.to_i64(), frame.acc().to_i64()) {
-        let val = Smi::new((a as i32).wrapping_shr(b as u32 & 31) as i64).into_tagged();
+        let val = Smi::new((a as i32).wrapping_shr(b as u32 & 31) as i64).into_value();
         frame.set_acc(val);
         next!()
     }
@@ -1345,7 +1354,7 @@ pub fn op_shift_right_logical(frame: Frame) {
     let heap = frame.ctx().heap();
     let lhs = frame.regs().get(frame.signed::<0>(), heap);
     if let (Some(a), Some(b)) = (lhs.to_i64(), frame.acc().to_i64()) {
-        let val = Smi::new((a as u32).wrapping_shr(b as u32 & 31) as i64).into_tagged();
+        let val = Smi::new((a as u32).wrapping_shr(b as u32 & 31) as i64).into_value();
         frame.set_acc(val);
         next!()
     }
@@ -1358,7 +1367,7 @@ pub fn op_bitwise_or_immediate(frame: Frame) {
     let lhs = frame.regs().get(frame.signed::<0>(), heap);
     let imm = frame.signed::<1>();
     if let Some(a) = lhs.to_i64() {
-        let val = Smi::new((a as i32 | imm) as i64).into_tagged();
+        let val = Smi::new((a as i32 | imm) as i64).into_value();
         frame.set_acc(val);
         next!()
     }
@@ -1371,7 +1380,7 @@ pub fn op_bitwise_xor_immediate(frame: Frame) {
     let lhs = frame.regs().get(frame.signed::<0>(), heap);
     let imm = frame.signed::<1>();
     if let Some(a) = lhs.to_i64() {
-        let val = Smi::new((a as i32 ^ imm) as i64).into_tagged();
+        let val = Smi::new((a as i32 ^ imm) as i64).into_value();
         frame.set_acc(val);
         next!()
     }
@@ -1384,7 +1393,7 @@ pub fn op_bitwise_and_immediate(frame: Frame) {
     let lhs = frame.regs().get(frame.signed::<0>(), heap);
     let imm = frame.signed::<1>();
     if let Some(a) = lhs.to_i64() {
-        let val = Smi::new((a as i32 & imm) as i64).into_tagged();
+        let val = Smi::new((a as i32 & imm) as i64).into_value();
         frame.set_acc(val);
         next!()
     }
@@ -1397,7 +1406,7 @@ pub fn op_shift_left_immediate(frame: Frame) {
     let lhs = frame.regs().get(frame.signed::<0>(), heap);
     let imm = frame.signed::<1>();
     if let Some(a) = lhs.to_i64() {
-        let val = Smi::new((a as i32).wrapping_shl(imm as u32 & 31) as i64).into_tagged();
+        let val = Smi::new((a as i32).wrapping_shl(imm as u32 & 31) as i64).into_value();
         frame.set_acc(val);
         next!()
     }
@@ -1410,7 +1419,7 @@ pub fn op_shift_right_immediate(frame: Frame) {
     let lhs = frame.regs().get(frame.signed::<0>(), heap);
     let imm = frame.signed::<1>();
     if let Some(a) = lhs.to_i64() {
-        let val = Smi::new((a as i32).wrapping_shr(imm as u32 & 31) as i64).into_tagged();
+        let val = Smi::new((a as i32).wrapping_shr(imm as u32 & 31) as i64).into_value();
         frame.set_acc(val);
         next!()
     }
@@ -1423,7 +1432,7 @@ pub fn op_shift_right_logical_immediate(frame: Frame) {
     let lhs = frame.regs().get(frame.signed::<0>(), heap);
     let imm = frame.signed::<1>();
     if let Some(a) = lhs.to_i64() {
-        let val = Smi::new((a as u32).wrapping_shr(imm as u32 & 31) as i64).into_tagged();
+        let val = Smi::new((a as u32).wrapping_shr(imm as u32 & 31) as i64).into_value();
         frame.set_acc(val);
         next!()
     }
@@ -1518,7 +1527,7 @@ pub fn op_test_reference_equal(frame: Frame) {
 #[handler(TestTypeof)]
 pub fn op_test_typeof(frame: Frame) {
     let heap = frame.ctx().heap();
-    frame.set_acc(Object::type_of(heap, frame.acc()));
+    frame.set_acc(BaseObject::type_of(heap, frame.acc()));
     next!()
 }
 
@@ -1536,22 +1545,21 @@ pub fn op_array_slice(frame: Frame) {
     let result = state.handle_scope(|scope| {
         let heap = frame.ctx().heap_mut();
         let value = frame.regs().get(frame.signed::<0>(), heap);
-        let Some(object) = value.as_heap_object() else {
+        let Some(object) = value.as_base_object(heap) else {
             return heap.known().the_hole.get(heap).erase();
         };
-        if !object.as_ref().is_array_exotic(heap) {
+        if !object.is_array_exotic(heap) {
             return heap.known().the_hole.get(heap).erase();
         }
         let source = scope.handle(object);
-        let kind = source.as_tagged(heap).as_ref().map(heap).kind();
-        let length = source.as_tagged(heap).as_ref().length();
+        let kind = source.get(heap).map(heap).kind();
+        let length = source.get(heap).length();
         let count = length.saturating_sub(from);
         if kind.is_dense_elements() && !kind.is_holey() {
-            let mut values: Vec<Handle<'_, Value>> = Vec::with_capacity(count);
+            let mut values: Vec<Handle<'_, Dynamic>> = Vec::with_capacity(count);
             for index in 0..count {
                 let value = source
-                    .as_tagged(heap)
-                    .as_ref()
+                    .get(heap)
                     .element_value_dense(heap, from + index)
                     .expect("packed array element");
                 values.push(scope.handle(value));
@@ -1560,18 +1568,14 @@ pub fn op_array_slice(frame: Frame) {
             return heap.new_array(&scope, values).erase();
         }
         let result = scope.handle(heap.new_array_with_capacity(&scope, count));
-        Object::set_array_length(heap, &scope, &result, count);
+        BaseObject::set_array_length(heap, &scope, &result, count);
         for index in 0..count {
-            if let Some(value) = source
-                .as_tagged(heap)
-                .as_ref()
-                .element_value(heap, from + index)
-            {
+            if let Some(value) = source.get(heap).as_ref().element_value(heap, from + index) {
                 let value = scope.handle(value);
-                Object::store_array_element(heap, &scope, &result, index, &value);
+                BaseObject::store_array_element(heap, &scope, &result, index, &value);
             }
         }
-        result.as_tagged(heap).erase()
+        result.get(heap).erase()
     });
     frame.set_acc(result);
     reenter!(pc)
@@ -1715,7 +1719,7 @@ pub fn op_inc_loc(frame: Frame) {
     let r = frame.signed::<0>();
     if let Some(bits) = frame.regs().get(r, frame.ctx().heap()).smi_bits() {
         if let Some(new) = bits.checked_add(2) {
-            frame.regs().set(r, Tagged::from_smi_bits(new));
+            frame.regs().set(r, Value::from_smi_bits(new));
             frame.set_acc_smi(bits);
             next!()
         }
@@ -1726,7 +1730,7 @@ pub fn op_inc_loc(frame: Frame) {
     if let Some(n) = v.as_number(heap) {
         let new = n + 1.0;
         if let Some(s) = Smi::from_f64(new) {
-            frame.regs().set(r, s.into_tagged());
+            frame.regs().set(r, s.into_value());
             frame.set_acc(v);
             next!()
         }
@@ -1745,7 +1749,7 @@ pub fn op_dec_loc(frame: Frame) {
     let r = frame.signed::<0>();
     if let Some(bits) = frame.regs().get(r, frame.ctx().heap()).smi_bits() {
         if let Some(new) = bits.checked_sub(2) {
-            frame.regs().set(r, Tagged::from_smi_bits(new));
+            frame.regs().set(r, Value::from_smi_bits(new));
             frame.set_acc_smi(bits);
             next!()
         }
@@ -1756,7 +1760,7 @@ pub fn op_dec_loc(frame: Frame) {
     if let Some(n) = v.as_number(heap) {
         let new = n - 1.0;
         if let Some(s) = Smi::from_f64(new) {
-            frame.regs().set(r, s.into_tagged());
+            frame.regs().set(r, s.into_value());
             frame.set_acc(v);
             next!()
         }
@@ -1795,7 +1799,7 @@ pub fn op_jump_if_falsy(frame: Frame) {
 #[handler(JumpIfNotUndefined)]
 pub fn op_jump_if_not_undefined(frame: Frame) {
     let off = frame.signed::<0>();
-    let undefined = roots.undefined.get(frame.ctx().heap()).erase();
+    let undefined = roots.undefined.get_value(frame.ctx().heap());
     if frame.acc() != undefined {
         dispatch!(frame.ip().wrapping_offset(off as isize))
     }
@@ -1806,8 +1810,8 @@ pub fn op_jump_if_not_undefined(frame: Frame) {
 pub fn op_jump_if_nullish(frame: Frame) {
     let off = frame.signed::<0>();
     let heap = frame.ctx().heap();
-    let null = roots.null.get(heap).erase();
-    let undefined = roots.undefined.get(heap).erase();
+    let null = roots.null.get_value(heap);
+    let undefined = roots.undefined.get_value(heap);
     let value = frame.acc();
     if value == null || value == undefined {
         dispatch!(frame.ip().wrapping_offset(off as isize))
@@ -1846,7 +1850,7 @@ pub fn op_create_closure(frame: Frame) {
     let info_idx = frame.unsigned::<0>();
     let state = frame.ctx().state();
     let realm = frame.ctx().realm();
-    let v = state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
+    let v = state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let heap = frame.ctx().heap_mut();
         let Some(info) = scope.cast::<CallableInfoObject>(
             heap,
@@ -1864,13 +1868,21 @@ pub fn op_create_closure(frame: Frame) {
                 state.stack().frame_header(base).context_slot().get(heap),
             )
             .expect("frame context slot holds a ContextObject");
-        let closure = match realm {
-            Some(realm) => {
-                let map = realm.callable_map.get_handle(heap, &scope);
-                Object::create_closure_with_map(heap, &scope, info, context, map)
+        let map = match realm {
+            Some(realm) => realm.callable_map.get_handle(heap, &scope),
+            None => {
+                let kind = info.get(heap).function_kind();
+                let known = heap.known();
+                if kind.is_class_constructor() {
+                    known.class_constructor_map.get_handle(heap, &scope)
+                } else if kind.is_constructible() {
+                    known.function_map.get_handle(heap, &scope)
+                } else {
+                    known.non_constructor_function_map.get_handle(heap, &scope)
+                }
             }
-            None => Object::create_closure(heap, &scope, info, context),
         };
+        let closure = BaseObject::create_closure_with_map(heap, &scope, info, context, map);
         Ok(closure.erase())
     });
     reenter!(pc, v)
@@ -2009,9 +2021,9 @@ pub fn op_finalize_object_literal(frame: Frame) {
     let state = frame.ctx().state();
     let heap = frame.ctx().heap();
     if let Some(vector) = state.stack().feedback_handle(heap, base)
-        && let Some(obj) = frame.regs().get(obj_reg, heap).as_heap_object()
+        && let Some(obj) = frame.regs().get(obj_reg, heap).as_object()
     {
-        let vector = vector.as_tagged(heap);
+        let vector = vector.get(heap);
         let map = obj.map(heap);
         if !vector
             .read_map(heap, fb)
@@ -2115,15 +2127,8 @@ pub fn op_store_context_slot(frame: Frame) {
             }
         };
     }
-    let host = context.erase();
     let value = frame.acc();
-    context
-        .as_ref()
-        .slots
-        .get(heap)
-        .as_ref()
-        .element_slot(slot)
-        .set(heap, host, value);
+    context.slots.get(heap).set(heap, slot, value);
     next!()
 }
 
@@ -2191,16 +2196,6 @@ pub fn op_create_function_context(frame: Frame) {
                 state.stack().frame_header(base).context_slot().get(heap),
             )
             .expect("frame context slot holds a ContextObject");
-        let Some(count) = state
-            .stack()
-            .frame_header(base)
-            .constants(heap)
-            .at(heap, scope_idx)
-            .get_as::<ScopeInfo>(heap)
-            .map(|r| r.local_count())
-        else {
-            bail!(heap, state, VmError::InvalidOperandType);
-        };
         let Some(scope_info) = scope.cast::<ScopeInfo>(
             heap,
             state
@@ -2211,10 +2206,11 @@ pub fn op_create_function_context(frame: Frame) {
         ) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
+        let count = scope_info.get(heap).local_count();
         let slots = if count == 0 {
             roots.empty_fixed_array.get_handle(heap, &scope)
         } else {
-            let values = scope.stage(&vec![roots.the_hole.get(heap).erase(); count]);
+            let values = scope.stage(&vec![roots.the_hole.get_value(heap); count]);
             heap.allocate_handle::<FixedArray>(values, &scope)
         };
         let ctx_obj = heap.allocate::<ContextObject>(ContextInit {
@@ -2237,7 +2233,7 @@ pub fn op_throw(frame: Frame) {
 #[handler(ThrowReferenceErrorIfHole)]
 pub fn op_throw_reference_error_if_hole(frame: Frame) {
     let heap = frame.ctx().heap();
-    if frame.acc() == roots.the_hole.get(heap).erase() {
+    if frame.acc() == roots.the_hole.get_value(heap) {
         let _ = frame.ctx().throw(VmError::UninitializedVariable);
         tail!(throw_dispatch)
     }

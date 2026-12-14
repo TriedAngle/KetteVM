@@ -1,6 +1,6 @@
 use crate::{
-    DenseString, Float, Handle, HandleScope, Heap, Object, Result, StringData, StringRef, Symbol,
-    Tagged, ThreadState, Utf8String, VM, Value, VmError, WrapperKind, bail, flatten,
+    BaseObject, DenseString, Dynamic, Float, Handle, HandleScope, Heap, Object, Result, StringData,
+    StringRef, Symbol, ThreadState, Utf8String, VM, Value, VmError, WrapperKind, bail, flatten,
 };
 
 /// ToPrimitive hint (ES 7.1.1).
@@ -13,43 +13,35 @@ pub enum Hint {
 
 pub struct Convert;
 
-/// No-GC coercions: methods on the value itself. Functions that can
-/// allocate (and thus GC) stay in the `Convert` namespace above and
-/// take `heap` first.
-impl<'a> Tagged<'a, Value> {
-    /// The numeric value of a value that already IS a number
+impl<'h> Value<'h> {
     #[inline]
     pub fn as_number(self, heap: &Heap) -> Option<f64> {
         if let Some(i) = self.to_i64() {
             return Some(i as f64);
         }
-        self.get_as::<Float>(heap).map(|f| f.value.get())
+        self.get_as::<Float>(heap).map(|f| f.value)
     }
 
-    /// ES ToBoolean. Falsey: `false`, `undefined`, `null`, the hole, 0, -0, NaN,
-    /// everything else is truthy.
     #[inline]
     pub fn is_truthy(self, heap: &Heap) -> bool {
         let known = heap.known();
         if let Some(i) = self.to_i64() {
             return i != 0;
         }
-        if self == known.false_object.get(heap)
-            || self == known.undefined.get(heap)
-            || self == known.null.get(heap)
-            || self == known.the_hole.get(heap)
+        if self == known.false_object.get_value(heap)
+            || self == known.undefined.get_value(heap)
+            || self == known.null.get_value(heap)
+            || self == known.the_hole.get_value(heap)
         {
             return false;
         }
-        if self == known.true_object.get(heap) {
+        if self == known.true_object.get_value(heap) {
             return true;
         }
         if let Some(f) = self.get_as::<Float>(heap) {
-            let x = f.value.get();
-            // -0.0 compares equal to 0.0; NaN compares unequal to everything
+            let x = f.value;
             return x != 0.0 && !x.is_nan();
         }
-        // "" is the only falsey value left; everything else is truthy.
         !self.is_empty_string(heap)
     }
 
@@ -58,20 +50,20 @@ impl<'a> Tagged<'a, Value> {
         if let Some(i) = self.to_i64() {
             return Some(i as f64);
         }
-        if self == known.undefined.get(heap) || self == known.the_hole.get(heap) {
+        if self == known.undefined.get_value(heap) || self == known.the_hole.get_value(heap) {
             return Some(f64::NAN);
         }
-        if self == known.null.get(heap) {
+        if self == known.null.get_value(heap) {
             return Some(0.0);
         }
-        if self == known.false_object.get(heap) {
+        if self == known.false_object.get_value(heap) {
             return Some(0.0);
         }
-        if self == known.true_object.get(heap) {
+        if self == known.true_object.get_value(heap) {
             return Some(1.0);
         }
         if let Some(f) = self.get_as::<Float>(heap) {
-            return Some(f.value.get());
+            return Some(f.value);
         }
         if let Some(s) = StringRef::try_from(heap, self) {
             if let Some(data) = s.data(heap) {
@@ -83,60 +75,48 @@ impl<'a> Tagged<'a, Value> {
         None
     }
 
-    /// ES Type check: numbers, strings, symbols, booleans, null, undefined
-    /// are primitives; everything else is an object.
     #[inline]
     pub fn is_primitive(self, heap: &Heap) -> bool {
         let known = heap.known();
         if self.is_smi() {
             return true;
         }
-        self == known.undefined.get(heap)
-            || self == known.null.get(heap)
-            || self == known.true_object.get(heap)
-            || self == known.false_object.get(heap)
+        self == known.undefined.get_value(heap)
+            || self == known.null.get_value(heap)
+            || self == known.true_object.get_value(heap)
+            || self == known.false_object.get_value(heap)
             || self.get_as::<Float>(heap).is_some()
             || StringRef::try_from(heap, self).is_some()
             || self.get_as::<Symbol>(heap).is_some()
     }
 
-    /// Whether the value is an ECMAScript Object (JSReceiver) for
-    /// `Object.*` / `Reflect.*` checks and proxy target validation.
     #[inline(always)]
     pub fn is_object(self, heap: &Heap) -> bool {
-        let Some(obj) = self.as_heap_object() else {
+        let Some(obj) = self.as_object() else {
             return false;
         };
-        // Primitive heap values (oddballs, strings, floats, symbols) stay
-        // below the receiver range, so this is the spec "is an Object" test.
         obj.map(heap).kind().is_receiver()
     }
 
-    /// Whether the value is `null` or `undefined` (the spec's nullish
-    /// predicate). No GC.
     #[inline(always)]
     pub fn is_nullish(self, heap: &Heap) -> bool {
-        self == heap.known().undefined.get(heap) || self == heap.known().null.get(heap)
+        self == heap.known().undefined.get_value(heap) || self == heap.known().null.get_value(heap)
     }
 
-    /// ES 7.1.13 ToObject for the primitive kinds that expose a distinct
-    /// prototype: the prototype of a number/string/boolean/symbol primitive
-    /// is the matching builtin prototype. `None` for objects and for the
-    /// no-prototype primitives.
     #[inline]
-    pub fn primitive_prototype(self, heap: &'a Heap) -> Option<Tagged<'a, Value>> {
+    pub fn primitive_prototype(self, heap: &'h Heap) -> Option<Value<'h>> {
         let known = heap.known();
         if self.get_as::<Symbol>(heap).is_some() {
-            return Some(known.symbol_prototype.get(heap).erase());
+            return Some(known.symbol_prototype.get_value(heap));
         }
         Some(match WrapperKind::classify(heap, known, self)? {
-            WrapperKind::Number => known.number_prototype.get(heap).erase(),
-            WrapperKind::Boolean => known.boolean_prototype.get(heap).erase(),
+            WrapperKind::Number => known.number_prototype.get_value(heap),
+            WrapperKind::Boolean => known.boolean_prototype.get_value(heap),
             WrapperKind::String => {
                 if self.get_as::<Utf8String>(heap).is_some() {
                     known.utf8_string_map.get(heap).prototype.get(heap)
                 } else {
-                    known.string_prototype.get(heap).erase()
+                    known.string_prototype.get_value(heap)
                 }
             }
         })
@@ -144,80 +124,74 @@ impl<'a> Tagged<'a, Value> {
 }
 
 impl Convert {
-    /// ES 10.2.1.2 OrdinaryCallBindThis step 3: the receiver a non-strict
-    /// function sees. null/undefined become the global object, other
-    /// primitives are boxed, objects pass through.
-    pub fn this_value<'a>(
-        vm: &'a VM,
-        heap: &'a mut Heap,
-        state: &'a ThreadState,
-        receiver: Handle<'_, Value>,
-    ) -> Result<Tagged<'a, Value>> {
+    pub fn this_value<'h>(
+        vm: &'h VM,
+        heap: &'h mut Heap,
+        state: &'h ThreadState,
+        receiver: Handle<'_, Dynamic>,
+    ) -> Result<Value<'h>> {
         state.handle_scope(|scope| {
-            let receiver = scope.handle(receiver.as_tagged(heap));
-            if receiver.as_tagged(heap).is_nullish(heap) {
+            let receiver = scope.handle(receiver.get(heap));
+            if receiver.get(heap).is_nullish(heap) {
                 let global = vm.known().global_object.get_handle(heap, &scope);
-                return Ok(global.erase().as_tagged(heap));
+                return Ok(global.erase().get(heap));
             }
-            if !receiver.as_tagged(heap).is_primitive(heap) {
-                return Ok(receiver.as_tagged(heap));
+            if !receiver.get(heap).is_primitive(heap) {
+                return Ok(receiver.get(heap));
             }
             let object = Self::to_object(vm, heap, state, &scope, receiver)?;
-            Ok(object.erase().as_tagged(heap))
+            Ok(object.erase().get(heap))
         })
     }
 
-    /// ES 7.1.20 ToObject: wrap primitives, return objects unchanged.
     pub fn to_object<'s>(
         vm: &VM,
         heap: &mut Heap,
         state: &ThreadState,
         scope: &'s HandleScope<'_>,
-        value: Handle<'_, Value>,
+        value: Handle<'_, Dynamic>,
     ) -> Result<Handle<'s, Object>> {
-        if value.as_tagged(heap).is_nullish(heap) {
+        if value.get(heap).is_nullish(heap) {
             bail!(heap, state, VmError::CannotConvertNullishToObject);
         }
-        if !value.as_tagged(heap).is_primitive(heap) {
+        if !value.get(heap).is_primitive(heap) {
             let obj = value
-                .as_tagged(heap)
-                .as_heap_object()
+                .get(heap)
+                .as_object()
                 .expect("non-primitive values are objects");
             return Ok(scope.handle(obj));
         }
         let known = vm.known();
-        let map = if let Some(kind) = WrapperKind::classify(heap, known, value.as_tagged(heap)) {
+        let map = if let Some(kind) = WrapperKind::classify(heap, known, value.get(heap)) {
             kind.wrapper_map(heap, known)
-        } else if value.as_tagged(heap).get_as::<Symbol>(heap).is_some() {
+        } else if value.get(heap).get_as::<Symbol>(heap).is_some() {
             known.symbol_wrapper_map.get(heap)
         } else {
             // TODO: BigInt and any future primitive wrapper kinds.
             bail!(heap, state, VmError::CannotConvertToObject);
         };
         let map = scope.handle(map);
-        let value = scope.handle(value.as_tagged(heap));
-        let object = heap.new_object(scope, map, scope.stage(&[value.as_tagged(heap)]));
-        Ok(scope.handle(object))
+        let value = scope.handle(value.get(heap));
+        let object = heap.new_object(scope, map, scope.stage(&[value.get(heap)]));
+        Ok(scope.handle(object.upcast()))
     }
 
-    /// ES 7.1.5 ToIntegerOrInfinity: NaN is +0, otherwise truncated.
     pub fn to_integer_or_infinity(
         vm: &VM,
         heap: &mut Heap,
         state: &ThreadState,
-        value: Handle<'_, Value>,
+        value: Handle<'_, Dynamic>,
     ) -> Result<f64> {
-        let n = Object::to_numeric(vm, heap, state, value)?;
+        let n = BaseObject::to_numeric(vm, heap, state, value)?;
         Ok(if n.is_nan() { 0.0 } else { n.trunc() })
     }
 
-    /// ES 7.1.25 ToAbsoluteIndex: negative integers count from `length`.
     #[inline(always)]
     pub fn to_absolute_index(
         vm: &VM,
         heap: &mut Heap,
         state: &ThreadState,
-        value: Handle<'_, Value>,
+        value: Handle<'_, Dynamic>,
         length: u64,
     ) -> Result<f64> {
         let int = Self::to_integer_or_infinity(vm, heap, state, value)?;
@@ -228,13 +202,12 @@ impl Convert {
         })
     }
 
-    /// ES 7.1.26 ToClampedIndex: ToAbsoluteIndex clamped to `[0, length]`.
     #[inline(always)]
     pub fn to_clamped_index(
         vm: &VM,
         heap: &mut Heap,
         state: &ThreadState,
-        value: Handle<'_, Value>,
+        value: Handle<'_, Dynamic>,
         length: u64,
     ) -> Result<f64> {
         let index = Self::to_absolute_index(vm, heap, state, value, length)?;
@@ -317,61 +290,42 @@ impl Convert {
         text.parse::<f64>().ok()
     }
 
-    /// The true/false singleton for a Rust bool.
-    #[inline]
-    pub fn boolean<'a>(heap: &'a Heap, b: bool) -> Tagged<'a, Value> {
+    #[inline(always)]
+    pub fn boolean<'h>(heap: &'h Heap, b: bool) -> Value<'h> {
         let known = heap.known();
         if b {
-            known.true_object.get(heap).erase()
+            known.true_object.get_value(heap)
         } else {
-            known.false_object.get(heap).erase()
+            known.false_object.get_value(heap)
         }
     }
 
-    /// ES Type check: numbers, strings, symbols, booleans, null, undefined
-    /// are primitives; everything else is an object.
     #[inline]
-    pub fn is_primitive(heap: &Heap, v: Tagged<'_, Value>) -> bool {
-        let known = heap.known();
-        if v.is_smi() {
-            return true;
-        }
-        v == known.undefined.get(heap)
-            || v == known.null.get(heap)
-            || v == known.true_object.get(heap)
-            || v == known.false_object.get(heap)
-            || v.get_as::<Float>(heap).is_some()
-            || StringRef::try_from(heap, v).is_some()
-            || v.get_as::<Symbol>(heap).is_some()
+    pub fn is_primitive(heap: &Heap, v: Value<'_>) -> bool {
+        v.is_primitive(heap)
     }
 
-    /// ES ToString on a primitive (no ToPrimitive recursion: the input is
-    /// already primitive). Numbers allocate a fresh string, symbols are a
-    /// TypeError. The oddball identity strings come from the string table.
-    /// The input is rooted first; the result is anchored at the `&mut Heap`
-    /// borrow.
-    pub fn to_string<'a>(
+    pub fn to_string<'h>(
         _vm: &VM,
-        heap: &'a mut Heap,
+        heap: &'h mut Heap,
         state: &ThreadState,
         scope: &HandleScope<'_>,
-        v: Handle<'_, Value>,
-    ) -> Result<Tagged<'a, Value>> {
-        // Smis allocate a fresh string.
-        if let Some(i) = v.as_tagged(heap).to_i64() {
+        v: Handle<'_, Dynamic>,
+    ) -> Result<Value<'h>> {
+        if let Some(i) = v.get(heap).to_i64() {
             let s = DenseString::from_utf8(heap, scope, &i.to_string());
-            return Ok(s.as_tagged(heap).erase());
+            return Ok(s.get(heap).erase());
         }
 
-        if StringRef::try_from(heap, v.as_tagged(heap)).is_some() {
-            if v.as_tagged(heap).get_as::<DenseString>(heap).is_some() {
-                return Ok(v.as_tagged(heap));
+        if StringRef::try_from(heap, v.get(heap)).is_some() {
+            if v.get(heap).get_as::<DenseString>(heap).is_some() {
+                return Ok(v.get(heap));
             }
             let flat = flatten(heap, scope, v).expect("string value flattens");
-            return Ok(flat.as_tagged(heap).erase());
+            return Ok(flat.get(heap).erase());
         }
         let known = heap.known();
-        let val = v.as_tagged(heap);
+        let val = v.get(heap);
         if val == known.undefined.get(heap) {
             return Ok(known.strings.undefined.get(heap).erase());
         }
@@ -384,15 +338,11 @@ impl Convert {
         if val == known.false_object.get(heap) {
             return Ok(known.strings.false_.get(heap).erase());
         }
-        // Floats allocate a fresh string; the tagged view is copied out
-        // before the allocation so its heap borrow is released.
-        let float = v.as_tagged(heap).get_as::<Float>(heap);
-        if let Some(f) = float {
-            let text = Self::number_to_string(f.value.get());
+        if let Some(f) = v.get(heap).get_as::<Float>(heap) {
+            let text = Self::number_to_string(f.value);
             let s = DenseString::from_utf8(heap, scope, &text);
-            return Ok(s.as_tagged(heap).erase());
+            return Ok(s.get(heap).erase());
         }
-        // Symbols (and anything else reaching this point) are a TypeError.
         bail!(heap, state, VmError::CannotConvertSymbolToString)
     }
 

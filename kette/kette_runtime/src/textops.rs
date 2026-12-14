@@ -1,9 +1,9 @@
 use vm_core::{
-    Args, CallInfo, DenseString, Errors, FixedByteArray, HostCtx, Smi, StringRef, Tagged,
-    Utf8String, Value, VmError, bail,
+    Args, CallInfo, DenseString, Errors, FixedByteArray, HostCtx, Smi, StringRef, Utf8String,
+    Value, VmError, bail,
 };
 
-fn value_bytes(heap: &vm_core::Heap, value: Tagged<'_, Value>) -> Option<Vec<u8>> {
+fn value_bytes(heap: &vm_core::Heap, value: Value<'_>) -> Option<Vec<u8>> {
     let string = StringRef::try_from(heap, value)?;
     if let Some(bytes) = string.utf8_bytes(heap) {
         Some(bytes.to_vec())
@@ -16,37 +16,29 @@ fn index_arg(heap: &vm_core::Heap, args: Args, index: usize) -> Option<usize> {
     usize::try_from(args.get(heap, index).to_i64()?).ok()
 }
 
-pub fn size<'a>(
-    ctx: HostCtx<'a>,
-    call: CallInfo<'_>,
-    _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+pub fn size<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(bytes) = value_bytes(heap, call.receiver.as_tagged(heap)) else {
+    let Some(bytes) = value_bytes(heap, call.receiver.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
-    Ok(Smi::new(bytes.len() as i64).into_tagged())
+    Ok(Smi::new(bytes.len() as i64).into_value())
 }
 
 pub fn unit_size<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(string) = StringRef::try_from(heap, call.receiver.as_tagged(heap)) else {
+    let Some(string) = StringRef::try_from(heap, call.receiver.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
-    Ok(Smi::new(string.len() as i64).into_tagged())
+    Ok(Smi::new(string.len() as i64).into_value())
 }
 
-pub fn unit_at<'a>(
-    ctx: HostCtx<'a>,
-    call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+pub fn unit_at<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(string) = StringRef::try_from(heap, call.receiver.as_tagged(heap)) else {
+    let Some(string) = StringRef::try_from(heap, call.receiver.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let Some(index) = index_arg(heap, args, 0) else {
@@ -58,7 +50,7 @@ pub fn unit_at<'a>(
     let unit = string.code_unit(heap, index);
     Ok(state.handle_scope(|scope| {
         DenseString::from_units(heap, &scope, &[unit])
-            .as_tagged(heap)
+            .get(heap)
             .erase()
     }))
 }
@@ -67,9 +59,9 @@ pub fn unit_slice<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(string) = StringRef::try_from(heap, call.receiver.as_tagged(heap)) else {
+    let Some(string) = StringRef::try_from(heap, call.receiver.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let (Some(start), Some(end)) = (index_arg(heap, args, 0), index_arg(heap, args, 1)) else {
@@ -81,23 +73,17 @@ pub fn unit_slice<'a>(
     let units = string.to_units(heap);
     Ok(
         state.handle_scope(|scope| match String::from_utf16(&units[start..end]) {
-            Ok(text) => Utf8String::from_str(heap, &scope, &text)
-                .as_tagged(heap)
-                .erase(),
+            Ok(text) => Utf8String::from_str(heap, &scope, &text).get(heap).erase(),
             Err(_) => DenseString::from_units(heap, &scope, &units[start..end])
-                .as_tagged(heap)
+                .get(heap)
                 .erase(),
         }),
     )
 }
 
-pub fn byte_at<'a>(
-    ctx: HostCtx<'a>,
-    call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+pub fn byte_at<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(bytes) = value_bytes(heap, call.receiver.as_tagged(heap)) else {
+    let Some(bytes) = value_bytes(heap, call.receiver.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let Some(index) = index_arg(heap, args, 0) else {
@@ -106,14 +92,14 @@ pub fn byte_at<'a>(
     if index >= bytes.len() {
         bail!(heap, state, VmError::InvalidOperandType)
     }
-    Ok(Smi::new(bytes[index] as i64).into_tagged())
+    Ok(Smi::new(bytes[index] as i64).into_value())
 }
 
 pub fn immutable_set<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
     Err(Errors::throw_with(
         heap,
@@ -127,22 +113,22 @@ pub fn scalar_count<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(bytes) = value_bytes(heap, call.receiver.as_tagged(heap)) else {
+    let Some(bytes) = value_bytes(heap, call.receiver.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let count = bytes.iter().filter(|byte| (**byte & 0xC0) != 0x80).count();
-    Ok(Smi::new(count as i64).into_tagged())
+    Ok(Smi::new(count as i64).into_value())
 }
 
 pub fn line_count<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(bytes) = value_bytes(heap, call.receiver.as_tagged(heap)) else {
+    let Some(bytes) = value_bytes(heap, call.receiver.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let mut count = 1usize;
@@ -151,21 +137,17 @@ pub fn line_count<'a>(
             count += 1;
         }
     }
-    Ok(Smi::new(count as i64).into_tagged())
+    Ok(Smi::new(count as i64).into_value())
 }
 
-pub fn bytes<'a>(
-    ctx: HostCtx<'a>,
-    call: CallInfo<'_>,
-    _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+pub fn bytes<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(bytes) = value_bytes(heap, call.receiver.as_tagged(heap)) else {
+    let Some(bytes) = value_bytes(heap, call.receiver.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     Ok(state.handle_scope(|scope| {
         heap.allocate_handle::<FixedByteArray>(bytes.as_slice(), &scope)
-            .as_tagged(heap)
+            .get(heap)
             .erase()
     }))
 }
@@ -174,9 +156,9 @@ pub fn byte_slice<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(bytes) = value_bytes(heap, call.receiver.as_tagged(heap)) else {
+    let Some(bytes) = value_bytes(heap, call.receiver.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let (Some(start), Some(end)) = (index_arg(heap, args, 0), index_arg(heap, args, 1)) else {
@@ -187,7 +169,7 @@ pub fn byte_slice<'a>(
     }
     let copy = bytes[start..end].to_vec();
     state.handle_scope(|scope| match Utf8String::from_bytes(heap, &scope, &copy) {
-        Some(text) => Ok(text.as_tagged(heap).erase()),
+        Some(text) => Ok(text.get(heap).erase()),
         None => Err(Errors::throw_with(
             heap,
             state,
@@ -201,9 +183,9 @@ pub fn char_from_scalar<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(value) = call.receiver.as_tagged(heap).to_i64() else {
+    let Some(value) = call.receiver.get(heap).to_i64() else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let Ok(value) = u32::try_from(value) else {
@@ -214,20 +196,16 @@ pub fn char_from_scalar<'a>(
     };
     let mut buffer = [0u8; 4];
     let text = ch.encode_utf8(&mut buffer);
-    Ok(state.handle_scope(|scope| {
-        Utf8String::from_str(heap, &scope, text)
-            .as_tagged(heap)
-            .erase()
-    }))
+    Ok(state.handle_scope(|scope| Utf8String::from_str(heap, &scope, text).get(heap).erase()))
 }
 
 pub fn scalar_code_at<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(bytes) = value_bytes(heap, call.receiver.as_tagged(heap)) else {
+    let Some(bytes) = value_bytes(heap, call.receiver.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let Some(index) = index_arg(heap, args, 0) else {
@@ -237,16 +215,16 @@ pub fn scalar_code_at<'a>(
     let Some((_, ch)) = text.char_indices().nth(index) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
-    Ok(Smi::new(ch as i64).into_tagged())
+    Ok(Smi::new(ch as i64).into_value())
 }
 
 pub fn scalar_at<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(bytes) = value_bytes(heap, call.receiver.as_tagged(heap)) else {
+    let Some(bytes) = value_bytes(heap, call.receiver.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let Some(index) = index_arg(heap, args, 0) else {
@@ -260,7 +238,7 @@ pub fn scalar_at<'a>(
     Ok(state.handle_scope(|scope| {
         Utf8String::from_bytes(heap, &scope, &copy)
             .expect("scalar slice is valid UTF-8")
-            .as_tagged(heap)
+            .get(heap)
             .erase()
     }))
 }

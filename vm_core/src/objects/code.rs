@@ -1,13 +1,15 @@
-use crate::{EdgeVisitable, GcSlot, Header, Heap, HeapObject, ObjectKind, RuntimeId, Smi, Visitor};
-use core::{alloc::Layout, cell::UnsafeCell};
+use crate::{
+    EdgeVisitable, GcObject, Header, Heap, HeapObject, ObjectKind, RuntimeId, Smi, Visitor,
+};
+use core::alloc::Layout;
 
 #[repr(C)]
 pub struct Code {
     pub header: Header,
-    pub size: GcSlot<Smi>,
+    pub size: Smi,
     /// The runtime whose bytecode this is (see [`RuntimeId`]).
-    pub runtime: GcSlot<Smi>,
-    pub values: [UnsafeCell<u8>; 0],
+    pub runtime: Smi,
+    pub values: [u8; 0],
 }
 
 pub struct CodeInit<'a> {
@@ -24,15 +26,14 @@ impl Code {
             .0
     }
 
-    /// The runtime whose bytecode this is.
     #[inline(always)]
     pub fn runtime(&self) -> RuntimeId {
-        RuntimeId(self.runtime.to_smi_unchecked().value() as u16)
+        RuntimeId(self.runtime.value() as u16)
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.size.to_smi_unchecked().value() as usize
+        self.size.value() as usize
     }
 
     #[inline]
@@ -40,21 +41,22 @@ impl Code {
         self.len() == 0
     }
 
-    #[inline]
-    fn data_ptr(&self) -> *mut u8 {
-        UnsafeCell::raw_get(self.values.as_ptr())
-    }
-
-    /// The first instruction byte.
     #[inline(always)]
     pub fn as_ptr(&self) -> *const u8 {
-        self.data_ptr()
+        self.values.as_ptr()
     }
 
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
-        // Safety: `values` has `size` initialized bytes (write-once).
-        unsafe { core::slice::from_raw_parts(self.data_ptr(), self.len()) }
+        unsafe { core::slice::from_raw_parts(self.values.as_ptr(), self.len()) }
+    }
+}
+
+unsafe impl GcObject for Code {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::Code as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
     }
 }
 
@@ -67,24 +69,16 @@ impl HeapObject for Code {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        let host = self.tagged(heap);
-        self.header.map.init(heap.known().code_map.get(heap));
-        self.size
-            .set(heap, host, Smi::new(config.bytes.len() as i64));
-        self.runtime
-            .set(heap, host, Smi::new(config.runtime.0 as i64));
-        // Safety: `layout_for` reserved `bytes.len()` inline bytes.
+        self.header.map.init_value(heap.known().code_map.get(heap));
+        self.size = Smi::new(config.bytes.len() as i64);
+        self.runtime = Smi::new(config.runtime.0 as i64);
         unsafe {
             core::ptr::copy_nonoverlapping(
                 config.bytes.as_ptr(),
-                self.data_ptr(),
+                self.values.as_mut_ptr(),
                 config.bytes.len(),
             )
         };
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
     }
 
     fn layout(&self) -> Layout {
@@ -95,6 +89,5 @@ impl HeapObject for Code {
 impl EdgeVisitable for Code {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
         visitor.visit_atomic(self.header.map.as_raw());
-        visitor.visit(self.size.as_raw());
     }
 }

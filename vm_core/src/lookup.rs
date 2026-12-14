@@ -2,8 +2,9 @@
 
 use crate::exotic::ExoticOps;
 use crate::{
-    AccessorInfo, AccessorPair, FixedArray, Handle, HandleScope, Heap, Key, Map, NativeIndex,
-    Object, ProxyObject, Realm, SetApplied, SlotFlags, SlotName, StringOwn, Tagged, Value,
+    AccessorInfo, AccessorPair, BaseObject, Dynamic, FixedArray, Handle, HandleScope, Heap,
+    HeapRef, Key, Map, Name, NativeIndex, ProxyObject, Realm, SetApplied, SlotFlags, StringOwn,
+    Value,
 };
 
 #[derive(Clone, Copy)]
@@ -21,14 +22,14 @@ pub enum PropertyLocation {
 
 #[derive(Clone, Copy)]
 pub enum PropertyKind<'h> {
-    Data(Tagged<'h, Value>),
-    Accessor(Tagged<'h, AccessorPair>),
-    Native(Tagged<'h, AccessorInfo>),
+    Data(Value<'h>),
+    Accessor(HeapRef<'h, AccessorPair>),
+    Native(HeapRef<'h, AccessorInfo>),
 }
 
 #[derive(Clone, Copy)]
 pub struct PropertyHit<'h> {
-    pub holder: Tagged<'h, Object>,
+    pub holder: HeapRef<'h, BaseObject>,
     pub location: PropertyLocation,
     pub kind: PropertyKind<'h>,
     pub flags: SlotFlags,
@@ -38,21 +39,21 @@ pub enum Hit<'h> {
     Miss,
     Property(PropertyHit<'h>),
     StringOwn {
-        holder: Tagged<'h, Value>,
+        holder: Value<'h>,
         own: StringOwn,
     },
     Parent {
-        holder: Tagged<'h, Object>,
+        holder: HeapRef<'h, BaseObject>,
         slot: usize,
-        value: Tagged<'h, Value>,
+        value: Value<'h>,
     },
-    Proxy(Tagged<'h, ProxyObject>),
+    Proxy(HeapRef<'h, ProxyObject>),
 }
 
 /// Cacheable load summary captured before invoking any getter.
 pub enum LoadFeedback<'s> {
     Field {
-        holder: Handle<'s, Object>,
+        holder: Handle<'s, BaseObject>,
         offset: usize,
         own: bool,
     },
@@ -62,10 +63,10 @@ pub enum LoadFeedback<'s> {
         own: bool,
     },
     NativeGetter {
-        info: Handle<'s, Value>,
+        info: Handle<'s, Dynamic>,
     },
     Parent {
-        holder: Handle<'s, Object>,
+        holder: Handle<'s, BaseObject>,
         slot: usize,
     },
     NonExistent {
@@ -78,14 +79,14 @@ impl<'s> LoadFeedback<'s> {
     pub fn from_hit(
         heap: &Heap,
         scope: &'s HandleScope<'_>,
-        receiver: Tagged<'_, Value>,
-        identity: Tagged<'_, Map>,
-        key: Tagged<'_, SlotName>,
+        receiver: Value<'_>,
+        identity: HeapRef<'_, Map>,
+        key: Name<'_>,
         hit: &Hit<'_>,
     ) -> Self {
-        let recv_obj = receiver.as_heap_object();
-        let is_own = |h: Tagged<'_, Object>| recv_obj.is_some_and(|r| h.ptr_eq(r));
-        let cacheable = |h: Tagged<'_, Object>| h.map(heap).kind().kind().is_receiver();
+        let recv_obj = receiver.get_as::<BaseObject>(heap);
+        let is_own = |h: HeapRef<'_, BaseObject>| recv_obj.is_some_and(|r| h.ptr_eq(r));
+        let cacheable = |h: HeapRef<'_, BaseObject>| h.map(heap).kind().kind().is_receiver();
         match *hit {
             Hit::Property(p) => match (p.location, p.kind) {
                 (PropertyLocation::MapSlot { offset, .. }, PropertyKind::Data(_))
@@ -107,8 +108,7 @@ impl<'s> LoadFeedback<'s> {
                 }
                 (_, PropertyKind::Native(_))
                     if recv_obj.is_some_and(|r| {
-                        r.is_array_exotic(heap)
-                            && key.erase().ptr_eq(heap.known().strings.length.get(heap))
+                        r.is_array_exotic(heap) && key == heap.known().strings.length.get(heap)
                     }) =>
                 {
                     Self::ArrayLength
@@ -126,9 +126,9 @@ impl<'s> LoadFeedback<'s> {
                 let proto = identity.prototype.get(heap);
                 let known = heap.known();
                 let own_only = !proto.is_strong_ptr()
-                    || proto.ptr_eq(known.null.get(heap).erase())
-                    || proto.ptr_eq(known.undefined.get(heap).erase())
-                    || proto.ptr_eq(known.the_hole.get(heap).erase());
+                    || proto == known.null.get(heap)
+                    || proto == known.undefined.get(heap)
+                    || proto == known.the_hole.get(heap);
                 Self::NonExistent { own_only }
             }
             _ => Self::Slow,
@@ -150,7 +150,7 @@ pub enum StoreFeedback<'s> {
     },
     NativeSetter {
         index: NativeIndex,
-        info: Handle<'s, Value>,
+        info: Handle<'s, Dynamic>,
     },
     Slow,
 }
@@ -166,8 +166,8 @@ impl Lookup {
     #[inline]
     pub fn find_value<'h>(
         heap: &'h Heap,
-        start: Tagged<'h, Value>,
-        key: Tagged<'h, Value>,
+        start: Value<'h>,
+        key: Value<'h>,
         mode: LookupMode<'h>,
     ) -> Hit<'h> {
         let classified = key
@@ -179,18 +179,18 @@ impl Lookup {
     #[inline]
     pub fn find<'h>(
         heap: &'h Heap,
-        start: Tagged<'h, Value>,
+        start: Value<'h>,
         key: Key<'h>,
         mode: LookupMode<'h>,
     ) -> Hit<'h> {
-        let hole = heap.known().the_hole.get(heap).erase();
+        let hole = heap.known().the_hole.get(heap);
         let (own_only, realm) = match mode {
             LookupMode::Own => (true, None),
             LookupMode::Chain { realm } => (false, realm),
         };
         let mut current = start;
         loop {
-            if current.is_nullish(heap) || current.ptr_eq(hole) {
+            if current.is_nullish(heap) || current == hole {
                 return Hit::Miss;
             }
             if let Some(pairs) = current.get_as::<FixedArray>(heap) {
@@ -219,27 +219,26 @@ impl Lookup {
 
 enum Cursor<'h> {
     List {
-        pairs: Tagged<'h, FixedArray>,
+        pairs: HeapRef<'h, FixedArray>,
         next: usize,
     },
-    Parent(Tagged<'h, Value>),
+    Parent(Value<'h>),
 }
 
-/// Depth-first search over Self-style multi-parent lists with path cycle guards.
 fn find_in_parent_list<'h>(
     heap: &'h Heap,
-    first: Tagged<'h, FixedArray>,
+    first: HeapRef<'h, FixedArray>,
     key: &Key<'h>,
     realm: Option<&'h Realm>,
 ) -> Hit<'h> {
-    let hole = heap.known().the_hole.get(heap).erase();
+    let hole = heap.known().the_hole.get(heap);
     let mut stack = vec![Cursor::List {
         pairs: first,
         next: 1,
     }];
-    let on_path = |stack: &[Cursor<'h>], target: Tagged<'h, Value>| {
+    let on_path = |stack: &[Cursor<'h>], target: Value<'h>| {
         stack.iter().any(|c| match *c {
-            Cursor::List { pairs, .. } => pairs.erase().ptr_eq(target),
+            Cursor::List { pairs, .. } => pairs == target,
             Cursor::Parent(value) => value.ptr_eq(target),
         })
     };
@@ -261,8 +260,8 @@ fn find_in_parent_list<'h>(
             }
         };
         if next_parent.is_nullish(heap)
-            || next_parent.ptr_eq(hole)
-            || next_parent.as_heap_object().is_none()
+            || next_parent == hole
+            || next_parent.as_object().is_none()
             || on_path(&stack, next_parent)
         {
             continue;
@@ -276,7 +275,7 @@ fn find_in_parent_list<'h>(
         }
         stack.push(Cursor::Parent(next_parent));
         let mut current = next_parent;
-        while !current.is_nullish(heap) && !current.ptr_eq(hole) {
+        while !current.is_nullish(heap) && current != hole {
             if let Some(hit) = probe_holder(heap, current, key) {
                 return hit;
             }
@@ -298,9 +297,9 @@ fn find_in_parent_list<'h>(
 #[inline]
 fn next_prototype<'h>(
     heap: &'h Heap,
-    holder: Tagged<'h, Value>,
+    holder: Value<'h>,
     realm: Option<&'h Realm>,
-) -> Option<Tagged<'h, Value>> {
+) -> Option<Value<'h>> {
     let primitive = match realm {
         Some(realm) => holder
             .primitive_kind(heap)
@@ -308,17 +307,17 @@ fn next_prototype<'h>(
             .or_else(|| holder.primitive_prototype(heap)),
         None => holder.primitive_prototype(heap),
     };
-    primitive.or_else(|| Some(holder.as_heap_object()?.prototype(heap)))
+    primitive.or_else(|| Some(holder.as_object()?.map(heap).prototype.get(heap)))
 }
 
 #[inline]
-fn probe_holder<'h>(heap: &'h Heap, at: Tagged<'h, Value>, key: &Key<'h>) -> Option<Hit<'h>> {
-    let o = at.as_heap_object()?;
-    let kind = o.map(heap).kind();
+fn probe_holder<'h>(heap: &'h Heap, at: Value<'h>, key: &Key<'h>) -> Option<Hit<'h>> {
+    let any = at.as_object()?;
+    let kind = any.map(heap).kind();
     let exotic = if kind.is_ordinary_object() {
         None
     } else {
-        let ops = ExoticOps::for_exotic_object(heap, o, kind);
+        let ops = ExoticOps::for_exotic_object(heap, any, kind);
         if let Some(probe) = ops.probe_own
             && let Some(hit) = probe(heap, at, key)
         {
@@ -326,6 +325,7 @@ fn probe_holder<'h>(heap: &'h Heap, at: Tagged<'h, Value>, key: &Key<'h>) -> Opt
         }
         Some(ops)
     };
+    let o = any.cast::<BaseObject>(heap)?;
     match *key {
         Key::Element(i) => {
             if let Some(dict) = o.element_dictionary(heap)
@@ -393,7 +393,7 @@ fn probe_holder<'h>(heap: &'h Heap, at: Tagged<'h, Value>, key: &Key<'h>) -> Opt
                 });
             }
             for (index, d) in o.map(heap).descriptors().iter().enumerate() {
-                if !d.name(heap).ptr_eq(name) {
+                if d.name(heap) != name {
                     continue;
                 }
                 let (offset, kind) = if d.flags().is_accessor() {

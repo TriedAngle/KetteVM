@@ -1,7 +1,8 @@
 use crate::{
-    CallableInfoInit, CallableInfoObject, DenseString, Float, FunctionKind, Handle, HandleScope,
-    HandleSlice, Heap, Map, MapInit, MapKind, NativeIndex, Object, PropertyDescriptor, Result,
-    SlotFlags, Smi, StringRef, Tagged, ThreadState, VM, Value, WellKnown, mode_from_strict,
+    BaseObject, CallableInfoInit, CallableInfoObject, DenseString, Dynamic, Float, FunctionKind,
+    Handle, HandleScope, HandleSlice, Heap, HeapRef, Map, MapInit, MapKind, Name, NativeIndex,
+    PropertyDescriptor, Result, SlotFlags, Smi, StringRef, ThreadState, VM, Value, WellKnown,
+    mode_from_strict,
 };
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -12,8 +13,7 @@ pub enum WrapperKind {
 }
 
 impl WrapperKind {
-    /// The wrapper kind of a primitive value, if it has one.
-    pub fn classify(heap: &Heap, roots: &WellKnown, v: Tagged<'_, Value>) -> Option<WrapperKind> {
+    pub fn classify(heap: &Heap, roots: &WellKnown, v: Value<'_>) -> Option<WrapperKind> {
         if v.is_smi() || v.get_as::<Float>(heap).is_some() {
             Some(WrapperKind::Number)
         } else if StringRef::try_from(heap, v).is_some() {
@@ -25,9 +25,7 @@ impl WrapperKind {
         }
     }
 
-    /// The intrinsic initial map holding this wrapper kind's
-    /// `%X.prototype%` as its prototype.
-    pub fn wrapper_map<'a>(self, heap: &'a Heap, roots: &'a WellKnown) -> Tagged<'a, Map> {
+    pub fn wrapper_map<'a>(self, heap: &'a Heap, roots: &'a WellKnown) -> HeapRef<'a, Map> {
         match self {
             WrapperKind::Number => roots.number_wrapper_map.get(heap),
             WrapperKind::Boolean => roots.boolean_wrapper_map.get(heap),
@@ -36,14 +34,14 @@ impl WrapperKind {
     }
 }
 
-impl Object {
+impl BaseObject {
     /// Callable + constructable: `new f()` is legal ([[Call]] and [[Construct]]).
     pub fn native_constructor<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
         index: NativeIndex,
         length: u32,
-    ) -> Handle<'s, Object> {
+    ) -> Handle<'s, BaseObject> {
         Self::make_native_object(heap, scope, index, true, length, None)
     }
 
@@ -53,18 +51,18 @@ impl Object {
         scope: &'s HandleScope<'_>,
         index: NativeIndex,
         length: u32,
-    ) -> Handle<'s, Object> {
+    ) -> Handle<'s, BaseObject> {
         Self::make_native_object(heap, scope, index, false, length, None)
     }
 
-    /// [`Object::native_function`] with an explicit map.
+    /// [`BaseObject::native_function`] with an explicit map.
     pub fn native_function_with_map<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
         index: NativeIndex,
         length: u32,
         map: Handle<'_, Map>,
-    ) -> Handle<'s, Object> {
+    ) -> Handle<'s, BaseObject> {
         Self::make_native_object(heap, scope, index, false, length, Some(map))
     }
 
@@ -75,7 +73,7 @@ impl Object {
         constructor: bool,
         length: u32,
         map: Option<Handle<'_, Map>>,
-    ) -> Handle<'s, Object> {
+    ) -> Handle<'s, BaseObject> {
         let info = heap.allocate_handle::<CallableInfoObject>(
             CallableInfoInit::Native {
                 index,
@@ -83,13 +81,8 @@ impl Object {
             },
             scope,
         );
-        info.as_tagged(heap).set_metadata_full(
-            heap,
-            None,
-            0,
-            length as usize,
-            FunctionKind::Normal,
-        );
+        info.get(heap)
+            .set_metadata_full(heap, None, 0, length as usize, FunctionKind::Normal);
         let map = map.unwrap_or_else(|| {
             if constructor {
                 heap.known().function_map.get_handle(heap, scope)
@@ -103,20 +96,17 @@ impl Object {
         let obj = heap.new_object(
             scope,
             map,
-            scope.stage(&[
-                info.as_tagged(heap).erase(),
-                empty_context.as_tagged(heap).erase(),
-            ]),
+            scope.stage(&[info.get(heap).erase(), empty_context.get(heap).erase()]),
         );
         let obj = scope.handle(obj);
         let length_name = heap.known().strings.length.get_handle(heap, scope);
-        Object::define_own_property_ordinary(
+        BaseObject::define_own_property_ordinary(
             heap,
             scope,
             obj,
             length_name,
             PropertyDescriptor::Data {
-                value: scope.handle(Smi::new(length as i64).into_tagged()),
+                value: scope.handle(Smi::new(length as i64).into_value()),
                 writable: false,
                 enumerable: false,
                 configurable: true,
@@ -131,24 +121,22 @@ impl Object {
         scope: &'s HandleScope<'_>,
         index: NativeIndex,
         name: &str,
-        proto_parent: Handle<'_, Object>,
+        proto_parent: Handle<'_, BaseObject>,
         length: u32,
-    ) -> (Handle<'s, Object>, Handle<'s, Object>) {
+    ) -> (Handle<'s, BaseObject>, Handle<'s, BaseObject>) {
         Self::install_constructor_with(vm, heap, scope, index, name, proto_parent, None, length)
     }
 
-    /// Like [`Object::install_constructor`], but the prototype object is
-    /// itself a `PRIMITIVE_WRAPPER` carrying `value` in slot 0
     pub fn install_wrapper_constructor<'s>(
         vm: &VM,
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
         index: NativeIndex,
         name: &str,
-        proto_parent: Handle<'_, Object>,
-        value: Handle<'_, Value>,
+        proto_parent: Handle<'_, BaseObject>,
+        value: Handle<'_, Dynamic>,
         length: u32,
-    ) -> (Handle<'s, Object>, Handle<'s, Object>) {
+    ) -> (Handle<'s, BaseObject>, Handle<'s, BaseObject>) {
         Self::install_constructor_with(
             vm,
             heap,
@@ -167,16 +155,14 @@ impl Object {
         scope: &'s HandleScope<'_>,
         index: NativeIndex,
         name: &str,
-        proto_parent: Handle<'_, Object>,
-        wrapper: Option<Handle<'_, Value>>,
+        proto_parent: Handle<'_, BaseObject>,
+        wrapper: Option<Handle<'_, Dynamic>>,
         length: u32,
-    ) -> (Handle<'s, Object>, Handle<'s, Object>) {
+    ) -> (Handle<'s, BaseObject>, Handle<'s, BaseObject>) {
         let name_str = vm.interner().intern_str(heap, scope, name);
         let fn_obj = Self::make_native_object(heap, scope, index, true, length, None);
         Self::set_builtin_name(vm, heap, scope, fn_obj, name);
 
-        // prototype object: fresh extendable object chained to proto_parent
-        // (wrapper prototypes also carry their primitive in slot 0)
         let kind = match wrapper {
             Some(_) => MapKind::OBJECT
                 .union(MapKind::EXTENDABLE)
@@ -193,14 +179,12 @@ impl Object {
             scope,
         );
         let proto = scope.handle(match wrapper {
-            Some(v) => heap.new_object(scope, map, scope.stage(&[v.as_tagged(heap)])),
+            Some(v) => heap.new_object(scope, map, scope.stage(&[v.get(heap)])),
             None => heap.new_object(scope, map, HandleSlice::EMPTY),
         });
 
-        // proto.constructor = fn; fn.prototype = proto
-        // (built-in methods/constructor properties are non-enumerable, ES 20+)
         let constructor_name = heap.known().strings.constructor.get_handle(heap, scope);
-        Object::define_own_property_ordinary(
+        BaseObject::define_own_property_ordinary(
             heap,
             scope,
             proto,
@@ -208,7 +192,7 @@ impl Object {
             PropertyDescriptor::method(fn_obj.erase()),
         );
         let prototype_name = heap.known().strings.prototype.get_handle(heap, scope);
-        Object::define_own_property_ordinary(
+        BaseObject::define_own_property_ordinary(
             heap,
             scope,
             fn_obj,
@@ -221,11 +205,9 @@ impl Object {
             },
         );
 
-        // global.Name = fn
         let global = heap.known().global_object.get_handle(heap, scope);
-        // Safety: fresh interned word, rooted below before any allocation.
-        let name = scope.handle(name_str.as_tagged(heap));
-        Object::define_own_property_ordinary(
+        let name = scope.handle(Name::from(name_str.get(heap)));
+        BaseObject::define_own_property_ordinary(
             heap,
             scope,
             global,
@@ -240,23 +222,20 @@ impl Object {
         vm: &VM,
         heap: &mut Heap,
         scope: &HandleScope<'_>,
-        function: Handle<'_, Object>,
+        function: Handle<'_, BaseObject>,
         name: &str,
     ) {
-        let name_str = vm.interner().intern_str(heap, scope, name);
-        // Safety: fresh interned word, rooted below before any allocation.
-        let name_str: Handle<'_, DenseString> = scope.handle(name_str.as_tagged(heap));
+        let name_str: Handle<'_, DenseString> = vm.interner().intern_str(heap, scope, name);
         let name_key = heap.known().strings.name.get_handle(heap, scope);
-        Object::define_own_property_ordinary(
+        BaseObject::define_own_property_ordinary(
             heap,
             scope,
             function,
             name_key,
             PropertyDescriptor::non_enumerable(name_str.erase()),
         );
-        if let Some(info) = function.as_tagged(heap).callable_info(heap) {
-            info.as_ref()
-                .set_name(heap, Some(name_str.as_tagged(heap).erase()));
+        if let Some(info) = function.get(heap).callable_info(heap) {
+            info.set_name(heap, Some(name_str.get(heap).erase()));
         }
     }
 
@@ -264,7 +243,7 @@ impl Object {
         vm: &VM,
         heap: &mut Heap,
         scope: &HandleScope<'_>,
-        receiver: Handle<'_, Object>,
+        receiver: Handle<'_, BaseObject>,
         name: &str,
         index: NativeIndex,
         length: u32,
@@ -272,12 +251,11 @@ impl Object {
         Self::install_method_with_map(vm, heap, scope, receiver, name, index, length, None);
     }
 
-    /// [`Object::install_method`] with an explicit map for the method object.
     pub fn install_method_with_map(
         vm: &VM,
         heap: &mut Heap,
         scope: &HandleScope<'_>,
-        receiver: Handle<'_, Object>,
+        receiver: Handle<'_, BaseObject>,
         name: &str,
         index: NativeIndex,
         length: u32,
@@ -296,20 +274,19 @@ impl Object {
         );
     }
 
-    /// Intern `name` and define an ordinary own data property with `flags`.
     pub fn install_data(
         vm: &VM,
         heap: &mut Heap,
         scope: &HandleScope<'_>,
-        receiver: Handle<'_, Object>,
+        receiver: Handle<'_, BaseObject>,
         name: &str,
-        value: Handle<'_, Value>,
+        value: Handle<'_, Dynamic>,
         flags: SlotFlags,
     ) {
         let key = vm.interner().intern_str(heap, scope, name);
-        let key = scope.handle(key.as_tagged(heap));
-        let value = scope.handle(value.as_tagged(heap));
-        Object::define_own_property_ordinary(
+        let key = scope.handle(Name::from(key.get(heap)));
+        let value = scope.handle(value.get(heap));
+        BaseObject::define_own_property_ordinary(
             heap,
             scope,
             receiver,
@@ -325,37 +302,32 @@ impl Object {
         vm: &'a VM,
         heap: &'a mut Heap,
         state: &ThreadState,
-        new_target: Handle<'_, Value>,
+        new_target: Handle<'_, Dynamic>,
         kind: WrapperKind,
-        value: Handle<'_, Value>,
-    ) -> Result<Tagged<'a, Value>> {
+        value: Handle<'_, Dynamic>,
+    ) -> Result<Value<'a>> {
         state.handle_scope(|scope| {
             let map = scope.handle(kind.wrapper_map(heap, vm.known()));
-            let slots = scope.stage(&[value.as_tagged(heap)]);
-            let obj =
-                Object::create_from_constructor(vm, heap, state, &scope, new_target, map, slots)?;
-            Ok(obj.as_tagged(heap).erase())
+            let slots = scope.stage(&[value.get(heap)]);
+            let obj = BaseObject::create_from_constructor(
+                vm, heap, state, &scope, new_target, map, slots,
+            )?;
+            Ok(obj.get(heap).erase())
         })
     }
 }
 
-impl<'a> Tagged<'a, Value> {
-    /// Read slots[0] of a `PRIMITIVE_WRAPPER` receiver — or the receiver
-    /// itself when it is the matching unboxed primitive: builtin `this`-values
-    /// are never auto-boxed (ES 5.2.3), so `Number.prototype.toString` and
-    /// friends must accept raw Smi/Float/string/boolean receivers. A receiver
-    /// of the wrong primitive type (and any symbol/null/undefined) is a
-    /// TypeError.
+impl<'a> Value<'a> {
     pub fn wrapper_value(
         self,
         heap: &'a Heap,
         roots: &WellKnown,
         kind: WrapperKind,
-    ) -> Option<Tagged<'a, Value>> {
+    ) -> Option<Value<'a>> {
         if WrapperKind::classify(heap, roots, self) == Some(kind) {
             return Some(self);
         }
-        let obj = self.as_heap_object()?;
+        let obj = self.get_as::<BaseObject>(heap)?;
         let map = obj.map(heap);
         if !map.kind().contains(MapKind::PRIMITIVE_WRAPPER) {
             return None;

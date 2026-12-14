@@ -8,10 +8,10 @@ use crate::JitEntry;
 #[cfg(debug_assertions)]
 use crate::stack::StackStamp;
 use crate::{
-    Args, CallInfo, Errors, FeedbackVector, FixedArray, Handle, HostCtx, LanguageMode, NativeIndex,
-    Realm, Result, RuntimeId, STRONG_PTR, ThreadState, Thrown, VM, VmError, Word,
-    api::ErasedRuntimeState, heap::Heap, heap::Register, stack::FrameMeta, stack::Stack,
-    value::Tagged, value::Value,
+    Args, BaseObject, CallInfo, Dynamic, Errors, FeedbackVector, FixedArray, Handle, HeapRef,
+    HostCtx, LanguageMode, NativeIndex, RawValue, Realm, Result, RuntimeId, STRONG_PTR,
+    ThreadState, Thrown, VM, Value, VmError, Word, api::ErasedRuntimeState, heap::Heap,
+    heap::Register, stack::FrameMeta, stack::Stack,
 };
 use bytecode::Opcode;
 use core::cell::Cell;
@@ -71,22 +71,16 @@ impl Regs {
     #[inline(always)]
     fn check(&self) {}
 
-    /// Safe by the register-file invariant: slots hold strong, valid
-    /// values from frame setup until the frame pops (the collector
-    /// updates them in place). The `&Heap` argument anchors the returned
-    /// value to the GC epoch, like `Register::get(heap)`.
     #[inline(always)]
-    pub fn get<'h>(&self, i: i32, heap: &'h Heap) -> Tagged<'h, Value> {
+    pub fn get<'h>(&self, i: i32, heap: &'h Heap) -> Value<'h> {
         self.check();
         let _ = heap;
-        // Safety: the invariant above.
-        unsafe { Tagged::from_value_unchecked((*self.ptr.offset(i as isize)).raw()) }
+        unsafe { Value::from_raw_unchecked((*self.ptr.offset(i as isize)).raw()) }
     }
 
     #[inline(always)]
-    pub fn set(&self, i: i32, v: Tagged<'_, Value>) {
+    pub fn set(&self, i: i32, v: Value<'_>) {
         self.check();
-        // Safety: the window invariant covers this slot.
         unsafe {
             (*self.ptr.offset(i as isize)).store(v);
         }
@@ -168,13 +162,10 @@ pub const fn base<const STRIDE: usize>() -> usize {
 
 /// The interpreter accumulator carried through dispatch.
 #[derive(Clone, Copy)]
-pub struct Acc(Value);
+pub struct Acc(RawValue);
 
 impl Acc {
-    /// Sentinel value for an unwinding exception. Uses `STRONG_PTR` at null
-    /// address (`0x1`), which is never a valid Smi or heap pointer, so
-    /// checking `is_exception` is a constant compare with zero memory loads.
-    pub const EXCEPTION: Self = Acc(Value::from_bits(STRONG_PTR));
+    pub const EXCEPTION: Self = Acc(RawValue::from_bits(STRONG_PTR));
 
     #[inline(always)]
     pub const fn is_exception(self) -> bool {
@@ -182,12 +173,12 @@ impl Acc {
     }
 
     #[inline(always)]
-    pub fn set(v: Tagged<'_, Value>) -> Self {
+    pub fn set(v: Value<'_>) -> Self {
         Acc(v.raw())
     }
 
     #[inline(always)]
-    pub fn from_result(res: Result<Tagged<'_, Value>>) -> Self {
+    pub fn from_result(res: Result<Value<'_>>) -> Self {
         match res {
             Ok(v) => Acc::set(v),
             Err(Thrown) => Self::EXCEPTION,
@@ -196,26 +187,19 @@ impl Acc {
 
     #[inline(always)]
     pub fn from_smi_bits(bits: i64) -> Self {
-        Acc(Value::from_bits(bits as Word))
+        Acc(RawValue::from_bits(bits as Word))
     }
 
     #[inline(always)]
-    pub fn get<'h>(self, _heap: &'h Heap) -> Tagged<'h, Value> {
+    pub fn get<'h>(self, _heap: &'h Heap) -> Value<'h> {
         debug_assert!(!self.is_exception(), "Acc::EXCEPTION is not a heap value");
-        // Safety: the dispatch-chain freshness invariant.
-        unsafe { Tagged::from_value_unchecked(self.0) }
+        unsafe { Value::from_raw_unchecked(self.0) }
     }
 }
 
-/// The runtime a frame's code belongs to (its callable's runtime id).
 #[inline(always)]
 fn frame_runtime_id(state: &ThreadState, heap: &Heap, base: usize) -> RuntimeId {
-    state
-        .stack()
-        .frame_header(base)
-        .code(heap)
-        .as_ref()
-        .runtime()
+    state.stack().frame_header(base).code(heap).runtime()
 }
 
 #[cfg(feature = "jit")]
@@ -433,21 +417,17 @@ impl<'s> Ctx<'s> {
         info.mode()
     }
 
-    /// The current frame's feedback vector
     #[inline(always)]
-    pub fn feedback_ref<'f>(&self, heap: &'f Heap) -> Option<Tagged<'f, FeedbackVector>> {
+    pub fn feedback_ref<'h>(&self, heap: &'h Heap) -> Option<HeapRef<'h, FeedbackVector>> {
         self.stack().frame_header(self.frame_base()).feedback(heap)
     }
 
-    /// Rooted view of the current frame's feedback vector, usable across a
-    /// heap borrow.
     pub fn feedback_handle(&self, heap: &Heap) -> Option<Handle<'_, FeedbackVector>> {
         self.stack().feedback_handle(heap, self.frame_base())
     }
 
-    /// The current frame's constant pool.
     #[inline(always)]
-    pub fn constants_ref<'f>(&self, heap: &'f Heap) -> Tagged<'f, FixedArray> {
+    pub fn constants_ref<'h>(&self, heap: &'h Heap) -> HeapRef<'h, FixedArray> {
         self.stack().frame_header(self.frame_base()).constants(heap)
     }
 
@@ -506,16 +486,13 @@ impl<'s> Ctx<'s> {
         }
     }
 
-    /// Invoke a native function object in place: `window` carries the
-    /// receiver at element 0, `callee_reg` is the callee's register in the
-    /// current frame.
     #[inline(always)]
     pub fn call_native(
         &mut self,
         rt: NativeIndex,
         callee_reg: i32,
         window: Args,
-    ) -> Result<Tagged<'_, Value>> {
+    ) -> Result<Value<'_>> {
         let callee = self.stack().reg_handle(self.frame_base(), callee_reg);
         let receiver = window.get_handle(self.heap(), 0);
         self.call_native_inner(
@@ -528,12 +505,9 @@ impl<'s> Ctx<'s> {
         )
     }
 
-    /// Invoke a registry native in place: `args` are the declared
-    /// arguments, there is no callee and the receiver is undefined.
     #[inline(always)]
-    pub fn call_native_direct(&mut self, rt: NativeIndex, args: Args) -> Result<Tagged<'_, Value>> {
+    pub fn call_native_direct(&mut self, rt: NativeIndex, args: Args) -> Result<Value<'_>> {
         let receiver = self.heap().known().undefined.root_handle().erase();
-        // `CallNative` stays on the safe (staged) path unconditionally.
         self.call_native_inner(rt, None, receiver, args, true, args)
     }
 
@@ -541,18 +515,16 @@ impl<'s> Ctx<'s> {
     fn call_native_inner(
         &mut self,
         rt: NativeIndex,
-        callee: Option<Handle<'_, Value>>,
-        receiver: Handle<'_, Value>,
+        callee: Option<Handle<'_, Dynamic>>,
+        receiver: Handle<'_, Dynamic>,
         args: Args,
         force_staged: bool,
         root: Args,
-    ) -> Result<Tagged<'_, Value>> {
+    ) -> Result<Value<'_>> {
         let (vm, state) = (self.vm, self.state);
         let (f, leaf) = vm.native_entry(rt);
         let leaf = leaf && !force_staged;
         let v = if leaf {
-            // The native cannot re-enter: its raw window is only at risk
-            // from GC, so root it above `top` for the call.
             let stack = state.stack();
             let saved = stack.top();
             let bump = stack.rooting_top(root);
@@ -566,19 +538,14 @@ impl<'s> Ctx<'s> {
             }
             v
         } else {
-            // The native may re-enter and grow (move) the stack; stage every
-            // handle it can see in the handle block, which never moves.
             let scope = state.scope();
             let heap = self.heap_mut();
-            let receiver = scope.handle(receiver.as_tagged(heap));
-            let callee = callee.map(|callee| scope.handle(callee.as_tagged(heap)));
+            let receiver = scope.handle(receiver.get(heap));
+            let callee = callee.map(|callee| scope.handle(callee.get(heap)));
             let args = scope.stage_args(args);
             let nctx = HostCtx::new(vm, state.runtime(vm, heap), heap, state);
             f(nctx, CallInfo::new(callee, receiver, None), args)
         };
-        // A park below the task's top interpreter entry (a nested
-        // interpreter call or native callback) has Rust frames below it
-        // and must pin; a top-level park returns to the carrier.
         let nested = state.execute_depth() > 1;
         if nested && let Some(request) = state.take_park_request() {
             state.pin_park(request);
@@ -593,33 +560,24 @@ impl<'s> Ctx<'s> {
     }
 }
 
-/// The exception-dispatch result: a handler was found (its entry pc
-/// rides in `Caught` along with the exception, the current frame is the
-/// handler's) or the exception escaped this execution.
 pub enum Unwind<'h> {
-    Caught { pc: usize, ex: Tagged<'h, Value> },
+    Caught { pc: usize, ex: Value<'h> },
     Escaped,
 }
 
-/// Search the handler tables from the faulting frame outward, popping
-/// frames until a catch handler covers `fault_pc` or the execution's
-/// base anchor escapes. On `Caught` the pending exception is consumed
-/// and the current frame is the handler's.
 #[cold]
 #[inline(never)]
-pub fn unwind<'c>(ctx: &'c Ctx<'_>, fault_pc: usize) -> Unwind<'c> {
+pub fn unwind<'h>(ctx: &'h Ctx<'_>, fault_pc: usize) -> Unwind<'h> {
     let heap = ctx.heap();
     let mut pc = fault_pc;
     loop {
         let base = ctx.frame_base();
         let handled = if ctx.state().termination().is_some() {
-            // A termination is not an exception: no handler (catch or
-            // finally in any frame) may observe or intercept it.
             None
         } else {
             let callable = ctx.stack().frame_header(base).callable_slot().get(heap);
             callable
-                .as_heap_object()
+                .get_as::<BaseObject>(heap)
                 .and_then(|obj| obj.callable_info(heap))
                 .and_then(|info| info.handlers.get(heap))
                 .and_then(|handlers| handlers.lookup(pc))
@@ -627,7 +585,7 @@ pub fn unwind<'c>(ctx: &'c Ctx<'_>, fault_pc: usize) -> Unwind<'c> {
         if let Some(handler_pc) = handled {
             let ex = ctx
                 .state()
-                .take_pending_exception_tagged(heap)
+                .take_pending_exception_value(heap)
                 .expect("pending exception must be set while unwinding");
             return Unwind::Caught { pc: handler_pc, ex };
         }

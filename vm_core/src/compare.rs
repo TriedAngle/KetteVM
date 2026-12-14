@@ -1,26 +1,21 @@
-use crate::{Float, Heap, Smi, StringRef, Tagged, Value, WellKnown};
+use crate::{Float, Heap, Smi, StringRef, Value, WellKnown};
 
 pub struct Compare;
 
 impl Compare {
-    /// Whether `v` is an ECMAScript *Object* operand — the side the `==`
-    /// table coerces. Heap-resident primitives (strings, symbols, Floats)
-    /// and the boolean/nullish singletons are not.
-    pub fn is_object_operand<'a>(heap: &Heap, v: Tagged<'a, Value>) -> bool {
+    pub fn is_object_operand(heap: &Heap, v: Value<'_>) -> bool {
         !v.is_primitive(heap)
     }
 
-    pub fn strict_equal<'a>(heap: &'a Heap, x: Tagged<'a, Value>, y: Tagged<'a, Value>) -> bool {
+    pub fn strict_equal<'h>(heap: &'h Heap, x: Value<'h>, y: Value<'h>) -> bool {
         let x_num = x.is_smi() || x.get_as::<Float>(heap).is_some();
         let y_num = y.is_smi() || y.get_as::<Float>(heap).is_some();
         if x_num || y_num {
-            // both must be numbers (Float === "1" is false, no parsing);
-            // NaN is unequal to everything (even itself), -0 equals +0
             if !x_num || !y_num {
                 return false;
             }
-            let number_value = |v: Tagged<'_, Value>| match v.get_as::<Float>(heap) {
-                Some(f) => f.value.get(),
+            let number_value = |v: Value<'_>| match v.get_as::<Float>(heap) {
+                Some(f) => f.value,
                 None => v.to_i64().unwrap() as f64,
             };
             let a = number_value(x);
@@ -30,7 +25,6 @@ impl Compare {
             }
             return a == b;
         }
-        // identical bits: same interned string, same heap object
         if x == y {
             return true;
         }
@@ -41,41 +35,32 @@ impl Compare {
     }
 
     /// ES IsLooselyEqual (==) for primitives.
-    pub fn equal<'a>(
-        heap: &'a Heap,
-        roots: &WellKnown,
-        x: Tagged<'a, Value>,
-        y: Tagged<'a, Value>,
-    ) -> bool {
+    pub fn equal<'h>(heap: &'h Heap, roots: &WellKnown, x: Value<'h>, y: Value<'h>) -> bool {
         let known = roots;
         if Self::strict_equal(heap, x, y) {
             return true;
         }
-        let nullish =
-            |v: Tagged<'_, Value>| v == known.null.get(heap) || v == known.undefined.get(heap);
+        let nullish = |v: Value<'_>| v == known.null.get(heap) || v == known.undefined.get(heap);
         if nullish(x) && nullish(y) {
             return true;
         }
-        let is_bool = |v: Tagged<'_, Value>| {
-            v == known.true_object.get(heap) || v == known.false_object.get(heap)
-        };
-        let is_str = |v: Tagged<'_, Value>| StringRef::try_from(heap, v).is_some();
-        let is_number = |v: Tagged<'_, Value>| v.is_smi() || v.get_as::<Float>(heap).is_some();
-        // number ↔ string: the string parses as a number
+        let is_bool =
+            |v: Value<'_>| v == known.true_object.get(heap) || v == known.false_object.get(heap);
+        let is_str = |v: Value<'_>| StringRef::try_from(heap, v).is_some();
+        let is_number = |v: Value<'_>| v.is_smi() || v.get_as::<Float>(heap).is_some();
         if is_number(x) && is_str(y) {
             return x.to_number(heap).unwrap() == y.to_number(heap).unwrap();
         }
         if is_str(x) && is_number(y) {
             return x.to_number(heap).unwrap() == y.to_number(heap).unwrap();
         }
-        // booleans become numbers (exactly representable as smis, no allocation)
         if is_bool(x) {
             let n = Smi::new(if x == known.true_object.get(heap) {
                 1
             } else {
                 0
             })
-            .into_tagged();
+            .into_value();
             return Self::equal(heap, roots, n, y);
         }
 
@@ -85,79 +70,27 @@ impl Compare {
             } else {
                 0
             })
-            .into_tagged();
+            .into_value();
             return Self::equal(heap, roots, x, n);
         }
 
-        let is_object = |v: Tagged<'_, Value>| {
-            !v.is_smi() && !is_bool(v) && !nullish(v) && !is_str(v) && !is_number(v)
-        };
+        let is_object =
+            |v: Value<'_>| !v.is_smi() && !is_bool(v) && !nullish(v) && !is_str(v) && !is_number(v);
         if is_object(x) || is_object(y) {
-            // callers pre-coerce object operands (compare_bool); any that
-            // remain — symbols — are simply never equal to a primitive
             return false;
         }
         false
     }
 
-    /// ES SameValue (7.2.11): NaN equals NaN, +0 and -0 are distinct, and
-    /// strings compare by content (identity for everything else).
-    /// Unlike `strict_equal` (===); used by [[DefineOwnProperty]] validation.
-    pub fn same_value<'a>(heap: &'a Heap, x: Tagged<'a, Value>, y: Tagged<'a, Value>) -> bool {
-        if x == y {
-            return true;
-        }
-        let x_num = x.is_smi() || x.get_as::<Float>(heap).is_some();
-        let y_num = y.is_smi() || y.get_as::<Float>(heap).is_some();
-        if x_num && y_num {
-            let number_value = |v: Tagged<'_, Value>| match v.get_as::<Float>(heap) {
-                Some(f) => f.value.get(),
-                None => v.to_i64().unwrap() as f64,
-            };
-            let a = number_value(x);
-            let b = number_value(y);
-            if a.is_nan() && b.is_nan() {
-                return true;
-            }
-            if a != b {
-                return false;
-            }
-            // equal values: +/-0 are distinct
-            return !(a == 0.0 && a.is_sign_negative() != b.is_sign_negative());
-        }
-        if let (Some(sx), Some(sy)) = (StringRef::try_from(heap, x), StringRef::try_from(heap, y)) {
-            return sx.content_eq(heap, sy);
-        }
-        false
-    }
-
-    /// ES SameValueZero (7.2.12): like SameValue, but +0 and -0 are equal.
-    /// Used by `Array.prototype.includes`.
-    pub fn same_value_zero<'a>(heap: &'a Heap, x: Tagged<'a, Value>, y: Tagged<'a, Value>) -> bool {
-        if Self::strict_equal(heap, x, y) {
-            return true;
-        }
-        // the only difference from `===`: NaN equals NaN
-        x.as_number(heap).is_some_and(f64::is_nan) && y.as_number(heap).is_some_and(f64::is_nan)
-    }
-
     /// Relational comparison for two string values: UTF-16 code-unit
     /// order (ES 7.2.13 IsLessThan), encoding-agnostic.
-    fn string_cmp<'a>(
-        heap: &'a Heap,
-        x: Tagged<'a, Value>,
-        y: Tagged<'a, Value>,
-    ) -> Option<core::cmp::Ordering> {
+    fn string_cmp<'h>(heap: &'h Heap, x: Value<'h>, y: Value<'h>) -> Option<core::cmp::Ordering> {
         let sx = StringRef::try_from(heap, x)?;
         let sy = StringRef::try_from(heap, y)?;
         Some(sx.cmp(heap, sy))
     }
 
-    pub fn less_than<'a>(
-        heap: &'a Heap,
-        x: Tagged<'a, Value>,
-        y: Tagged<'a, Value>,
-    ) -> Option<bool> {
+    pub fn less_than<'h>(heap: &'h Heap, x: Value<'h>, y: Value<'h>) -> Option<bool> {
         if let Some(ord) = Self::string_cmp(heap, x, y) {
             return Some(ord == core::cmp::Ordering::Less);
         }
@@ -166,11 +99,7 @@ impl Compare {
         Some(a < b)
     }
 
-    pub fn less_than_or_equal<'a>(
-        heap: &'a Heap,
-        x: Tagged<'a, Value>,
-        y: Tagged<'a, Value>,
-    ) -> Option<bool> {
+    pub fn less_than_or_equal<'h>(heap: &'h Heap, x: Value<'h>, y: Value<'h>) -> Option<bool> {
         if let Some(ord) = Self::string_cmp(heap, x, y) {
             return Some(ord != core::cmp::Ordering::Greater);
         }
@@ -179,11 +108,7 @@ impl Compare {
         Some(a <= b)
     }
 
-    pub fn greater_than<'a>(
-        heap: &'a Heap,
-        x: Tagged<'a, Value>,
-        y: Tagged<'a, Value>,
-    ) -> Option<bool> {
+    pub fn greater_than<'h>(heap: &'h Heap, x: Value<'h>, y: Value<'h>) -> Option<bool> {
         if let Some(ord) = Self::string_cmp(heap, x, y) {
             return Some(ord == core::cmp::Ordering::Greater);
         }
@@ -192,16 +117,41 @@ impl Compare {
         Some(a > b)
     }
 
-    pub fn greater_than_or_equal<'a>(
-        heap: &'a Heap,
-        x: Tagged<'a, Value>,
-        y: Tagged<'a, Value>,
-    ) -> Option<bool> {
+    pub fn greater_than_or_equal<'h>(heap: &'h Heap, x: Value<'h>, y: Value<'h>) -> Option<bool> {
         if let Some(ord) = Self::string_cmp(heap, x, y) {
             return Some(ord != core::cmp::Ordering::Less);
         }
         let a = x.to_number(heap)?;
         let b = y.to_number(heap)?;
         Some(a >= b)
+    }
+
+    /// ES SameValue (Object.is): NaN equals NaN, +0 != -0.
+    pub fn same_value<'h>(heap: &'h Heap, x: Value<'h>, y: Value<'h>) -> bool {
+        let x_num = x.is_smi() || x.get_as::<Float>(heap).is_some();
+        let y_num = y.is_smi() || y.get_as::<Float>(heap).is_some();
+        if x_num && y_num {
+            let a = x.as_number(heap).unwrap();
+            let b = y.as_number(heap).unwrap();
+            if a.is_nan() && b.is_nan() {
+                return true;
+            }
+            if a == 0.0 && b == 0.0 {
+                return a.is_sign_positive() == b.is_sign_positive();
+            }
+            return a == b;
+        }
+        Self::strict_equal(heap, x, y)
+    }
+
+    /// ES SameValueZero: NaN equals NaN, +0 == -0.
+    pub fn same_value_zero<'h>(heap: &'h Heap, x: Value<'h>, y: Value<'h>) -> bool {
+        if let (Some(a), Some(b)) = (x.as_number(heap), y.as_number(heap))
+            && a.is_nan()
+            && b.is_nan()
+        {
+            return true;
+        }
+        Self::strict_equal(heap, x, y)
     }
 }

@@ -1,32 +1,36 @@
 use crate::{
-    Atom, AtomicGcSlot, AtomicMaybeWeakGcSlot, AtomicOptionGcSlot, Cell, DenseString,
-    EdgeVisitable, FixedArray, GcSlot, Handle, Header, Heap, HeapObject, MaybeWeak, NativeIndex,
-    ObjectKind, OptionGcSlot, PrototypeInfo, Smi, StringRef, Symbol, Tagged, TransitionArray,
-    Value, Visitor, WeakFixedArray, Word,
+    Atom, AtomicGcSlot, Cell, Dynamic, EdgeVisitable, FixedArray, GcObject, GcSlot, Handle, Header,
+    Heap, HeapObject, HeapRef, MaybeWeak, MaybeWeakVal, Name, NativeIndex, ObjectKind,
+    PrototypeInfo, SlotName, Smi, StringRef, Symbol, TransitionArray, Value, Visitor,
+    WeakFixedArray, Word,
 };
 use core::alloc::Layout;
+use core::sync::atomic::Ordering;
 
 #[repr(C)]
 pub struct Map {
     pub header: Header,
-    pub value_slot_count: GcSlot<Smi>,
-    pub descriptor_count: GcSlot<Smi>,
+    pub value_slot_count: Smi,
+    pub descriptor_count: Smi,
     /// Object kind tag, capability flags, and atomic dynamic flags.
     pub flags: AtomicGcSlot<Smi>,
     /// The prototype(s) for property lookup:
     /// - an object: single parent (JS `[[Prototype]]`)
-    /// - a `FixedArray` of objects: multiple parents in priority order (Self-style `parent*`)
+    /// - a `FixedArray` of objects: multiple parents in priority order
     /// - the hole: no parents (null-proto root)
-    pub prototype: GcSlot,
-    pub pred: OptionGcSlot<Map>,
-    /// Shared transition-tree edges: `[name, target]` pairs. Published
-    /// RCU-style (see [`AtomicOptionGcSlot`]): arrays are immutable after
-    /// publication, inserts race-publish a grown copy with a CAS.
-    pub transitions: AtomicOptionGcSlot<WeakFixedArray>,
-    pub prototype_info: AtomicOptionGcSlot<PrototypeInfo>,
-    pub prototype_validity_cell: AtomicMaybeWeakGcSlot<Cell>,
+    pub prototype: AtomicGcSlot<Dynamic>,
+    pub pred: AtomicGcSlot<Option<Map>>,
+    /// Shared transition-tree edges: `[name, target]` pairs (RCU-published).
+    pub transitions: AtomicGcSlot<Option<WeakFixedArray>>,
+    pub prototype_info: AtomicGcSlot<Option<PrototypeInfo>>,
+    pub prototype_validity_cell: AtomicGcSlot<MaybeWeak<Cell>>,
     pub descriptors: [SlotDescriptor; 0],
 }
+
+// Safety: all mutable fields on `Map` are atomic slots; `value_slot_count`,
+// `descriptor_count`, `pred`, and `descriptors` are immutable after init.
+unsafe impl Send for Map {}
+unsafe impl Sync for Map {}
 
 impl Map {
     pub const NO_VALIDITY_CELL_SENTINEL: Smi = Smi::new(0);
@@ -45,12 +49,12 @@ impl Map {
 
     #[inline(always)]
     pub fn value_slot_count(&self) -> usize {
-        self.value_slot_count.to_smi_unchecked().value() as usize
+        self.value_slot_count.value() as usize
     }
 
     #[inline(always)]
     pub fn descriptor_count(&self) -> usize {
-        self.descriptor_count.to_smi_unchecked().value() as usize
+        self.descriptor_count.value() as usize
     }
 
     #[inline(always)]
@@ -115,12 +119,12 @@ impl Map {
         self.mark_flags(list_parent_flags(heap, pairs), heap);
     }
 
-    pub fn try_get_prototype_info<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, PrototypeInfo>> {
-        self.prototype_info.load(heap)
+    pub fn try_get_prototype_info<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, PrototypeInfo>> {
+        self.prototype_info.get(heap)
     }
 
-    pub fn published_validity_cell<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, Cell>> {
-        self.prototype_validity_cell.get_acquire(heap).as_strong()
+    pub fn published_validity_cell<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, Cell>> {
+        self.prototype_validity_cell.get(heap).as_strong()
     }
 
     pub fn is_prototype_validity_cell_valid(&self, heap: &Heap) -> bool {
@@ -130,20 +134,17 @@ impl Map {
         }
     }
 
-    pub fn set_validity_cell(&self, heap: &Heap, cell: Tagged<'_, Cell>) {
-        let host = self.tagged(heap);
-        self.prototype_validity_cell.set_release(heap, host, cell);
+    pub fn set_validity_cell(&self, heap: &Heap, cell: HeapRef<'_, Cell>) {
+        self.prototype_validity_cell
+            .set(heap, self, cell.as_maybe_weak());
     }
 
     pub fn set_validity_cell_sentinel(&self, heap: &Heap) {
-        let host = self.tagged(heap);
-        // Safety: sentinel word; writes are never weak pointers.
         let sentinel = unsafe {
-            Tagged::<MaybeWeak<Cell>>::from_maybe_weak_unchecked(
-                Map::NO_VALIDITY_CELL_SENTINEL.encode(),
-            )
+            MaybeWeakVal::<Cell>::from_raw_unchecked(Map::NO_VALIDITY_CELL_SENTINEL.encode())
         };
-        self.prototype_validity_cell.set(heap, host, sentinel);
+        self.prototype_validity_cell
+            .store(heap, self, sentinel, Ordering::Relaxed);
     }
 
     fn data_ptr(&self) -> *mut SlotDescriptor {
@@ -166,12 +167,12 @@ impl Map {
         let name = heap.known().strings.length.get(heap);
         self.descriptors()
             .iter()
-            .find(|d| d.name(heap).ptr_eq(name))
+            .find(|d| d.name(heap) == name)
             .is_some_and(|d| d.flags().is_writable())
     }
 
     pub fn transition_array<'a>(&self, heap: &'a Heap) -> Option<TransitionArray<'a>> {
-        self.transitions.load(heap).map(TransitionArray::new)
+        self.transitions.get(heap).map(TransitionArray::new)
     }
 
     pub fn transition_array_from_word<'a>(
@@ -184,8 +185,9 @@ impl Map {
             .map(TransitionArray::new)
     }
 }
+
 /// Inherited map flags from a parent-pair list.
-fn list_parent_flags(heap: &Heap, pairs: Tagged<'_, FixedArray>) -> MapKind {
+fn list_parent_flags(heap: &Heap, pairs: HeapRef<'_, FixedArray>) -> MapKind {
     let mut flags = MapKind::NONE;
     let mut i = 1;
     while i < pairs.len() {
@@ -193,7 +195,7 @@ fn list_parent_flags(heap: &Heap, pairs: Tagged<'_, FixedArray>) -> MapKind {
         if value.is_strong_ptr() {
             if let Some(nested) = value.get_as::<FixedArray>(heap) {
                 flags = flags.union(list_parent_flags(heap, nested));
-            } else if let Some(parent) = value.as_heap_object() {
+            } else if let Some(parent) = value.as_object() {
                 let map = parent.map(heap);
                 if map.kind().is_callable() || map.has_callable_parent() {
                     flags = flags.union(MapKind::CALLABLE_PARENT);
@@ -211,10 +213,17 @@ fn list_parent_flags(heap: &Heap, pairs: Tagged<'_, FixedArray>) -> MapKind {
 pub struct MapInit<'a> {
     pub kind: MapKind,
     pub value_slot_count: usize,
-    pub descriptors: &'a [(Handle<'a, SlotName>, SlotFlags, Handle<'a, Value>)],
+    pub descriptors: &'a [(Handle<'a, SlotName>, SlotFlags, Handle<'a, Dynamic>)],
     /// the hole = no prototype (null-proto for JS maps).
-    /// Handled because `Map` allocation may move the prototype.
-    pub prototype: Handle<'a, Value>,
+    pub prototype: Handle<'a, Dynamic>,
+}
+
+unsafe impl GcObject for Map {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::Map as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
+    }
 }
 
 impl HeapObject for Map {
@@ -226,56 +235,43 @@ impl HeapObject for Map {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        let host = self.tagged(heap);
-        self.header
-            .map
-            .set(heap, host, heap.known().map_map.get(heap));
-        self.value_slot_count
-            .init_tagged(Tagged::<Smi>::from(Smi::new(
-                config.value_slot_count as i64,
-            )));
-        self.descriptor_count
-            .init_tagged(Tagged::<Smi>::from(Smi::new(
-                config.descriptors.len() as i64
-            )));
-        let prototype = config.prototype.as_tagged(heap);
+        // Use raw word so bootstrap can allocate `map_map` before wiring it to itself.
+        self.header.map.init_raw(heap.known().map_map.raw());
+        self.value_slot_count = Smi::new(config.value_slot_count as i64);
+        self.descriptor_count = Smi::new(config.descriptors.len() as i64);
+        let prototype = config.prototype.get(heap);
         debug_assert_eq!(
             prototype.get_as::<FixedArray>(heap).is_some(),
             config.kind.contains(MapKind::MULTI_PARENT),
             "MULTI_PARENT must match the prototype storage"
         );
         self.flags.store_smi(Smi::new(config.kind.bits() as i64));
-        self.prototype.set(heap, host, prototype);
+        self.prototype.set(heap, &*self, prototype);
         self.pred.clear(heap);
         self.transitions.clear(heap);
         if config.kind.is_receiver() {
-            self.prototype_validity_cell.set(
+            self.prototype_validity_cell.set_relaxed(
                 heap,
-                host,
-                heap.known().invalid_prototype_validity_cell.get(heap),
+                &*self,
+                heap.known()
+                    .invalid_prototype_validity_cell
+                    .get(heap)
+                    .as_maybe_weak(),
             );
         } else {
-            // Safety: sentinel word; writes are never weak pointers.
             let sentinel = unsafe {
-                Tagged::<MaybeWeak<Cell>>::from_maybe_weak_unchecked(
-                    Map::NO_VALIDITY_CELL_SENTINEL.encode(),
-                )
+                MaybeWeakVal::<Cell>::from_raw_unchecked(Map::NO_VALIDITY_CELL_SENTINEL.encode())
             };
-            self.prototype_validity_cell.set(heap, host, sentinel);
+            self.prototype_validity_cell
+                .set_relaxed(heap, &*self, sentinel);
         }
         self.prototype_info.clear(heap);
         for (i, (name, flags, value)) in config.descriptors.iter().enumerate() {
-            let name_word = name.as_tagged(heap);
             let d = self.descriptor(i);
-            d.name.set(heap, host, name_word);
-            d.flags
-                .init_tagged(Tagged::<Smi>::from(Smi::new(flags.bits() as i64)));
-            d.value.set(heap, host, value.as_tagged(heap));
+            d.name.set(heap, &*self, name.get(heap));
+            d.flags.set_smi(Smi::new(flags.bits() as i64));
+            d.value.set(heap, &*self, value.get(heap));
         }
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
     }
 
     fn layout(&self) -> Layout {
@@ -286,8 +282,8 @@ impl HeapObject for Map {
 impl EdgeVisitable for Map {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
         visitor.visit_atomic(self.header.map.as_raw());
-        visitor.visit(self.prototype.as_raw());
-        visitor.visit(self.pred.as_raw());
+        visitor.visit_atomic(self.prototype.as_raw());
+        visitor.visit_atomic(self.pred.as_raw());
         visitor.visit_map_transitions(self.transitions.as_raw());
         visitor.visit_atomic(self.prototype_info.as_raw());
         visitor.visit_atomic(self.prototype_validity_cell.as_raw());
@@ -434,6 +430,11 @@ impl MapKind {
 
     pub const fn bits(self) -> u64 {
         self.0
+    }
+
+    #[inline(always)]
+    pub const fn raw_kind(self) -> u64 {
+        self.0 & Self::KIND_MASK
     }
 
     pub const fn union(self, other: Self) -> Self {
@@ -683,7 +684,7 @@ pub struct SlotDescriptor {
 }
 
 impl SlotDescriptor {
-    pub fn name<'a>(&self, heap: &'a Heap) -> Tagged<'a, SlotName> {
+    pub fn name<'a>(&self, heap: &'a Heap) -> Name<'a> {
         self.name.get(heap)
     }
 
@@ -692,21 +693,17 @@ impl SlotDescriptor {
     }
 
     pub fn offset(&self) -> usize {
-        // the slot holds the Smi offset for data rows
         self.value.try_smi().expect("slot offset") as usize
     }
 }
 
-/// A property name: a string (the interner's canonical instance, by
 /// Classified property key: canonical array index or name.
 pub enum Key<'a> {
     Element(usize),
-    Name(Tagged<'a, SlotName>),
+    Name(Name<'a>),
 }
 
-impl<'a> Tagged<'a, Value> {
-    /// Classify an already-coerced property key; out-of-range Smis are
-    /// a caller bug (stringified at `to_property_key`).
+impl<'a> Value<'a> {
     #[inline(always)]
     pub fn classify_key(self, heap: &'a Heap) -> Option<Key<'a>> {
         if let Some(v) = self.to_i64() {
@@ -733,49 +730,6 @@ impl<'a> Tagged<'a, Value> {
     }
 }
 
-/// convention — names compare by pointer), a symbol, or a smi index.
-#[repr(transparent)]
-pub struct SlotName(Value);
-
-impl<'a> Tagged<'a, SlotName> {
-    /// The array index when this name is a Smi key in the canonical
-    /// index domain (`0..2^32-1`); `None` for string/symbol names and
-    /// out-of-range Smis.
-    #[inline]
-    pub fn as_index(self) -> Option<usize> {
-        let v = self.to_i64()?;
-        (0..u32::MAX as i64).contains(&v).then_some(v as usize)
-    }
-}
-
-impl<'a> From<Tagged<'a, DenseString>> for Tagged<'a, SlotName> {
-    fn from(string: Tagged<'a, DenseString>) -> Self {
-        // Safety: type-level narrowing
-        unsafe { string.cast() }
-    }
-}
-
-impl<'a> From<Tagged<'a, Atom>> for Tagged<'a, SlotName> {
-    fn from(atom: Tagged<'a, Atom>) -> Self {
-        // Safety: type-level narrowing
-        unsafe { atom.cast() }
-    }
-}
-
-impl<'a> From<Tagged<'a, Symbol>> for Tagged<'a, SlotName> {
-    fn from(symbol: Tagged<'a, Symbol>) -> Self {
-        // Safety: type-level narrowing
-        unsafe { symbol.cast() }
-    }
-}
-
-impl<'a> From<Smi> for Tagged<'a, SlotName> {
-    fn from(smi: Smi) -> Self {
-        // Safety: Smi words are pointer-free
-        unsafe { Tagged::from_value_unchecked(smi.encode()) }
-    }
-}
-
 #[repr(C)]
 pub struct AccessorPair {
     pub header: Header,
@@ -783,26 +737,28 @@ pub struct AccessorPair {
     pub set: GcSlot,
 }
 
+unsafe impl GcObject for AccessorPair {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::AccessorPair as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
+    }
+}
+
 impl HeapObject for AccessorPair {
     const KIND: ObjectKind = ObjectKind::AccessorPair;
-    type Init<'a> = (Handle<'a, Value>, Handle<'a, Value>);
+    type Init<'a> = (Handle<'a, Dynamic>, Handle<'a, Dynamic>);
 
     fn layout_for(_config: &Self::Init<'_>) -> Layout {
         Layout::new::<Self>()
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        let host = self.tagged(heap);
         self.header
             .map
-            .init(heap.known().accessor_pair_map.get(heap));
-        // the config's handles are roots; no allocation runs inside init
-        self.get.set(heap, host, config.0.as_tagged(heap));
-        self.set.set(heap, host, config.1.as_tagged(heap));
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
+            .init_value(heap.known().accessor_pair_map.get(heap));
+        self.get.set(heap, &*self, config.0.get(heap));
+        self.set.set(heap, &*self, config.1.get(heap));
     }
 
     fn layout(&self) -> Layout {
@@ -822,18 +778,15 @@ impl EdgeVisitable for AccessorPair {
 #[repr(C)]
 pub struct AccessorInfo {
     pub header: Header,
-    /// Native registry index of the getter; `-1` means absent.
     pub getter: GcSlot<Smi>,
-    /// Native registry index of the setter; `-1` means absent.
     pub setter: GcSlot<Smi>,
-    /// Opaque per-accessor state handed to the native callback.
-    pub data: GcSlot<Value>,
+    pub data: GcSlot<Option<Dynamic>>,
 }
 
 pub struct AccessorInfoInit<'a> {
     pub getter: Option<NativeIndex>,
     pub setter: Option<NativeIndex>,
-    pub data: Option<Handle<'a, Value>>,
+    pub data: Option<Handle<'a, Dynamic>>,
 }
 
 impl AccessorInfo {
@@ -856,25 +809,26 @@ impl AccessorInfo {
         Self::decode(self.setter.to_smi())
     }
 
-    /// The opaque payload attached to this accessor.
-    pub fn data<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, Value>> {
-        if self.data.raw() == heap.known().the_hole.raw() {
-            return None;
-        }
-        Some(self.data.get(heap))
+    pub fn data<'a>(&self, heap: &'a Heap) -> Option<Value<'a>> {
+        self.data.get(heap)
     }
 
-    /// Point the accessor at native registry slots (the front end does this
-    /// after installing its runtime table).
     pub fn set_natives(
         &self,
-        heap: &Heap,
+        _heap: &Heap,
         getter: Option<NativeIndex>,
         setter: Option<NativeIndex>,
     ) {
-        let host = self.tagged(heap);
-        self.getter.set(heap, host, Self::encode(getter));
-        self.setter.set(heap, host, Self::encode(setter));
+        self.getter.set_smi(Self::encode(getter));
+        self.setter.set_smi(Self::encode(setter));
+    }
+}
+
+unsafe impl GcObject for AccessorInfo {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::AccessorInfo as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
     }
 }
 
@@ -887,22 +841,13 @@ impl HeapObject for AccessorInfo {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        let host = self.tagged(heap);
         self.header
             .map
-            .init(heap.known().accessor_info_map.get(heap));
-        self.getter.set(heap, host, Self::encode(config.getter));
-        self.setter.set(heap, host, Self::encode(config.setter));
-        match &config.data {
-            Some(data) => self.data.set(heap, host, data.as_tagged(heap)),
-            None => self
-                .data
-                .set(heap, host, heap.known().the_hole.get(heap).erase()),
-        }
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
+            .init_value(heap.known().accessor_info_map.get(heap));
+        self.getter.set_smi(Self::encode(config.getter));
+        self.setter.set_smi(Self::encode(config.setter));
+        self.data
+            .set(heap, &*self, config.data.map(|d| d.get(heap)));
     }
 
     fn layout(&self) -> Layout {

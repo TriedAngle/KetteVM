@@ -2,30 +2,23 @@
 //! runtime.
 
 use crate::{
-    EdgeVisitable, Handle, HandleSlice, Heap, Object, Realm, Result, SetupError, Tagged,
+    BaseObject, Dynamic, EdgeVisitable, Handle, HandleSlice, Heap, Realm, Result, SetupError,
     ThreadState, VM, Value,
 };
 use core::any::Any;
 
-/// The interpreter entry: [[Call]]/[[Construct]] on a bytecode callable.
-/// Stored as a plain fn pointer in `SharedVM` (set once from the
-/// `I: Interpreter` type parameter) so core re-entry points —
-/// `Thread::execute`, `HostCtx::enter` — pay one indirect call,
-/// never per opcode.
-pub type EntryFn = for<'a, 'v, 's, 'c, 'r, 'n, 't> fn(
+pub type EntryFn = for<'h, 'v, 's, 'c, 'r, 'n, 't> fn(
     vm: &'v VM,
     runtime: &'t dyn ErasedRuntimeState,
-    heap: &'a mut Heap,
+    heap: &'h mut Heap,
     state: &'s ThreadState,
-    callable: Handle<'c, Object>,
+    callable: Handle<'c, BaseObject>,
     args: HandleSlice<'r>,
-    new_target: Option<Handle<'n, Value>>,
-) -> Result<Tagged<'a, Value>>;
+    new_target: Option<Handle<'n, Dynamic>>,
+) -> Result<Value<'h>>;
 
-/// Re-enter the interpreter loop at `ThreadState::resume_pc` on the
-/// already-live frame: used when a parked task is resumed.
 pub type ResumeFn =
-    for<'a> fn(vm: &'a VM, heap: &'a mut Heap, state: &'a ThreadState) -> Result<Tagged<'a, Value>>;
+    for<'h> fn(vm: &'h VM, heap: &'h mut Heap, state: &'h ThreadState) -> Result<Value<'h>>;
 
 pub trait Interpreter {
     const EXECUTE: EntryFn;

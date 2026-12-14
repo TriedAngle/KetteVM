@@ -1,8 +1,8 @@
 use super::{JitInstall, JitInstallResult};
 use crate::{
-    Args, CallInfo, CallableInfoObject, Convert, Errors, FixedByteArray, Handle, HandleScope,
-    HandleSlice, Heap, HostCtx, KetteTools, Map, MapInit, MapKind, Object, Result as VmResult,
-    SetupError, SlotFlags, Smi, StringRef, Tagged, VM, Value, VmError,
+    Args, BaseObject, CallInfo, CallableInfoObject, Convert, Dynamic, Errors, FixedByteArray,
+    Handle, HandleScope, HandleSlice, Heap, HostCtx, KetteTools, Map, MapInit, MapKind,
+    Result as VmResult, SetupError, SlotFlags, Smi, StringRef, VM, Value, VmError,
 };
 use bytecode::{OPERAND_SIZES_NARROW, OPERAND_SIZES_WIDE, Opcode, Operand};
 use std::time::Duration;
@@ -54,10 +54,10 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             ("stats", stats, 0),
         ];
         for (name, index, arity) in methods {
-            Object::install_method(vm, heap, &scope, namespace, name, index, arity);
+            BaseObject::install_method(vm, heap, &scope, namespace, name, index, arity);
         }
 
-        Object::install_data(
+        BaseObject::install_data(
             vm,
             heap,
             &scope,
@@ -70,11 +70,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
     Ok(())
 }
 
-fn jit_register<'a>(
-    ctx: HostCtx<'a>,
-    call: CallInfo<'_>,
-    _args: Args,
-) -> VmResult<Tagged<'a, Value>> {
+fn jit_register<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResult<Value<'h>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -86,37 +82,33 @@ fn jit_register<'a>(
             "JIT is disabled",
         ));
     }
-    Ok(call.receiver.as_tagged(heap))
+    Ok(call.receiver.get(heap))
 }
 
-fn jit_wake<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> VmResult<Tagged<'a, Value>> {
+fn jit_wake<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, _args: Args) -> VmResult<Value<'h>> {
     ctx.vm.jit().wake();
     Ok(ctx.heap.known().undefined.get(ctx.heap).erase())
 }
 
-fn jit_wait<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> VmResult<Tagged<'a, Value>> {
+fn jit_wait<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
     let HostCtx { vm, heap, .. } = ctx;
     let millis = args
         .get_handle(heap, 0)
-        .as_tagged(heap)
+        .get(heap)
         .to_i64()
-        .unwrap_or(1000);
-    let millis = millis.max(0) as u64;
+        .unwrap_or(1000)
+        .max(0) as u64;
     let ready = heap.enter_syscall(|| vm.jit().wait(Duration::from_millis(millis)));
     Ok(Convert::boolean(heap, ready))
 }
 
-fn jit_next_batch<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> VmResult<Tagged<'a, Value>> {
+fn jit_next_batch<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let max = args
         .get_handle(heap, 0)
-        .as_tagged(heap)
+        .get(heap)
         .to_i64()
         .unwrap_or(16)
         .clamp(0, 256) as usize;
@@ -125,8 +117,8 @@ fn jit_next_batch<'a>(
         let mut records = Vec::with_capacity(batch.len());
         for item in batch {
             let values = [
-                scope.handle(Smi::new(item.token as i64).into_tagged()),
-                scope.handle(Smi::new(item.reason as i64).into_tagged()),
+                scope.handle(Smi::new(item.token as i64).into_value()),
+                scope.handle(Smi::new(item.reason as i64).into_value()),
             ];
             let staged = scope.stage_handles(&values);
             records.push(scope.handle(heap.new_array(&scope, staged)));
@@ -136,11 +128,7 @@ fn jit_next_batch<'a>(
     }))
 }
 
-fn jit_install_batch<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> VmResult<Tagged<'a, Value>> {
+fn jit_install_batch<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -149,25 +137,23 @@ fn jit_install_batch<'a>(
 
     if let Some(batch) = args
         .get_handle(heap, 0)
-        .as_tagged(heap)
-        .get_as::<Object>(heap)
+        .get(heap)
+        .get_as::<BaseObject>(heap)
     {
-        for index in 0..batch.as_ref().length() {
-            let Some(record) = batch.as_ref().element_value(heap, index) else {
+        for index in 0..batch.length() {
+            let Some(record) = batch.element_value(heap, index) else {
                 continue;
             };
-            let Some(record) = record.get_as::<Object>(heap) else {
+            let Some(record) = record.get_as::<BaseObject>(heap) else {
                 continue;
             };
             let token = record
-                .as_ref()
                 .element_value(heap, 0)
                 .and_then(|value| value.to_i64());
             let Some(token) = token.and_then(|token| u32::try_from(token).ok()) else {
                 continue;
             };
             let Some(code) = record
-                .as_ref()
                 .element_value(heap, 1)
                 .and_then(|value| value.get_as::<FixedByteArray>(heap))
             else {
@@ -181,7 +167,6 @@ fn jit_install_batch<'a>(
                 continue;
             };
             let entry_offset = record
-                .as_ref()
                 .element_value(heap, 2)
                 .and_then(|value| value.to_i64())
                 .unwrap_or(0);
@@ -196,7 +181,7 @@ fn jit_install_batch<'a>(
             };
             installs.push(JitInstall {
                 token,
-                code: code.as_ref().as_slice().to_vec(),
+                code: code.as_slice().to_vec(),
                 entry_offset,
             });
         }
@@ -207,12 +192,12 @@ fn jit_install_batch<'a>(
         let mut records = Vec::with_capacity(results.len());
         for result in results {
             let mut values = Vec::with_capacity(3);
-            values.push(scope.handle(Smi::new(result.token as i64).into_tagged()));
+            values.push(scope.handle(Smi::new(result.token as i64).into_value()));
             values.push(scope.handle(Convert::boolean(heap, result.ok)));
             match result.message {
                 Some(message) => {
                     let message = vm.interner().intern_str(heap, &scope, &message);
-                    values.push(scope.handle(message.as_tagged(heap).erase()));
+                    values.push(message.erase());
                 }
                 None => {
                     values.push(heap.known().null.get_handle(heap, &scope).erase());
@@ -226,13 +211,13 @@ fn jit_install_batch<'a>(
     }))
 }
 
-fn jit_fail<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> VmResult<Tagged<'a, Value>> {
+fn jit_fail<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let Some(token) = args
         .get_handle(heap, 0)
-        .as_tagged(heap)
+        .get(heap)
         .to_i64()
         .and_then(|token| u32::try_from(token).ok())
     else {
@@ -243,35 +228,31 @@ fn jit_fail<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> VmResult<T
             "jit.fail expects a token",
         ));
     };
-    let message = StringRef::try_from(heap, args.get_handle(heap, 1).as_tagged(heap))
+    let message = StringRef::try_from(heap, args.get_handle(heap, 1).get(heap))
         .map(|message| message.to_rust_string(heap))
         .unwrap_or_default();
     Ok(Convert::boolean(heap, vm.jit().fail(token, &message)))
 }
 
-fn jit_retry<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> VmResult<Tagged<'a, Value>> {
+fn jit_retry<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
     let HostCtx { vm, heap, .. } = ctx;
     let ok = args
         .get_handle(heap, 0)
-        .as_tagged(heap)
+        .get(heap)
         .to_i64()
         .and_then(|token| u32::try_from(token).ok())
         .is_some_and(|token| vm.jit().retry(token));
     Ok(Convert::boolean(heap, ok))
 }
 
-fn jit_describe<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> VmResult<Tagged<'a, Value>> {
+fn jit_describe<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
-        let value = args.get_handle(heap, 0).as_tagged(heap);
-        let info = if let Some(object) = value.get_as::<Object>(heap) {
-            object.as_ref().callable_info(heap)
+        let value = args.get_handle(heap, 0).get(heap);
+        let info = if let Some(object) = value.get_as::<BaseObject>(heap) {
+            object.callable_info(heap)
         } else {
             value.get_as::<CallableInfoObject>(heap)
         };
@@ -288,7 +269,7 @@ fn jit_describe<'a>(
             .map(|entry| unsafe { entry.as_ref() }.token())
             .map_or(-1, |token| token as i64);
         match snapshot(vm, heap, &scope, scope.handle(info), token, -1) {
-            Some(record) => Ok(record.as_tagged(heap)),
+            Some(record) => Ok(record.get(heap)),
             None => Err(Errors::throw_with(
                 heap,
                 state,
@@ -299,17 +280,13 @@ fn jit_describe<'a>(
     })
 }
 
-fn jit_request_info<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> VmResult<Tagged<'a, Value>> {
+fn jit_request_info<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let Some(token) = args
         .get_handle(heap, 0)
-        .as_tagged(heap)
+        .get(heap)
         .to_i64()
         .and_then(|token| u32::try_from(token).ok())
     else {
@@ -329,11 +306,9 @@ fn jit_request_info<'a>(
         ));
     };
     state.handle_scope(|scope| {
-        // Safety: the request keeps this slot rooted and updated until
-        // install/fail, and the slot is visited by the GC.
         let info = unsafe { Handle::<CallableInfoObject>::from_location(slot) };
         match snapshot(vm, heap, &scope, info, token as i64, -1) {
-            Some(record) => Ok(record.as_tagged(heap)),
+            Some(record) => Ok(record.get(heap)),
             None => Err(Errors::throw_with(
                 heap,
                 state,
@@ -351,30 +326,30 @@ fn snapshot<'s>(
     info: Handle<'s, CallableInfoObject>,
     token: i64,
     reason: i64,
-) -> Option<Handle<'s, Value>> {
+) -> Option<Handle<'s, Dynamic>> {
     let info_handle = info;
-    let info = info.as_tagged(heap);
-    let code = info.code(heap)?.as_ref().as_slice().to_vec();
+    let info = info.get(heap);
+    let code = info.code(heap)?.as_slice().to_vec();
 
     let mut constants = Vec::with_capacity(info.constants.get(heap).len());
     for index in 0..info.constants.get(heap).len() {
-        constants.push(info.constants.get(heap).as_ref().at(heap, index));
+        constants.push(info.constants.get(heap).at(heap, index));
     }
     let constants = scope.stage(&constants);
 
     let mut handlers = Vec::new();
     if let Some(table) = info.handlers.get(heap) {
         for index in 0..table.len() {
-            let entry = table.as_ref().entry(index);
-            handlers.push(Smi::new(entry.try_start as i64).into_tagged());
-            handlers.push(Smi::new(entry.try_end as i64).into_tagged());
-            handlers.push(Smi::new(entry.handler_pc as i64).into_tagged());
+            let entry = table.entry(index);
+            handlers.push(Smi::new(entry.try_start as i64).into_value());
+            handlers.push(Smi::new(entry.try_end as i64).into_value());
+            handlers.push(Smi::new(entry.handler_pc as i64).into_value());
         }
     }
     let handlers = scope.stage(&handlers);
 
     let name = info.name(heap).map(|name| {
-        StringRef::try_from(heap, name.erase())
+        StringRef::try_from(heap, name)
             .map(|name| name.to_rust_string(heap))
             .unwrap_or_default()
     });
@@ -391,28 +366,25 @@ fn snapshot<'s>(
     let constants = scope.handle(heap.new_array(scope, constants));
     let handlers = scope.handle(heap.new_array(scope, handlers));
     let name = match name {
-        Some(text) => {
-            let name = vm.interner().intern_str(heap, scope, &text);
-            scope.handle(name.as_tagged(heap).erase())
-        }
+        Some(text) => vm.interner().intern_str(heap, scope, &text).erase(),
         None => heap.known().null.get_handle(heap, scope).erase(),
     };
     let feedback = KetteTools::feedback_snapshot(vm, heap, scope, info_handle);
 
     let values = [
-        scope.handle(Smi::new(token).into_tagged()),
-        scope.handle(Smi::new(reason).into_tagged()),
+        scope.handle(Smi::new(token).into_value()),
+        scope.handle(Smi::new(reason).into_value()),
         name,
-        scope.handle(bytecode.as_tagged(heap).erase()),
-        scope.handle(constants.as_tagged(heap).erase()),
-        scope.handle(handlers.as_tagged(heap).erase()),
-        scope.handle(Smi::new(register_count).into_tagged()),
-        scope.handle(Smi::new(formal_min).into_tagged()),
-        scope.handle(Smi::new(kind).into_tagged()),
-        scope.handle(Smi::new(flags).into_tagged()),
-        scope.handle(Smi::new(source_unit).into_tagged()),
-        scope.handle(Smi::new(source_start).into_tagged()),
-        scope.handle(Smi::new(source_end).into_tagged()),
+        bytecode.erase(),
+        constants.erase(),
+        handlers.erase(),
+        scope.handle(Smi::new(register_count).into_value()),
+        scope.handle(Smi::new(formal_min).into_value()),
+        scope.handle(Smi::new(kind).into_value()),
+        scope.handle(Smi::new(flags).into_value()),
+        scope.handle(Smi::new(source_unit).into_value()),
+        scope.handle(Smi::new(source_start).into_value()),
+        scope.handle(Smi::new(source_end).into_value()),
         scope.handle(Convert::boolean(heap, tail_callable)),
         feedback,
     ];
@@ -420,11 +392,7 @@ fn snapshot<'s>(
     Some(scope.handle(heap.new_array(scope, staged).erase()))
 }
 
-fn jit_opcode_table<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    _args: Args,
-) -> VmResult<Tagged<'a, Value>> {
+fn jit_opcode_table<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, _args: Args) -> VmResult<Value<'h>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -437,20 +405,22 @@ fn jit_opcode_table<'a>(
                 Some(opcode) => {
                     let name = format!("{opcode:?}");
                     let name = vm.interner().intern_str(heap, &scope, &name);
-                    values.push(scope.handle(Smi::new(1).into_tagged()));
-                    values.push(scope.handle(name.as_tagged(heap).erase()));
+                    values.push(scope.handle(Smi::new(1).into_value()));
+                    values.push(name.erase());
                     values.push(scope.handle(
-                        Smi::new(OPERAND_SIZES_NARROW[opcode as usize] as i64).into_tagged(),
+                        Smi::new(OPERAND_SIZES_NARROW[opcode as usize] as i64).into_value(),
                     ));
-                    values.push(scope.handle(
-                        Smi::new(OPERAND_SIZES_WIDE[opcode as usize] as i64).into_tagged(),
-                    ));
+                    values.push(
+                        scope.handle(
+                            Smi::new(OPERAND_SIZES_WIDE[opcode as usize] as i64).into_value(),
+                        ),
+                    );
                     values.push(scope.handle(Convert::boolean(heap, opcode.reads_acc())));
                     values.push(scope.handle(Convert::boolean(heap, opcode.writes_acc())));
                     values.push(
                         scope.handle(
                             Smi::new(opcode.written_reg().map_or(-1, |register| register as i64))
-                                .into_tagged(),
+                                .into_value(),
                         ),
                     );
                     for operand in opcode.operands() {
@@ -462,14 +432,14 @@ fn jit_opcode_table<'a>(
                             Operand::UImmediate => 4,
                             Operand::Index => 5,
                         };
-                        values.push(scope.handle(Smi::new(kind).into_tagged()));
+                        values.push(scope.handle(Smi::new(kind).into_value()));
                     }
                 }
                 None => {
-                    values.push(scope.handle(Smi::new(0).into_tagged()));
+                    values.push(scope.handle(Smi::new(0).into_value()));
                     values.push(null);
                     for _ in 0..5 {
-                        values.push(scope.handle(Smi::new(0).into_tagged()));
+                        values.push(scope.handle(Smi::new(0).into_value()));
                     }
                 }
             }
@@ -481,11 +451,7 @@ fn jit_opcode_table<'a>(
     }))
 }
 
-fn jit_stats<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    _args: Args,
-) -> VmResult<Tagged<'a, Value>> {
+fn jit_stats<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, _args: Args) -> VmResult<Value<'h>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -493,14 +459,14 @@ fn jit_stats<'a>(
     Ok(state.handle_scope(|scope| {
         let values = [
             Convert::boolean(heap, stats.enabled),
-            Smi::new(stats.pending as i64).into_tagged(),
-            Smi::new(stats.compiling as i64).into_tagged(),
-            Smi::new(stats.cold as i64).into_tagged(),
-            Smi::new(stats.compiled as i64).into_tagged(),
-            Smi::new(stats.failed as i64).into_tagged(),
-            Smi::new(stats.code_pages as i64).into_tagged(),
-            Smi::new(stats.code_mapped as i64).into_tagged(),
-            Smi::new(stats.code_used as i64).into_tagged(),
+            Smi::new(stats.pending as i64).into_value(),
+            Smi::new(stats.compiling as i64).into_value(),
+            Smi::new(stats.cold as i64).into_value(),
+            Smi::new(stats.compiled as i64).into_value(),
+            Smi::new(stats.failed as i64).into_value(),
+            Smi::new(stats.code_pages as i64).into_value(),
+            Smi::new(stats.code_mapped as i64).into_value(),
+            Smi::new(stats.code_used as i64).into_value(),
         ];
         let staged = scope.stage(&values);
         heap.new_array(&scope, staged).erase()

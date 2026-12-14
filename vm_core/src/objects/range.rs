@@ -1,15 +1,16 @@
 use crate::{
-    AtomicGcSlot, EdgeVisitable, GcSlot, Header, Heap, HeapObject, ObjectKind, Smi, Visitor,
+    AtomicGcSlot, EdgeVisitable, GcObject, GcSlot, Header, Heap, HeapObject, ObjectKind, Smi,
+    Visitor,
 };
 use core::alloc::Layout;
 
 #[repr(C)]
 pub struct Range {
     pub header: Header,
-    pub start: GcSlot<Smi>,
-    pub end: GcSlot<Smi>,
+    pub start: Smi,
+    pub end: Smi,
     pub current: GcSlot<Smi>,
-    pub inclusive: GcSlot<Smi>,
+    pub inclusive: Smi,
     pub identity_hash: AtomicGcSlot<Smi>,
 }
 
@@ -22,19 +23,19 @@ pub struct RangeInit {
 
 impl Range {
     pub fn start(&self) -> i64 {
-        self.start.to_smi().value()
+        self.start.value()
     }
 
     pub fn end(&self) -> i64 {
-        self.end.to_smi().value()
+        self.end.value()
     }
 
     pub fn current(&self) -> i64 {
-        self.current.to_smi().value()
+        self.current.to_smi_unchecked().value()
     }
 
     pub fn inclusive(&self) -> bool {
-        self.inclusive.to_smi().value() != 0
+        self.inclusive.value() != 0
     }
 
     pub fn step(&self) -> i64 {
@@ -56,13 +57,10 @@ impl Range {
         }
     }
 
-    pub fn next_value(&self, heap: &Heap) -> i64 {
+    pub fn next_value(&self, _heap: &Heap) -> i64 {
         let value = self.current();
-        self.current.set(
-            heap,
-            self.tagged(heap).erase(),
-            Smi::new(value.saturating_add(self.step())),
-        );
+        self.current
+            .set_smi(Smi::new(value.saturating_add(self.step())));
         value
     }
 
@@ -85,6 +83,14 @@ impl Range {
     }
 }
 
+unsafe impl GcObject for Range {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::Range as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
+    }
+}
+
 impl HeapObject for Range {
     const KIND: ObjectKind = ObjectKind::Range;
     type Init<'a> = RangeInit;
@@ -94,18 +100,12 @@ impl HeapObject for Range {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header.map.init(heap.known().range_map.get(heap));
-        let host = self.tagged(heap).erase();
-        self.start.set(heap, host, Smi::new(config.start));
-        self.end.set(heap, host, Smi::new(config.end));
-        self.current.set(heap, host, Smi::new(config.current));
-        self.inclusive
-            .set(heap, host, Smi::new(if config.inclusive { 1 } else { 0 }));
-        self.identity_hash.store_word(0);
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
+        self.header.map.init_value(heap.known().range_map.get(heap));
+        self.start = Smi::new(config.start);
+        self.end = Smi::new(config.end);
+        self.current.set_smi(Smi::new(config.current));
+        self.inclusive = Smi::new(if config.inclusive { 1 } else { 0 });
+        self.identity_hash.store_smi(Smi::new(0));
     }
 
     fn layout(&self) -> Layout {
@@ -116,9 +116,5 @@ impl HeapObject for Range {
 impl EdgeVisitable for Range {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
         visitor.visit_atomic(self.header.map.as_raw());
-        visitor.visit(self.start.as_raw());
-        visitor.visit(self.end.as_raw());
-        visitor.visit(self.current.as_raw());
-        visitor.visit(self.inclusive.as_raw());
     }
 }

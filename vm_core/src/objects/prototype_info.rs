@@ -1,6 +1,6 @@
 use crate::{
-    AtomicGcSlot, AtomicOptionGcSlot, EdgeVisitable, GcSlot, Header, Heap, HeapObject, ObjectKind,
-    Smi, Tagged, Visitor, WeakFixedArray,
+    AtomicGcSlot, EdgeVisitable, GcObject, Header, Heap, HeapObject, HeapRef, ObjectKind, Smi,
+    Visitor, WeakFixedArray,
 };
 use core::alloc::Layout;
 
@@ -8,28 +8,30 @@ use core::alloc::Layout;
 pub struct PrototypeInfo {
     pub header: Header,
     /// Weak dependent maps; RCU-published, `users_len` entries are claimed.
-    pub prototype_users: AtomicOptionGcSlot<WeakFixedArray>,
+    pub prototype_users: AtomicGcSlot<Option<WeakFixedArray>>,
     /// Claimed entries in `prototype_users`, written under the registry lock.
-    pub users_len: GcSlot<Smi>,
+    pub users_len: AtomicGcSlot<Smi>,
     /// This map's slot in its prototype's registry, or `UNREGISTERED`.
-    /// A hint only: compaction renumbers slots, so it is identity-checked.
     pub registry_slot: AtomicGcSlot<Smi>,
 }
+
+// Safety: all mutable fields on `PrototypeInfo` are atomic slots.
+unsafe impl Send for PrototypeInfo {}
+unsafe impl Sync for PrototypeInfo {}
 
 impl PrototypeInfo {
     pub const UNREGISTERED: i64 = -1;
 
-    pub fn prototype_users<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, WeakFixedArray>> {
-        self.prototype_users.load(heap)
+    pub fn prototype_users<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, WeakFixedArray>> {
+        self.prototype_users.get(heap)
     }
 
     pub fn users_len(&self) -> usize {
-        self.users_len.to_smi_unchecked().value() as usize
+        self.users_len.load_smi_acquire().value() as usize
     }
 
-    pub fn set_users_len(&self, heap: &Heap, len: usize) {
-        self.users_len
-            .set(heap, self.tagged(heap), Smi::new(len as i64));
+    pub fn set_users_len(&self, _heap: &Heap, len: usize) {
+        self.users_len.store_smi(Smi::new(len as i64));
     }
 
     pub fn registry_slot(&self) -> i64 {
@@ -38,6 +40,14 @@ impl PrototypeInfo {
 
     pub fn set_registry_slot(&self, slot: usize) {
         self.registry_slot.store_smi(Smi::new(slot as i64));
+    }
+}
+
+unsafe impl GcObject for PrototypeInfo {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::PrototypeInfo as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
     }
 }
 
@@ -52,14 +62,10 @@ impl HeapObject for PrototypeInfo {
     fn init(&mut self, heap: &Heap, _config: &Self::Init<'_>) {
         self.header
             .map
-            .init(heap.known().prototype_info_map.get(heap));
+            .init_value(heap.known().prototype_info_map.get(heap));
         self.prototype_users.clear(heap);
-        self.users_len.set(heap, self.tagged(heap), Smi::new(0));
+        self.users_len.store_smi(Smi::new(0));
         self.registry_slot.store_smi(Smi::new(Self::UNREGISTERED));
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
     }
 
     fn layout(&self) -> Layout {
@@ -71,7 +77,5 @@ impl EdgeVisitable for PrototypeInfo {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
         visitor.visit_atomic(self.header.map.as_raw());
         visitor.visit_atomic(self.prototype_users.as_raw());
-        visitor.visit(self.users_len.as_raw());
-        visitor.visit(self.registry_slot.as_raw());
     }
 }

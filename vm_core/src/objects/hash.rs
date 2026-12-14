@@ -1,22 +1,23 @@
 use crate::{
-    Atom, AtomicGcSlot, BitArray, CValue, Heap, Object, ProxyObject, Range, Smi, StringRef, Symbol,
-    Tagged, ThreadObject, Value,
+    Atom, AtomicGcSlot, BaseObject, BitArray, CValue, Heap, ProxyObject, Range, RawValue, Smi,
+    StringRef, Symbol, ThreadObject, Value,
 };
+use core::sync::atomic::Ordering;
 
 /// Hash consistent with Kette `==` for user-space maps; collisions are
 /// resolved by the map.
 #[inline]
-pub fn key_hash(heap: &Heap, value: Tagged<'_, Value>) -> u32 {
+pub fn key_hash(heap: &Heap, value: Value<'_>) -> u32 {
     if value.is_nullish(heap) {
         return 0x9e37_79b9;
     }
     if let Some(bits) = value.get_as::<BitArray>(heap) {
-        let mut hash = mix(bits.as_ref().bit_len() as u64 ^ 0x51ed_270b) as u64;
-        let len = bits.as_ref().bit_len();
+        let len = bits.bit_len();
+        let mut hash = mix(len as u64 ^ 0x51ed_270b) as u64;
         let mut index = 0;
         while index < len {
             let take = (len - index).min(63);
-            let chunk = bits.as_ref().read_bits(heap, index, take);
+            let chunk = bits.read_bits(heap, index, take);
             hash = mix(hash ^ chunk ^ index as u64) as u64;
             index += take;
         }
@@ -28,26 +29,26 @@ pub fn key_hash(heap: &Heap, value: Tagged<'_, Value>) -> u32 {
     if let Some(number) = value.as_number(heap) {
         return number_hash(number);
     }
-    if let Some(object) = value.get_as::<Object>(heap) {
-        return object.as_ref().get_or_create_identity_hash(heap);
+    if let Some(object) = value.get_as::<BaseObject>(heap) {
+        return object.get_or_create_identity_hash(heap);
     }
     if let Some(proxy) = value.get_as::<ProxyObject>(heap) {
-        return proxy.as_ref().get_or_create_identity_hash(heap);
+        return proxy.get_or_create_identity_hash(heap);
     }
     if let Some(symbol) = value.get_as::<Symbol>(heap) {
-        return symbol.as_ref().get_or_create_identity_hash(heap);
+        return symbol.get_or_create_identity_hash(heap);
     }
     if let Some(atom) = value.get_as::<Atom>(heap) {
-        return atom.as_ref().get_or_create_identity_hash(heap);
+        return atom.get_or_create_identity_hash(heap);
     }
     if let Some(range) = value.get_as::<Range>(heap) {
-        return range.as_ref().get_or_create_identity_hash(heap);
+        return range.get_or_create_identity_hash(heap);
     }
     if let Some(cvalue) = value.get_as::<CValue>(heap) {
-        return cvalue.as_ref().get_or_create_identity_hash(heap);
+        return cvalue.get_or_create_identity_hash(heap);
     }
     if let Some(thread) = value.get_as::<ThreadObject>(heap) {
-        return thread.as_ref().get_or_create_identity_hash(heap);
+        return thread.get_or_create_identity_hash(heap);
     }
     0
 }
@@ -56,18 +57,18 @@ pub trait IdentityHash {
     fn identity_hash_slot(&self) -> &AtomicGcSlot<Smi>;
 
     #[inline]
-    fn get_or_create_identity_hash(&self, heap: &Heap) -> u32 {
-        let word = self.identity_hash_slot().load_word(heap);
+    fn get_or_create_identity_hash(&self, _heap: &Heap) -> u32 {
+        let word = self.identity_hash_slot().load_word(Ordering::Acquire);
         if word != 0 {
-            return Smi::decode(Value::from_bits(word))
+            return Smi::decode(RawValue::from_bits(word))
                 .map(|smi| smi.value() as u32)
                 .unwrap_or(0);
         }
         let hash = next_identity_hash();
-        let encoded = Smi::new(hash as i64).into_tagged().raw().to_bits();
+        let encoded = Smi::new(hash as i64).encode().to_bits();
         match self.identity_hash_slot().compare_exchange_word(0, encoded) {
             Ok(_) => hash,
-            Err(old) => Smi::decode(Value::from_bits(old))
+            Err(old) => Smi::decode(RawValue::from_bits(old))
                 .map(|smi| smi.value() as u32)
                 .unwrap_or(hash),
         }
@@ -86,7 +87,7 @@ macro_rules! impl_identity_hash {
 }
 
 impl_identity_hash!(
-    Object,
+    BaseObject,
     CValue,
     ThreadObject,
     ProxyObject,
@@ -96,7 +97,7 @@ impl_identity_hash!(
 );
 
 fn next_identity_hash() -> u32 {
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::AtomicU64;
     static NEXT: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
     let mut value = NEXT.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
     value ^= value >> 30;

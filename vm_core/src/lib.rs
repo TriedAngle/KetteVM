@@ -1,4 +1,4 @@
-use crate::threading::ThreadRegistry;
+use crate::threading::{ThreadRegistry, ThreadRoot};
 use core::{cell::Cell as StdCell, ptr::NonNull};
 use handle::RootRegistry;
 use std::time::{Duration, Instant};
@@ -87,10 +87,7 @@ pub struct SetupError;
 /// `Ok(None)` means a normal absence and never an error. Functions that
 /// cannot throw should return their value directly.
 pub type Result<T, E = Thrown> = core::result::Result<T, E>;
-pub use heap::{
-    AllocToken, AtomicGcSlot, AtomicMaybeWeakGcSlot, AtomicOptionGcSlot, EdgeVisitable, GcSlot,
-    GlobalHeap, Heap, MaybeWeakGcSlot, OptionGcSlot, Register, WordType,
-};
+pub use heap::{AllocToken, AtomicGcSlot, EdgeVisitable, GcSlot, GlobalHeap, Heap, Register};
 pub use interner::StringInterner;
 pub use interpreter::{Acc, Ctx, Ops, Regs, Unwind};
 #[cfg(feature = "jit")]
@@ -106,25 +103,24 @@ pub use lookup::{
 pub use native::{CallInfo, HostCtx, NativeFn, NativeIndex, NativeRegistry, frame_context_value};
 pub use objects::{
     AccessorInfo, AccessorInfoInit, AccessorPair, ArgumentsCreate, Atom, AtomicI64Object,
-    AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit, BitArray, BitArrayInit, CValue,
-    CValueFlags, CValueInit, CallHit, CallProbe, CallRecord, CallTarget, CallableInfoInit,
-    CallableInfoObject, Cell, CellInit, Code, CodeInit, ContextInit, ContextObject,
-    DETAILS_ACCESSOR, DETAILS_CONFIGURABLE, DETAILS_DATA, DETAILS_ENUMERABLE, DETAILS_WRITABLE,
-    DataHandler, DataHandlerInit, DenseString, ElementsKind, Encoding, ExternalString,
-    ExternalStringInit, FeedbackVector, FeedbackVectorInit, FixedArray, FixedByteArray, Float,
-    ForeignLibrary, ForeignLibraryInit, FunctionKind, GlobalLexicalBinding, HandlerEntry,
-    HandlerEntryInit, HandlerTable, HandlerTableInit, Header, HeapObject, HeapObjectRaw,
-    HoleArrayInit, INFO_GLOBAL, INFO_MODE_MASK, Key, MODE_CLASS, MODE_CONST, MODE_LET, MODE_VAR,
-    Map, MapInit, MapKind, NameDictionary, NameDictionaryInit, NameToIndexHashTable,
-    NameToIndexHashTableInit, NumberDictionary, NumberDictionaryInit, Object, ObjectInit,
-    ObjectKind, ObjectRawInit, ObjectSlotsInit, PrototypeInfo, ProxyInit, ProxyObject, Range,
-    RangeInit, SCOPE_DECLARATION, SCOPE_REPL, SCOPE_SCRIPT, ScopeInfo, ScopeInfoInit,
-    ScriptContextTable, ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags, SlotName,
-    StringData, StringOwn, StringRef, Symbol, ThreadKind, ThreadObject, ThreadObjectInit,
-    ThreadStatus, TransitionArray, TypeInfo, TypeInfoInit, Utf8String, WeakFixedArray,
-    WeakFixedArrayInit, WrapperKind, decode_wtf8, flatten, info_is_immutable, info_is_lexical,
-    info_mode, key_hash, object_kind, object_layout, string_content_hash,
-    string_content_hash_units, visit_object,
+    AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit, BaseObject, BaseObjectInit,
+    BaseObjectRawInit, BaseObjectSlotsInit, BitArray, BitArrayInit, CValue, CValueFlags,
+    CValueInit, CallHit, CallProbe, CallRecord, CallTarget, CallableInfoInit, CallableInfoObject,
+    Cell, CellInit, Code, CodeInit, ContextInit, ContextObject, DETAILS_ACCESSOR,
+    DETAILS_CONFIGURABLE, DETAILS_DATA, DETAILS_ENUMERABLE, DETAILS_WRITABLE, DataHandler,
+    DataHandlerInit, DenseString, ElementsKind, Encoding, ExternalString, ExternalStringInit,
+    FeedbackVector, FeedbackVectorInit, FixedArray, FixedByteArray, Float, ForeignLibrary,
+    ForeignLibraryInit, FunctionKind, GlobalLexicalBinding, HandlerEntry, HandlerEntryInit,
+    HandlerTable, HandlerTableInit, Header, HeapObject, HeapObjectRaw, HoleArrayInit, INFO_GLOBAL,
+    INFO_MODE_MASK, Key, MODE_CLASS, MODE_CONST, MODE_LET, MODE_VAR, Map, MapInit, MapKind,
+    NameDictionary, NameDictionaryInit, NameToIndexHashTable, NameToIndexHashTableInit,
+    NumberDictionary, NumberDictionaryInit, ObjectKind, PrototypeInfo, ProxyInit, ProxyObject,
+    Range, RangeInit, SCOPE_DECLARATION, SCOPE_REPL, SCOPE_SCRIPT, ScopeInfo, ScopeInfoInit,
+    ScriptContextTable, ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags, StringData,
+    StringOwn, StringRef, Symbol, ThreadKind, ThreadObject, ThreadObjectInit, ThreadStatus,
+    TransitionArray, TypeInfo, TypeInfoInit, Utf8String, WeakFixedArray, WeakFixedArrayInit,
+    WrapperKind, decode_wtf8, flatten, info_is_immutable, info_is_lexical, info_mode, key_hash,
+    object_kind, object_layout, string_content_hash, string_content_hash_units, visit_object,
 };
 pub use prototype::{ChainGuard, Prototype};
 pub use proxy::Proxy;
@@ -134,8 +130,9 @@ pub use stack::{Args, Callee, FrameMeta, MAX_STACK_SLOTS, RUST_STACK_BUDGET, Sta
 pub use tools::{KetteTools, Termination, request_shutdown};
 pub use transition::{Edit, Resolved, Row, Slots, Transition};
 pub use value::{
-    MaybeWeak, MaybeWeakStore, PTR_BIT, STRONG_PTR, Smi, TAG_MASK, TAG_SMI, Tagged, Value,
-    WEAK_BIT, WEAK_PTR, Word,
+    Dynamic, GcObject, GcType, HeapRef, IntoRoot, MaybeWeak, MaybeWeakVal, Name, Object, PTR_BIT,
+    RawValue, Rootable, STRONG_PTR, SlotName, Smi, StrongPayload, TAG_MASK, TAG_SMI, Value,
+    WEAK_BIT, WEAK_PTR, Word, WriteHost,
 };
 
 pub use heap_api::{
@@ -181,18 +178,21 @@ pub const FIRST_HANDLE_BLOCK_SIZE: usize = 64;
 
 const _: () = {
     use core::mem::size_of;
-    assert!(size_of::<Value>() == size_of::<Word>());
-    assert!(size_of::<Tagged<Value>>() == size_of::<Word>());
-    assert!(size_of::<Tagged<DenseString>>() == size_of::<Word>());
+    assert!(size_of::<RawValue>() == size_of::<Word>());
+    assert!(size_of::<Value<'static>>() == size_of::<Word>());
+    assert!(size_of::<HeapRef<'static, Object>>() == size_of::<Word>());
+    assert!(size_of::<HeapRef<'static, DenseString>>() == size_of::<Word>());
+    assert!(size_of::<Name<'static>>() == size_of::<Word>());
+    assert!(size_of::<MaybeWeakVal<'static>>() == size_of::<Word>());
     assert!(size_of::<GcSlot>() == size_of::<Word>());
-    assert!(size_of::<MaybeWeakGcSlot>() == size_of::<Word>());
-    assert!(size_of::<OptionGcSlot<FixedArray>>() == size_of::<Word>());
+    assert!(size_of::<GcSlot<MaybeWeak>>() == size_of::<Word>());
+    assert!(size_of::<GcSlot<Option<FixedArray>>>() == size_of::<Word>());
     assert!(size_of::<GcSlot<Smi>>() == size_of::<Word>());
     assert!(size_of::<GcSlot<DenseString>>() == size_of::<Word>());
+    assert!(size_of::<AtomicGcSlot>() == size_of::<Word>());
+    assert!(size_of::<AtomicGcSlot<Option<Map>>>() == size_of::<Word>());
+    assert!(size_of::<AtomicGcSlot<MaybeWeak<Cell>>>() == size_of::<Word>());
     assert!(size_of::<Register>() == size_of::<Word>());
-    // SlotName is a newtype over the erased name word; names travel as
-    // `Tagged<'_, SlotName>`
-    assert!(size_of::<SlotName>() == size_of::<Word>());
 };
 
 struct UninstalledRuntime;
@@ -278,7 +278,7 @@ struct SyncState {
     finished: Mutex<bool>,
     finished_event: Condvar,
     /// Tasks blocked on this thread's join.
-    waiters: Mutex<Vec<AtomicOptionGcSlot<ThreadObject>>>,
+    waiters: Mutex<Vec<ThreadRoot>>,
     /// Parker state: one permit bit plus whether the task is parked.
     park_state: Mutex<ParkState>,
     park_event: Condvar,
@@ -560,8 +560,12 @@ impl ThreadState {
         true
     }
 
-    fn park_platform(&self, heap: &mut Heap, thread: Value, timeout: Option<Duration>) -> bool {
-        let thread = unsafe { Tagged::<ThreadObject>::from_value_unchecked(thread) };
+    fn park_platform(&self, heap: &mut Heap, thread: RawValue, timeout: Option<Duration>) -> bool {
+        let thread = unsafe {
+            HeapRef::<ThreadObject>::from_non_null(NonNull::new_unchecked(
+                thread.raw_addr() as *mut ThreadObject
+            ))
+        };
         {
             let mut park = self.sync.park_state.lock().unwrap();
             park.timed_out = false;
@@ -571,7 +575,7 @@ impl ThreadState {
             }
             park.blocked = true;
             park.parked = true;
-            thread.as_ref().set_state(ThreadStatus::Blocked);
+            thread.set_state(ThreadStatus::Blocked);
         }
         // No park-state lock may be held across `enter_syscall`: the safepoint park
         // can wait for a collection, while an unparker needs the same lock.
@@ -637,23 +641,23 @@ impl ThreadState {
         woke
     }
 
-    /// Mark finished and hand off the joiners atomically with respect to
-    /// `try_add_waiter`, so a joiner never misses the notification.
-    pub fn finish(&self) -> Vec<AtomicOptionGcSlot<ThreadObject>> {
+    pub fn finish(&self) -> Vec<ThreadRoot> {
         let mut finished = self.sync.finished.lock().unwrap();
         *finished = true;
         self.sync.finished_event.notify_all();
         core::mem::take(&mut *self.sync.waiters.lock().unwrap())
     }
 
-    pub fn try_add_waiter(&self, heap: &Heap, waiter: Tagged<'_, ThreadObject>) -> bool {
+    pub fn try_add_waiter(&self, heap: &Heap, waiter: HeapRef<'_, ThreadObject>) -> bool {
         let finished = self.sync.finished.lock().unwrap();
         if *finished {
             return false;
         }
-        let slot = unsafe { AtomicOptionGcSlot::from_value(heap.known().the_hole.raw()) };
-        slot.store(waiter);
-        self.sync.waiters.lock().unwrap().push(slot);
+        self.sync
+            .waiters
+            .lock()
+            .unwrap()
+            .push(ThreadRoot::new(heap, waiter));
         true
     }
 
@@ -690,13 +694,13 @@ impl ThreadState {
     }
 
     #[inline(always)]
-    pub fn construct_initial_map<'a>(
+    pub fn construct_initial_map<'h>(
         &self,
-        heap: &'a Heap,
-        closure: Tagged<'_, Object>,
-    ) -> Option<Tagged<'a, Map>> {
+        heap: &'h Heap,
+        closure: HeapRef<'_, BaseObject>,
+    ) -> Option<HeapRef<'h, Map>> {
         let word = self.construct_cache.get(heap);
-        if word.raw() == heap.known().the_hole.get(heap).raw() {
+        if word.raw() == heap.known().the_hole.raw() {
             return None;
         }
         let table = word.get_as::<WeakFixedArray>(heap)?;
@@ -709,7 +713,6 @@ impl ThreadState {
             let slot = t.element_slot(base);
             if entry.raw().is_weak_ptr() && !slot.is_cleared() {
                 if entry.raw().to_bits() == closure.raw().to_bits() | WEAK_PTR {
-                    // validate: same function map, same `.prototype` slot
                     let fn_map = t.get(heap, base + 1);
                     let proto = t.get(heap, base + 2);
                     let offset = Smi::decode(t.get(heap, base + 3).raw())?.value() as usize;
@@ -720,28 +723,21 @@ impl ThreadState {
                     if closure.slot(heap, offset).raw() != proto.raw() {
                         return None;
                     }
-                    // The initial map is written only by
-                    // `construct_cache_insert`, into a strong slot.
                     let initial = t.get(heap, base + 4).as_strong()?.get_as::<Map>(heap)?;
                     return Some(initial);
                 }
-                // dead entry: keep probing
-            } else if entry.raw() == heap.known().the_hole.get(heap).raw() {
-                return None; // reached an empty slot: absent
+            } else if entry.raw() == heap.known().the_hole.raw() {
+                return None;
             } else {
-                return None; // strong non-hole: not our layout — bail
+                return None;
             }
             i = (i + 1) & mask;
         }
         None
     }
 
-    /// Ensure the weak `closure -> initial_map` table exists. Callers
-    /// that capture raw heap words across later allocations must call this
-    /// first: this is the only allocation a cache fill may trigger, and a
-    /// collection here would leave captured words stale.
     pub fn construct_cache_ensure_table(&self, heap: &mut Heap) {
-        let the_hole = heap.known().the_hole.get(heap).raw();
+        let the_hole = heap.known().the_hole.raw();
         if self.construct_cache.get(heap).raw() != the_hole {
             return;
         }
@@ -751,18 +747,15 @@ impl ThreadState {
         });
     }
 
-    /// Record `closure -> initial_map` (miss path; `proto_slot` is the
-    /// object-slot offset of the closure's `.prototype` data property).
-    /// The table must already exist ([`Self::construct_cache_ensure_table`]).
     pub fn construct_cache_insert(
         &self,
         heap: &Heap,
-        closure: Tagged<'_, Object>,
-        proto: Tagged<'_, Value>,
+        closure: HeapRef<'_, BaseObject>,
+        proto: Value<'_>,
         proto_slot: usize,
-        initial_map: Tagged<'_, Map>,
+        initial_map: HeapRef<'_, Map>,
     ) {
-        let the_hole = heap.known().the_hole.get(heap).raw();
+        let the_hole = heap.known().the_hole.raw();
         let word = self.construct_cache.get(heap);
         debug_assert_ne!(word.raw(), the_hole, "cache table must be ensured");
         let table = word
@@ -778,23 +771,26 @@ impl ThreadState {
             let free = entry.raw() == the_hole || (entry.raw().is_weak_ptr() && slot.is_cleared());
             if free {
                 table.set(heap, base, closure.erase().as_weak());
-                table.set(heap, base + 1, fn_map.erase());
-                table.set(heap, base + 2, proto);
-                table.set(heap, base + 3, Smi::new(proto_slot as i64).into_tagged());
-                table.set(heap, base + 4, initial_map.erase());
+                table.set(heap, base + 1, fn_map.erase().as_maybe_weak());
+                table.set(heap, base + 2, proto.as_maybe_weak());
+                table.set(
+                    heap,
+                    base + 3,
+                    MaybeWeakVal::from(Smi::new(proto_slot as i64)),
+                );
+                table.set(heap, base + 4, initial_map.erase().as_maybe_weak());
                 return;
             }
             i = (i + 1) & mask;
         }
-        // full: drop inserts (rare — 64 constructor kinds)
     }
 
-    pub fn set_pending_exception<'x, T: 'x>(&self, value: Tagged<'x, T>) {
+    pub fn set_pending_exception<'h>(&self, value: impl Into<Value<'h>>) {
         self.pending_exception.store(value);
         self.has_pending_exception.set(true);
     }
 
-    pub fn take_pending_exception(&self) -> Option<Value> {
+    pub fn take_pending_exception(&self) -> Option<RawValue> {
         if self.has_pending_exception.get() {
             self.has_pending_exception.set(false);
             Some(self.pending_exception.raw())
@@ -803,9 +799,7 @@ impl ThreadState {
         }
     }
 
-    /// Like [`Self::take_pending_exception`], but anchored to the heap
-    /// borrow: the register is GC-visited, so the read is current.
-    pub fn take_pending_exception_tagged<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, Value>> {
+    pub fn take_pending_exception_value<'h>(&self, heap: &'h Heap) -> Option<Value<'h>> {
         if self.has_pending_exception.get() {
             self.has_pending_exception.set(false);
             Some(self.pending_exception.get(heap))
@@ -814,7 +808,6 @@ impl ThreadState {
         }
     }
 
-    /// A callback threw during this thread's FFI call.
     #[inline(always)]
     pub fn callback_threw(&self) -> bool {
         self.callback_threw.get()
@@ -830,20 +823,19 @@ impl ThreadState {
         self.callback_threw.replace(false)
     }
 
-    /// The guest `Thread` object for this execution context, if any.
-    pub fn thread_object<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, Object>> {
+    pub fn thread_object<'h>(&self, heap: &'h Heap) -> Option<HeapRef<'h, BaseObject>> {
         let word = self.thread_object.get(heap);
-        (word.raw() != heap.known().the_hole.raw()).then(|| unsafe { word.cast() })
+        (word.raw() != heap.known().the_hole.raw()).then(|| unsafe {
+            word.as_object()
+                .unwrap_unchecked()
+                .cast_unchecked::<BaseObject>()
+        })
     }
 
-    pub fn set_thread_object<'x>(&self, object: Tagged<'x, ThreadObject>) {
+    pub fn set_thread_object(&self, object: HeapRef<'_, ThreadObject>) {
         self.thread_object.store(object.erase());
     }
 
-    /// Whether re-entering the interpreter would exhaust the Rust stack.
-    /// Bytecode recursion is bounded by the register stack, but a native
-    /// calling back into `execute` (a getter, callback, or coercion) recurses
-    /// on the native stack, which aborts instead of throwing when exhausted.
     #[inline(always)]
     pub fn rust_stack_exhausted(&self) -> bool {
         let probe = 0u8;
@@ -856,7 +848,6 @@ impl ThreadState {
         base.saturating_sub(here) > RUST_STACK_BUDGET
     }
 
-    /// Why this thread terminated, if it did (uncatchable by guest code).
     pub fn termination(&self) -> Option<Termination> {
         self.termination.get()
     }
@@ -865,15 +856,11 @@ impl ThreadState {
         self.termination.set(Some(termination));
     }
 
-    /// Reset the termination marker for a fresh run: a terminated
-    /// execution ends here, the thread itself keeps going.
     pub fn clear_termination(&self) {
         self.termination.set(None);
     }
 
-    /// The current frame's context (the chain `LoadContextSlot` walks),
-    /// for direct eval. `None` when no frame is executing.
-    pub fn current_context<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, Value>> {
+    pub fn current_context<'h>(&self, heap: &'h Heap) -> Option<Value<'h>> {
         if !self.is_frame_active() {
             return None;
         }
@@ -937,7 +924,7 @@ impl SharedVM {
             if addr == hole {
                 continue;
             }
-            let young = |value: Value| self.heap.is_young(value);
+            let young = |value: RawValue| self.heap.is_young(value);
             unsafe { TransitionArray::compact_at(addr, young) };
         }
     }
@@ -995,11 +982,10 @@ impl Thread {
         (&self.vm, &mut self.heap, &self.state)
     }
 
-    pub fn take_pending_exception(&self) -> Option<Value> {
+    pub fn take_pending_exception(&self) -> Option<RawValue> {
         self.state.take_pending_exception()
     }
 
-    /// Open a handle scope with the thread split into `(&VM, &mut Heap, &ThreadState)`.
     #[inline(always)]
     pub fn handle_scope<R>(
         &mut self,
@@ -1012,14 +998,13 @@ impl Thread {
 
     pub fn execute(
         &mut self,
-        callable: Handle<'_, Object>,
-        args: &[Value],
+        callable: Handle<'_, BaseObject>,
+        args: &[RawValue],
         runtime: RuntimeId,
-    ) -> Result<Value, Thrown> {
+    ) -> Result<RawValue, Thrown> {
         debug_assert_eq!(self.state.stack.top(), 0);
         debug_assert!(!self.state.is_frame_active());
 
-        // don't leak pending exception if it exists
         let _ = self.state.take_pending_exception();
         self.state.clear_termination();
         let _ = self.heap.take_cancel();
@@ -1034,9 +1019,9 @@ impl Thread {
                 .and_then(|object| object.erase().get_as::<ThreadObject>(&self.heap))
                 .expect("thread object must be installed");
             let object = scope.handle(object);
-            let is_virtual = object.as_tagged(&self.heap).is_virtual(&self.heap);
+            let is_virtual = object.get(&self.heap).is_virtual(&self.heap);
             let state = if is_virtual {
-                let id = object.as_tagged(&self.heap).tid(&self.heap);
+                let id = object.get(&self.heap).tid(&self.heap);
                 let Some(state) = self.vm.thread_state(id as u64) else {
                     let heap = &self.heap;
                     return Ok(self.vm.known().undefined.get(heap).raw());
@@ -1044,51 +1029,49 @@ impl Thread {
                 state
             } else {
                 debug_assert_eq!(
-                    object.as_tagged(&self.heap).tid(&self.heap) as u64,
+                    object.get(&self.heap).tid(&self.heap) as u64,
                     main_state.id()
                 );
                 Arc::clone(&main_state)
             };
-            object.as_tagged(&self.heap).set_runtime(runtime);
-            object
-                .as_tagged(&self.heap)
-                .set_state(ThreadStatus::Running);
-            state.set_thread_object(object.as_tagged(&self.heap));
+            object.get(&self.heap).set_runtime(runtime);
+            object.get(&self.heap).set_state(ThreadStatus::Running);
+            state.set_thread_object(object.get(&self.heap));
             let vm = &self.vm;
             let heap = &mut self.heap;
             let runtime_ref = vm.runtime_by_id(runtime);
-            let outcome: Result<Value, Thrown> = state
+            let outcome: Result<RawValue, Thrown> = state
                 .handle_scope(|scope| {
-                    let callable = scope.handle(callable.as_tagged(heap));
+                    let callable = scope.handle(callable.get(heap));
                     let args = scope.stage(
                         &args
                             .iter()
-                            .map(|value| unsafe { Tagged::<Value>::from_value_unchecked(*value) })
+                            .map(|value| unsafe { Value::from_raw_unchecked(*value) })
                             .collect::<Vec<_>>(),
                     );
                     vm.execute(runtime_ref, heap, &state, callable, args, None)
                 })
                 .map(|value| value.raw());
             let keep_exception = outcome.is_err();
-            self.finish_task(object.as_tagged(&self.heap), &state, !keep_exception);
+            self.finish_task(object.get(&self.heap), &state, !keep_exception);
             self.state = Arc::clone(&main_state);
             if self.state.termination().is_some() {
                 let _ = self.state.take_pending_exception();
                 let heap = &self.heap;
                 return Ok(self.vm.known().undefined.get(heap).raw());
             }
-            return outcome;
+            outcome
         });
         result
     }
 
     fn finish_task(
         &self,
-        thread: Tagged<'_, ThreadObject>,
+        thread: HeapRef<'_, ThreadObject>,
         state: &ThreadState,
         take_exception: bool,
     ) {
-        if take_exception && let Some(exception) = state.take_pending_exception_tagged(&self.heap) {
+        if take_exception && let Some(exception) = state.take_pending_exception_value(&self.heap) {
             thread.set_exception(&self.heap, exception);
         }
         thread.set_state(ThreadStatus::Terminated);
@@ -1103,7 +1086,7 @@ impl Thread {
         &mut self,
         program: bytecode::Program,
         runtime: RuntimeId,
-    ) -> Result<Value, ScriptError> {
+    ) -> Result<RawValue, ScriptError> {
         let state = Arc::clone(&self.state);
         let scope = state.scope();
         let empty = self
@@ -1125,7 +1108,7 @@ impl Thread {
         self.execute(closure, &[], runtime).map_err(ScriptError::Vm)
     }
 
-    pub fn eval<C: Compiler>(&mut self, src: &str) -> Result<Value, ScriptError> {
+    pub fn eval<C: Compiler>(&mut self, src: &str) -> Result<RawValue, ScriptError> {
         let program = C::compile(
             self.vm(),
             src,
@@ -1136,7 +1119,7 @@ impl Thread {
         self.run_program(program, C::RUNTIME)
     }
 
-    pub fn eval_file<C: Compiler>(&mut self, src: &str) -> Result<Value, ScriptError> {
+    pub fn eval_file<C: Compiler>(&mut self, src: &str) -> Result<RawValue, ScriptError> {
         let program = C::compile(
             self.vm(),
             src,
@@ -1147,7 +1130,7 @@ impl Thread {
         self.run_program(program, C::RUNTIME)
     }
 
-    pub fn eval_repl<C: Compiler>(&mut self, src: &str) -> Result<Value, ScriptError> {
+    pub fn eval_repl<C: Compiler>(&mut self, src: &str) -> Result<RawValue, ScriptError> {
         let program = C::compile(
             self.vm(),
             src,
@@ -1350,27 +1333,20 @@ impl VM {
         &self.shared.interner
     }
 
-    /// `[[Call]]`/`[[Construct]]` of an object callable without the
-    /// [`HostCtx::enter`] checks: `callable` must neither be bound nor a proxy.
     #[inline]
     pub fn execute<'h>(
         &self,
         runtime: &'h dyn ErasedRuntimeState,
         heap: &'h mut Heap,
         state: &'h ThreadState,
-        callable: Handle<'_, Object>,
+        callable: Handle<'_, BaseObject>,
         args: HandleSlice<'_>,
-        new_target: Option<Handle<'_, Value>>,
-    ) -> Result<Tagged<'h, Value>> {
+        new_target: Option<Handle<'_, Dynamic>>,
+    ) -> Result<Value<'h>> {
         (self.shared.execute)(self, runtime, heap, state, callable, args, new_target)
     }
 
-    /// Continue a parked execution on its live frame.
-    pub fn resume<'h>(
-        &'h self,
-        heap: &'h mut Heap,
-        state: &'h ThreadState,
-    ) -> Result<Tagged<'h, Value>> {
+    pub fn resume<'h>(&'h self, heap: &'h mut Heap, state: &'h ThreadState) -> Result<Value<'h>> {
         (self.shared.resume)(self, heap, state)
     }
 
@@ -1404,13 +1380,16 @@ impl VM {
             .insert_leaf(f)
     }
 
-    /// Creates a strong root.
-    pub fn create_atomic_handle<T>(&self, value: Tagged<'_, T>) -> AtomicHandle<T> {
+    /// Creates a strong persistent root (requires `T: Sync`).
+    pub fn create_atomic_handle<V: IntoRoot>(&self, value: V) -> AtomicHandle<V::Marker>
+    where
+        V::Marker: Sync,
+    {
         AtomicHandle::new(self, value)
     }
 
-    /// Creates a weak root.
-    pub fn create_weak_handle<T: HeapObject>(&self, value: Tagged<'_, T>) -> WeakHandle<T> {
+    /// Creates a weak persistent root (requires `T: Sync`).
+    pub fn create_weak_handle<T: GcObject + Sync>(&self, value: HeapRef<'_, T>) -> WeakHandle<T> {
         WeakHandle::new(self, value)
     }
 
@@ -1454,16 +1433,16 @@ impl VM {
         self.shared.threads.get(id)
     }
 
-    pub fn wake_waiters(&self, heap: &Heap, waiters: Vec<AtomicOptionGcSlot<ThreadObject>>) {
+    pub fn wake_waiters(&self, heap: &Heap, waiters: Vec<ThreadRoot>) {
         for slot in waiters {
             if let Some(waiter) = slot.load(heap) {
-                waiter.as_ref().set_state(ThreadStatus::Ready);
+                waiter.set_state(ThreadStatus::Ready);
                 self.shared.threads.push_wake(heap, waiter);
             }
         }
     }
 
-    pub fn drain_wake(&self) -> Vec<AtomicOptionGcSlot<ThreadObject>> {
+    pub fn drain_wake(&self) -> Vec<ThreadRoot> {
         self.shared.threads.drain_wake()
     }
 

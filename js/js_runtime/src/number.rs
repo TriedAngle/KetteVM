@@ -1,8 +1,8 @@
 //! ES 21.1: the Number constructor and prototype methods.
 
 use vm_core::{
-    Args, CallInfo, Convert, DenseString, HostCtx, Object, Smi, Tagged, Value, VmError,
-    WrapperKind, bail, extend_lifetime,
+    Args, BaseObject, CallInfo, Convert, DenseString, HostCtx, Smi, Value, VmError, WrapperKind,
+    bail, extend_lifetime,
 };
 
 use crate::register_natives;
@@ -29,7 +29,7 @@ fn number_constructor<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -37,16 +37,16 @@ fn number_constructor<'a>(
         let arg = if !args.is_empty() {
             scope.handle(args.get(heap, 0))
         } else {
-            scope.handle(Smi::new(0).into_tagged())
+            scope.handle(Smi::new(0).into_value())
         };
-        Object::to_numeric(vm, heap, state, arg)
+        BaseObject::to_numeric(vm, heap, state, arg)
     }))?;
     let Some(new_target) = call.new_target else {
         return Ok(heap.new_number(n));
     };
-    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
+    state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let value = scope.handle(heap.new_number(n));
-        let obj = scope.handle(Object::create_wrapper_from_constructor(
+        let obj = scope.handle(BaseObject::create_wrapper_from_constructor(
             vm,
             heap,
             state,
@@ -54,7 +54,7 @@ fn number_constructor<'a>(
             WrapperKind::Number,
             value,
         )?);
-        Ok(obj.as_tagged(heap).erase())
+        Ok(obj.get(heap))
     })
 }
 
@@ -65,14 +65,14 @@ fn number_from_string<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let input = args.get_handle(heap, 0);
-    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
-        let text = scope.handle(Object::to_string(vm, heap, state, input)?);
-        let Some(dense) = text.as_tagged(heap).get_as::<DenseString>(heap) else {
+    state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
+        let text = scope.handle(BaseObject::to_string(vm, heap, state, input)?);
+        let Some(dense) = text.get(heap).get_as::<DenseString>(heap) else {
             return Ok(heap.known().null.get(heap).erase());
         };
         let text = dense.to_rust_string(heap);
@@ -114,7 +114,7 @@ fn number_is_finite<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let finite = args
         .get(ctx.heap, 0)
         .as_number(ctx.heap)
@@ -129,7 +129,7 @@ fn number_is_integer<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let integer = args
         .get(ctx.heap, 0)
         .as_number(ctx.heap)
@@ -144,7 +144,7 @@ fn number_is_nan<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let nan = args
         .get(ctx.heap, 0)
         .as_number(ctx.heap)
@@ -159,7 +159,7 @@ fn number_is_safe_integer<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
     let safe = args
         .get(ctx.heap, 0)
@@ -175,13 +175,13 @@ fn number_value_of<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     match call
         .receiver
-        .as_tagged(heap)
+        .get(heap)
         .wrapper_value(heap, vm.known(), WrapperKind::Number)
     {
         Some(v) => Ok(extend_lifetime!(heap, v)),
@@ -196,12 +196,12 @@ fn number_to_string<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     ctx.handle_scope(|vm, heap, state, scope| {
         // Root the receiver across the radix coercion (it can run user code).
         let Some(x) = call
             .receiver
-            .as_tagged(heap)
+            .get(heap)
             .wrapper_value(heap, vm.known(), WrapperKind::Number)
             .and_then(|v| v.to_number(heap))
         else {
@@ -209,10 +209,10 @@ fn number_to_string<'a>(
         };
         let radix = if !args.is_empty() {
             let arg = args.get_handle(heap, 0);
-            if arg.as_tagged(heap) == vm.known().undefined.get(heap).erase() {
+            if arg.get(heap) == vm.known().undefined.get(heap).erase() {
                 10
             } else {
-                let number = Object::to_numeric(vm, heap, state, arg)?;
+                let number = BaseObject::to_numeric(vm, heap, state, arg)?;
                 if !number.is_finite() {
                     bail!(heap, state, VmError::IndexOutOfBounds);
                 }
@@ -231,7 +231,7 @@ fn number_to_string<'a>(
             radix_string(x, radix)
         };
         let s = DenseString::from_utf8(heap, &scope, &text);
-        Ok(s.as_tagged(heap).erase())
+        Ok(s.get(heap).erase())
     })
 }
 
@@ -243,25 +243,25 @@ fn number_to_exponential<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     ctx.handle_scope(|vm, heap, state, scope| {
         let Some(x) = call
             .receiver
-            .as_tagged(heap)
+            .get(heap)
             .wrapper_value(heap, vm.known(), WrapperKind::Number)
             .and_then(|v| v.to_number(heap))
         else {
             bail!(heap, state, VmError::IncompatibleNumberReceiver);
         };
         let arg = args.get_handle(heap, 0);
-        let present = arg.as_tagged(heap) != vm.known().undefined.get(heap).erase();
+        let present = arg.get(heap) != vm.known().undefined.get(heap).erase();
         let fraction = if present {
-            let number = Object::to_numeric(vm, heap, state, arg)?;
+            let number = BaseObject::to_numeric(vm, heap, state, arg)?;
             let number = if number.is_nan() { 0.0 } else { number.trunc() };
             if !x.is_finite() {
                 let v = scope.handle(heap.new_number(x));
                 let s = scope.handle(Convert::to_string(vm, heap, state, &scope, v)?);
-                return Ok(s.as_tagged(heap).erase());
+                return Ok(s.get(heap));
             }
             if !(0.0..=100.0).contains(&number) {
                 bail!(heap, state, VmError::IndexOutOfBounds);
@@ -271,13 +271,13 @@ fn number_to_exponential<'a>(
             if !x.is_finite() {
                 let v = scope.handle(heap.new_number(x));
                 let s = scope.handle(Convert::to_string(vm, heap, state, &scope, v)?);
-                return Ok(s.as_tagged(heap).erase());
+                return Ok(s.get(heap));
             }
             None
         };
         let text = exponential_string(x, fraction);
         let s = DenseString::from_utf8(heap, &scope, &text);
-        Ok(s.as_tagged(heap).erase())
+        Ok(s.get(heap).erase())
     })
 }
 
@@ -288,7 +288,7 @@ fn number_to_locale_string<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     number_to_string(ctx, call, args)
 }
 
@@ -299,11 +299,11 @@ fn number_to_fixed<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     ctx.handle_scope(|vm, heap, state, scope| {
         let Some(x) = call
             .receiver
-            .as_tagged(heap)
+            .get(heap)
             .wrapper_value(heap, vm.known(), WrapperKind::Number)
             .and_then(|v| v.to_number(heap))
         else {
@@ -311,10 +311,10 @@ fn number_to_fixed<'a>(
         };
         let digits = if !args.is_empty() {
             let arg = args.get_handle(heap, 0);
-            if arg.as_tagged(heap) == vm.known().undefined.get(heap).erase() {
+            if arg.get(heap) == vm.known().undefined.get(heap).erase() {
                 0
             } else {
-                let number = Object::to_numeric(vm, heap, state, arg)?;
+                let number = BaseObject::to_numeric(vm, heap, state, arg)?;
                 let number = if number.is_nan() { 0.0 } else { number.trunc() };
                 if !(0.0..=100.0).contains(&number) {
                     bail!(heap, state, VmError::IndexOutOfBounds);
@@ -330,7 +330,7 @@ fn number_to_fixed<'a>(
             fixed_string(x, digits)
         };
         let s = DenseString::from_utf8(heap, &scope, &text);
-        Ok(s.as_tagged(heap).erase())
+        Ok(s.get(heap).erase())
     })
 }
 
@@ -341,23 +341,23 @@ fn number_to_precision<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     ctx.handle_scope(|vm, heap, state, scope| {
         let Some(x) = call
             .receiver
-            .as_tagged(heap)
+            .get(heap)
             .wrapper_value(heap, vm.known(), WrapperKind::Number)
             .and_then(|v| v.to_number(heap))
         else {
             bail!(heap, state, VmError::IncompatibleNumberReceiver);
         };
         let arg = args.get_handle(heap, 0);
-        if arg.as_tagged(heap) == vm.known().undefined.get(heap).erase() {
+        if arg.get(heap) == vm.known().undefined.get(heap).erase() {
             let v = scope.handle(heap.new_number(x));
             let s = scope.handle(Convert::to_string(vm, heap, state, &scope, v)?);
-            return Ok(s.as_tagged(heap).erase());
+            return Ok(s.get(heap));
         }
-        let precision = Object::to_numeric(vm, heap, state, arg)?;
+        let precision = BaseObject::to_numeric(vm, heap, state, arg)?;
         let precision = if precision.is_nan() {
             0.0
         } else {
@@ -366,7 +366,7 @@ fn number_to_precision<'a>(
         if !x.is_finite() {
             let v = scope.handle(heap.new_number(x));
             let s = scope.handle(Convert::to_string(vm, heap, state, &scope, v)?);
-            return Ok(s.as_tagged(heap).erase());
+            return Ok(s.get(heap));
         }
         if !(1.0..=100.0).contains(&precision) {
             bail!(heap, state, VmError::IndexOutOfBounds);
@@ -374,7 +374,7 @@ fn number_to_precision<'a>(
         let p = precision as usize;
         let text = precision_string(x, p);
         let s = DenseString::from_utf8(heap, &scope, &text);
-        Ok(s.as_tagged(heap).erase())
+        Ok(s.get(heap).erase())
     })
 }
 

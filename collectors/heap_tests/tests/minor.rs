@@ -25,23 +25,23 @@ fn minor_moves_rooted_survivors_and_follows_weak_refs() {
 
     thread.handle_scope(|vm, heap, _, scope| {
         let value = string(heap, &scope, "survivor");
-        let before = value.as_tagged(heap).raw();
+        let before = value.get(heap).raw();
         assert!(vm.heap().is_young(before), "the survivor starts young");
-        let weak = WeakHandle::new(vm, value.as_tagged(heap));
+        let weak = WeakHandle::new(vm, value.get(heap));
 
         heap.collect_minor();
 
-        let after = value.as_tagged(heap).raw();
+        let after = value.get(heap).raw();
         assert_ne!(after, before, "a minor cycle evacuates young survivors");
         assert!(after.is_strong_ptr());
         assert!(heap_tests::contains(vm.heap(), after.raw_addr()));
         assert_eq!(
-            weak.as_tagged(heap).unwrap().raw_addr(),
+            weak.get(heap).unwrap().raw_addr(),
             after.raw_addr(),
             "the weak cell follows the evacuated object"
         );
         assert!(heap_tests::matches_ascii(
-            value.as_tagged(heap).data(heap),
+            value.get(heap).data(heap),
             b"survivor"
         ));
     });
@@ -54,29 +54,27 @@ fn write_barrier_keeps_old_to_young_target_alive() {
 
     thread.handle_scope(|vm, heap, state, scope| {
         let holder: Handle<FixedArray> =
-            heap.allocate_handle::<FixedArray>(scope.stage(&[Smi::new(0).into_tagged()]), &scope);
+            heap.allocate_handle::<FixedArray>(scope.stage(&[Smi::new(0).into_value()]), &scope);
 
         // promote the holder into the old generation
         heap.collect_minor();
-        assert!(!vm.heap().is_young(holder.as_tagged(heap).raw()));
+        assert!(!vm.heap().is_young(holder.get(heap).raw()));
 
         // the young target is reachable only through the old holder's slot
         let weak = state.handle_scope(|inner| {
             let young = string(heap, &inner, "young-target");
-            let weak = WeakHandle::new(vm, young.as_tagged(heap));
-            holder
-                .as_tagged(heap)
-                .set(heap, 0, young.as_tagged(heap).erase());
+            let weak = WeakHandle::new(vm, young.get(heap));
+            holder.get(heap).set(heap, 0, young.get(heap).erase());
             weak
         });
 
         heap.collect_minor();
 
         assert!(
-            weak.as_tagged(heap).is_some(),
+            weak.get(heap).is_some(),
             "the write barrier must retain the young target"
         );
-        let value = holder.as_tagged(heap).at(heap, 0);
+        let value = holder.get(heap).at(heap, 0);
         assert!(value.raw().is_strong_ptr());
         let young = value
             .get_as::<DenseString>(heap)
@@ -92,16 +90,16 @@ fn weak_young_refs_settle_after_minor() {
 
     thread.handle_scope(|vm, heap, state, scope| {
         let live = string(heap, &scope, "live");
-        let weak_live = WeakHandle::new(vm, live.as_tagged(heap));
+        let weak_live = WeakHandle::new(vm, live.get(heap));
         let weak_dead = state.handle_scope(|inner| {
             let dead = string(heap, &inner, "dead");
-            WeakHandle::new(vm, dead.as_tagged(heap))
+            WeakHandle::new(vm, dead.get(heap))
         });
 
         heap.collect_minor();
 
-        assert!(weak_live.as_tagged(heap).is_some());
-        assert!(weak_dead.as_tagged(heap).is_none());
+        assert!(weak_live.get(heap).is_some());
+        assert!(weak_dead.get(heap).is_none());
     });
 }
 
@@ -111,14 +109,14 @@ fn atomic_handle_follows_minor_relocation() {
     let mut thread = vm.attach();
     let handle = thread.handle_scope(|vm, heap, _, scope| {
         let value = string(heap, &scope, "atomic-survivor");
-        assert!(vm.heap().is_young(value.as_tagged(heap).raw()));
-        AtomicHandle::new(vm, value.as_tagged(heap))
+        assert!(vm.heap().is_young(value.get(heap).raw()));
+        AtomicHandle::new(vm, value.get(heap))
     });
 
     thread.heap().collect_minor();
 
     let heap = thread.heap();
-    let value = handle.as_tagged(heap);
+    let value = handle.get(heap);
     assert!(value.raw().is_strong_ptr());
     assert!(heap_tests::contains(vm.heap(), value.raw_addr()));
     assert!(heap_tests::matches_ascii(
@@ -144,7 +142,7 @@ fn allocation_continues_across_external_cycles() {
                 thread.handle_scope(|_, heap, _, scope| {
                     for _ in 0..16 {
                         let _ =
-                            heap.allocate::<FixedArray>(scope.stage(&[Smi::new(0).into_tagged()]));
+                            heap.allocate::<FixedArray>(scope.stage(&[Smi::new(0).into_value()]));
                     }
                 });
                 allocations.fetch_add(1, Ordering::Relaxed);

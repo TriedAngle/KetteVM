@@ -7,8 +7,8 @@ use crate::utils::{CallFault, ConstructStart, StagedCall};
 use bytecode::Opcode;
 use handler_derive::match_step;
 use vm_core::{
-    Acc, CallTarget, Callee, Ctx, EntryFn, ErasedRuntimeState, Errors, FrameMeta, Handle,
-    HandleSlice, Heap, Interpreter, Object, Ops, Regs, Result, Tagged, Termination, ThreadState,
+    Acc, BaseObject, CallTarget, Callee, Ctx, Dynamic, EntryFn, ErasedRuntimeState, Errors,
+    FrameMeta, Handle, HandleSlice, Heap, Interpreter, Ops, Regs, Result, Termination, ThreadState,
     Thrown, Unwind, VM, Value, VmError, bail, interpreter::base, interpreter::unwind,
 };
 
@@ -167,15 +167,15 @@ macro_rules! raise {
 }
 
 #[cfg(not(debug_assertions))]
-pub fn execute<'a>(
+pub fn execute<'h>(
     vm: &VM,
     runtime: &dyn ErasedRuntimeState,
-    heap: &'a mut Heap,
+    heap: &'h mut Heap,
     state: &ThreadState,
-    callable: Handle<'_, Object>,
+    callable: Handle<'_, BaseObject>,
     args: HandleSlice<'_>,
-    new_target: Option<Handle<'_, Value>>,
-) -> Result<Tagged<'a, Value>> {
+    new_target: Option<Handle<'_, Dynamic>>,
+) -> Result<Value<'h>> {
     execute_with(
         vm,
         runtime,
@@ -190,11 +190,7 @@ pub fn execute<'a>(
 
 /// Continue a parked task at `resume_pc` on its live frame.
 #[cfg(not(debug_assertions))]
-pub fn resume<'a>(
-    vm: &'a VM,
-    heap: &'a mut Heap,
-    state: &'a ThreadState,
-) -> Result<Tagged<'a, Value>> {
+pub fn resume<'h>(vm: &'h VM, heap: &'h mut Heap, state: &'h ThreadState) -> Result<Value<'h>> {
     let stack = state.stack();
     state.enter_execute();
     let result = state.handle_scope(|scope| {
@@ -209,7 +205,7 @@ pub fn resume<'a>(
         drop(ctx);
         if state.park_pending() {
             let rooted = scope.handle(result.get(heap));
-            return Ok(rooted.as_tagged(heap));
+            return Ok(rooted.get(heap));
         }
         let threw = result.is_exception();
         stack.set_top(0);
@@ -224,16 +220,16 @@ pub fn resume<'a>(
     result
 }
 
-pub fn execute_with<'a>(
+pub fn execute_with<'h>(
     vm: &VM,
     runtime: &dyn ErasedRuntimeState,
-    heap: &'a mut Heap,
+    heap: &'h mut Heap,
     state: &ThreadState,
-    callable: Handle<'_, Object>,
+    callable: Handle<'_, BaseObject>,
     args: HandleSlice<'_>,
-    new_target: Option<Handle<'_, Value>>,
+    new_target: Option<Handle<'_, Dynamic>>,
     dispatch: DispatchFn,
-) -> Result<Tagged<'a, Value>> {
+) -> Result<Value<'h>> {
     if state.rust_stack_exhausted() {
         bail!(heap, state, VmError::StackOverflow);
     }
@@ -250,7 +246,7 @@ pub fn execute_with<'a>(
         )?;
         if state.park_pending() {
             let rooted = scope.handle(acc.get(heap));
-            return Ok(rooted.as_tagged(heap));
+            return Ok(rooted.get(heap));
         }
         let threw = acc.is_exception();
 
@@ -270,17 +266,17 @@ pub fn execute_with<'a>(
     result
 }
 
-fn start<'b>(
-    vm: &'b VM,
+fn start<'h>(
+    vm: &'h VM,
     runtime: &dyn ErasedRuntimeState,
-    heap: &'b mut Heap,
-    state: &'b ThreadState,
-    callable: Handle<'_, Object>,
+    heap: &'h mut Heap,
+    state: &'h ThreadState,
+    callable: Handle<'_, BaseObject>,
     args: HandleSlice<'_>,
-    new_target: Option<Handle<'b, Value>>,
+    new_target: Option<Handle<'h, Dynamic>>,
     dispatch: DispatchFn,
 ) -> Result<Acc> {
-    match callable.as_tagged(heap).erase().call_target(heap) {
+    match callable.get(heap).erase().call_target(heap) {
         None => bail!(heap, state, VmError::NotCallable),
         // proxy and bound-function calls are intercepted before `execute`
         Some(CallTarget::Proxy(_)) | Some(CallTarget::Bound { .. }) => {
@@ -308,7 +304,7 @@ fn start<'b>(
             }
             let stack = state.stack();
             let new_target_value = match &new_target {
-                Some(nt) => nt.as_tagged(heap).erase(),
+                Some(nt) => nt.get(heap),
                 None => vm.known().undefined.get(heap).erase(),
             };
             #[cfg(feature = "jit")]
@@ -329,7 +325,7 @@ fn start<'b>(
                     context: context.erase(),
                 },
                 new_target_value,
-                args.as_tagged(),
+                args.as_values(),
             ) {
                 Some(frame) => frame,
                 None => {
@@ -355,7 +351,7 @@ fn start<'b>(
 #[cfg(not(debug_assertions))]
 fn match_dispatch<'h>(ctx: &mut Ctx<'h>) -> Result<Acc> {
     let roots = RootsArg::new(ctx.vm().known());
-    let acc = Acc::set(roots.undefined.get(ctx.heap()).erase());
+    let acc = Acc::set(roots.undefined.get_value(ctx.heap()));
     run_dispatch(ctx, ctx.code_ptr(), acc)
 }
 
@@ -538,7 +534,7 @@ pub fn call_enter<'h>(
     match staged {
         Err(e) => raise!(ctx, acc, pc, e),
         Ok(StagedCall::Frame) => {
-            set_acc!(acc, roots.undefined.get(ctx.heap()).erase());
+            set_acc!(acc, roots.undefined.get_value(ctx.heap()));
             ctx.code_ptr()
         }
         #[cfg(feature = "jit")]
@@ -596,7 +592,7 @@ pub fn op_jump_loop<'h, const STRIDE: usize>(
         set_acc!(acc, state.acc_slot().get(ctx.heap()));
         if shutdown {
             state.set_termination(Termination::Shutdown);
-            state.set_pending_exception(roots.undefined.get(ctx.heap()).erase());
+            state.set_pending_exception(roots.undefined.get_value(ctx.heap()));
             ctx.set_throw_pc(pc);
             return throw_ptr();
         }
@@ -672,7 +668,7 @@ pub fn op_call_function<'h, const STRIDE: usize, const ARGC: usize>(
                 ops.unsigned::<1>(),
                 ops.signed::<0>(),
                 callee,
-                roots.undefined.get(ctx.heap()).erase(),
+                roots.undefined.get_value(ctx.heap()),
                 &[],
             );
             call_enter!(ctx, acc, pc, next_pc, roots, staged)
@@ -688,7 +684,7 @@ pub fn op_call_function<'h, const STRIDE: usize, const ARGC: usize>(
                 ops.unsigned::<2>(),
                 ops.signed::<0>(),
                 callee,
-                roots.undefined.get(ctx.heap()).erase(),
+                roots.undefined.get_value(ctx.heap()),
                 &[arg0][..1],
             );
             call_enter!(ctx, acc, pc, next_pc, roots, staged)
@@ -705,7 +701,7 @@ pub fn op_call_function<'h, const STRIDE: usize, const ARGC: usize>(
                 ops.unsigned::<3>(),
                 ops.signed::<0>(),
                 callee,
-                roots.undefined.get(ctx.heap()).erase(),
+                roots.undefined.get_value(ctx.heap()),
                 &[arg0, arg1][..2],
             );
             call_enter!(ctx, acc, pc, next_pc, roots, staged)
@@ -798,7 +794,7 @@ pub fn op_return<'h, const STRIDE: usize>(
             .frame_header(ctx.frame_base())
             .new_target_slot()
             .get(heap);
-        new_target != roots.undefined.get(heap).erase()
+        new_target != roots.undefined.get_value(heap)
     };
 
     if constructing {
@@ -806,7 +802,7 @@ pub fn op_return<'h, const STRIDE: usize>(
         let val = acc.get(heap);
         if val.is_primitive(heap) {
             let this_val = regs.get(0, heap);
-            if this_val == roots.the_hole.get(heap).erase() {
+            if this_val == roots.the_hole.get_value(heap) {
                 // A derived constructor escaped without initializing `this`.
                 let caller = ctx.stack().pop_frame(ctx.frame_base());
                 ctx.switch_frame(caller.base);
@@ -1000,7 +996,7 @@ pub fn op_construct<'h, const STRIDE: usize>(
 
     match utils::construct_start(ctx, pc, size, regs, callee_reg, args_base, count) {
         Ok(ConstructStart::Frame) => {
-            set_acc!(acc, roots.undefined.get(ctx.heap()).erase());
+            set_acc!(acc, roots.undefined.get_value(ctx.heap()));
             ctx.code_ptr()
         }
         Ok(ConstructStart::Native(rt)) => {

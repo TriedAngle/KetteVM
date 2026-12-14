@@ -1,17 +1,17 @@
 use crate::{
-    AtomicMaybeWeakGcSlot, EdgeVisitable, Header, Heap, HeapObject, MaybeWeak, ObjectKind, Tagged,
-    Value, Visitor,
+    AtomicGcSlot, EdgeVisitable, GcObject, Header, Heap, HeapObject, MaybeWeak, MaybeWeakVal,
+    ObjectKind, RawValue, Smi, Visitor,
 };
 use core::{alloc::Layout, sync::atomic::Ordering};
 
 #[repr(C)]
 pub struct Cell {
     pub header: Header,
-    pub maybe_value: AtomicMaybeWeakGcSlot,
+    pub maybe_value: AtomicGcSlot<MaybeWeak<Smi>>,
 }
 
 pub struct CellInit<'a> {
-    pub value: Tagged<'a, MaybeWeak<Value>>,
+    pub value: MaybeWeakVal<'a, Smi>,
 }
 
 impl Cell {
@@ -27,7 +27,15 @@ impl Cell {
 
     pub fn clear(&self) {
         self.maybe_value
-            .store_word(Value::CLEARED.to_bits(), Ordering::Relaxed);
+            .store_word(RawValue::CLEARED.to_bits(), Ordering::Relaxed);
+    }
+}
+
+unsafe impl GcObject for Cell {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::Cell as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
     }
 }
 
@@ -40,13 +48,8 @@ impl HeapObject for Cell {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        let host = self.tagged(heap);
-        self.header.map.init(heap.known().cell_map.get(heap));
-        self.maybe_value.set(heap, host, config.value);
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
+        self.header.map.init_value(heap.known().cell_map.get(heap));
+        self.maybe_value.set_relaxed(heap, &*self, config.value);
     }
 
     fn layout(&self) -> Layout {

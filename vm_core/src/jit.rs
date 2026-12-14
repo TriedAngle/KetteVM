@@ -4,9 +4,7 @@ mod tools;
 pub use code::{CodeHeap, CodeHeapError, CodeHeapStats};
 pub use tools::install;
 
-use crate::{
-    AtomicMaybeWeakGcSlot, AtomicOptionGcSlot, CallableInfoObject, Heap, Tagged, Value, Visitor,
-};
+use crate::{AtomicGcSlot, CallableInfoObject, Heap, HeapRef, MaybeWeak, RawValue, Visitor};
 use core::ptr::NonNull;
 use core::time::Duration;
 use std::collections::VecDeque;
@@ -88,8 +86,12 @@ pub struct JitEntry {
     calls: AtomicU32,
     loop_hits: AtomicU32,
     /// Weak backlink used only when a counter crosses its threshold.
-    info: AtomicMaybeWeakGcSlot<CallableInfoObject>,
+    info: AtomicGcSlot<MaybeWeak<CallableInfoObject>>,
 }
+
+// Safety: all fields on `JitEntry` are immutable or atomic; `info` is a VM-owned root cell.
+unsafe impl Send for JitEntry {}
+unsafe impl Sync for JitEntry {}
 
 impl JitEntry {
     pub fn new(token: u32) -> Self {
@@ -99,7 +101,7 @@ impl JitEntry {
             code: AtomicPtr::new(core::ptr::null_mut()),
             calls: AtomicU32::new(0),
             loop_hits: AtomicU32::new(0),
-            info: unsafe { AtomicMaybeWeakGcSlot::uninit() },
+            info: AtomicGcSlot::uninit(),
         }
     }
 
@@ -108,17 +110,15 @@ impl JitEntry {
         self.token
     }
 
-    /// Attach the function's callable info as a weak backlink. The GC keeps
-    /// the slot current through `JitState::visit_roots`.
-    pub fn attach_info(&self, info: Tagged<'_, CallableInfoObject>) {
+    pub fn attach_info(&self, info: HeapRef<'_, CallableInfoObject>) {
         let weak = info.as_weak();
         self.info
             .store_word(weak.raw().to_bits(), Ordering::Release);
     }
 
     #[inline]
-    pub fn callable_info<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, CallableInfoObject>> {
-        self.info.get_acquire(heap).as_strong()
+    pub fn callable_info<'h>(&self, heap: &'h Heap) -> Option<HeapRef<'h, CallableInfoObject>> {
+        self.info.get(heap).as_strong()
     }
 
     #[inline(always)]
@@ -195,7 +195,7 @@ pub enum JitRequestReason {
 struct JitRequest {
     token: u32,
     entry: NonNull<JitEntry>,
-    info: AtomicOptionGcSlot<CallableInfoObject>,
+    info: AtomicGcSlot<Option<CallableInfoObject>>,
     reason: JitRequestReason,
 }
 
@@ -356,7 +356,7 @@ impl JitState {
     fn request(
         &self,
         entry: &JitEntry,
-        info: Tagged<'_, CallableInfoObject>,
+        info: HeapRef<'_, CallableInfoObject>,
         reason: JitRequestReason,
     ) {
         if !entry.request() {
@@ -365,10 +365,12 @@ impl JitState {
         let request = Box::new(JitRequest {
             token: entry.token(),
             entry: NonNull::from(entry),
-            info: AtomicOptionGcSlot::uninit(),
+            info: AtomicGcSlot::uninit(),
             reason,
         });
-        request.info.store(info);
+        request
+            .info
+            .store_word(info.raw().to_bits(), Ordering::Release);
         self.requests.lock().unwrap().push_back(request);
         self.wakeup.notify_all();
     }
@@ -397,14 +399,14 @@ impl JitState {
 
     /// The GC-visited slot holding a compiling request's callable info.
     /// The slot stays stable until `install_batch` or `fail` removes it.
-    pub fn request_info_slot(&self, token: u32) -> Option<NonNull<Value>> {
+    pub fn request_info_slot(&self, token: u32) -> Option<NonNull<RawValue>> {
         let compiling = self.compiling.lock().unwrap();
         let request = compiling.iter().find(|request| request.token == token)?;
-        let word = Value::from_bits(request.info.as_raw().load());
+        let word = RawValue::from_bits(request.info.as_raw().load());
         if !word.is_strong_ptr() {
             return None;
         }
-        NonNull::new(request.info.as_raw().as_ptr().cast::<Value>())
+        NonNull::new(request.info.as_raw().as_ptr().cast::<RawValue>())
     }
 
     pub fn wait(&self, timeout: Duration) -> bool {

@@ -39,7 +39,7 @@ impl FfiState {
 
     /// Unload a library. Idempotent.
     pub fn close_library(&self, heap: &Heap, library: &Handle<ForeignLibrary>) -> FfiResult<()> {
-        let library = library.as_tagged(heap);
+        let library = library.get(heap);
         let handle = library.handle(heap);
         if handle.is_dead() {
             return Ok(());
@@ -62,7 +62,7 @@ impl FfiState {
         ty: &Handle<TypeInfo>,
     ) -> FfiResult<Handle<'s, CValue>> {
         let lookup = {
-            let library = library.as_tagged(heap);
+            let library = library.get(heap);
             if !library.is_live(heap) {
                 return Err(FfiError::LibraryClosed);
             }
@@ -70,15 +70,12 @@ impl FfiState {
         };
         let address = platform::symbol(lookup, name)? as *mut u8;
         // `ty` describes the pointer; the value is what it points at.
-        let pointee = ty.as_tagged(heap).pointee(heap);
+        let pointee = ty.get(heap).pointee(heap);
         let ty = match pointee {
             Some(pointee) => scope.handle(pointee),
             None => ty.clone(),
         };
-        let map = ty
-            .as_tagged(heap)
-            .value_map(heap)
-            .map(|map| scope.handle(map));
+        let map = ty.get(heap).value_map(heap).map(|map| scope.handle(map));
         let value = heap.allocate_handle::<CValue>(
             CValueInit {
                 ty: ty.clone(),
@@ -91,9 +88,7 @@ impl FfiState {
             },
             scope,
         );
-        value
-            .as_tagged(heap)
-            .set_library(heap, library.as_tagged(heap));
+        value.get(heap).set_library(heap, library.get(heap));
         Ok(value)
     }
 }

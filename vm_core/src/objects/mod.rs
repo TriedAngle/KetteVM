@@ -58,9 +58,11 @@ pub use hash::key_hash;
 pub use helpers::WrapperKind;
 pub use map::{
     AccessorInfo, AccessorInfoInit, AccessorPair, ElementsKind, Key, Map, MapInit, MapKind,
-    SlotDescriptor, SlotFlags, SlotName,
+    SlotDescriptor, SlotFlags,
 };
-pub use object::{ArgumentsCreate, CallTarget, Object, ObjectInit, ObjectRawInit, ObjectSlotsInit};
+pub use object::{
+    ArgumentsCreate, BaseObject, BaseObjectInit, BaseObjectRawInit, BaseObjectSlotsInit, CallTarget,
+};
 pub use prototype_info::PrototypeInfo;
 pub use proxy::{ProxyInit, ProxyObject};
 pub use range::{Range, RangeInit};
@@ -78,13 +80,13 @@ pub use thread::{ThreadKind, ThreadObject, ThreadObjectInit, ThreadStatus};
 pub use transition_array::TransitionArray;
 
 use crate::{
-    AtomicGcSlot, EdgeVisitable, Heap, ObjectAddr, STRONG_PTR, Tagged, Value, Visitor, Word,
+    AtomicGcSlot, EdgeVisitable, GcObject, Heap, HeapRef, ObjectAddr, RawValue, Visitor, WriteHost,
 };
-use core::{alloc::Layout, ptr::NonNull};
+use core::alloc::Layout;
 use std::sync::atomic::Ordering;
 
-/// A second initialization config whose slots are already anchored as
-/// `Tagged` words, so the young bump paths need no handle scope.
+/// A second initialization config whose slots are already anchored, so the
+/// young bump paths need no handle scope.
 pub trait HeapObjectRaw: HeapObject {
     type RawInit<'a>;
 
@@ -93,12 +95,10 @@ pub trait HeapObjectRaw: HeapObject {
     fn init_raw_fields(&mut self, heap: &Heap, config: &Self::RawInit<'_>);
 }
 
-pub trait HeapObject: 'static {
+pub trait HeapObject: GcObject {
     type Init<'a>;
 
     const KIND: ObjectKind;
-    /// Bitmask of `ObjectKind` discriminants accepted by `Tagged::get_as::<Self>`.
-    const KIND_MASK: u64 = 1u64 << (Self::KIND as u64);
 
     fn layout_for(config: &Self::Init<'_>) -> Layout;
 
@@ -106,24 +106,7 @@ pub trait HeapObject: 'static {
     /// of the call only: no allocation is possible inside.
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>);
 
-    fn header(&self) -> &Header;
-
     fn layout(&self) -> Layout;
-
-    fn erase(&self) -> Value
-    where
-        Self: Sized,
-    {
-        let addr = self as *const Self as *const Word as Word;
-        Value::from_bits(addr | STRONG_PTR)
-    }
-
-    fn tagged<'a>(&self, heap: &'a Heap) -> Tagged<'a, Value>
-    where
-        Self: Sized,
-    {
-        Tagged::from_ptr(heap, NonNull::from(self)).erase()
-    }
 }
 
 #[repr(C)]
@@ -135,15 +118,14 @@ pub struct Header {
 
 impl Header {
     #[inline(always)]
-    pub fn map<'a>(&self, heap: &'a Heap) -> Tagged<'a, Map> {
+    pub fn map<'a>(&self, heap: &'a Heap) -> HeapRef<'a, Map> {
         self.map.get(heap)
     }
 
-    /// Replace the map on a live object. Writes are Release, matching the
-    /// Acquire reads in [`Header::map`] and the concurrent sweeper's layout
-    /// walk (see [`object_layout`]).
+    /// Replace the map on a live object (Release, matching Acquire in `map`
+    /// and the concurrent sweeper's layout walk).
     #[inline(always)]
-    pub fn set_map(&self, heap: &Heap, host: Tagged<'_, Value>, map: Tagged<'_, Map>) {
+    pub fn set_map(&self, heap: &Heap, host: impl WriteHost, map: HeapRef<'_, Map>) {
         self.map.set(heap, host, map);
     }
 }
@@ -228,6 +210,8 @@ pub enum ObjectKind {
 impl ObjectKind {
     pub const RECEIVER_START: u64 = ObjectKind::Object as u64;
     pub const RECEIVER_END: u64 = ObjectKind::ReceiverEnd as u64;
+    /// First kind discriminant reserved for runtime/user-defined builtin types.
+    pub const USER_START: u64 = 64;
 
     /// Whether values of this kind participate in property lookup.
     #[inline(always)]
@@ -238,14 +222,9 @@ impl ObjectKind {
 
 pub unsafe fn object_kind(addr: ObjectAddr) -> ObjectKind {
     let header = unsafe { &*addr.cast::<Header>().as_ptr() };
-    // Safety: GC-callback context — there is no heap borrow to anchor at,
-    // so the map word read from the visited header is promoted unsafely.
-    // The load is atomic: mutators may still transition live objects' maps
-    // while the sweeper walks the chunk.
-    let map = header.map.as_raw().load_atomic(Ordering::Acquire);
-    unsafe { Tagged::<Map>::from_value_unchecked(Value::from_bits(map)) }
-        .kind()
-        .kind()
+    let map_word = RawValue::from_bits(header.map.as_raw().load_atomic(Ordering::Acquire));
+    let map = unsafe { &*(map_word.raw_addr() as *const Map) };
+    map.kind().kind()
 }
 
 pub unsafe fn object_layout(addr: ObjectAddr) -> Layout {
@@ -292,7 +271,7 @@ pub unsafe fn object_layout(addr: ObjectAddr) -> Layout {
             | ObjectKind::Array
             | ObjectKind::ByteArray
             | ObjectKind::String
-            | ObjectKind::Oddball => (*addr.cast::<Object>().as_ptr()).layout(),
+            | ObjectKind::Oddball => (*addr.cast::<BaseObject>().as_ptr()).layout(),
             ObjectKind::Proxy => (*addr.cast::<ProxyObject>().as_ptr()).layout(),
             ObjectKind::BuiltinStart | ObjectKind::BuiltinEnd | ObjectKind::ReceiverEnd => {
                 unreachable!("sentinel kind in object header")
@@ -375,7 +354,7 @@ pub unsafe fn visit_object(addr: ObjectAddr, visitor: &mut dyn Visitor) {
             | ObjectKind::Array
             | ObjectKind::ByteArray
             | ObjectKind::String
-            | ObjectKind::Oddball => (*addr.cast::<Object>().as_ptr()).visit_edges(visitor),
+            | ObjectKind::Oddball => (*addr.cast::<BaseObject>().as_ptr()).visit_edges(visitor),
             ObjectKind::Proxy => (*addr.cast::<ProxyObject>().as_ptr()).visit_edges(visitor),
             ObjectKind::BuiltinStart | ObjectKind::BuiltinEnd | ObjectKind::ReceiverEnd => {
                 unreachable!("sentinel kind in object header")

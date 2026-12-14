@@ -2,18 +2,18 @@
 //! and the ToUint32/ToNumber pair ArraySetLength needs.
 
 use crate::{
-    Convert, Handle, HandleScope, Heap, Object, ProxyObject, Result, StringRef, Tagged,
+    BaseObject, Convert, Dynamic, Handle, HandleScope, Heap, ProxyObject, Result, StringRef,
     ThreadState, VM, Value, VmError, bail,
 };
 
-impl Object {
+impl BaseObject {
     /// `IsArray ( argument )`
     /// [ES 7.2.2](https://tc39.es/ecma262/#sec-isarray)
     /// Follows proxy targets; a revoked proxy yields `None`.
-    pub fn is_array(heap: &Heap, value: Tagged<'_, Value>) -> Option<bool> {
+    pub fn is_array(heap: &Heap, value: Value<'_>) -> Option<bool> {
         let mut value = value;
         loop {
-            let Some(object) = value.as_heap_object() else {
+            let Some(object) = value.as_object() else {
                 return Some(false);
             };
             let kind = object.map(heap).kind();
@@ -23,8 +23,7 @@ impl Object {
             if !kind.is_proxy() {
                 return Some(false);
             }
-            // Safety: the map kind proves the concrete ProxyObject layout.
-            let proxy = unsafe { value.cast::<ProxyObject>() };
+            let proxy = unsafe { object.cast_unchecked::<ProxyObject>() };
             let (target, handler) = proxy.parts(heap);
             if handler == heap.known().null.get(heap) {
                 return None;
@@ -35,21 +34,20 @@ impl Object {
 
     /// LengthOfArrayLike ( obj )
     /// [ES 7.3.18](https://tc39.es/ecma262/#sec-lengthofarraylike)
-    /// Reads `length` and applies ToLength; arrays and strings take a fast
-    /// path.
+    /// Reads `length` and applies ToLength; arrays and strings take a fast path.
     pub fn length_of_array_like<'a>(
         vm: &'a VM,
         heap: &'a mut Heap,
         state: &'a ThreadState,
         scope: &HandleScope<'_>,
-        obj: Handle<'_, Value>,
+        obj: Handle<'_, Dynamic>,
     ) -> Result<u64> {
-        if let Some(o) = obj.as_tagged(heap).as_heap_object()
-            && o.as_ref().is_array_exotic(heap)
+        if let Some(o) = obj.get(heap).get_as::<BaseObject>(heap)
+            && o.is_array_exotic(heap)
         {
-            return Ok(o.as_ref().length() as u64);
+            return Ok(o.length() as u64);
         }
-        if let Some(s) = StringRef::from_receiver(heap, obj.as_tagged(heap)) {
+        if let Some(s) = StringRef::from_receiver(heap, obj.get(heap)) {
             return Ok(s.len() as u64);
         }
         // TODO: typed-array fast path once [[TypedArrayName]] exists.
@@ -72,7 +70,7 @@ impl Object {
         vm: &VM,
         heap: &mut Heap,
         state: &ThreadState,
-        value: Handle<'_, Value>,
+        value: Handle<'_, Dynamic>,
     ) -> Result<u32> {
         let new_len = Convert::number_to_uint32(Self::to_numeric(vm, heap, state, value)?);
         let number_len = Self::to_numeric(vm, heap, state, value)?;

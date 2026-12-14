@@ -5,11 +5,11 @@ use core::ptr::NonNull;
 #[cfg(feature = "jit")]
 use vm_core::JitCode;
 use vm_core::{
-    Acc, Args, CallHit, CallInfo, CallProbe, CallRecord, CallTarget, Callee, ErasedRuntimeState,
-    Errors, FeedbackVector, FunctionKind, GetRequest, Handle, HandleScope, HandleSlice, Heap,
-    HostCtx, InlineCache, LoadFeedback, LoadProbe, LoadRecord, MissMode, NativeIndex, Object,
-    Proxy, ProxyObject, Result as VmResult, Site, Tagged, ThreadState, Thrown, VM, Value, VmError,
-    WellKnown, bail,
+    Acc, Args, BaseObject, CallHit, CallInfo, CallProbe, CallRecord, CallTarget, Callee, Dynamic,
+    ErasedRuntimeState, Errors, FeedbackVector, FunctionKind, GetRequest, Handle, HandleScope,
+    HandleSlice, Heap, HeapRef, HostCtx, InlineCache, LoadFeedback, LoadProbe, LoadRecord,
+    MissMode, NativeIndex, Proxy, ProxyObject, Result as VmResult, Site, ThreadState, Thrown, VM,
+    Value, VmError, WellKnown, bail,
 };
 
 /// Invoke a native function object from `execute`: `args` is the call
@@ -20,10 +20,10 @@ pub fn call_native_target<'a>(
     heap: &'a mut Heap,
     state: &'a ThreadState,
     rt: NativeIndex,
-    callable: Handle<'_, Value>,
+    callable: Handle<'_, Dynamic>,
     args: HandleSlice<'_>,
-    new_target: Option<Handle<'a, Value>>,
-) -> VmResult<Tagged<'a, Value>> {
+    new_target: Option<Handle<'a, Dynamic>>,
+) -> VmResult<Value<'a>> {
     let f = vm.native(rt);
     // Safety: the runtime state is owned by the VM, which outlives this call.
     let runtime: &'a dyn ErasedRuntimeState = unsafe { core::mem::transmute(runtime) };
@@ -103,7 +103,7 @@ pub fn push_callee_frame<'a>(
 ) -> Result<StagedCall, CallFault> {
     let meta = x.caller_meta(pc + size, pc);
     let heap = x.heap();
-    let undefined = roots.undefined.get(heap).erase();
+    let undefined = roots.undefined.get_value(heap);
     #[cfg(feature = "jit")]
     let jit_entry = callee.info.jit_entry();
     // Safety: JIT entries are VM-owned and outlive every callable reference.
@@ -138,11 +138,11 @@ pub fn push_callee_frame_values<'a>(
     pc: usize,
     size: usize,
     callee: Callee<'_>,
-    values: &[Tagged<'_, Value>],
+    values: &[Value<'_>],
 ) -> Result<StagedCall, CallFault> {
     let meta = x.caller_meta(pc + size, pc);
     let heap = x.heap();
-    let undefined = roots.undefined.get(heap).erase();
+    let undefined = roots.undefined.get_value(heap);
     #[cfg(feature = "jit")]
     let jit_entry = callee.info.jit_entry();
     // Safety: JIT entries are VM-owned and outlive every callable reference.
@@ -175,9 +175,9 @@ pub fn push_callee_frame_values<'a>(
 #[inline(never)]
 pub fn call_target_miss<'a>(
     heap: &'a Heap,
-    feedback: Option<Tagged<'a, FeedbackVector>>,
+    feedback: Option<HeapRef<'a, FeedbackVector>>,
     fb: Option<usize>,
-    callee: Tagged<'a, Value>,
+    callee: Value<'a>,
 ) -> Option<CallTarget<'a>> {
     let target = callee.call_target(heap);
     match &target {
@@ -261,9 +261,9 @@ pub fn call_scatter_start<'a, const STRIDE: usize, const METHOD: bool>(
     pc: usize,
     fb: usize,
     callee_reg: i32,
-    callee: Tagged<'a, Value>,
-    recv: Tagged<'a, Value>,
-    args: &[Tagged<'a, Value>],
+    callee: Value<'a>,
+    recv: Value<'a>,
+    args: &[Value<'a>],
 ) -> Result<StagedCall, CallFault> {
     let size = (if STRIDE == 2 { 2 } else { 1 }) + STRIDE * (2 + METHOD as usize + args.len());
     call_scatter_start_sized::<STRIDE, METHOD, true>(
@@ -283,9 +283,9 @@ pub fn call_scatter_start_sized<'a, const STRIDE: usize, const METHOD: bool, con
     size: usize,
     fb: usize,
     callee_reg: i32,
-    callee: Tagged<'a, Value>,
-    recv: Tagged<'a, Value>,
-    args: &[Tagged<'a, Value>],
+    callee: Value<'a>,
+    recv: Value<'a>,
+    args: &[Value<'a>],
 ) -> Result<StagedCall, CallFault> {
     // parameter payload: [receiver, args..]
     let mut window = [recv; 3];
@@ -431,11 +431,11 @@ fn resolve_operator(
                 .constant_slot_name(heap, name_idx),
         );
         let identity =
-            InlineCache::origin(heap, recv.as_tagged(heap), realm).map(|(id, _)| scope.handle(id));
+            InlineCache::origin(heap, recv.get(heap), realm).map(|(id, _)| scope.handle(id));
         // Primitive operators resolve in the executing realm; nullish
         // receivers use the realm's object prototype; objects are ordinary.
         let (holder, receiver) = if let Some(kind) = realm.and_then(|realm| {
-            recv.as_tagged(heap)
+            recv.get(heap)
                 .primitive_kind(heap)
                 .map(|kind| (realm, kind))
         }) {
@@ -446,7 +446,7 @@ fn resolve_operator(
                     .expect("primitive traits"),
             );
             (prototype, recv)
-        } else if recv.as_tagged(heap).is_nullish(heap) {
+        } else if recv.get(heap).is_nullish(heap) {
             let prototype = scope.handle(
                 realm
                     .map(|realm| realm.object_prototype.get(heap))
@@ -457,7 +457,7 @@ fn resolve_operator(
         } else {
             (recv, recv)
         };
-        let (mut value, mut feedback) = match Object::get_property_with_feedback(
+        let (mut value, mut feedback) = match BaseObject::get_property_with_feedback(
             vm,
             heap,
             state,
@@ -479,11 +479,11 @@ fn resolve_operator(
         // primitive prototypes) do not carry Kette operator methods. Fall
         // back to the Kette object prototype when the receiver chain misses.
         if let Some(realm) = realm
-            && !recv.as_tagged(heap).is_nullish(heap)
-            && value.as_tagged(heap) == heap.known().undefined.get(heap).erase()
+            && !recv.get(heap).is_nullish(heap)
+            && value.get(heap) == heap.known().undefined.get(heap).erase()
         {
             let prototype = scope.handle(realm.object_prototype.get(heap).erase());
-            let (fb_val, fb_info) = match Object::get_property_with_feedback(
+            let (fb_val, fb_info) = match BaseObject::get_property_with_feedback(
                 vm,
                 heap,
                 state,
@@ -504,7 +504,7 @@ fn resolve_operator(
             if !matches!(fb_info, LoadFeedback::NonExistent { .. }) {
                 guard_map = match &fb_info {
                     LoadFeedback::Field { holder, .. } | LoadFeedback::Parent { holder, .. } => {
-                        Some(scope.handle(holder.as_tagged(heap).map(heap)))
+                        Some(scope.handle(holder.get(heap).map(heap)))
                     }
                     _ => Some(scope.handle(realm.object_prototype.get(heap).map(heap))),
                 };
@@ -512,7 +512,7 @@ fn resolve_operator(
             }
         }
         let regs = Regs::on_stack(state.stack(), base);
-        regs.set(callee_reg, value.as_tagged(heap));
+        regs.set(callee_reg, value.get(heap));
         if let (Some(vector), Some(identity)) = (
             state
                 .stack()
@@ -551,7 +551,7 @@ pub fn call_window_start<'a, const STRIDE: usize>(
     pc: usize,
     fb: usize,
     callee_reg: i32,
-    callee: Tagged<'a, Value>,
+    callee: Value<'a>,
     base: i32,
     count: usize,
 ) -> Result<StagedCall, CallFault> {
@@ -631,7 +631,7 @@ pub fn bound_apply_staged(x: &mut Ctx<'_>, callee_reg: i32, staged: Args) -> Acc
         let heap = x.heap_mut();
         let callee = scope.handle(stack.reg(heap, base, callee_reg));
         let staged = scope.stage_args(staged);
-        let forwarded: Vec<Handle<'_, Value>> = (1..staged.len())
+        let forwarded: Vec<Handle<'_, Dynamic>> = (1..staged.len())
             .map(|index| staged.get_handle(heap, index))
             .collect();
         Acc::from_result(HostCtx::enter_bound(
@@ -647,17 +647,17 @@ fn construct_cache_record(
     roots: &WellKnown,
     state: &ThreadState,
     scope: &HandleScope<'_>,
-    callee: Handle<'_, Object>,
-    obj: Handle<'_, Object>,
+    callee: Handle<'_, BaseObject>,
+    obj: Handle<'_, BaseObject>,
 ) {
     // The first-use cache-table allocation may collect; take it before
     // capturing any words that must survive the allocations below.
     state.construct_cache_ensure_table(heap);
 
-    let map = obj.as_tagged(heap).map(heap);
+    let map = obj.get(heap).map(heap);
     // find the closure's `.prototype` data-property slot
     let proto_name = roots.strings.prototype.get(heap);
-    let closure_map = callee.as_tagged(heap).map(heap);
+    let closure_map = callee.get(heap).map(heap);
     let mut found = None;
     for d in closure_map.as_ref().descriptors() {
         if d.name(heap).raw() == proto_name.raw() && !d.flags().is_accessor() {
@@ -666,7 +666,7 @@ fn construct_cache_record(
         }
     }
     let Some(offset) = found else { return };
-    let proto_word = callee.as_tagged(heap).slot(heap, offset).get(heap);
+    let proto_word = callee.get(heap).slot(heap, offset).get(heap);
     if !proto_word.is_strong_ptr() {
         return; // non-object prototype: ES falls back, stays uncached
     }
@@ -674,13 +674,7 @@ fn construct_cache_record(
 
     // Allocation-free from here: insert the cache entry through the
     // already-anchored words.
-    state.construct_cache_insert(
-        heap,
-        callee.as_tagged(heap),
-        proto.as_tagged(heap),
-        offset,
-        map,
-    );
+    state.construct_cache_insert(heap, callee.get(heap), proto.get(heap), offset, map);
 }
 
 // --- construct ---
@@ -730,26 +724,26 @@ fn construct_receiver_args(
     let roots = vm.known();
     state.handle_scope(|scope| {
         let heap = x.heap_mut();
-        let receiver: Handle<'_, Value> = if derived {
+        let receiver: Handle<'_, Dynamic> = if derived {
             roots.the_hole.get_handle(heap, &scope).erase()
         } else {
             let callee_word = state.stack().reg(heap, base, callee_reg);
-            let Some(callee) = scope.cast::<Object>(heap, callee_word) else {
+            let Some(callee) = scope.cast::<BaseObject>(heap, callee_word) else {
                 return Err(CallFault::Raise(VmError::NotCallable));
             };
-            if let Some(map) = state.construct_initial_map(heap, callee.as_tagged(heap)) {
+            if let Some(map) = state.construct_initial_map(heap, callee.get(heap)) {
                 // identity-keyed initial-map cache hit: allocate directly,
                 // with the parser's slot estimate as headroom
                 let map = scope.handle(map);
                 let expected = callee
-                    .as_tagged(heap)
+                    .get(heap)
                     .as_ref()
                     .callable_info(heap)
                     .map_or(0, |info| info.as_ref().expected_slots());
                 let capacity = expected;
                 scope.handle(heap.new_object_prealloc(&scope, map, capacity).erase())
             } else {
-                let obj = match Object::create_construct_receiver_value(
+                let obj = match BaseObject::create_construct_receiver_value(
                     vm,
                     heap,
                     state,
@@ -759,20 +753,18 @@ fn construct_receiver_args(
                     Err(_) => return Err(CallFault::Threw),
                 };
                 let obj = scope.handle(obj);
-                let obj: Handle<'_, Object> = scope
-                    .cast::<Object>(heap, obj.as_tagged(heap))
+                let obj: Handle<'_, BaseObject> = scope
+                    .cast::<BaseObject>(heap, obj.get(heap))
                     .expect("receiver is an object");
                 construct_cache_record(heap, roots, state, &scope, callee, obj);
-                scope.handle(obj.as_tagged(heap).erase())
+                scope.handle(obj.get(heap).erase())
             }
         };
-        let Some(staged) = state.stack().stage_construct(
-            heap,
-            base,
-            receiver.as_tagged(heap).erase(),
-            args_base,
-            count,
-        ) else {
+        let Some(staged) =
+            state
+                .stack()
+                .stage_construct(heap, base, receiver.get(heap), args_base, count)
+        else {
             return Err(CallFault::Raise(VmError::StackOverflow));
         };
         Ok(staged)
@@ -795,7 +787,7 @@ pub fn construct_start(
     let callee_word = regs.get(callee_reg, x.heap());
     let heap = x.heap();
     if !callee_word
-        .as_heap_object()
+        .as_object()
         .is_some_and(|o| o.map(heap).kind().is_constructor())
     {
         return Ok(ConstructStart::Slow);
@@ -862,7 +854,7 @@ pub fn construct_native<'a>(
     callee_reg: i32,
     args_base: i32,
     count: usize,
-) -> VmResult<Tagged<'a, Value>> {
+) -> VmResult<Value<'a>> {
     let vm = x.vm();
     let (f, leaf) = vm.native_entry(rt);
     let state = x.state();
@@ -900,7 +892,7 @@ pub fn construct_native<'a>(
         state.handle_scope(|scope| {
             let heap = x.heap_mut();
             let staged = scope.stage_args(args);
-            let callee = scope.handle(stack.reg_handle(base, callee_reg).as_tagged(heap));
+            let callee = scope.handle(stack.reg_handle(base, callee_reg).get(heap));
             let receiver = staged.get_handle(heap, 0);
             let info = CallInfo::new(Some(callee), receiver, Some(callee));
             let nctx = HostCtx::new(vm, runtime, heap, state);

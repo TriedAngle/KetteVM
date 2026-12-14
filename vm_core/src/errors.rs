@@ -1,6 +1,6 @@
 use crate::{
-    DenseString, GcSlot, Handle, HandleSlice, Heap, Map, Object, PropertyDescriptor, Result,
-    Tagged, ThreadState, Thrown, VM, Value,
+    BaseObject, DenseString, Dynamic, GcSlot, Handle, HandleSlice, Heap, Map, PropertyDescriptor,
+    Result, ThreadState, Thrown, VM, Value,
 };
 use std::borrow::Cow;
 
@@ -164,18 +164,18 @@ impl Errors {
     /// `OrdinaryCreateFromConstructor` on `newTarget` when given, an own
     /// non-enumerable `message` when it is not undefined (20.5.1.1 step 3),
     /// and `InstallErrorCause` from `options` (20.5.9.1).
-    pub fn create<'a>(
+    pub fn create<'h>(
         vm: &VM,
-        heap: &'a mut Heap,
+        heap: &'h mut Heap,
         state: &ThreadState,
-        new_target: Option<Handle<'_, Value>>,
+        new_target: Option<Handle<'_, Dynamic>>,
         map: Handle<'_, Map>,
-        message: Handle<'_, Value>,
-        options: Handle<'_, Value>,
-    ) -> Result<Tagged<'a, Value>> {
+        message: Handle<'_, Dynamic>,
+        options: Handle<'_, Dynamic>,
+    ) -> Result<Value<'h>> {
         state.handle_scope(|scope| {
             let object = match new_target {
-                Some(new_target) => Object::create_from_constructor(
+                Some(new_target) => BaseObject::create_from_constructor(
                     vm,
                     heap,
                     state,
@@ -187,10 +187,10 @@ impl Errors {
                 None => scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY)),
             };
             let known = vm.known();
-            if message.as_tagged(heap) != known.undefined.get(heap) {
-                let message = scope.handle(Object::to_string(vm, heap, state, message)?);
+            if message.get(heap) != known.undefined.get(heap) {
+                let message = scope.handle(BaseObject::to_string(vm, heap, state, message)?);
                 let message_key = known.strings.message.get_handle(heap, &scope);
-                Object::define_own_property_ordinary(
+                BaseObject::define_own_property_ordinary(
                     heap,
                     &scope,
                     object,
@@ -198,20 +198,18 @@ impl Errors {
                     PropertyDescriptor::method(message.erase()),
                 );
             }
-            // InstallErrorCause: `options` must be an Object and
-            // `HasProperty(options, "cause")` walks its prototype chain.
-            if !options.as_tagged(heap).is_primitive(heap) {
+            if !options.get(heap).is_primitive(heap) {
                 let cause_key = known.strings.cause.get_handle(heap, &scope);
-                let found = Object::has_property(vm, heap, state, options, cause_key.erase())?;
+                let found = BaseObject::has_property(vm, heap, state, options, cause_key.erase())?;
                 if found {
-                    let cause = Object::get_property(
+                    let cause = BaseObject::get_property(
                         vm,
                         heap,
                         state,
                         crate::GetRequest::new(options, cause_key.erase()),
                     )?;
                     let cause = scope.handle(cause);
-                    Object::define_own_property_ordinary(
+                    BaseObject::define_own_property_ordinary(
                         heap,
                         &scope,
                         object,
@@ -220,7 +218,7 @@ impl Errors {
                     );
                 }
             }
-            Ok(object.as_tagged(heap).erase())
+            Ok(object.get(heap).erase())
         })
     }
 
@@ -269,14 +267,14 @@ impl Errors {
             let object = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
             let msg = DenseString::from_utf8(heap, &scope, message);
             let message_key = heap.known().strings.message.get_handle(heap, &scope);
-            Object::define_own_property_ordinary(
+            BaseObject::define_own_property_ordinary(
                 heap,
                 &scope,
                 object,
                 message_key,
                 PropertyDescriptor::method(msg.erase()),
             );
-            state.set_pending_exception(object.as_tagged(heap));
+            state.set_pending_exception(object.get(heap).erase());
             Thrown
         })
     }

@@ -6,33 +6,33 @@
 //! and is rooted through its `EdgeVisitable` impl.
 
 use vm_core::{
-    DenseString, EdgeVisitable, GcSlot, HandleScope, HandleSlice, Heap, Map, MapInit, MapKind,
-    Object, SlotName, StringInterner, Symbol, Tagged, Visitor, smi_slot,
+    BaseObject, DenseString, EdgeVisitable, GcSlot, HandleScope, HandleSlice, Heap, Map, MapInit,
+    MapKind, Name, SlotName, StringInterner, Symbol, Visitor, smi_slot,
 };
 
 pub struct JsKnown {
     pub strings: JsStrings,
     /// The intrinsic `eval` function, recognized by direct-eval calls.
-    pub eval_function: GcSlot<vm_core::Object>,
+    pub eval_function: GcSlot<BaseObject>,
     /// The intrinsic `Array` constructor (its `.prototype` is non-writable,
     /// so identity proves the instance map's prototype).
-    pub array_constructor: GcSlot<Object>,
+    pub array_constructor: GcSlot<BaseObject>,
     /// `%Object.prototype.toString%`, kept even if the property is replaced.
-    pub object_to_string: GcSlot<vm_core::Object>,
+    pub object_to_string: GcSlot<BaseObject>,
     /// `%Array.prototype.values%`, the arguments object's `@@iterator`.
-    pub array_values: GcSlot<Object>,
+    pub array_values: GcSlot<BaseObject>,
     /// `@@iterator`
     pub iterator_symbol: GcSlot<Symbol>,
     /// `@@toStringTag`
     pub to_string_tag_symbol: GcSlot<Symbol>,
     /// `%Date.prototype%`
-    pub date_prototype: GcSlot<Object>,
+    pub date_prototype: GcSlot<BaseObject>,
     /// Map of Date instances: one value slot holding epoch milliseconds.
     pub date_instance_map: GcSlot<Map>,
     /// Map of array-iterator objects (slots: [iterated array, next index])
     pub array_iterator_map: GcSlot<Map>,
     /// `%ArrayIteratorPrototype%` (holds `next`)
-    pub array_iterator_prototype: GcSlot<Object>,
+    pub array_iterator_prototype: GcSlot<BaseObject>,
     /// Map of iterator-result objects `{ value, done }` (w+, e+, c+)
     pub iterator_result_map: GcSlot<Map>,
     /// Hidden for-in enumerator: slots [level, keys, index, visited]
@@ -51,7 +51,7 @@ impl JsKnown {
         ] {
             let description = DenseString::from_utf8(heap, scope, description);
             let symbol = Symbol::new(heap, scope, Some(description));
-            slot.init_tagged(symbol.as_tagged(heap));
+            slot.init_value(symbol.get(heap));
         }
         let object_prototype = heap
             .known()
@@ -69,8 +69,8 @@ impl JsKnown {
         );
         let date_prototype =
             scope.handle(heap.new_object(scope, date_prototype_map, HandleSlice::EMPTY));
-        self.date_prototype.init(date_prototype.as_tagged(heap));
-        let date_prototype_value = scope.handle(date_prototype.as_tagged(heap).erase());
+        self.date_prototype.init_value(date_prototype.get(heap));
+        let date_prototype_value = scope.handle(date_prototype.get(heap).erase());
         let date_instance_map = heap.allocate_handle::<Map>(
             MapInit {
                 kind: MapKind::OBJECT
@@ -83,7 +83,7 @@ impl JsKnown {
             scope,
         );
         self.date_instance_map
-            .init(date_instance_map.as_tagged(heap));
+            .init_value(date_instance_map.get(heap));
     }
 }
 
@@ -170,8 +170,7 @@ impl JsStrings {
     pub fn intern_all(&self, heap: &mut Heap, interner: &StringInterner, scope: &HandleScope<'_>) {
         for (text, slot) in Self::NAMES {
             let interned = interner.intern_str(heap, scope, text);
-            let value: Tagged<'_, SlotName> = interned.as_tagged(heap).into();
-            slot(self).init_tagged(value);
+            slot(self).init_value(Name::from(interned.get(heap)));
         }
     }
 }

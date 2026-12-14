@@ -1,5 +1,5 @@
 use vm_core::{
-    Args, CallInfo, Convert, HostCtx, Object, Tagged, Value, VmError, WrapperKind, bail,
+    Args, BaseObject, CallInfo, Convert, HostCtx, Value, VmError, WrapperKind, bail,
     extend_lifetime,
 };
 
@@ -18,7 +18,7 @@ fn boolean_constructor<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -26,10 +26,10 @@ fn boolean_constructor<'a>(
         let arg = args.get(heap, 0);
         return Ok(Convert::boolean(heap, arg.is_truthy(heap)));
     };
-    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
+    state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let arg = args.get(heap, 0);
         let value = scope.handle(Convert::boolean(heap, arg.is_truthy(heap)));
-        let obj = scope.handle(Object::create_wrapper_from_constructor(
+        let obj = scope.handle(BaseObject::create_wrapper_from_constructor(
             vm,
             heap,
             state,
@@ -37,7 +37,7 @@ fn boolean_constructor<'a>(
             WrapperKind::Boolean,
             value,
         )?);
-        Ok(obj.as_tagged(heap).erase())
+        Ok(obj.get(heap))
     })
 }
 
@@ -48,13 +48,13 @@ fn boolean_value_of<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     match call
         .receiver
-        .as_tagged(heap)
+        .get(heap)
         .wrapper_value(heap, vm.known(), WrapperKind::Boolean)
     {
         Some(v) => Ok(extend_lifetime!(heap, v)),
@@ -69,14 +69,14 @@ fn boolean_to_string<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let Some(v) =
-        call.receiver
-            .as_tagged(heap)
-            .wrapper_value(heap, vm.known(), WrapperKind::Boolean)
+    let Some(v) = call
+        .receiver
+        .get(heap)
+        .wrapper_value(heap, vm.known(), WrapperKind::Boolean)
     else {
         bail!(heap, state, VmError::IncompatibleBooleanReceiver);
     };

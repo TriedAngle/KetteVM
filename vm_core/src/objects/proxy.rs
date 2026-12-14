@@ -1,6 +1,6 @@
 use crate::{
-    AtomicGcSlot, EdgeVisitable, GcSlot, Handle, Header, Heap, HeapObject, Map, ObjectKind, Smi,
-    Tagged, Value, Visitor,
+    AtomicGcSlot, Dynamic, EdgeVisitable, GcObject, GcSlot, Handle, Header, Heap, HeapObject, Map,
+    ObjectKind, Smi, Value, Visitor,
 };
 use core::alloc::Layout;
 
@@ -14,8 +14,8 @@ pub struct ProxyObject {
 
 pub struct ProxyInit<'a> {
     pub map: Handle<'a, Map>,
-    pub target: Handle<'a, Value>,
-    pub handler: Handle<'a, Value>,
+    pub target: Handle<'a, Dynamic>,
+    pub handler: Handle<'a, Dynamic>,
 }
 
 impl ProxyObject {
@@ -25,12 +25,20 @@ impl ProxyObject {
 
     /// Whether the proxy has been revoked (handler nulled).
     pub fn is_revoked(&self, heap: &Heap) -> bool {
-        self.handler.raw() == heap.known().null.get(heap)
+        self.handler.raw() == heap.known().null.raw()
     }
 
     /// (target, handler) anchored to `heap`; caller checks revocation.
-    pub fn parts<'a>(&self, heap: &'a Heap) -> (Tagged<'a, Value>, Tagged<'a, Value>) {
+    pub fn parts<'a>(&self, heap: &'a Heap) -> (Value<'a>, Value<'a>) {
         (self.target.get(heap), self.handler.get(heap))
+    }
+}
+
+unsafe impl GcObject for ProxyObject {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::Proxy as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
     }
 }
 
@@ -43,17 +51,10 @@ impl HeapObject for ProxyObject {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        let host = self.tagged(heap);
-        self.header.map.set(heap, host, config.map.as_tagged(heap));
-        self.target
-            .set(heap, host, config.target.as_tagged(heap).erase());
-        self.handler
-            .set(heap, host, config.handler.as_tagged(heap).erase());
-        self.identity_hash.store_word(0);
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
+        self.header.map.set(heap, &*self, config.map.get(heap));
+        self.target.set(heap, &*self, config.target.get(heap));
+        self.handler.set(heap, &*self, config.handler.get(heap));
+        self.identity_hash.store_smi(Smi::new(0));
     }
 
     fn layout(&self) -> Layout {

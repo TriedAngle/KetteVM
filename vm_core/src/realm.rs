@@ -1,31 +1,27 @@
 use crate::{
-    EdgeVisitable, Float, GcSlot, Heap, Map, Object, ScriptContextTable, StringRef, Tagged, Value,
-    Visitor, bootstrap::smi_slot,
+    BaseObject, EdgeVisitable, Float, GcSlot, Heap, HeapRef, Map, ScriptContextTable, StringRef,
+    Value, Visitor, bootstrap::smi_slot,
 };
 
 /// Per-language roots: the global object, object/array prototypes, literal
-/// maps, and primitive trait objects. The heap, shapes, and strings stay
-/// shared.
+/// maps, and primitive trait objects.
 pub struct Realm {
-    pub global_object: GcSlot<Object>,
-    pub object_prototype: GcSlot<Object>,
-    pub array_prototype: GcSlot<Object>,
-    /// Traits object every callable object points to.
-    pub callable_traits: GcSlot<Object>,
-    /// Map that creates callable objects whose prototype is
-    /// [`Self::callable_traits`].
+    pub global_object: GcSlot<BaseObject>,
+    pub object_prototype: GcSlot<BaseObject>,
+    pub array_prototype: GcSlot<BaseObject>,
+    pub callable_traits: GcSlot<BaseObject>,
     pub callable_map: GcSlot<Map>,
     pub object_initial_map: GcSlot<Map>,
     pub array_map: GcSlot<Map>,
     pub holey_array_map: GcSlot<Map>,
     pub script_context_table: GcSlot<ScriptContextTable>,
 
-    pub smi_traits: GcSlot<Object>,
-    pub integer_traits: GcSlot<Object>,
-    pub float_traits: GcSlot<Object>,
-    pub number_traits: GcSlot<Object>,
-    pub string_traits: GcSlot<Object>,
-    pub bool_traits: GcSlot<Object>,
+    pub smi_traits: GcSlot<BaseObject>,
+    pub integer_traits: GcSlot<BaseObject>,
+    pub float_traits: GcSlot<BaseObject>,
+    pub number_traits: GcSlot<BaseObject>,
+    pub string_traits: GcSlot<BaseObject>,
+    pub bool_traits: GcSlot<BaseObject>,
 
     pub smi_identity_map: GcSlot<Map>,
     pub float_identity_map: GcSlot<Map>,
@@ -59,11 +55,11 @@ impl Realm {
     }
 
     #[inline(always)]
-    pub fn primitive_prototype<'a>(
+    pub fn primitive_prototype<'h>(
         &self,
-        heap: &'a Heap,
+        heap: &'h Heap,
         kind: PrimitiveKind,
-    ) -> Option<Tagged<'a, Value>> {
+    ) -> Option<Value<'h>> {
         Some(match kind {
             PrimitiveKind::Smi => self.smi_traits.get(heap).erase(),
             PrimitiveKind::Float => self.float_traits.get(heap).erase(),
@@ -73,11 +69,11 @@ impl Realm {
     }
 
     #[inline(always)]
-    pub fn primitive_identity_map<'a>(
+    pub fn primitive_identity_map<'h>(
         &self,
-        heap: &'a Heap,
+        heap: &'h Heap,
         kind: PrimitiveKind,
-    ) -> Tagged<'a, Map> {
+    ) -> HeapRef<'h, Map> {
         match kind {
             PrimitiveKind::Smi => self.smi_identity_map.get(heap),
             PrimitiveKind::Float => self.float_identity_map.get(heap),
@@ -87,8 +83,6 @@ impl Realm {
     }
 }
 
-// Slots are only mutated during single-threaded runtime setup; the collector
-// reaches them from the stop-the-world host root callback, like `WellKnown`.
 unsafe impl Send for Realm {}
 unsafe impl Sync for Realm {}
 
@@ -131,7 +125,7 @@ pub enum PrimitiveKind {
     Bool,
 }
 
-impl Tagged<'_, Value> {
+impl Value<'_> {
     #[inline(always)]
     pub fn primitive_kind(self, heap: &Heap) -> Option<PrimitiveKind> {
         if self.is_smi() {
@@ -144,9 +138,7 @@ impl Tagged<'_, Value> {
             return Some(PrimitiveKind::String);
         }
         let known = heap.known();
-        if self.ptr_eq(known.true_object.get(heap).erase())
-            || self.ptr_eq(known.false_object.get(heap).erase())
-        {
+        if self == known.true_object.get(heap) || self == known.false_object.get(heap) {
             return Some(PrimitiveKind::Bool);
         }
         None

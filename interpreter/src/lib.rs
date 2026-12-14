@@ -9,10 +9,10 @@ use bytecode::{Opcode, TestTypeKind};
 use core::hint::black_box;
 use std::marker::PhantomData;
 use vm_core::{
-    Acc, CallTarget, CallableInfoObject, Callee, Compare, ContextInit, ContextObject, Convert, Ctx,
-    Errors, FeedbackVector, FixedArray, GetRequest, GlobalLexicalProbe, HandleSlice, Heap,
-    InlineCache, LanguageMode, LoadProbe, NativeIndex, Object, Ops, Regs, ScopeInfo, Site, Smi,
-    StoreKind, StoreOp, StoreProbe, StringRef, Tagged, Thrown, Value, VmError, bail,
+    Acc, BaseObject, CallTarget, CallableInfoObject, Callee, Compare, ContextInit, ContextObject,
+    Convert, Ctx, Dynamic, Errors, FeedbackVector, FixedArray, GetRequest, GlobalLexicalProbe,
+    HandleSlice, Heap, HeapRef, InlineCache, LanguageMode, LoadProbe, NativeIndex, Ops, Regs,
+    ScopeInfo, Site, Smi, StoreKind, StoreOp, StoreProbe, StringRef, Thrown, Value, VmError, bail,
     bootstrap::WellKnown, probe_global_lexical, store_global_lexical,
 };
 

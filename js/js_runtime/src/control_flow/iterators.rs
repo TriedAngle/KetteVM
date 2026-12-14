@@ -2,7 +2,7 @@
 //! IteratorComplete and IteratorValue.
 use crate::JSRuntime;
 use js_compiler::native::NativeIds;
-use vm_core::{Args, CallInfo, Convert, HostCtx, Object, Tagged, Value, VmError, bail};
+use vm_core::{Args, BaseObject, CallInfo, Convert, HostCtx, Value, VmError, bail};
 
 register_natives! {
     NativeIds;
@@ -17,7 +17,7 @@ pub fn get_iterator<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let known = &ctx.runtime::<JSRuntime>().known;
     let HostCtx {
         vm, heap, state, ..
@@ -25,15 +25,15 @@ pub fn get_iterator<'a>(
     state.handle_scope(|scope| {
         let obj = scope.handle(args.get(heap, 0));
         let symbol = known.iterator_symbol.get_handle(heap, &scope).erase();
-        let method = scope.handle(Object::get_property(
+        let method = scope.handle(BaseObject::get_property(
             vm,
             heap,
             state,
             vm_core::GetRequest::new(obj, symbol),
         )?);
-        let method_tagged = method.as_tagged(heap);
-        if method_tagged.ptr_eq(vm.known().undefined.get(heap))
-            || method_tagged.ptr_eq(vm.known().null.get(heap))
+        let method_tagged = method.get(heap);
+        if method_tagged == vm.known().undefined.get(heap)
+            || method_tagged == vm.known().null.get(heap)
             || !method_tagged.is_callable(heap)
         {
             bail!(heap, state, VmError::InvalidOperandType); // "obj is not iterable"
@@ -51,7 +51,7 @@ pub fn get_iterator<'a>(
             Ok(v) => scope.handle(v),
             Err(err) => return Err(err),
         }
-        .as_tagged(heap))
+        .get(heap))
     })
 }
 
@@ -60,14 +60,14 @@ pub fn iterator_next<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
         let iter = scope.handle(args.get(heap, 0));
         let next_name = vm.known().strings.next.get_handle(heap, &scope).erase();
-        let next = scope.handle(Object::get_property(
+        let next = scope.handle(BaseObject::get_property(
             vm,
             heap,
             state,
@@ -86,10 +86,10 @@ pub fn iterator_next<'a>(
             Ok(v) => scope.handle(v),
             Err(err) => return Err(err),
         };
-        if result.as_tagged(heap).is_primitive(heap) {
+        if result.get(heap).is_primitive(heap) {
             bail!(heap, state, VmError::InvalidOperandType); // IteratorNext result must be an Object
         }
-        Ok(result.as_tagged(heap))
+        Ok(result.get(heap))
     })
 }
 
@@ -98,21 +98,21 @@ pub fn iterator_done<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let known = &ctx.runtime::<JSRuntime>().known;
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
+    state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let result = scope.handle(args.get(heap, 0));
         let done_name = known.strings.done.get_handle(heap, &scope).erase();
-        let v = scope.handle(Object::get_property(
+        let v = scope.handle(BaseObject::get_property(
             vm,
             heap,
             state,
             vm_core::GetRequest::new(result, done_name),
         )?);
-        let truthy = v.as_tagged(heap).is_truthy(heap);
+        let truthy = v.get(heap).is_truthy(heap);
         Ok(Convert::boolean(heap, truthy))
     })
 }
@@ -122,19 +122,19 @@ pub fn iterator_value<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
+    state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let result = scope.handle(args.get(heap, 0));
         let value_name = vm.known().strings.value.get_handle(heap, &scope).erase();
-        let v = scope.handle(Object::get_property(
+        let v = scope.handle(BaseObject::get_property(
             vm,
             heap,
             state,
             vm_core::GetRequest::new(result, value_name),
         )?);
-        Ok(v.as_tagged(heap))
+        Ok(v.get(heap))
     })
 }

@@ -1,6 +1,6 @@
 use crate::{
-    DenseString, EdgeVisitable, Handle, HandleScope, Heap, StringData, Visitor, decode_wtf8,
-    heap::MaybeWeakGcSlot, string_content_hash,
+    AtomicGcSlot, DenseString, EdgeVisitable, Handle, HandleScope, Heap, MaybeWeak, StringData,
+    Visitor, decode_wtf8, string_content_hash,
 };
 use std::{collections::HashMap, sync::Mutex};
 
@@ -28,12 +28,12 @@ impl InternKey {
     }
 }
 
-type InternTable = HashMap<i64, Vec<(InternKey, MaybeWeakGcSlot<DenseString>)>>;
+type InternTable = HashMap<i64, Vec<(InternKey, AtomicGcSlot<MaybeWeak<DenseString>>)>>;
 
 pub struct StringInterner {
     table: Mutex<InternTable>,
     /// UTF-8 spellings of interned names, mapping to the canonical dense name.
-    utf8_names: Mutex<HashMap<i64, Vec<(Box<[u8]>, MaybeWeakGcSlot<DenseString>)>>>,
+    utf8_names: Mutex<HashMap<i64, Vec<(Box<[u8]>, AtomicGcSlot<MaybeWeak<DenseString>>)>>>,
 }
 
 impl StringInterner {
@@ -84,7 +84,7 @@ impl StringInterner {
         s: &Handle<'_, DenseString>,
     ) -> Handle<'s, DenseString> {
         let staged: Result<Handle<'s, DenseString>, (InternKey, i64)> = {
-            let r = s.as_tagged(heap);
+            let r = s.get(heap);
             let hash = r.hash(heap);
             let mut table = self.table.lock().unwrap();
             let data = r.data(heap);
@@ -138,10 +138,7 @@ impl StringInterner {
                 }
             }
         }
-        bucket.push((
-            bytes.into(),
-            MaybeWeakGcSlot::new_strong(handle.as_tagged(heap)),
-        ));
+        bucket.push((bytes.into(), AtomicGcSlot::new_strong(handle.get(heap))));
         handle
     }
 
@@ -161,7 +158,7 @@ impl StringInterner {
                 table
                     .entry(hash)
                     .or_default()
-                    .push((key, MaybeWeakGcSlot::new_strong(handle.as_tagged(heap))));
+                    .push((key, AtomicGcSlot::new_strong(handle.get(heap))));
                 handle
             }
         }

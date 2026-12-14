@@ -13,7 +13,7 @@ fn unrooted_allocations_are_freed() {
         let used0 = heap_tests::stats(vm.heap()).used;
         state.handle_scope(|scope| {
             for _ in 0..4 {
-                let smis = vec![vm::Smi::new(0).into_tagged(); 8192];
+                let smis = vec![vm::Smi::new(0).into_value(); 8192];
                 let _ = heap.allocate_handle::<FixedArray>(scope.stage(&smis), &scope);
             }
         });
@@ -35,10 +35,10 @@ fn weak_to_dead_is_cleared_and_does_not_retain() {
     let vm = vm();
     let mut thread = vm.attach();
     let weak = thread.handle_scope(|vm, heap, _, scope| {
-        let smis = vec![Smi::new(0).into_tagged(); 4096];
-        let target = heap.allocate_handle::<FixedArray>(scope.stage(&smis), &scope);
-        let weak = WeakHandle::new(vm, target.as_tagged(heap));
-        assert!(weak.as_tagged(heap).is_some());
+        let bytes = vec![b'a'; 32768];
+        let target = DenseString::from_latin1(heap, &scope, &bytes);
+        let weak = WeakHandle::new(vm, target.get(heap));
+        assert!(weak.get(heap).is_some());
         weak
     });
     // scope dropped: the target is garbage
@@ -46,7 +46,7 @@ fn weak_to_dead_is_cleared_and_does_not_retain() {
 
     thread.heap().collect();
 
-    assert!(weak.as_tagged(thread.heap()).is_none());
+    assert!(weak.get(thread.heap()).is_none());
     let used_after = heap_tests::stats(vm.heap()).used;
     assert!(
         used_after < used_with_target,
@@ -59,16 +59,15 @@ fn weak_to_live_stays_uncleared() {
     let vm = vm();
     let mut thread = vm.attach();
     thread.handle_scope(|vm, heap, _, scope| {
-        let target =
-            heap.allocate_handle::<FixedArray>(scope.stage(&[Smi::new(1).into_tagged()]), &scope);
-        let weak = vm.create_weak_handle(target.as_tagged(heap));
+        let target = DenseString::from_utf8(heap, &scope, "live-weak-target");
+        let weak = vm.create_weak_handle(target.get(heap));
 
         heap.collect();
 
-        let value = weak.as_tagged(heap).expect("live target stays visible");
+        let value = weak.get(heap).expect("live target stays visible");
         assert_eq!(
             value.raw().to_bits() & !vm::TAG_MASK,
-            target.as_tagged(heap).raw().to_bits() & !vm::TAG_MASK
+            target.get(heap).raw().to_bits() & !vm::TAG_MASK
         );
     });
 }
@@ -78,27 +77,23 @@ fn atomic_handle_keeps_target_alive() {
     let vm = vm();
     let mut thread = vm.attach();
     let (handle, weak) = thread.handle_scope(|vm, heap, _, scope| {
-        let target =
-            heap.allocate_handle::<FixedArray>(scope.stage(&[Smi::new(7).into_tagged()]), &scope);
-        let value = target.as_tagged(heap);
+        let target = DenseString::from_utf8(heap, &scope, "atomic-live");
+        let value = target.get(heap);
         (vm.create_atomic_handle(value), WeakHandle::new(vm, value))
     });
 
     thread.heap().collect();
 
     let heap = thread.heap();
-    assert!(weak.as_tagged(heap).is_some());
-    let value = handle.as_tagged(heap);
-    assert_eq!(
-        value.at(heap, 0).raw().to_bits(),
-        Smi::new(7).into_tagged().raw().to_bits()
-    );
+    assert!(weak.get(heap).is_some());
+    let value = handle.get(heap);
+    assert!(heap_tests::matches_ascii(value.data(heap), b"atomic-live"));
 
     drop(handle);
     thread.heap().collect();
 
     assert!(
-        weak.as_tagged(thread.heap()).is_none(),
+        weak.get(thread.heap()).is_none(),
         "the target must die once the atomic handle is dropped"
     );
 }
@@ -108,9 +103,8 @@ fn atomic_handle_clone_keeps_root_until_last_drop() {
     let vm = vm();
     let mut thread = vm.attach();
     let (handle, weak) = thread.handle_scope(|vm, heap, _, scope| {
-        let target =
-            heap.allocate_handle::<FixedArray>(scope.stage(&[Smi::new(1).into_tagged()]), &scope);
-        let value = target.as_tagged(heap);
+        let target = DenseString::from_utf8(heap, &scope, "clone-live");
+        let value = target.get(heap);
         (AtomicHandle::new(vm, value), WeakHandle::new(vm, value))
     });
 
@@ -118,14 +112,14 @@ fn atomic_handle_clone_keeps_root_until_last_drop() {
     drop(handle);
     thread.heap().collect();
     assert!(
-        weak.as_tagged(thread.heap()).is_some(),
+        weak.get(thread.heap()).is_some(),
         "a clone keeps the target alive"
     );
 
     drop(clone);
     thread.heap().collect();
     assert!(
-        weak.as_tagged(thread.heap()).is_none(),
+        weak.get(thread.heap()).is_none(),
         "the target dies after the last clone is dropped"
     );
 }
@@ -134,14 +128,14 @@ fn atomic_handle_clone_keeps_root_until_last_drop() {
 fn atomic_handle_set_is_shared_between_clones() {
     let vm = vm();
     let mut thread = vm.attach();
-    let handle = AtomicHandle::new(&vm, Smi::new(1).into_tagged());
+    let handle = AtomicHandle::new(&vm, Smi::new(1));
     let clone = handle.clone();
 
-    handle.set(Smi::new(2).into_tagged());
+    handle.set(Smi::new(2));
 
-    let expected = Smi::new(2).into_tagged().raw().to_bits();
-    assert_eq!(handle.as_tagged(thread.heap()).raw().to_bits(), expected);
-    assert_eq!(clone.as_tagged(thread.heap()).raw().to_bits(), expected);
+    let expected = Smi::new(2);
+    assert_eq!(handle.get(thread.heap()), expected);
+    assert_eq!(clone.get(thread.heap()), expected);
 }
 
 #[test]
@@ -149,15 +143,11 @@ fn many_atomic_handles_stay_valid() {
     let vm = vm();
     let mut thread = vm.attach();
     let handles = (0..300)
-        .map(|i| AtomicHandle::new(&vm, Smi::new(i).into_tagged()))
+        .map(|i| AtomicHandle::new(&vm, Smi::new(i)))
         .collect::<Vec<_>>();
 
     for (i, handle) in handles.iter().enumerate() {
-        let value = handle.as_tagged(thread.heap());
-        assert_eq!(
-            value.raw().to_bits(),
-            Smi::new(i as i64).into_tagged().raw().to_bits()
-        );
+        assert_eq!(handle.get(thread.heap()), Smi::new(i as i64));
     }
 }
 
@@ -171,7 +161,7 @@ fn atomic_handle_crosses_threads_and_survives_gc() {
             let mut thread = sender_vm.attach();
             let handle = thread.handle_scope(|_, heap, _, scope| {
                 let value = DenseString::from_utf8(heap, &scope, "cross-thread");
-                AtomicHandle::new(&sender_vm, value.as_tagged(heap))
+                AtomicHandle::new(&sender_vm, value.get(heap))
             });
             tx.send(handle).unwrap();
         });
@@ -180,7 +170,7 @@ fn atomic_handle_crosses_threads_and_survives_gc() {
         let mut thread = vm.attach();
         thread.heap().collect();
         let heap = thread.heap();
-        let value = handle.as_tagged(heap);
+        let value = handle.get(heap);
         assert!(heap_tests::matches_ascii(value.data(heap), b"cross-thread"));
     });
 }

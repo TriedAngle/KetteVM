@@ -1,6 +1,6 @@
 use crate::{
-    Args, CallInfo, Errors, HandleSlice, Heap, HostCtx, KetteTools, Map, MapInit, MapKind, Object,
-    Result as VmResult, SetupError, SlotFlags, Smi, Tagged, VM, Value, VmError, bail,
+    Args, BaseObject, CallInfo, Errors, HandleSlice, Heap, HostCtx, KetteTools, Map, MapInit,
+    MapKind, Result as VmResult, SetupError, SlotFlags, Smi, VM, Value, VmError, bail,
 };
 use std::io;
 
@@ -50,7 +50,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             ("setNonBlocking", nonblocking, 1),
         ];
         for (name, index, arity) in methods {
-            Object::install_method(vm, heap, &scope, namespace, name, index, arity);
+            BaseObject::install_method(vm, heap, &scope, namespace, name, index, arity);
         }
 
         let constants = [
@@ -63,11 +63,11 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             ("hup", HUP),
         ];
         for (name, value) in constants {
-            let value = scope.handle(Smi::new(value).into_tagged());
-            Object::install_data(vm, heap, &scope, namespace, name, value, SlotFlags::DATA);
+            let value = scope.handle(Smi::new(value).into_value());
+            BaseObject::install_data(vm, heap, &scope, namespace, name, value, SlotFlags::DATA);
         }
 
-        Object::install_data(
+        BaseObject::install_data(
             vm,
             heap,
             &scope,
@@ -80,7 +80,7 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
     Ok(())
 }
 
-fn os_error<'a>(ctx: HostCtx<'a>, error: io::Error) -> VmResult<Tagged<'a, Value>> {
+fn os_error<'h>(ctx: HostCtx<'h>, error: io::Error) -> VmResult<Value<'h>> {
     let HostCtx { heap, state, .. } = ctx;
     Err(Errors::throw_with(
         heap,
@@ -95,18 +95,14 @@ fn number(heap: &Heap, args: Args, index: usize) -> Option<i64> {
 }
 
 /// `poller.create()` -> `[fd, wake]`
-fn poller_create<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    _args: Args,
-) -> VmResult<Tagged<'a, Value>> {
+fn poller_create<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, _args: Args) -> VmResult<Value<'h>> {
     match imp::create() {
         Ok((fd, wake)) => {
             let HostCtx { heap, state, .. } = ctx;
             Ok(state.handle_scope(|scope| {
                 let values = scope.stage(&[
-                    Smi::new(fd as i64).into_tagged(),
-                    Smi::new(wake as i64).into_tagged(),
+                    Smi::new(fd as i64).into_value(),
+                    Smi::new(wake as i64).into_value(),
                 ]);
                 heap.new_array(&scope, values).erase()
             }))
@@ -116,11 +112,7 @@ fn poller_create<'a>(
 }
 
 /// `poller.ctl(fd, op, target, events, id)` -> status
-fn poller_ctl<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> VmResult<Tagged<'a, Value>> {
+fn poller_ctl<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
     let HostCtx { heap, state, .. } = ctx;
     let Some(fd) = number(heap, args, 0) else {
         bail!(
@@ -150,15 +142,11 @@ fn poller_ctl<'a>(
     let id = number(heap, args, 4).unwrap_or(0);
     let status = imp::ctl(fd as i32, op, target as i32, events, id as u64)
         .unwrap_or_else(|error| error.raw_os_error().unwrap_or(-1));
-    Ok(Smi::new(status as i64).into_tagged())
+    Ok(Smi::new(status as i64).into_value())
 }
 
 /// `poller.wait(fd, wake, timeoutMs)` -> `[id, mask, ...]`
-fn poller_wait<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> VmResult<Tagged<'a, Value>> {
+fn poller_wait<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
     let fd = number(ctx.heap, args, 0);
     let wake = number(ctx.heap, args, 1).unwrap_or(-1);
     let timeout = number(ctx.heap, args, 2).unwrap_or(-1);
@@ -179,8 +167,8 @@ fn poller_wait<'a>(
             Ok(state.handle_scope(|scope| {
                 let mut values = Vec::with_capacity(events.len() * 2);
                 for (id, mask) in events {
-                    values.push(Smi::new(id as i64).into_tagged());
-                    values.push(Smi::new(mask).into_tagged());
+                    values.push(Smi::new(id as i64).into_value());
+                    values.push(Smi::new(mask).into_value());
                 }
                 let values = scope.stage(&values);
                 heap.new_array(&scope, values).erase()
@@ -191,11 +179,7 @@ fn poller_wait<'a>(
 }
 
 /// `poller.wake(fd, wake)` -> nil
-fn poller_wake<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> VmResult<Tagged<'a, Value>> {
+fn poller_wake<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
     let HostCtx { heap, state, .. } = ctx;
     let Some(fd) = number(heap, args, 0) else {
         bail!(
@@ -211,11 +195,7 @@ fn poller_wake<'a>(
 }
 
 /// `poller.close(fd, wake)` -> nil
-fn poller_close<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> VmResult<Tagged<'a, Value>> {
+fn poller_close<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
     let HostCtx { heap, .. } = ctx;
     let fd = number(heap, args, 0).unwrap_or(-1) as i32;
     let wake = number(heap, args, 1).unwrap_or(-1) as i32;
@@ -224,11 +204,11 @@ fn poller_close<'a>(
 }
 
 /// `poller.setNonBlocking(fd)` -> nil
-fn poller_set_nonblocking<'a>(
-    ctx: HostCtx<'a>,
+fn poller_set_nonblocking<'h>(
+    ctx: HostCtx<'h>,
     _call: CallInfo<'_>,
     args: Args,
-) -> VmResult<Tagged<'a, Value>> {
+) -> VmResult<Value<'h>> {
     let HostCtx { heap, state, .. } = ctx;
     let Some(fd) = number(heap, args, 0) else {
         bail!(

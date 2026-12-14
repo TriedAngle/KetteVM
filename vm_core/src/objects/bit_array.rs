@@ -1,19 +1,19 @@
 use crate::{
-    EdgeVisitable, GcSlot, Handle, Header, Heap, HeapObject, ObjectKind, Smi, Tagged, Value,
-    Visitor,
+    Dynamic, EdgeVisitable, GcObject, GcSlot, Handle, Header, Heap, HeapObject, HeapRef,
+    ObjectKind, Smi, Visitor,
 };
-use core::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
+use core::alloc::Layout;
 
 /// Immutable bit string: inline bytes or a view into an inline root.
 /// Bits are MSB-first.
 #[repr(C)]
 pub struct BitArray {
     pub header: Header,
-    pub bit_offset: GcSlot<Smi>,
-    pub bit_len: GcSlot<Smi>,
+    pub bit_offset: Smi,
+    pub bit_len: Smi,
     /// Smi sentinel for inline values, root for views.
-    pub origin: GcSlot<Value>,
-    pub values: [UnsafeCell<u8>; 0],
+    pub origin: GcSlot<Dynamic>,
+    pub values: [u8; 0],
 }
 
 pub enum BitArrayInit<'a> {
@@ -40,12 +40,12 @@ impl BitArray {
 
     #[inline(always)]
     pub fn bit_len(&self) -> usize {
-        self.bit_len.to_smi().value() as usize
+        self.bit_len.value() as usize
     }
 
     #[inline(always)]
     pub fn bit_offset(&self) -> usize {
-        self.bit_offset.to_smi().value() as usize
+        self.bit_offset.value() as usize
     }
 
     #[inline(always)]
@@ -59,34 +59,19 @@ impl BitArray {
     }
 
     #[inline(always)]
-    pub fn origin<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, BitArray>> {
+    pub fn origin<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, BitArray>> {
         self.origin.get(heap).get_as::<BitArray>(heap)
     }
 
-    /// The inline root this value selects bits from.
-    pub fn root<'a>(&self, heap: &'a Heap) -> Tagged<'a, BitArray> {
-        let mut current = self.tagged(heap);
-        while let Some(origin) = current.as_ref().origin(heap) {
-            current = origin;
-        }
-        current
-    }
-
-    #[inline(always)]
-    pub fn tagged<'a>(&self, heap: &'a Heap) -> Tagged<'a, BitArray> {
-        Tagged::from_ptr(heap, NonNull::from(self))
-    }
-
     /// Inline payload of the root. The slice covers `ceil(bit_len/8)` bytes.
-    pub fn root_bytes<'a>(&self, heap: &'a Heap) -> &'a [u8] {
-        let root = self.root(heap).as_ref();
-        let len = root.byte_len();
-        // Safety: an inline root's values hold exactly `ceil(bit_len/8)`
-        // initialized bytes, and the heap borrow keeps the object in place.
-        unsafe { core::slice::from_raw_parts(UnsafeCell::raw_get(root.values.as_ptr()), len) }
+    pub fn root_bytes<'a>(&'a self, heap: &'a Heap) -> &'a [u8] {
+        let mut current: &'a BitArray = self;
+        while let Some(origin) = current.origin(heap) {
+            current = origin.as_ref();
+        }
+        unsafe { core::slice::from_raw_parts(current.values.as_ptr(), current.byte_len()) }
     }
 
-    /// Bit `index` relative to this value.
     #[inline]
     pub fn bit_at(&self, heap: &Heap, index: usize) -> bool {
         let absolute = self.bit_offset() + index;
@@ -121,6 +106,25 @@ impl BitArray {
     }
 }
 
+impl<'a> HeapRef<'a, BitArray> {
+    /// The inline root this value selects bits from.
+    pub fn root(self, heap: &'a Heap) -> HeapRef<'a, BitArray> {
+        let mut current = self;
+        while let Some(origin) = current.origin(heap) {
+            current = origin;
+        }
+        current
+    }
+}
+
+unsafe impl GcObject for BitArray {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::BitArray as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
+    }
+}
+
 impl HeapObject for BitArray {
     const KIND: ObjectKind = ObjectKind::BitArray;
     type Init<'a> = BitArrayInit<'a>;
@@ -133,42 +137,32 @@ impl HeapObject for BitArray {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header.map.init(heap.known().bit_array_map.get(heap));
+        self.header
+            .map
+            .init_value(heap.known().bit_array_map.get(heap));
         match config {
             BitArrayInit::Inline { bytes, bit_len } => {
-                self.bit_offset
-                    .set(heap, self.tagged(heap).erase(), Smi::new(0));
-                self.bit_len
-                    .set(heap, self.tagged(heap).erase(), Smi::new(*bit_len as i64));
-                self.origin
-                    .set(heap, self.tagged(heap).erase(), Smi::new(0));
-                let target =
-                    unsafe { core::slice::from_raw_parts_mut(self.data_ptr(), bytes.len()) };
-                target.copy_from_slice(bytes);
+                self.bit_offset = Smi::new(0);
+                self.bit_len = Smi::new(*bit_len as i64);
+                self.origin.set(heap, &*self, Smi::new(0).into_value());
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        self.values.as_mut_ptr(),
+                        bytes.len(),
+                    );
+                }
             }
             BitArrayInit::View {
                 origin,
                 bit_offset,
                 bit_len,
             } => {
-                self.bit_offset.set(
-                    heap,
-                    self.tagged(heap).erase(),
-                    Smi::new(*bit_offset as i64),
-                );
-                self.bit_len
-                    .set(heap, self.tagged(heap).erase(), Smi::new(*bit_len as i64));
-                self.origin.set(
-                    heap,
-                    self.tagged(heap).erase(),
-                    origin.as_tagged(heap).erase(),
-                );
+                self.bit_offset = Smi::new(*bit_offset as i64);
+                self.bit_len = Smi::new(*bit_len as i64);
+                self.origin.set(heap, &*self, origin.get(heap).erase());
             }
         }
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
     }
 
     fn layout(&self) -> Layout {
@@ -177,12 +171,6 @@ impl HeapObject for BitArray {
         } else {
             Self::inline_layout(self.byte_len())
         }
-    }
-}
-
-impl BitArray {
-    fn data_ptr(&self) -> *mut u8 {
-        UnsafeCell::raw_get(self.values.as_ptr())
     }
 }
 

@@ -8,8 +8,8 @@ use crate::loop_match::{
 use bytecode::Opcode;
 use handler_derive::loop_call_table;
 use vm_core::{
-    Acc, Ctx, EntryFn, ErasedRuntimeState, Handle, HandleSlice, Heap, Interpreter, Object, Regs,
-    Result, Tagged, ThreadState, Thrown, Unwind, VM, Value, interpreter::unwind,
+    Acc, BaseObject, Ctx, Dynamic, EntryFn, ErasedRuntimeState, Handle, HandleSlice, Heap,
+    Interpreter, Regs, Result, ThreadState, Thrown, Unwind, VM, Value, interpreter::unwind,
 };
 
 type DebugHandler = for<'h> fn(*const u8, Regs, &mut Acc, &mut Ctx<'h>, RootsArg<'h>) -> *const u8;
@@ -162,26 +162,22 @@ impl Interpreter for LoopCallInterpreter {
     const RESUME: vm_core::ResumeFn = resume;
 }
 
-pub fn execute<'a>(
+pub fn execute<'h>(
     vm: &VM,
     runtime: &dyn ErasedRuntimeState,
-    heap: &'a mut Heap,
+    heap: &'h mut Heap,
     state: &ThreadState,
-    callable: Handle<'_, Object>,
+    callable: Handle<'_, BaseObject>,
     args: HandleSlice<'_>,
-    new_target: Option<Handle<'_, Value>>,
-) -> Result<Tagged<'a, Value>> {
+    new_target: Option<Handle<'_, Dynamic>>,
+) -> Result<Value<'h>> {
     execute_with(
         vm, runtime, heap, state, callable, args, new_target, dispatch,
     )
 }
 
 /// Continue a parked task at `resume_pc` on its live frame.
-pub fn resume<'a>(
-    vm: &'a VM,
-    heap: &'a mut Heap,
-    state: &'a ThreadState,
-) -> Result<Tagged<'a, Value>> {
+pub fn resume<'h>(vm: &'h VM, heap: &'h mut Heap, state: &'h ThreadState) -> Result<Value<'h>> {
     let stack = state.stack();
     state.enter_execute();
     let result = state.handle_scope(|scope| {
@@ -196,7 +192,7 @@ pub fn resume<'a>(
         drop(ctx);
         if state.park_pending() {
             let rooted = scope.handle(result.get(heap));
-            return Ok(rooted.as_tagged(heap));
+            return Ok(rooted.get(heap));
         }
         let threw = result.is_exception();
         stack.set_top(0);
@@ -213,7 +209,7 @@ pub fn resume<'a>(
 
 pub fn dispatch<'h>(ctx: &mut Ctx<'h>) -> Result<Acc> {
     let roots = RootsArg::new(ctx.vm().known());
-    let acc = Acc::set(roots.undefined.get(ctx.heap()).erase());
+    let acc = Acc::set(roots.undefined.get_value(ctx.heap()));
     dispatch_at(ctx, ctx.code_ptr(), acc)
 }
 

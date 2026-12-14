@@ -1,5 +1,6 @@
 use crate::{
-    AtomicGcSlot, EdgeVisitable, Header, Heap, HeapObject, ObjectKind, Tagged, Value, Visitor, Word,
+    AtomicGcSlot, Dynamic, EdgeVisitable, GcObject, Header, Heap, HeapObject, ObjectKind, RawValue,
+    Value, Visitor, Word, WriteHost,
 };
 use core::alloc::Layout;
 use core::sync::atomic::{AtomicI64, Ordering};
@@ -21,6 +22,14 @@ impl AtomicI64Object {
     }
 }
 
+unsafe impl GcObject for AtomicI64Object {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::AtomicI64Object as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
+    }
+}
+
 impl HeapObject for AtomicI64Object {
     const KIND: ObjectKind = ObjectKind::AtomicI64Object;
     type Init<'a> = AtomicI64ObjectInit;
@@ -30,12 +39,10 @@ impl HeapObject for AtomicI64Object {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header.map.init(heap.known().atomic_i64_map.get(heap));
+        self.header
+            .map
+            .init_value(heap.known().atomic_i64_map.get(heap));
         self.value.store(config.value, Ordering::SeqCst);
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
     }
 
     fn layout(&self) -> Layout {
@@ -52,46 +59,46 @@ impl EdgeVisitable for AtomicI64Object {
 #[repr(C)]
 pub struct AtomicRefObject {
     pub header: Header,
-    pub value: AtomicGcSlot<Value>,
+    pub value: AtomicGcSlot<Dynamic>,
 }
 
 pub struct AtomicRefObjectInit<'a> {
-    pub value: Tagged<'a, Value>,
+    pub value: Value<'a>,
 }
 
 impl AtomicRefObject {
-    pub fn load<'a>(&self, heap: &'a Heap) -> Tagged<'a, Value> {
+    pub fn load<'a>(&self, heap: &'a Heap) -> Value<'a> {
         self.value.get(heap)
     }
 
-    pub fn store<'h, 'x>(&self, heap: &Heap, host: Tagged<'h, Value>, value: Tagged<'x, Value>) {
+    pub fn store(&self, heap: &Heap, host: impl WriteHost, value: Value<'_>) {
         self.value.set(heap, host, value);
     }
 
-    pub fn swap<'a, 'h, 'x>(
-        &self,
-        heap: &'a Heap,
-        host: Tagged<'h, Value>,
-        value: Tagged<'x, Value>,
-    ) -> Tagged<'a, Value> {
-        let old = self.value.swap_value(heap, host, value);
-        unsafe { Tagged::from_value_unchecked(Value::from_bits(old)) }
+    pub fn swap<'a>(&self, heap: &'a Heap, host: impl WriteHost, value: Value<'_>) -> Value<'a> {
+        let old = self.value.swap(heap, host, value);
+        unsafe { Value::from_raw_unchecked(RawValue::from_bits(old)) }
     }
 
-    pub fn compare_exchange<'a, 'h>(
+    pub fn compare_exchange<'a>(
         &self,
         heap: &'a Heap,
-        host: Tagged<'h, Value>,
+        host: impl WriteHost,
         expected: Word,
-        value: Tagged<'_, Value>,
-    ) -> Tagged<'a, Value> {
-        let old = match self
-            .value
-            .compare_exchange_value(heap, host, expected, value)
-        {
+        value: Value<'_>,
+    ) -> Value<'a> {
+        let old = match self.value.compare_exchange(heap, host, expected, value) {
             Ok(old) | Err(old) => old,
         };
-        unsafe { Tagged::from_value_unchecked(Value::from_bits(old)) }
+        unsafe { Value::from_raw_unchecked(RawValue::from_bits(old)) }
+    }
+}
+
+unsafe impl GcObject for AtomicRefObject {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::AtomicRefObject as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
     }
 }
 
@@ -104,12 +111,10 @@ impl HeapObject for AtomicRefObject {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header.map.init(heap.known().atomic_ref_map.get(heap));
-        self.value.init_tagged(config.value);
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
+        self.header
+            .map
+            .init_value(heap.known().atomic_ref_map.get(heap));
+        self.value.init_value(config.value);
     }
 
     fn layout(&self) -> Layout {

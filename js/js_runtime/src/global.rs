@@ -1,8 +1,8 @@
 //! ES 19: function properties of the global object (eval, isNaN).
 use crate::JSRuntime;
 use vm_core::{
-    Args, CallInfo, Convert, DenseString, Handle, HandleSlice, Heap, HostCtx, Object, Result,
-    Runtime, Smi, StringRef, Tagged, ThreadState, VM, Value, VmError, WellKnown, bail,
+    Args, BaseObject, CallInfo, Convert, DenseString, Dynamic, Handle, HandleSlice, Heap, HostCtx,
+    Result, Runtime, Smi, StringRef, ThreadState, VM, Value, VmError, WellKnown, bail,
     eval_global_context, materialize::Materialize,
 };
 
@@ -23,16 +23,15 @@ fn eval_runtime<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let ids = &ctx.runtime::<JSRuntime>().ids;
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let source = args.get_handle(heap, 0);
-    let Some(text) =
-        StringRef::try_from(heap, source.as_tagged(heap)).map(|s| s.to_rust_string(heap))
+    let Some(text) = StringRef::try_from(heap, source.get(heap)).map(|s| s.to_rust_string(heap))
     else {
-        return Ok(source.as_tagged(heap).erase());
+        return Ok(source.get(heap));
     };
     state.handle_scope(|scope| {
         let program = match js_compiler::compile_js(&text, bytecode::SourceMode::EvalGlobal, ids) {
@@ -65,24 +64,20 @@ fn eval_runtime<'a>(
             Ok(v) => scope.handle(v),
             Err(err) => return Err(err),
         }
-        .as_tagged(heap))
+        .get(heap))
     })
 }
 
 /// `isNaN ( number )`
 /// [ES 19.2.3](https://tc39.es/ecma262/#sec-isnan-number)
 /// Number(x) is NaN.
-fn is_nan<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn is_nan<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let n = state.handle_scope(|scope| {
         let arg = scope.handle(args.get(heap, 0));
-        Object::to_numeric(vm, heap, state, arg)
+        BaseObject::to_numeric(vm, heap, state, arg)
     })?;
     Ok(Convert::boolean(heap, n.is_nan()))
 }
@@ -90,17 +85,13 @@ fn is_nan<'a>(
 /// `isFinite ( number )`
 /// [ES 19.2.2](https://tc39.es/ecma262/#sec-isfinite-number)
 /// Number(x) is finite.
-fn is_finite<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn is_finite<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let n = state.handle_scope(|scope| {
         let arg = scope.handle(args.get(heap, 0));
-        Object::to_numeric(vm, heap, state, arg)
+        BaseObject::to_numeric(vm, heap, state, arg)
     })?;
     Ok(Convert::boolean(heap, n.is_finite()))
 }
@@ -112,15 +103,15 @@ fn parse_float<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let input = args.get_handle(heap, 0);
-    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
-        let s = scope.handle(Object::to_string(vm, heap, state, input)?);
+    state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
+        let s = scope.handle(BaseObject::to_string(vm, heap, state, input)?);
         let dense = s
-            .as_tagged(heap)
+            .get(heap)
             .get_as::<DenseString>(heap)
             .expect("ToString returns a string");
         let text = dense.data(heap);
@@ -142,24 +133,20 @@ fn parse_float<'a>(
 /// [ES 19.2.5](https://tc39.es/ecma262/#sec-parseint-string-radix)
 /// Longest integer prefix of `string` in `radix`, honoring a `0x` prefix
 /// when `radix` is 0 or 16.
-fn parse_int<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn parse_int<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     let input = args.get_handle(heap, 0);
     let radix_arg = args.get_handle(heap, 1);
-    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
+    state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         // ToString first: step order is observable through `valueOf`.
-        let s = scope.handle(Object::to_string(vm, heap, state, input)?);
+        let s = scope.handle(BaseObject::to_string(vm, heap, state, input)?);
         // The radix coercion runs user code, so the string's payload is only
         // borrowed afterwards (trimming and the sign scan are pure).
-        let radix = Convert::number_to_int32(Object::to_numeric(vm, heap, state, radix_arg)?);
+        let radix = Convert::number_to_int32(BaseObject::to_numeric(vm, heap, state, radix_arg)?);
         let dense = s
-            .as_tagged(heap)
+            .get(heap)
             .get_as::<DenseString>(heap)
             .expect("ToString returns a string");
         let text = dense.data(heap);
@@ -213,11 +200,7 @@ fn parse_int<'a>(
 
 /// `print(x)`: ToString(x) to stdout followed by a newline (a shell
 /// convenience, not an ES builtin; the Octane runner reports through it).
-fn print<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+fn print<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -226,10 +209,10 @@ fn print<'a>(
         return Ok(vm.known().undefined.get(heap).erase());
     }
     let arg = args.get_handle(heap, 0);
-    state.handle_scope(|scope| -> vm_core::Result<Tagged<'_, Value>> {
-        let s = scope.handle(Object::to_string(vm, heap, state, arg)?);
+    state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
+        let s = scope.handle(BaseObject::to_string(vm, heap, state, arg)?);
         let text = s
-            .as_tagged(heap)
+            .get(heap)
             .get_as::<DenseString>(heap)
             .map(|s| s.to_rust_string(heap))
             .unwrap_or_default();
@@ -241,7 +224,7 @@ fn print<'a>(
 /// The inline half of a `console.log` argument read: Smis, strings, and the
 /// singleton primitives stringify with no coercion and no allocation.
 #[inline]
-fn primitive_to_string(heap: &Heap, roots: &WellKnown, v: Tagged<'_, Value>) -> Option<String> {
+fn primitive_to_string(heap: &Heap, roots: &WellKnown, v: Value<'_>) -> Option<String> {
     let known = roots;
     if let Some(smi) = Smi::decode(v.raw()) {
         return Some(smi.value().to_string());
@@ -269,12 +252,12 @@ fn console_arg_cold(
     vm: &VM,
     heap: &mut Heap,
     state: &ThreadState,
-    arg: Handle<'_, Value>,
+    arg: Handle<'_, Dynamic>,
 ) -> Result<String> {
     state.handle_scope(|scope| {
-        let s = scope.handle(Object::to_string(vm, heap, state, arg)?);
+        let s = scope.handle(BaseObject::to_string(vm, heap, state, arg)?);
         let text = s
-            .as_tagged(heap)
+            .get(heap)
             .get_as::<DenseString>(heap)
             .map(|s| s.to_rust_string(heap))
             .unwrap_or_default();
@@ -289,7 +272,7 @@ fn console_log<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -297,7 +280,7 @@ fn console_log<'a>(
     for i in 0..args.len() {
         // Safety: `i < args.len()`, so the slot exists.
         let arg = args.get_handle(heap, i);
-        if let Some(text) = primitive_to_string(heap, vm.known(), arg.as_tagged(heap)) {
+        if let Some(text) = primitive_to_string(heap, vm.known(), arg.get(heap)) {
             parts.push(text);
             continue;
         }
@@ -316,7 +299,7 @@ fn performance_now<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     _args: Args,
-) -> vm_core::Result<Tagged<'a, Value>> {
+) -> vm_core::Result<Value<'a>> {
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64() * 1000.0)

@@ -1,9 +1,9 @@
 use crate::ffi::memory::{copy_in, copy_out};
 use crate::ffi::{CallPlan, FfiError, FfiResult, TypeId, TypeKind};
 use crate::{
-    AtomicGcSlot, CallableInfoObject, DenseString, EdgeVisitable, FixedArray, FixedByteArray,
-    GcSlot, Handle, Header, Heap, HeapObject, Map, ObjectKind, OptionGcSlot, Smi, StringData,
-    Tagged, Value, Visitor,
+    AtomicGcSlot, CallableInfoObject, DenseString, Dynamic, EdgeVisitable, FixedArray,
+    FixedByteArray, GcObject, GcSlot, Handle, Header, Heap, HeapObject, HeapRef, Map, ObjectKind,
+    Smi, StringData, Visitor,
 };
 use core::alloc::Layout;
 
@@ -64,34 +64,33 @@ pub struct CValueInit<'a> {
 pub struct CValue {
     pub header: Header,
     pub slots: GcSlot<FixedArray>,
-    pub elements: GcSlot<Value>,
+    pub elements: GcSlot<Dynamic>,
     pub length: GcSlot<Smi>,
     pub identity_hash: AtomicGcSlot<Smi>,
 
     pub ty: GcSlot<TypeInfo>,
-    pub address: GcSlot<Smi>,
+    pub address: Smi,
     pub flags: GcSlot<Smi>,
-    pub storage: OptionGcSlot<FixedByteArray>,
-    pub library: OptionGcSlot<ForeignLibrary>,
-    pub callable: OptionGcSlot<CallableInfoObject>,
+    pub storage: GcSlot<Option<FixedByteArray>>,
+    pub library: GcSlot<Option<ForeignLibrary>>,
+    pub callable: GcSlot<Option<CallableInfoObject>>,
 }
 
 impl CValue {
-    pub fn c_type<'a>(&self, heap: &'a Heap) -> Tagged<'a, TypeInfo> {
+    pub fn c_type<'a>(&self, heap: &'a Heap) -> HeapRef<'a, TypeInfo> {
         self.ty.get(heap)
     }
 
     pub fn address(&self) -> *mut u8 {
-        self.address.to_smi_unchecked().value() as usize as *mut u8
+        self.address.value() as usize as *mut u8
     }
 
     pub fn flags(&self) -> CValueFlags {
         CValueFlags::from_bits(self.flags.to_smi_unchecked().value() as u8)
     }
 
-    pub fn set_flags(&self, heap: &Heap, flags: CValueFlags) {
-        let host = self.tagged(heap);
-        self.flags.set(heap, host, Smi::new(flags.bits() as i64));
+    pub fn set_flags(&self, _heap: &Heap, flags: CValueFlags) {
+        self.flags.set_smi(Smi::new(flags.bits() as i64));
     }
 
     pub fn is_null(&self) -> bool {
@@ -121,20 +120,20 @@ impl CValue {
         self.set_flags(heap, flags);
     }
 
-    pub fn storage<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, FixedByteArray>> {
+    pub fn storage<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, FixedByteArray>> {
         self.storage.get(heap)
     }
 
-    pub fn library<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, ForeignLibrary>> {
+    pub fn library<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, ForeignLibrary>> {
         self.library.get(heap)
     }
 
-    pub fn set_library(&self, heap: &Heap, library: Tagged<'_, ForeignLibrary>) {
-        self.library.set(heap, self.tagged(heap), library);
+    pub fn set_library(&self, heap: &Heap, library: HeapRef<'_, ForeignLibrary>) {
+        self.library.set(heap, self, Some(library));
     }
 
     /// Callable metadata; only function values have it.
-    pub fn callable<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, CallableInfoObject>> {
+    pub fn callable<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, CallableInfoObject>> {
         self.callable.get(heap)
     }
 
@@ -154,6 +153,14 @@ impl CValue {
     }
 }
 
+unsafe impl GcObject for CValue {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::CValue as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
+    }
+}
+
 impl HeapObject for CValue {
     const KIND: ObjectKind = ObjectKind::CValue;
     type Init<'a> = CValueInit<'a>;
@@ -163,38 +170,25 @@ impl HeapObject for CValue {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        let host = self.tagged(heap);
         let map = match &config.map {
-            Some(map) => map.as_tagged(heap),
+            Some(map) => map.get(heap),
             None => heap.known().c_value_map.get(heap),
         };
-        self.header.map.set(heap, host, map);
+        self.header.map.set(heap, &*self, map);
         let empty = heap.known().empty_fixed_array.get(heap);
-        self.slots.set(heap, host, empty);
-        self.elements.set(heap, host, empty.erase());
-        self.length.init_tagged(Smi::new(0).into());
-        self.identity_hash.store_word(0);
-        self.ty.set(heap, host, config.ty.as_tagged(heap));
-        self.address
-            .init_tagged(Smi::new(config.address as usize as i64).into());
-        self.flags
-            .init_tagged(Smi::new(config.flags.bits() as i64).into());
-        match config.storage {
-            Some(storage) => self.storage.set(heap, host, storage.as_tagged(heap)),
-            None => self.storage.clear(heap),
-        }
-        match config.library {
-            Some(library) => self.library.set(heap, host, library.as_tagged(heap)),
-            None => self.library.clear(heap),
-        }
-        match config.callable {
-            Some(callable) => self.callable.set(heap, host, callable.as_tagged(heap)),
-            None => self.callable.clear(heap),
-        }
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
+        self.slots.set(heap, &*self, empty);
+        self.elements.set(heap, &*self, empty.erase());
+        self.length.set_smi(Smi::new(0));
+        self.identity_hash.store_smi(Smi::new(0));
+        self.ty.set(heap, &*self, config.ty.get(heap));
+        self.address = Smi::new(config.address as usize as i64);
+        self.flags.set_smi(Smi::new(config.flags.bits() as i64));
+        self.storage
+            .set(heap, &*self, config.storage.map(|s| s.get(heap)));
+        self.library
+            .set(heap, &*self, config.library.map(|l| l.get(heap)));
+        self.callable
+            .set(heap, &*self, config.callable.map(|c| c.get(heap)));
     }
 
     fn layout(&self) -> Layout {
@@ -208,8 +202,6 @@ impl EdgeVisitable for CValue {
         visitor.visit(self.slots.as_raw());
         visitor.visit(self.elements.as_raw());
         visitor.visit(self.ty.as_raw());
-        visitor.visit(self.address.as_raw());
-        visitor.visit(self.flags.as_raw());
         visitor.visit(self.storage.as_raw());
         visitor.visit(self.library.as_raw());
         visitor.visit(self.callable.as_raw());
@@ -229,16 +221,24 @@ pub struct ForeignLibrary {
 }
 
 impl ForeignLibrary {
-    pub fn handle<'a>(&self, heap: &'a Heap) -> Tagged<'a, CValue> {
+    pub fn handle<'a>(&self, heap: &'a Heap) -> HeapRef<'a, CValue> {
         self.handle.get(heap)
     }
 
-    pub fn path<'a>(&self, heap: &'a Heap) -> Tagged<'a, DenseString> {
+    pub fn path<'a>(&self, heap: &'a Heap) -> HeapRef<'a, DenseString> {
         self.path.get(heap)
     }
 
     pub fn is_live(&self, heap: &Heap) -> bool {
         self.handle(heap).is_live()
+    }
+}
+
+unsafe impl GcObject for ForeignLibrary {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::ForeignLibrary as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
     }
 }
 
@@ -251,16 +251,11 @@ impl HeapObject for ForeignLibrary {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        let host = self.tagged(heap);
         self.header
             .map
-            .set(heap, host, heap.known().foreign_library_map.get(heap));
-        self.handle.set(heap, host, config.handle.as_tagged(heap));
-        self.path.set(heap, host, config.path.as_tagged(heap));
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
+            .set(heap, &*self, heap.known().foreign_library_map.get(heap));
+        self.handle.set(heap, &*self, config.handle.get(heap));
+        self.path.set(heap, &*self, config.path.get(heap));
     }
 
     fn layout(&self) -> Layout {
@@ -299,34 +294,34 @@ pub struct TypeInfoInit<'a> {
 #[repr(C)]
 pub struct TypeInfo {
     pub header: Header,
-    pub kind: GcSlot<Smi>,
-    pub id: GcSlot<Smi>,
-    pub size: GcSlot<Smi>,
-    pub align: GcSlot<Smi>,
-    pub flags: GcSlot<Smi>,
-    pub cif: GcSlot<Smi>,
+    pub kind: Smi,
+    pub id: Smi,
+    pub size: Smi,
+    pub align: Smi,
+    pub flags: Smi,
+    pub cif: Smi,
 
-    pub name: OptionGcSlot<DenseString>,
-    pub pointee: OptionGcSlot<TypeInfo>,
-    pub element: OptionGcSlot<TypeInfo>,
-    pub len: GcSlot<Smi>,
-    pub fields: OptionGcSlot<FixedArray>,
-    pub params: OptionGcSlot<FixedArray<TypeInfo>>,
-    pub result: OptionGcSlot<TypeInfo>,
+    pub name: GcSlot<Option<DenseString>>,
+    pub pointee: GcSlot<Option<TypeInfo>>,
+    pub element: GcSlot<Option<TypeInfo>>,
+    pub len: Smi,
+    pub fields: GcSlot<Option<FixedArray>>,
+    pub params: GcSlot<Option<FixedArray<TypeInfo>>>,
+    pub result: GcSlot<Option<TypeInfo>>,
     /// Per-type map for struct/union CValue field accessors.
-    pub value_map: OptionGcSlot<Map>,
+    pub value_map: AtomicGcSlot<Option<Map>>,
 }
 
 /// Iterator over `(name, type)` field pairs. Field storage is
 /// `[name, type, offset]` triples; the offset is not exposed here.
 pub struct TypeFields<'a> {
-    fields: Option<Tagged<'a, FixedArray>>,
+    fields: Option<HeapRef<'a, FixedArray>>,
     index: usize,
     heap: &'a Heap,
 }
 
 impl<'a> Iterator for TypeFields<'a> {
-    type Item = (Option<Tagged<'a, DenseString>>, Tagged<'a, TypeInfo>);
+    type Item = (Option<HeapRef<'a, DenseString>>, HeapRef<'a, TypeInfo>);
 
     fn next(&mut self) -> Option<Self::Item> {
         let fields = self.fields?;
@@ -349,26 +344,25 @@ impl<'a> Iterator for TypeFields<'a> {
 
 impl TypeInfo {
     pub fn kind(&self) -> TypeKind {
-        TypeKind::from_u8(self.kind.to_smi_unchecked().value() as u8)
+        TypeKind::from_u8(self.kind.value() as u8)
     }
 
     pub fn id(&self) -> TypeId {
-        TypeId::from_i64(self.id.to_smi_unchecked().value())
+        TypeId::from_i64(self.id.value())
     }
 
     pub fn size(&self) -> usize {
-        self.size.to_smi_unchecked().value() as usize
+        self.size.value() as usize
     }
 
     pub fn align(&self) -> usize {
-        self.align.to_smi_unchecked().value() as usize
+        self.align.value() as usize
     }
 
     pub fn flags(&self) -> u32 {
-        self.flags.to_smi_unchecked().value() as u32
+        self.flags.value() as u32
     }
 
-    /// Complete object layout; `None` for function types.
     pub fn object_layout(&self) -> Option<Layout> {
         if self.kind() == TypeKind::Function {
             return None;
@@ -380,27 +374,26 @@ impl TypeInfo {
         self.kind() != TypeKind::Function
     }
 
-    pub fn name<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, DenseString>> {
+    pub fn name<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, DenseString>> {
         self.name.get(heap)
     }
 
-    pub fn pointee<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, TypeInfo>> {
+    pub fn pointee<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, TypeInfo>> {
         self.pointee.get(heap)
     }
 
-    pub fn element<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, TypeInfo>> {
+    pub fn element<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, TypeInfo>> {
         self.element.get(heap)
     }
 
     pub fn len(&self) -> usize {
-        self.len.to_smi_unchecked().value() as usize
+        self.len.value() as usize
     }
 
-    pub fn fields<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, FixedArray>> {
+    pub fn fields<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, FixedArray>> {
         self.fields.get(heap)
     }
 
-    /// Iterate over the struct/union fields as `(name, type)` pairs.
     pub fn field_types<'a>(&self, heap: &'a Heap) -> TypeFields<'a> {
         TypeFields {
             fields: self.fields.get(heap),
@@ -409,32 +402,29 @@ impl TypeInfo {
         }
     }
 
-    pub fn params<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, FixedArray<TypeInfo>>> {
+    pub fn params<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, FixedArray<TypeInfo>>> {
         self.params.get(heap)
     }
 
-    pub fn result<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, TypeInfo>> {
+    pub fn result<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, TypeInfo>> {
         self.result.get(heap)
     }
 
-    pub fn value_map<'a>(&self, heap: &'a Heap) -> Option<Tagged<'a, Map>> {
+    pub fn value_map<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, Map>> {
         self.value_map.get(heap)
     }
 
-    pub fn set_value_map(&self, heap: &Heap, map: Tagged<'_, Map>) {
-        self.value_map.set(heap, self.tagged(heap), map);
+    pub fn set_value_map(&self, heap: &Heap, map: HeapRef<'_, Map>) {
+        self.value_map.set(heap, self, Some(map));
     }
 
-    /// The leaked call plan of a function type.
     pub fn plan(&self) -> &'static CallPlan {
-        let ptr = self.cif.to_smi_unchecked().value() as usize;
+        let ptr = self.cif.value() as usize;
         debug_assert!(ptr != 0, "function type without a call plan");
-        // Safety: call plans are leaked and never moved or freed.
         unsafe { &*(ptr as *const CallPlan) }
     }
 
-    /// Look up a struct/union field: its type and byte offset.
-    pub fn field<'a>(&self, heap: &'a Heap, name: &str) -> Option<(Tagged<'a, TypeInfo>, usize)> {
+    pub fn field<'a>(&self, heap: &'a Heap, name: &str) -> Option<(HeapRef<'a, TypeInfo>, usize)> {
         let fields = self.fields(heap)?;
         let mut index = 0;
         while index + 2 < fields.len() {
@@ -455,7 +445,6 @@ impl TypeInfo {
         None
     }
 
-    /// Field names in declaration order; `None` for an anonymous field.
     pub fn field_names(&self, heap: &Heap) -> Vec<Option<String>> {
         self.field_types(heap)
             .map(|(name, _)| name.map(|name| name.to_rust_string(heap)))
@@ -472,6 +461,14 @@ fn name_matches(name: &DenseString, heap: &Heap, target: &str) -> bool {
     }
 }
 
+unsafe impl GcObject for TypeInfo {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::TypeInfo as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
+    }
+}
+
 impl HeapObject for TypeInfo {
     const KIND: ObjectKind = ObjectKind::TypeInfo;
     type Init<'a> = TypeInfoInit<'a>;
@@ -481,46 +478,30 @@ impl HeapObject for TypeInfo {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header.map.init(heap.known().c_type_map.get(heap));
+        self.header
+            .map
+            .init_value(heap.known().c_type_map.get(heap));
+        self.kind = Smi::new(config.kind as i64);
+        self.id = Smi::new(config.id.as_i64());
+        self.size = Smi::new(config.size as i64);
+        self.align = Smi::new(config.align as i64);
+        self.flags = Smi::new(config.flags as i64);
+        self.cif = Smi::new(config.cif as i64);
+        self.len = Smi::new(config.len as i64);
 
-        let host = self.tagged(heap);
-        self.kind.init_tagged(Smi::new(config.kind as i64).into());
-        self.id.init_tagged(Smi::new(config.id.as_i64()).into());
-        self.size.init_tagged(Smi::new(config.size as i64).into());
-        self.align.init_tagged(Smi::new(config.align as i64).into());
-        self.flags.init_tagged(Smi::new(config.flags as i64).into());
-        self.cif.init_tagged(Smi::new(config.cif as i64).into());
-        self.len.init_tagged(Smi::new(config.len as i64).into());
-
-        match &config.name {
-            Some(name) => self.name.set(heap, host, name.as_tagged(heap)),
-            None => self.name.clear(heap),
-        }
-        match &config.pointee {
-            Some(pointee) => self.pointee.set(heap, host, pointee.as_tagged(heap)),
-            None => self.pointee.clear(heap),
-        }
-        match &config.element {
-            Some(element) => self.element.set(heap, host, element.as_tagged(heap)),
-            None => self.element.clear(heap),
-        }
-        match &config.fields {
-            Some(fields) => self.fields.set(heap, host, fields.as_tagged(heap)),
-            None => self.fields.clear(heap),
-        }
-        match &config.params {
-            Some(params) => self.params.set(heap, host, params.as_tagged(heap)),
-            None => self.params.clear(heap),
-        }
-        match &config.result {
-            Some(result) => self.result.set(heap, host, result.as_tagged(heap)),
-            None => self.result.clear(heap),
-        }
+        self.name
+            .set(heap, &*self, config.name.map(|n| n.get(heap)));
+        self.pointee
+            .set(heap, &*self, config.pointee.map(|p| p.get(heap)));
+        self.element
+            .set(heap, &*self, config.element.map(|e| e.get(heap)));
+        self.fields
+            .set(heap, &*self, config.fields.map(|f| f.get(heap)));
+        self.params
+            .set(heap, &*self, config.params.map(|p| p.get(heap)));
+        self.result
+            .set(heap, &*self, config.result.map(|r| r.get(heap)));
         self.value_map.clear(heap);
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
     }
 
     fn layout(&self) -> Layout {
@@ -537,7 +518,7 @@ impl EdgeVisitable for TypeInfo {
         visitor.visit(self.fields.as_raw());
         visitor.visit(self.params.as_raw());
         visitor.visit(self.result.as_raw());
-        visitor.visit(self.value_map.as_raw());
+        visitor.visit_atomic(self.value_map.as_raw());
     }
 }
 

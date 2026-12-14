@@ -1,6 +1,6 @@
 use crate::{
-    Args, ErasedRuntimeState, Errors, Handle, HandleScope, HandleSlice, Heap, Object, Realm,
-    Result, Tagged, ThreadState, Thrown, VM, Value, VmError, api::Runtime,
+    Args, BaseObject, Dynamic, ErasedRuntimeState, Errors, Handle, HandleScope, HandleSlice, Heap,
+    Realm, Result, ThreadState, Thrown, VM, Value, VmError, api::Runtime,
 };
 
 /// Return `Err(Thrown)` after materializing `err`.
@@ -97,28 +97,27 @@ impl<'a> HostCtx<'a> {
         runtime: &'h dyn ErasedRuntimeState,
         heap: &'h mut Heap,
         state: &'h ThreadState,
-        callable: Handle<'_, Value>,
+        callable: Handle<'_, Dynamic>,
         args: HandleSlice<'r>,
-        new_target: Option<Handle<'_, Value>>,
-    ) -> Result<Tagged<'h, Value>> {
+        new_target: Option<Handle<'_, Dynamic>>,
+    ) -> Result<Value<'h>> {
         let scope = state.scope();
-        let Some(callable) = scope.cast::<Object>(heap, callable.as_tagged(heap)) else {
+        let Some(callable) = scope.cast::<BaseObject>(heap, callable.get(heap)) else {
             bail!(heap, state, VmError::NotCallable);
         };
         let new_target = match new_target {
             None => None,
             Some(nt) => {
-                // new.target may be exotic (a constructor proxy)
-                let nt = nt.as_tagged(heap);
+                let nt = nt.get(heap);
                 if !nt.is_strong_ptr() {
                     bail!(heap, state, VmError::NewTargetNotObject);
                 }
                 Some(scope.handle(nt))
             }
         };
-        let is_bound = callable.as_tagged(heap).map(heap).kind().is_bound();
+        let is_bound = callable.get(heap).map(heap).kind().is_bound();
         if is_bound {
-            let forwarded: Vec<Handle<'_, Value>> = (1..args.len())
+            let forwarded: Vec<Handle<'_, Dynamic>> = (1..args.len())
                 .filter_map(|index| args.get(index))
                 .collect();
             return Self::enter_bound(
@@ -134,58 +133,48 @@ impl<'a> HostCtx<'a> {
         vm.execute(runtime, heap, state, callable, args, new_target)
     }
 
-    /// A bound function's `[[Call]]`/`[[Construct]]` (ES 10.4.2): appends
-    /// `args` (the call's arguments, without a receiver) to `[[BoundArguments]]`
-    /// and forwards to `[[BoundTargetFunction]]`. A call uses `[[BoundThis]]`
-    /// as the receiver; a construct replaces `new.target` with the target when
-    /// the bound function itself is being constructed.
     pub fn enter_bound<'h>(
         vm: &'h VM,
         runtime: &'h dyn ErasedRuntimeState,
         heap: &'h mut Heap,
         state: &'h ThreadState,
-        bound: Handle<'_, Value>,
-        args: &[Handle<'_, Value>],
-        new_target: Option<Handle<'_, Value>>,
-    ) -> Result<Tagged<'h, Value>> {
+        bound: Handle<'_, Dynamic>,
+        args: &[Handle<'_, Dynamic>],
+        new_target: Option<Handle<'_, Dynamic>>,
+    ) -> Result<Value<'h>> {
         state.handle_scope(|scope| {
-            let Some(function) = bound.as_tagged(heap).as_heap_object() else {
+            let Some(function) = bound.get(heap).get_as::<BaseObject>(heap) else {
                 bail!(heap, state, VmError::NotCallable);
             };
             let slots = function.slots(heap);
             let target = scope.handle(slots.at(heap, 0));
             let bound_this = scope.handle(slots.at(heap, 1));
             let bound_args = scope.handle(slots.at(heap, 2));
-            let mut combined: Vec<Handle<'_, Value>> = Vec::new();
-            if let Some(arguments) = bound_args.as_tagged(heap).as_heap_object() {
-                for index in 0..arguments.as_ref().length() {
-                    if let Some(argument) = arguments.as_ref().element_value(heap, index) {
+            let mut combined: Vec<Handle<'_, Dynamic>> = Vec::new();
+            if let Some(arguments) = bound_args.get(heap).get_as::<BaseObject>(heap) {
+                for index in 0..arguments.length() {
+                    if let Some(argument) = arguments.element_value(heap, index) {
                         combined.push(scope.handle(argument));
                     }
                 }
             }
             for arg in args {
-                combined.push(scope.handle(arg.as_tagged(heap)));
+                combined.push(scope.handle(arg.get(heap)));
             }
             match new_target {
                 None => {
                     combined.insert(0, bound_this);
-                    let staged = scope.stage(
-                        &combined
-                            .iter()
-                            .map(|arg| arg.as_tagged(heap))
-                            .collect::<Vec<_>>(),
-                    );
+                    let staged =
+                        scope.stage(&combined.iter().map(|arg| arg.get(heap)).collect::<Vec<_>>());
                     Self::enter(vm, runtime, heap, state, target, staged, None)
                 }
                 Some(new_target) => {
-                    let new_target =
-                        scope.handle(if new_target.as_tagged(heap) == bound.as_tagged(heap) {
-                            target.as_tagged(heap)
-                        } else {
-                            new_target.as_tagged(heap)
-                        });
-                    Object::construct_forward(vm, heap, state, target, &combined, new_target)
+                    let new_target = scope.handle(if new_target.get(heap) == bound.get(heap) {
+                        target.get(heap)
+                    } else {
+                        new_target.get(heap)
+                    });
+                    BaseObject::construct_forward(vm, heap, state, target, &combined, new_target)
                 }
             }
         })
@@ -193,25 +182,19 @@ impl<'a> HostCtx<'a> {
 }
 
 /// Values a call supplies beyond its argument list.
-///
-/// `receiver` is always present (undefiened if not explicit)
-/// `callee` is `None` for internal registry calls and native accessors
 #[derive(Copy, Clone)]
 pub struct CallInfo<'a> {
-    /// function object whose `[[Call]]`/`[[Construct]]` is running.
-    pub callee: Option<Handle<'a, Value>>,
-    /// `this`, or the undefined root when the call has no receiver.
-    pub receiver: Handle<'a, Value>,
-    /// `new.target` for `[[Construct]]`.
-    pub new_target: Option<Handle<'a, Value>>,
+    pub callee: Option<Handle<'a, Dynamic>>,
+    pub receiver: Handle<'a, Dynamic>,
+    pub new_target: Option<Handle<'a, Dynamic>>,
 }
 
 impl<'a> CallInfo<'a> {
     #[inline(always)]
     pub fn new(
-        callee: Option<Handle<'a, Value>>,
-        receiver: Handle<'a, Value>,
-        new_target: Option<Handle<'a, Value>>,
+        callee: Option<Handle<'a, Dynamic>>,
+        receiver: Handle<'a, Dynamic>,
+        new_target: Option<Handle<'a, Dynamic>>,
     ) -> Self {
         Self {
             callee,
@@ -220,7 +203,8 @@ impl<'a> CallInfo<'a> {
         }
     }
 }
-pub type NativeFn = for<'a, 'i> fn(HostCtx<'a>, CallInfo<'i>, Args) -> Result<Tagged<'a, Value>>;
+
+pub type NativeFn = for<'h, 'i> fn(HostCtx<'h>, CallInfo<'i>, Args) -> Result<Value<'h>>;
 
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NativeIndex(pub usize);
@@ -305,7 +289,7 @@ impl Default for NativeRegistry {
 
 /// The current (calling) frame's context: `CallNative` runs in place, so
 /// the interpreter's cache still holds the frame executing the call.
-pub fn frame_context_value<'a>(state: &ThreadState, heap: &'a Heap) -> Option<Tagged<'a, Value>> {
+pub fn frame_context_value<'h>(state: &ThreadState, heap: &'h Heap) -> Option<Value<'h>> {
     state
         .is_frame_active()
         .then(|| state.stack.context(heap, state.frame_base()))

@@ -9,11 +9,11 @@ use crate::prototype::Prototype;
 use crate::proxy::Proxy;
 use crate::transition::{Edit, Resolved, Row, Slots, Transition};
 use crate::{
-    AccessorInfo, AccessorPair, Args, CallInfo, DETAILS_CONFIGURABLE, DenseString, ElementsKind,
-    FixedArray, Handle, HandleScope, Heap, HostCtx, Key, LanguageMode, Map, MapKind,
-    NameDictionary, NativeIndex, Object, ObjectKind, PartialDescriptor, PropertyDescriptor, Realm,
-    Result, SetApplied, SlotFlags, SlotName, Smi, Symbol, Tagged, ThreadState, VM, Value, VmError,
-    bail,
+    AccessorInfo, AccessorPair, Args, BaseObject, CallInfo, DETAILS_CONFIGURABLE, DenseString,
+    Dynamic, ElementsKind, FixedArray, Handle, HandleScope, Heap, HeapRef, HostCtx, Key,
+    LanguageMode, Map, MapKind, Name, NameDictionary, NativeIndex, ObjectKind, PartialDescriptor,
+    PropertyDescriptor, Realm, Result, SetApplied, SlotFlags, SlotName, Smi, Symbol, ThreadState,
+    VM, Value, VmError, bail,
 };
 
 pub const MAX_FAST_PROPERTIES: usize = 1024;
@@ -63,16 +63,16 @@ pub enum ParentMode {
 
 #[derive(Clone, Copy)]
 pub struct GetRequest<'s, 'r> {
-    pub holder: Handle<'s, Value>,
-    pub receiver: Handle<'s, Value>,
-    pub key: Handle<'s, Value>,
+    pub holder: Handle<'s, Dynamic>,
+    pub receiver: Handle<'s, Dynamic>,
+    pub key: Handle<'s, Dynamic>,
     pub realm: Option<&'r Realm>,
     pub identity: Option<Handle<'s, Map>>,
     pub on_miss: MissMode,
 }
 
 impl<'s, 'r> GetRequest<'s, 'r> {
-    pub fn new(holder: Handle<'s, Value>, key: Handle<'s, Value>) -> Self {
+    pub fn new(holder: Handle<'s, Dynamic>, key: Handle<'s, Dynamic>) -> Self {
         Self {
             holder,
             receiver: holder,
@@ -86,10 +86,10 @@ impl<'s, 'r> GetRequest<'s, 'r> {
 
 #[derive(Clone, Copy)]
 pub struct SetRequest<'s> {
-    pub start: Handle<'s, Value>,
-    pub receiver: Handle<'s, Value>,
-    pub key: Handle<'s, Value>,
-    pub value: Handle<'s, Value>,
+    pub start: Handle<'s, Dynamic>,
+    pub receiver: Handle<'s, Dynamic>,
+    pub key: Handle<'s, Dynamic>,
+    pub value: Handle<'s, Dynamic>,
     pub semantics: StoreSemantics,
     pub contextual: bool,
     pub mode: LanguageMode,
@@ -97,8 +97,8 @@ pub struct SetRequest<'s> {
 
 #[derive(Clone, Copy)]
 pub struct DefineRequest<'s> {
-    pub target: Handle<'s, Value>,
-    pub key: Handle<'s, Value>,
+    pub target: Handle<'s, Dynamic>,
+    pub key: Handle<'s, Dynamic>,
     pub descriptor: PartialDescriptor<'s>,
 }
 
@@ -109,12 +109,12 @@ pub enum AddOwnOutcome<'s> {
 }
 
 struct DefineTarget<'s> {
-    receiver: Handle<'s, Object>,
+    receiver: Handle<'s, BaseObject>,
     name: Handle<'s, SlotName>,
     current: Option<OwnProperty<'s>>,
 }
 
-impl Object {
+impl BaseObject {
     /// `[[Get]] ( propertyKey, receiver )`
     /// [ES 10.1.8](https://tc39.es/ecma262/#sec-ordinary-object-internal-methods-and-internal-slots-get-p-receiver)
     /// Single-walk property read returning both value and IC feedback.
@@ -124,23 +124,23 @@ impl Object {
         state: &ThreadState,
         scope: &'s HandleScope<'_>,
         req: GetRequest<'_, '_>,
-    ) -> Result<(Handle<'s, Value>, LoadFeedback<'s>)> {
-        if req.holder.as_tagged(heap).is_nullish(heap) {
+    ) -> Result<(Handle<'s, Dynamic>, LoadFeedback<'s>)> {
+        if req.holder.get(heap).is_nullish(heap) {
             bail!(heap, state, VmError::CannotReadPropertyOfNullish);
         }
         let hit = Lookup::find_value(
             heap,
-            req.holder.as_tagged(heap),
-            req.key.as_tagged(heap),
+            req.holder.get(heap),
+            req.key.get(heap),
             LookupMode::Chain { realm: req.realm },
         );
         let feedback = req.identity.map_or(LoadFeedback::Slow, |id| {
             LoadFeedback::from_hit(
                 heap,
                 scope,
-                req.receiver.as_tagged(heap),
-                id.as_tagged(heap),
-                req.key.as_tagged(heap).as_name(),
+                req.receiver.get(heap),
+                id.get(heap),
+                req.key.get(heap).as_name(),
                 &hit,
             )
         });
@@ -151,7 +151,7 @@ impl Object {
                 MissMode::Throw => {
                     let text = req
                         .key
-                        .as_tagged(heap)
+                        .get(heap)
                         .get_as::<DenseString>(heap)
                         .map(|s| s.to_rust_string(heap))
                         .unwrap_or_default();
@@ -181,10 +181,10 @@ impl Object {
             }) => {
                 let undefined = heap.known().undefined.get_handle(heap, scope).erase();
                 let getter = scope.handle(pair.get.get(heap));
-                if getter.as_tagged(heap) == undefined.as_tagged(heap) {
+                if getter.get(heap) == undefined.get(heap) {
                     undefined
                 } else {
-                    let args = scope.stage(&[req.receiver.as_tagged(heap)]);
+                    let args = scope.stage(&[req.receiver.get(heap)]);
                     scope.handle(HostCtx::enter(
                         vm,
                         state.runtime(vm, heap),
@@ -215,18 +215,14 @@ impl Object {
         heap: &'h mut Heap,
         state: &'h ThreadState,
         req: GetRequest<'_, '_>,
-    ) -> Result<Tagged<'h, Value>> {
+    ) -> Result<Value<'h>> {
         state.handle_scope(|scope| {
             let (value, _) = Self::get_property_with_feedback(vm, heap, state, &scope, req)?;
-            Ok(value.as_tagged(heap))
+            Ok(value.get(heap))
         })
     }
 
-    pub fn get_data_property<'h>(
-        heap: &'h Heap,
-        start: Tagged<'h, Value>,
-        key: Tagged<'h, Value>,
-    ) -> Tagged<'h, Value> {
+    pub fn get_data_property<'h>(heap: &'h Heap, start: Value<'h>, key: Value<'h>) -> Value<'h> {
         match Lookup::find_value(heap, start, key, LookupMode::Chain { realm: None }) {
             Hit::Parent { value, .. }
             | Hit::Property(PropertyHit {
@@ -237,7 +233,7 @@ impl Object {
                 holder,
                 kind: PropertyKind::Native(_),
                 ..
-            }) => ExoticOps::for_object(heap, holder)
+            }) => ExoticOps::for_object(heap, holder.upcast())
                 .read_native_value
                 .and_then(|read| read(heap, holder, key.as_name()))
                 .unwrap_or_else(|| heap.known().undefined.get(heap).erase()),
@@ -255,22 +251,19 @@ impl Object {
         scope: &'s HandleScope<'_>,
         req: SetRequest<'_>,
     ) -> Result<StoreOutcome<'s>> {
-        if req.receiver.as_tagged(heap).is_nullish(heap) {
+        if req.receiver.get(heap).is_nullish(heap) {
             bail!(heap, state, VmError::CannotSetPropertyOfNullish);
         }
         let slow = |applied| StoreOutcome {
             applied,
             feedback: StoreFeedback::Slow,
         };
-        let receiver_is_object = req.receiver.as_tagged(heap).is_object(heap);
-        let same_origin = req
-            .start
-            .as_tagged(heap)
-            .ptr_eq(req.receiver.as_tagged(heap));
+        let receiver_is_object = req.receiver.get(heap).is_object(heap);
+        let same_origin = req.start.get(heap).ptr_eq(req.receiver.get(heap));
         let hit = Lookup::find_value(
             heap,
-            req.start.as_tagged(heap),
-            req.key.as_tagged(heap),
+            req.start.get(heap),
+            req.key.get(heap),
             LookupMode::Chain { realm: None },
         );
         let outcome = match hit {
@@ -289,7 +282,7 @@ impl Object {
                     let setter = scope.handle(pair.set.get(heap));
                     let pair_h = matches!(p.location, PropertyLocation::MapSlot { .. })
                         .then(|| scope.handle(pair));
-                    let own = p.holder.erase().ptr_eq(req.receiver.as_tagged(heap));
+                    let own = p.holder.erase().ptr_eq(req.receiver.get(heap));
                     let applied =
                         run_setter(vm, heap, state, scope, req.receiver, req.value, setter)?;
                     StoreOutcome {
@@ -300,7 +293,7 @@ impl Object {
                     }
                 }
                 PropertyKind::Native(info) => {
-                    let own = p.holder.erase().ptr_eq(req.receiver.as_tagged(heap));
+                    let own = p.holder.erase().ptr_eq(req.receiver.get(heap));
                     if !own {
                         if !receiver_is_object {
                             slow(SetApplied::Rejected)
@@ -335,7 +328,7 @@ impl Object {
                     }
                 }
                 PropertyKind::Data(_) => {
-                    let receiver = req.receiver.as_tagged(heap);
+                    let receiver = req.receiver.get(heap);
                     let own = p.holder.erase().ptr_eq(receiver);
                     if !p.flags.is_writable() || !receiver_is_object {
                         slow(SetApplied::Rejected)
@@ -347,8 +340,8 @@ impl Object {
                                 let offset = offset as usize;
                                 p.holder.slot(heap, offset).set(
                                     heap,
-                                    p.holder.erase(),
-                                    req.value.as_tagged(heap),
+                                    p.holder,
+                                    req.value.get(heap),
                                 );
                                 StoreOutcome {
                                     applied: SetApplied::Done,
@@ -367,7 +360,7 @@ impl Object {
                                 dict.set_entry(
                                     heap,
                                     entry,
-                                    req.value.as_tagged(heap),
+                                    req.value.get(heap),
                                     dict.details_at(heap, entry),
                                 );
                                 slow(SetApplied::Done)
@@ -375,13 +368,16 @@ impl Object {
                             PropertyLocation::Element(index) => {
                                 if own
                                     && let Some(on_set) =
-                                        ExoticOps::for_object(heap, p.holder).on_element_set
+                                        ExoticOps::for_object(heap, p.holder.upcast())
+                                            .on_element_set
                                 {
-                                    on_set(heap, p.holder, index, req.value.as_tagged(heap));
+                                    on_set(heap, p.holder, index, req.value.get(heap));
                                 }
                                 let holder = scope.handle(p.holder);
-                                let value = scope.handle(req.value.as_tagged(heap));
-                                Object::store_array_element(heap, scope, &holder, index, &value);
+                                let value = scope.handle(req.value.get(heap));
+                                BaseObject::store_array_element(
+                                    heap, scope, &holder, index, &value,
+                                );
                                 slow(SetApplied::Done)
                             }
                         }
@@ -389,7 +385,7 @@ impl Object {
                 }
             },
             Hit::Parent { holder, slot, .. } => {
-                if holder.erase().ptr_eq(req.receiver.as_tagged(heap)) {
+                if holder.erase().ptr_eq(req.receiver.get(heap)) {
                     let pairs = holder
                         .map(heap)
                         .prototype
@@ -398,7 +394,7 @@ impl Object {
                         .expect("parent hit implies a parent list");
                     pairs
                         .element_slot(slot)
-                        .set(heap, pairs.erase(), req.value.as_tagged(heap));
+                        .set(heap, pairs, req.value.get(heap));
                     slow(SetApplied::Done)
                 } else if receiver_is_object {
                     define_missing(vm, heap, state, scope, req, same_origin)?
@@ -414,7 +410,7 @@ impl Object {
                         && req.mode.is_strict()
                         && req
                             .receiver
-                            .as_tagged(heap)
+                            .get(heap)
                             .ptr_eq(vm.known().global_object.get(heap).erase())
                     {
                         bail!(heap, state, VmError::UninitializedVariable);
@@ -446,17 +442,17 @@ impl Object {
         vm: &VM,
         heap: &mut Heap,
         state: &ThreadState,
-        start: Handle<'_, Value>,
-        key: Handle<'_, Value>,
+        start: Handle<'_, Dynamic>,
+        key: Handle<'_, Dynamic>,
     ) -> Result<bool> {
         state.handle_scope(|scope| {
-            if start.as_tagged(heap).is_nullish(heap) {
+            if start.get(heap).is_nullish(heap) {
                 bail!(heap, state, VmError::CannotCheckPropertyOfNullish);
             }
             match Lookup::find_value(
                 heap,
-                start.as_tagged(heap),
-                key.as_tagged(heap),
+                start.get(heap),
+                key.get(heap),
                 LookupMode::Chain { realm: None },
             ) {
                 Hit::Proxy(proxy) => {
@@ -478,13 +474,13 @@ impl Object {
         heap: &mut Heap,
         state: &ThreadState,
         scope: &'s HandleScope<'_>,
-        obj: Handle<'_, Value>,
-        key: Handle<'_, Value>,
+        obj: Handle<'_, Dynamic>,
+        key: Handle<'_, Dynamic>,
     ) -> Result<Option<PropertyDescriptor<'s>>> {
-        if obj.as_tagged(heap).is_nullish(heap) {
+        if obj.get(heap).is_nullish(heap) {
             bail!(heap, state, VmError::CannotGetPropertyOfNullish);
         }
-        (ExoticOps::for_value(heap, obj.as_tagged(heap)).get_own_property)(
+        (ExoticOps::for_value(heap, obj.get(heap)).get_own_property)(
             vm, heap, state, scope, obj, key,
         )
     }
@@ -498,9 +494,9 @@ impl Object {
         heap: &mut Heap,
         state: &ThreadState,
         scope: &'s HandleScope<'_>,
-        target: Handle<'_, Value>,
-    ) -> Result<Vec<Handle<'s, Value>>> {
-        (ExoticOps::for_value(heap, target.as_tagged(heap)).own_property_keys)(
+        target: Handle<'_, Dynamic>,
+    ) -> Result<Vec<Handle<'s, Dynamic>>> {
+        (ExoticOps::for_value(heap, target.get(heap)).own_property_keys)(
             vm, heap, state, scope, target,
         )
     }
@@ -508,8 +504,8 @@ impl Object {
     pub fn get_own_property_ordinary<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
-        receiver: Handle<'_, Value>,
-        key: Handle<'_, Value>,
+        receiver: Handle<'_, Dynamic>,
+        key: Handle<'_, Dynamic>,
     ) -> Option<PropertyDescriptor<'s>> {
         own_property_located(heap, scope, receiver, key).map(|p| p.desc)
     }
@@ -519,13 +515,13 @@ impl Object {
     pub fn add_own_property<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
-        receiver: Handle<'_, Object>,
+        receiver: Handle<'_, BaseObject>,
         name: Handle<'s, SlotName>,
         desc: PropertyDescriptor<'s>,
     ) -> AddOwnOutcome<'s> {
-        if let Some(Key::Element(i)) = name.as_tagged(heap).erase().classify_key(heap) {
-            let obj = receiver.as_tagged(heap);
-            let can_add = ExoticOps::for_object(heap, obj)
+        if let Some(Key::Element(i)) = name.get(heap).erase().classify_key(heap) {
+            let obj = receiver.get(heap);
+            let can_add = ExoticOps::for_object(heap, obj.upcast())
                 .can_add_element
                 .is_none_or(|check| check(heap, obj, i));
             let absent = Self::element_own_descriptor(heap, scope, obj, i).is_none();
@@ -538,12 +534,12 @@ impl Object {
                 AddOwnOutcome::Rejected
             };
         }
-        let obj = receiver.as_tagged(heap);
+        let obj = receiver.get(heap);
         if !obj.map(heap).kind().is_extendable() {
             return AddOwnOutcome::Rejected;
         }
         let strings = &heap.known().strings;
-        let name_word = name.as_tagged(heap).erase();
+        let name_word = name.get(heap).erase();
         if name_word.ptr_eq(strings.index_get.get(heap).erase())
             || name_word.ptr_eq(strings.index_set.get(heap).erase())
         {
@@ -562,12 +558,12 @@ impl Object {
             });
         if should_migrate {
             let old_map = NameDictionary::migrate_object(heap, scope, receiver);
-            Prototype::invalidate(heap, old_map.as_tagged(heap), MapKind::NONE);
+            Prototype::invalidate(heap, old_map.get(heap), MapKind::NONE);
         }
-        if receiver.as_tagged(heap).is_slow_properties(heap) {
+        if receiver.get(heap).is_slow_properties(heap) {
             let dict = scope.handle(
                 receiver
-                    .as_tagged(heap)
+                    .get(heap)
                     .property_dictionary(heap)
                     .expect("slow receiver has a property dictionary"),
             );
@@ -579,13 +575,13 @@ impl Object {
             };
             let table =
                 NameDictionary::insert(heap, scope, &dict, name, value, desc.flags().bits() as i64);
-            if table.as_tagged(heap) != dict.as_tagged(heap) {
+            if table.get(heap) != dict.get(heap) {
                 receiver
-                    .as_tagged(heap)
+                    .get(heap)
                     .slots(heap)
-                    .set(heap, 0, table.as_tagged(heap).erase());
+                    .set(heap, 0, table.get(heap).erase());
             }
-            Prototype::invalidate(heap, receiver.as_tagged(heap).map(heap), MapKind::NONE);
+            Prototype::invalidate(heap, receiver.get(heap).map(heap), MapKind::NONE);
             return AddOwnOutcome::AddedSlowOrElement;
         }
         let flags = desc.flags();
@@ -617,7 +613,7 @@ impl Object {
         scope: &'s HandleScope<'_>,
         req: DefineRequest<'s>,
     ) -> Result<bool> {
-        (ExoticOps::for_value(heap, req.target.as_tagged(heap)).define_own_property)(
+        (ExoticOps::for_value(heap, req.target.get(heap)).define_own_property)(
             vm, heap, state, scope, req,
         )
     }
@@ -641,12 +637,12 @@ impl Object {
     pub fn define_own_property_ordinary<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
-        receiver: Handle<'_, Object>,
+        receiver: Handle<'_, BaseObject>,
         name: Handle<'s, SlotName>,
         desc: PropertyDescriptor<'s>,
     ) -> bool {
-        let receiver_val = scope.handle(receiver.as_tagged(heap).erase());
-        let name_val = scope.handle(name.as_tagged(heap).erase());
+        let receiver_val = scope.handle(receiver.get(heap).erase());
+        let name_val = scope.handle(name.get(heap).erase());
         let current = own_property_located(heap, scope, receiver_val, name_val);
         let partial = PartialDescriptor::from(&desc);
         define_own_apply(
@@ -668,11 +664,11 @@ impl Object {
         vm: &VM,
         heap: &mut Heap,
         state: &ThreadState,
-        target: Handle<'_, Value>,
-        key: Handle<'_, Value>,
+        target: Handle<'_, Dynamic>,
+        key: Handle<'_, Dynamic>,
     ) -> Result<bool> {
         state.handle_scope(|scope| {
-            let raw = target.as_tagged(heap);
+            let raw = target.get(heap);
             if raw.is_nullish(heap) {
                 bail!(heap, state, VmError::CannotDeletePropertyOfNullish);
             }
@@ -685,15 +681,15 @@ impl Object {
         heap: &mut Heap,
         state: &ThreadState,
         scope: &HandleScope<'_>,
-        receiver: Handle<'_, Object>,
-        key: Handle<'_, Value>,
+        receiver: Handle<'_, BaseObject>,
+        key: Handle<'_, Dynamic>,
     ) -> Result<bool> {
-        let Some(classified) = key.as_tagged(heap).classify_key(heap) else {
+        let Some(classified) = key.get(heap).classify_key(heap) else {
             bail!(heap, state, VmError::InvalidPropertyKey);
         };
         match classified {
             Key::Element(i) => {
-                let obj = receiver.as_tagged(heap);
+                let obj = receiver.get(heap);
                 if let Some(dict) = obj.element_dictionary(heap) {
                     if let Some(entry) = dict.find(heap, i) {
                         if dict.details_at(heap, entry) & DETAILS_CONFIGURABLE == 0 {
@@ -709,16 +705,17 @@ impl Object {
                 {
                     elements.set(heap, i, heap.known().the_hole.get(heap).erase());
                     Self::promote_elements(heap, scope, receiver, ElementsKind::Holey);
-                    Prototype::invalidate(heap, receiver.as_tagged(heap).map(heap), MapKind::NONE);
+                    Prototype::invalidate(heap, receiver.get(heap).map(heap), MapKind::NONE);
                 }
-                let obj = receiver.as_tagged(heap);
-                if let Some(on_delete) = ExoticOps::for_object(heap, obj).on_element_delete {
+                let obj = receiver.get(heap);
+                if let Some(on_delete) = ExoticOps::for_object(heap, obj.upcast()).on_element_delete
+                {
                     on_delete(heap, obj, i);
                 }
                 Ok(true)
             }
             Key::Name(name) => {
-                let obj = receiver.as_tagged(heap);
+                let obj = receiver.get(heap);
                 if let Some(dict) = obj.property_dictionary(heap) {
                     let Some(entry) = dict.find(heap, name) else {
                         return Ok(true);
@@ -731,10 +728,7 @@ impl Object {
                     return Ok(true);
                 }
                 let map = obj.map(heap);
-                let Some(index) = map
-                    .descriptors()
-                    .iter()
-                    .position(|d| d.name(heap).ptr_eq(name))
+                let Some(index) = map.descriptors().iter().position(|d| d.name(heap) == name)
                 else {
                     return Ok(true);
                 };
@@ -761,10 +755,10 @@ impl Object {
         vm: &VM,
         heap: &mut Heap,
         state: &ThreadState,
-        target: Handle<'_, Value>,
+        target: Handle<'_, Dynamic>,
     ) -> Result<bool> {
         state.handle_scope(|scope| {
-            (ExoticOps::for_value(heap, target.as_tagged(heap)).is_extendable)(
+            (ExoticOps::for_value(heap, target.get(heap)).is_extendable)(
                 vm, heap, state, &scope, target,
             )
         })
@@ -777,10 +771,10 @@ impl Object {
         vm: &VM,
         heap: &mut Heap,
         state: &ThreadState,
-        target: Handle<'_, Value>,
+        target: Handle<'_, Dynamic>,
     ) -> Result<bool> {
         state.handle_scope(|scope| {
-            (ExoticOps::for_value(heap, target.as_tagged(heap)).prevent_extensions)(
+            (ExoticOps::for_value(heap, target.get(heap)).prevent_extensions)(
                 vm, heap, state, &scope, target,
             )
         })
@@ -789,9 +783,9 @@ impl Object {
     pub fn prevent_extensions_ordinary(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
-        receiver: Handle<'_, Object>,
+        receiver: Handle<'_, BaseObject>,
     ) {
-        if receiver.as_tagged(heap).map(heap).kind().is_extendable() {
+        if receiver.get(heap).map(heap).kind().is_extendable() {
             Transition::apply_edit(
                 heap,
                 scope,
@@ -806,10 +800,10 @@ impl Object {
     pub fn promote_elements(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
-        receiver: Handle<'_, Object>,
+        receiver: Handle<'_, BaseObject>,
         elements: ElementsKind,
     ) {
-        if receiver.as_tagged(heap).map(heap).kind().elements() == elements {
+        if receiver.get(heap).map(heap).kind().elements() == elements {
             return;
         }
         Transition::apply_edit(
@@ -830,9 +824,9 @@ impl Object {
         heap: &mut Heap,
         state: &ThreadState,
         scope: &'s HandleScope<'_>,
-        value: Handle<'_, Value>,
-    ) -> Result<Handle<'s, Value>> {
-        let raw = value.as_tagged(heap);
+        value: Handle<'_, Dynamic>,
+    ) -> Result<Handle<'s, Dynamic>> {
+        let raw = value.get(heap);
         if let Some(proto) = raw.primitive_prototype(heap) {
             return Ok(scope.handle(proto));
         }
@@ -849,11 +843,11 @@ impl Object {
         vm: &VM,
         heap: &mut Heap,
         state: &ThreadState,
-        target: Handle<'_, Value>,
-        proto: Handle<'_, Value>,
+        target: Handle<'_, Dynamic>,
+        proto: Handle<'_, Dynamic>,
     ) -> Result<bool> {
         state.handle_scope(|scope| {
-            (ExoticOps::for_value(heap, target.as_tagged(heap)).set_prototype_of)(
+            (ExoticOps::for_value(heap, target.get(heap)).set_prototype_of)(
                 vm, heap, state, &scope, target, proto,
             )
         })
@@ -863,8 +857,8 @@ impl Object {
     pub fn set_prototype_ordinary(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
-        receiver: Handle<'_, Object>,
-        proto: Handle<'_, Value>,
+        receiver: Handle<'_, BaseObject>,
+        proto: Handle<'_, Dynamic>,
     ) -> core::result::Result<(), VmError> {
         set_prototype_checked(heap, scope, receiver, proto, true)
     }
@@ -874,19 +868,19 @@ impl Object {
         vm: &VM,
         heap: &mut Heap,
         state: &ThreadState,
-        receiver: Handle<'_, Object>,
+        receiver: Handle<'_, BaseObject>,
         name: Handle<'_, SlotName>,
-        value: Handle<'_, Value>,
+        value: Handle<'_, Dynamic>,
         mode: ParentMode,
     ) -> Result<()> {
         state.handle_scope(|scope| {
-            let receiver = scope.handle(receiver.as_tagged(heap));
-            let name = scope.handle(name.as_tagged(heap));
-            let value = scope.handle(value.as_tagged(heap));
-            if !receiver.as_tagged(heap).map(heap).kind().is_extendable() {
+            let receiver = scope.handle(receiver.get(heap));
+            let name = scope.handle(name.get(heap));
+            let value = scope.handle(value.get(heap));
+            if !receiver.get(heap).map(heap).kind().is_extendable() {
                 bail!(heap, state, VmError::NotExtensible);
             }
-            if let Some(Key::Element(i)) = name.as_tagged(heap).erase().classify_key(heap) {
+            if let Some(Key::Element(i)) = name.get(heap).erase().classify_key(heap) {
                 Self::define_element(
                     heap,
                     &scope,
@@ -898,15 +892,15 @@ impl Object {
                 return Ok(());
             }
             let preserve_existing = match mode {
-                ParentMode::Default => receiver.as_tagged(heap).map(heap).kind().is_callable(),
+                ParentMode::Default => receiver.get(heap).map(heap).kind().is_callable(),
                 ParentMode::Preserve | ParentMode::PreserveUncached => true,
             };
             let cache_transition = !matches!(mode, ParentMode::PreserveUncached);
-            let mut pairs: Vec<Handle<'_, Value>> = Vec::new();
-            let next_name = name.as_tagged(heap).erase();
+            let mut pairs: Vec<Handle<'_, Dynamic>> = Vec::new();
+            let next_name = name.get(heap).erase();
             let mut replaced = false;
-            let base = scope.handle(receiver.as_tagged(heap).prototype(heap));
-            if let Some(existing) = base.as_tagged(heap).get_as::<FixedArray>(heap) {
+            let base = scope.handle(receiver.get(heap).prototype(heap));
+            if let Some(existing) = base.get(heap).get_as::<FixedArray>(heap) {
                 let mut i = 0;
                 while i < existing.len() {
                     let existing_name = existing.at(heap, i);
@@ -920,7 +914,7 @@ impl Object {
                     }
                     i += 2;
                 }
-            } else if preserve_existing && base.as_tagged(heap).as_heap_object().is_some() {
+            } else if preserve_existing && base.get(heap).as_object().is_some() {
                 let label = vm.interner().intern_str(heap, &scope, "[[Prototype]]");
                 pairs.push(label.erase());
                 pairs.push(base);
@@ -947,15 +941,10 @@ impl Object {
 fn own_property_located<'s>(
     heap: &mut Heap,
     scope: &'s HandleScope<'_>,
-    receiver: Handle<'_, Value>,
-    key: Handle<'_, Value>,
+    receiver: Handle<'_, Dynamic>,
+    key: Handle<'_, Dynamic>,
 ) -> Option<OwnProperty<'s>> {
-    let hit = Lookup::find_value(
-        heap,
-        receiver.as_tagged(heap),
-        key.as_tagged(heap),
-        LookupMode::Own,
-    );
+    let hit = Lookup::find_value(heap, receiver.get(heap), key.get(heap), LookupMode::Own);
     let (desc, location) = match hit {
         Hit::Property(p) => {
             let loc = match p.location {
@@ -985,10 +974,10 @@ fn own_property_located<'s>(
                     Some(loc),
                 ),
                 PropertyKind::Native(info) => {
-                    let value = ExoticOps::for_object(heap, p.holder).read_native_value?(
+                    let value = ExoticOps::for_object(heap, p.holder.upcast()).read_native_value?(
                         heap,
                         p.holder,
-                        key.as_tagged(heap).as_name(),
+                        key.get(heap).as_name(),
                     )?;
                     let OwnPropertyLocation::MapSlot(index) = loc else {
                         unreachable!("native accessor lives in a map slot");
@@ -1037,10 +1026,10 @@ pub fn ordinary_get_own_property<'s>(
     heap: &mut Heap,
     _state: &ThreadState,
     scope: &'s HandleScope<'_>,
-    obj: Handle<'_, Value>,
-    key: Handle<'_, Value>,
+    obj: Handle<'_, Dynamic>,
+    key: Handle<'_, Dynamic>,
 ) -> Result<Option<PropertyDescriptor<'s>>> {
-    Ok(Object::get_own_property_ordinary(heap, scope, obj, key))
+    Ok(BaseObject::get_own_property_ordinary(heap, scope, obj, key))
 }
 
 pub fn ordinary_define_own_property<'s>(
@@ -1050,15 +1039,15 @@ pub fn ordinary_define_own_property<'s>(
     scope: &'s HandleScope<'_>,
     req: DefineRequest<'s>,
 ) -> Result<bool> {
-    let raw = req.target.as_tagged(heap);
-    let Some(receiver) = scope.cast::<Object>(heap, raw) else {
+    let raw = req.target.get(heap);
+    let Some(receiver) = scope.cast::<BaseObject>(heap, raw) else {
         if raw.is_primitive(heap) {
             bail!(heap, state, VmError::CannotDefineOnPrimitive);
         }
         return Ok(false);
     };
     let current = own_property_located(heap, scope, req.target, req.key);
-    let slot_name = scope.handle(req.key.as_tagged(heap).as_name());
+    let slot_name = scope.handle(req.key.get(heap).as_name());
     Ok(define_own_apply(
         heap,
         scope,
@@ -1076,13 +1065,13 @@ pub fn ordinary_delete_property(
     heap: &mut Heap,
     state: &ThreadState,
     scope: &HandleScope<'_>,
-    target: Handle<'_, Value>,
-    key: Handle<'_, Value>,
+    target: Handle<'_, Dynamic>,
+    key: Handle<'_, Dynamic>,
 ) -> Result<bool> {
-    let Some(receiver) = scope.cast::<Object>(heap, target.as_tagged(heap)) else {
+    let Some(receiver) = scope.cast::<BaseObject>(heap, target.get(heap)) else {
         return Ok(true);
     };
-    Object::delete_own_property(vm, heap, state, scope, receiver, key)
+    BaseObject::delete_own_property(vm, heap, state, scope, receiver, key)
 }
 
 pub fn ordinary_own_property_keys<'s>(
@@ -1090,14 +1079,14 @@ pub fn ordinary_own_property_keys<'s>(
     heap: &mut Heap,
     _state: &ThreadState,
     scope: &'s HandleScope<'_>,
-    target: Handle<'_, Value>,
-) -> Result<Vec<Handle<'s, Value>>> {
+    target: Handle<'_, Dynamic>,
+) -> Result<Vec<Handle<'s, Dynamic>>> {
     let mut keys = Vec::new();
-    let Some(object) = target.as_tagged(heap).as_heap_object() else {
+    let Some(object) = target.get(heap).get_as::<BaseObject>(heap) else {
         return Ok(keys);
     };
     for index in object.element_keys(heap) {
-        keys.push(scope.handle(Smi::new(index as i64).into_tagged()));
+        keys.push(scope.handle(Smi::new(index as i64).into_value()));
     }
     collect_ordinary_named_keys(heap, scope, object, false, &mut keys);
     Ok(keys)
@@ -1106,27 +1095,26 @@ pub fn ordinary_own_property_keys<'s>(
 pub fn collect_ordinary_named_keys<'s>(
     heap: &Heap,
     scope: &'s HandleScope<'_>,
-    object: Tagged<'_, Object>,
+    object: HeapRef<'_, BaseObject>,
     skip_length: bool,
-    keys: &mut Vec<Handle<'s, Value>>,
+    keys: &mut Vec<Handle<'s, Dynamic>>,
 ) {
     let length_sym = heap.known().strings.length.get(heap).erase();
-    let push_name =
-        |name: Tagged<'_, SlotName>, symbols: bool, keys: &mut Vec<Handle<'s, Value>>| {
-            let word = name.erase();
-            if word.get_as::<Symbol>(heap).is_some() != symbols {
-                return;
-            }
-            if skip_length && word.ptr_eq(length_sym) {
-                return;
-            }
-            if matches!(word.classify_key(heap), Some(Key::Element(_))) {
-                return;
-            }
-            keys.push(scope.handle(word));
-        };
+    let push_name = |name: Name<'_>, symbols: bool, keys: &mut Vec<Handle<'s, Dynamic>>| {
+        let word = name.erase();
+        if word.get_as::<Symbol>(heap).is_some() != symbols {
+            return;
+        }
+        if skip_length && word.ptr_eq(length_sym) {
+            return;
+        }
+        if matches!(word.classify_key(heap), Some(Key::Element(_))) {
+            return;
+        }
+        keys.push(scope.handle(word));
+    };
     if let Some(dict) = object.property_dictionary(heap) {
-        let mut entries: Vec<(usize, Tagged<'_, SlotName>)> = Vec::new();
+        let mut entries: Vec<(usize, Name<'_>)> = Vec::new();
         dict.for_each_entry(heap, |name, _, _, order| entries.push((order, name)));
         entries.sort_unstable_by_key(|(order, _)| *order);
         for symbols in [false, true] {
@@ -1148,11 +1136,11 @@ pub fn ordinary_is_extendable(
     heap: &mut Heap,
     _state: &ThreadState,
     _scope: &HandleScope<'_>,
-    target: Handle<'_, Value>,
+    target: Handle<'_, Dynamic>,
 ) -> Result<bool> {
     Ok(target
-        .as_tagged(heap)
-        .as_heap_object()
+        .get(heap)
+        .as_object()
         .is_some_and(|o| o.map(heap).kind().is_extendable()))
 }
 
@@ -1161,14 +1149,14 @@ pub fn ordinary_prevent_extensions(
     heap: &mut Heap,
     state: &ThreadState,
     scope: &HandleScope<'_>,
-    target: Handle<'_, Value>,
+    target: Handle<'_, Dynamic>,
 ) -> Result<bool> {
-    let raw = target.as_tagged(heap);
-    if let Some(receiver) = scope.cast::<Object>(heap, raw) {
-        Object::prevent_extensions_ordinary(heap, scope, receiver);
+    let raw = target.get(heap);
+    if let Some(receiver) = scope.cast::<BaseObject>(heap, raw) {
+        BaseObject::prevent_extensions_ordinary(heap, scope, receiver);
         return Ok(true);
     }
-    let Some(obj) = raw.as_heap_object() else {
+    let Some(obj) = raw.as_object() else {
         bail!(heap, state, VmError::PreventExtensionsTargetNotObject);
     };
     Ok(!obj.map(heap).kind().is_extendable())
@@ -1179,21 +1167,22 @@ pub fn ordinary_get_prototype_of<'s>(
     heap: &mut Heap,
     _state: &ThreadState,
     scope: &'s HandleScope<'_>,
-    value: Handle<'_, Value>,
-) -> Result<Handle<'s, Value>> {
+    value: Handle<'_, Dynamic>,
+) -> Result<Handle<'s, Dynamic>> {
     let receiver = value
-        .as_tagged(heap)
-        .as_heap_object()
+        .get(heap)
+        .as_object()
         .expect("[[GetPrototypeOf]] receiver is an object");
-    let proto = if receiver.map(heap).is_multi_parent() {
-        receiver
-            .prototype(heap)
+    let map = receiver.map(heap);
+    let proto = if map.is_multi_parent() {
+        map.prototype
+            .get(heap)
             .get_as::<FixedArray>(heap)
             .filter(|pairs| pairs.len() >= 2)
             .map(|pairs| pairs.at(heap, 1))
             .unwrap_or_else(|| heap.known().null.get(heap).erase())
     } else {
-        receiver.prototype(heap)
+        map.prototype.get(heap)
     };
     Ok(scope.handle(proto))
 }
@@ -1203,10 +1192,10 @@ pub fn ordinary_set_prototype_of(
     heap: &mut Heap,
     state: &ThreadState,
     scope: &HandleScope<'_>,
-    target: Handle<'_, Value>,
-    proto: Handle<'_, Value>,
+    target: Handle<'_, Dynamic>,
+    proto: Handle<'_, Dynamic>,
 ) -> Result<bool> {
-    let Some(receiver) = scope.cast::<Object>(heap, target.as_tagged(heap)) else {
+    let Some(receiver) = scope.cast::<BaseObject>(heap, target.get(heap)) else {
         bail!(heap, state, VmError::PrototypeReceiverNotObject);
     };
     Ok(set_prototype_checked(heap, scope, receiver, proto, true).is_ok())
@@ -1215,18 +1204,18 @@ pub fn ordinary_set_prototype_of(
 fn set_prototype_checked(
     heap: &mut Heap,
     scope: &HandleScope<'_>,
-    receiver: Handle<'_, Object>,
-    proto: Handle<'_, Value>,
+    receiver: Handle<'_, BaseObject>,
+    proto: Handle<'_, Dynamic>,
     cache_transition: bool,
 ) -> core::result::Result<(), VmError> {
-    let proto_word = proto.as_tagged(heap);
+    let proto_word = proto.get(heap);
     let known = heap.known();
     let is_null = proto_word.ptr_eq(known.null.get(heap).erase());
     let is_hole = proto_word.ptr_eq(known.the_hole.get(heap).erase());
     if !is_null && !is_hole && (proto_word.is_primitive(heap) || !proto_word.is_strong_ptr()) {
         return Ok(());
     }
-    let map = receiver.as_tagged(heap).map(heap);
+    let map = receiver.get(heap).map(heap);
     if map.prototype.get(heap).ptr_eq(proto_word) {
         return Ok(());
     }
@@ -1236,20 +1225,20 @@ fn set_prototype_checked(
     if !map.kind().is_extendable() {
         return Err(VmError::NotExtensible);
     }
-    if Prototype::has_cycle(heap, receiver.as_tagged(heap).erase(), proto_word) {
+    if Prototype::has_cycle(heap, receiver.get(heap).erase(), proto_word) {
         return Err(VmError::CyclicPrototype);
     }
-    let source = scope.handle(receiver.as_tagged(heap).map(heap));
-    let proto = scope.handle(proto.as_tagged(heap));
+    let source = scope.handle(receiver.get(heap).map(heap));
+    let proto = scope.handle(proto.get(heap));
     let resolved = if cache_transition {
         Transition::install(heap, scope, source, Edit::Prototype(proto))
     } else {
         Transition::derive(heap, scope, source, Edit::Prototype(proto))
     };
-    if resolved.target.as_tagged(heap).is_multi_parent() {
+    if resolved.target.get(heap).is_multi_parent() {
         Prototype::register_multi_parent(heap, scope, resolved.target);
     }
-    let target_ref = resolved.target.as_tagged(heap);
+    let target_ref = resolved.target.get(heap);
     let mut propagate = MapKind::NONE;
     if target_ref.kind().is_callable() || target_ref.has_callable_parent() {
         propagate = propagate.union(MapKind::CALLABLE_PARENT);
@@ -1271,16 +1260,13 @@ fn define_missing<'s>(
 ) -> Result<StoreOutcome<'s>> {
     let mut feedback = StoreFeedback::Slow;
     let applied = if same_origin
-        && let Some(Key::Name(name)) = req.key.as_tagged(heap).classify_key(heap)
-        && let Some(obj) = req
-            .receiver
-            .as_tagged(heap)
-            .as_heap_object()
-            .and_then(|o| scope.cast::<Object>(heap, o.erase()))
+        && let Some(Key::Name(name)) = req.key.get(heap).classify_key(heap)
+        && let Some(obj) = scope.cast::<BaseObject>(heap, req.receiver.get(heap))
     {
         let name = scope.handle(name);
-        let value = scope.handle(req.value.as_tagged(heap));
-        match Object::add_own_property(heap, scope, obj, name, PropertyDescriptor::data(value)) {
+        let value = scope.handle(req.value.get(heap));
+        match BaseObject::add_own_property(heap, scope, obj, name, PropertyDescriptor::data(value))
+        {
             AddOwnOutcome::Rejected => SetApplied::Rejected,
             AddOwnOutcome::AddedSlowOrElement => SetApplied::Transition,
             AddOwnOutcome::Transition(resolved) => {
@@ -1294,10 +1280,10 @@ fn define_missing<'s>(
             }
         }
     } else {
-        let target = scope.handle(req.receiver.as_tagged(heap));
-        let key = scope.handle(req.key.as_tagged(heap));
-        let value = scope.handle(req.value.as_tagged(heap));
-        let current = Object::get_own_property(vm, heap, state, scope, target, key)?;
+        let target = scope.handle(req.receiver.get(heap));
+        let key = scope.handle(req.key.get(heap));
+        let value = scope.handle(req.value.get(heap));
+        let current = BaseObject::get_own_property(vm, heap, state, scope, target, key)?;
         let partial = match current {
             Some(d) if !d.is_data_descriptor() || !d.is_writable() => {
                 return Ok(StoreOutcome {
@@ -1308,7 +1294,7 @@ fn define_missing<'s>(
             Some(_) => PartialDescriptor::value(value),
             None => PartialDescriptor::data(value),
         };
-        let ok = Object::define_own_property(
+        let ok = BaseObject::define_own_property(
             vm,
             heap,
             state,
@@ -1335,12 +1321,7 @@ fn define_own_apply<'s>(
     partial: &PartialDescriptor<'s>,
 ) -> bool {
     let undefined = heap.known().undefined.get_handle(heap, scope).erase();
-    let extendable = target
-        .receiver
-        .as_tagged(heap)
-        .map(heap)
-        .kind()
-        .is_extendable();
+    let extendable = target.receiver.get(heap).map(heap).kind().is_extendable();
     let current_partial = target
         .current
         .as_ref()
@@ -1356,7 +1337,7 @@ fn define_own_apply<'s>(
     let Some(current) = target.current else {
         let full = partial.complete_against(undefined, None);
         return !matches!(
-            Object::add_own_property(heap, scope, target.receiver, target.name, full),
+            BaseObject::add_own_property(heap, scope, target.receiver, target.name, full),
             AddOwnOutcome::Rejected
         );
     };
@@ -1371,8 +1352,8 @@ fn define_own_apply<'s>(
             },
         ) => {
             full.flags() == current.desc.flags()
-                && cg.as_tagged(heap).ptr_eq(fg.as_tagged(heap))
-                && cs.as_tagged(heap).ptr_eq(fs.as_tagged(heap))
+                && cg.get(heap).ptr_eq(fg.get(heap))
+                && cs.get(heap).ptr_eq(fs.get(heap))
         }
         (PropertyDescriptor::Data { .. }, PropertyDescriptor::Data { .. }) => {
             full.flags() == current.desc.flags()
@@ -1382,10 +1363,10 @@ fn define_own_apply<'s>(
     match current.location {
         None => true,
         Some(OwnPropertyLocation::Parent) => !matches!(
-            Object::add_own_property(heap, scope, target.receiver, target.name, full),
+            BaseObject::add_own_property(heap, scope, target.receiver, target.name, full),
             AddOwnOutcome::Rejected
         ),
-        Some(OwnPropertyLocation::Element(index)) => Object::define_element(
+        Some(OwnPropertyLocation::Element(index)) => BaseObject::define_element(
             heap,
             scope,
             target.receiver,
@@ -1397,10 +1378,9 @@ fn define_own_apply<'s>(
             if partial.value.is_some()
                 && let PropertyDescriptor::Data { value, .. } = full
             {
-                let obj = target.receiver.as_tagged(heap);
+                let obj = target.receiver.get(heap);
                 let offset = obj.map(heap).descriptor(index).offset();
-                obj.slot(heap, offset)
-                    .set(heap, obj.erase(), value.as_tagged(heap));
+                obj.slot(heap, offset).set(heap, obj, value.get(heap));
             }
             true
         }
@@ -1408,11 +1388,11 @@ fn define_own_apply<'s>(
             if let Some(value) = partial.value {
                 let dict = target
                     .receiver
-                    .as_tagged(heap)
+                    .get(heap)
                     .property_dictionary(heap)
                     .expect("slow receiver has a dictionary");
                 let details = dict.details_at(heap, entry);
-                dict.set_entry(heap, entry, value.as_tagged(heap), details);
+                dict.set_entry(heap, entry, value.get(heap), details);
             }
             true
         }
@@ -1436,7 +1416,7 @@ fn define_own_apply<'s>(
             let dict = scope.handle(
                 target
                     .receiver
-                    .as_tagged(heap)
+                    .get(heap)
                     .property_dictionary(heap)
                     .expect("slow receiver has a dictionary"),
             );
@@ -1446,17 +1426,9 @@ fn define_own_apply<'s>(
                     .allocate_handle::<AccessorPair>((get, set), scope)
                     .erase(),
             };
-            dict.as_tagged(heap).set_entry(
-                heap,
-                entry,
-                value.as_tagged(heap),
-                full.flags().bits() as i64,
-            );
-            Prototype::invalidate(
-                heap,
-                target.receiver.as_tagged(heap).map(heap),
-                MapKind::NONE,
-            );
+            dict.get(heap)
+                .set_entry(heap, entry, value.get(heap), full.flags().bits() as i64);
+            Prototype::invalidate(heap, target.receiver.get(heap).map(heap), MapKind::NONE);
             true
         }
         Some(OwnPropertyLocation::NativeAccessor { index, info, flags }) => {
@@ -1489,14 +1461,14 @@ fn run_setter(
     heap: &mut Heap,
     state: &ThreadState,
     scope: &HandleScope<'_>,
-    receiver: Handle<'_, Value>,
-    value: Handle<'_, Value>,
-    setter: Handle<'_, Value>,
+    receiver: Handle<'_, Dynamic>,
+    value: Handle<'_, Dynamic>,
+    setter: Handle<'_, Dynamic>,
 ) -> Result<SetApplied> {
-    if setter.as_tagged(heap) == heap.known().undefined.get(heap) {
+    if setter.get(heap) == heap.known().undefined.get(heap) {
         return Ok(SetApplied::Rejected);
     }
-    let args = scope.stage(&[receiver.as_tagged(heap), value.as_tagged(heap)]);
+    let args = scope.stage(&[receiver.get(heap), value.get(heap)]);
     HostCtx::enter(vm, state.runtime(vm, heap), heap, state, setter, args, None)?;
     Ok(SetApplied::CallSetter)
 }
@@ -1506,9 +1478,9 @@ fn native_get<'h>(
     heap: &'h mut Heap,
     state: &'h ThreadState,
     getter: Option<NativeIndex>,
-    accessor: Handle<'_, Value>,
-    holder: Handle<'_, Value>,
-) -> Result<Tagged<'h, Value>> {
+    accessor: Handle<'_, Dynamic>,
+    holder: Handle<'_, Dynamic>,
+) -> Result<Value<'h>> {
     let Some(index) = getter else {
         return Ok(heap.known().undefined.get(heap).erase());
     };
@@ -1531,18 +1503,18 @@ fn native_set(
     scope: &HandleScope<'_>,
     setter: Option<NativeIndex>,
     info: CallInfo<'_>,
-    value: Handle<'_, Value>,
+    value: Handle<'_, Dynamic>,
 ) -> Result<SetApplied> {
     let Some(index) = setter else {
         return Ok(SetApplied::Rejected);
     };
-    let args = scope.stage(&[value.as_tagged(heap)]).as_args();
+    let args = scope.stage(&[value.get(heap)]).as_args();
     let result = scope.handle(vm.native(index)(
         HostCtx::new(vm, state.runtime(vm, heap), heap, state),
         info,
         args,
     )?);
-    if result.as_tagged(heap) == heap.known().false_object.get(heap).erase() {
+    if result.get(heap) == heap.known().false_object.get(heap).erase() {
         Ok(SetApplied::Rejected)
     } else {
         Ok(SetApplied::CallSetter)

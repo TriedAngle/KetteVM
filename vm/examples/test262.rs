@@ -146,15 +146,14 @@ fn run_test(
 fn exception_name(thread: &mut vm::Thread) -> String {
     thread.handle_scope(|thread_vm, heap, state, scope| {
         let name_key = thread_vm.interner().intern_str(heap, &scope, "name");
-        let Some(ex) = state.take_pending_exception_tagged(heap) else {
+        let Some(ex) = state.take_pending_exception_value(heap) else {
             return "exception".into();
         };
-        let Some(o) = ex.as_heap_object() else {
+        let Some(o) = ex.as_object() else {
             return "exception".into();
         };
         // exception categorization must not run getters
-        let value =
-            vm::Object::get_data_property(heap, o.erase(), name_key.as_tagged(heap).erase());
+        let value = vm::BaseObject::get_data_property(heap, o.erase(), name_key.get(heap).erase());
         value
             .get_as::<vm::DenseString>(heap)
             .map(|s| s.to_rust_string(heap))

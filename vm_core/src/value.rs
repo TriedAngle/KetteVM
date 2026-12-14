@@ -1,40 +1,37 @@
-use crate::{Handle, HandleScope, Heap, HeapObject, MapKind, Object, SlotName};
-use core::{marker::PhantomData, ptr::NonNull};
+use crate::{Atom, BaseObject, DenseString, Handle, HandleScope, Header, Heap, Map, Symbol};
+use core::{cell::UnsafeCell, marker::PhantomData, ops::Deref, ptr::NonNull};
 
-// imports flattened
-
-// The word/tag representation is shared with the heap ABI crate; the VM
-// layers the typed Value/Tagged wrappers on top of it.
 pub use heap_api::{PTR_BIT, STRONG_PTR, TAG_MASK, TAG_SMI, WEAK_BIT, WEAK_PTR, Word};
 
-/// Generic Value
-/// Either SMI or Pointer
-///
-/// The type-erased word: it may be stored in GC-visited slots, compared
-/// and inspected, but there is no safe way to promote it back into a
-/// [`Tagged`] — a pointer word is only guaranteed valid directly after a
-/// load under a `&Heap` borrow, which is exactly the lifetime a
-/// `Tagged<'a, _>` carries.
+/// Type-erased storage word inside GC-visited slots, stack frames, and the
+/// collector ABI. There is no safe way to dereference a `RawValue` directly;
+/// anchored reads produce `Value<'h>`, `HeapRef<'h, T>`, `Name<'h>`, or
+/// `MaybeWeakVal<'h, T>`.
 #[repr(transparent)]
 #[derive(Copy, Clone, PartialEq, Eq)]
-pub struct Value(Word);
+pub struct RawValue(Word);
 
-impl Value {
+impl RawValue {
+    pub const CLEARED: RawValue = RawValue(WEAK_PTR);
+
+    #[inline(always)]
     pub const fn from_bits(bits: Word) -> Self {
         Self(bits)
     }
 
+    #[inline(always)]
     pub const fn to_bits(self) -> Word {
         self.0
     }
 
+    #[inline(always)]
     pub const fn raw_addr(self) -> Word {
         self.0 & !TAG_MASK
     }
 
-    /// The canonical comparison word: for pointers the weak tag bit is
-    /// cleared, so a strong and a weak reference to the same object match;
-    /// Smis keep their encoded value (bit 1 is data, not a tag).
+    /// Canonical comparison word: clears the weak bit on pointers so strong and
+    /// weak references to the same object match, while Smis keep all payload bits.
+    #[inline(always)]
     pub const fn raw_address_word(self) -> Word {
         if self.is_ptr() {
             self.0 & !WEAK_BIT
@@ -43,14 +40,17 @@ impl Value {
         }
     }
 
+    #[inline(always)]
     pub const fn is_smi(self) -> bool {
         self.0 & PTR_BIT == TAG_SMI
     }
 
+    #[inline(always)]
     pub const fn is_ptr(self) -> bool {
         self.0 & PTR_BIT != TAG_SMI
     }
 
+    #[inline(always)]
     pub const fn is_strong_ptr(self) -> bool {
         self.0 & TAG_MASK == STRONG_PTR
     }
@@ -60,32 +60,30 @@ impl Value {
         self.0 & TAG_MASK == WEAK_PTR
     }
 
-    pub const CLEARED: Value = Value(WEAK_PTR);
-
+    #[inline(always)]
     pub const fn is_cleared(self) -> bool {
         self.0 == WEAK_PTR
     }
 
-    /// The Smi payload as an `i64`; `None` for pointers (incl. weak).
     #[inline(always)]
     pub fn to_i64(self) -> Option<i64> {
         Smi::decode(self).map(|s| s.value())
     }
 }
 
-impl core::fmt::Debug for Value {
+impl core::fmt::Debug for RawValue {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         if self.is_smi() {
-            write!(f, "Value(Smi({}))", self.to_i64().unwrap())
+            write!(f, "RawValue(Smi({}))", self.to_i64().unwrap())
         } else if self.is_weak_ptr() {
-            write!(f, "Value(Weak({:#x}))", self.raw_addr())
+            write!(f, "RawValue(Weak({:#x}))", self.raw_addr())
         } else {
-            write!(f, "Value(Strong({:#x}))", self.raw_addr())
+            write!(f, "RawValue(Strong({:#x}))", self.raw_addr())
         }
     }
 }
 
-/// SMI 63bit signed integer
+/// 63-bit signed integer. Pointer-free: needs no heap anchor and is `Send + Sync`.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Smi(i64);
@@ -97,23 +95,25 @@ impl Smi {
     pub const fn in_range(val: i64) -> bool {
         Self::MIN <= val && val <= Self::MAX
     }
+
     #[inline(always)]
     pub const fn new(val: i64) -> Self {
         debug_assert!(Self::in_range(val));
         Self(val)
     }
+
     #[inline(always)]
     pub const fn value(self) -> i64 {
         self.0
     }
 
-    pub const fn encode(self) -> Value {
-        Value((self.0 as Word) << 1)
+    #[inline(always)]
+    pub const fn encode(self) -> RawValue {
+        RawValue((self.0 as Word) << 1)
     }
 
-    // TODO: have unsafe veresion of this with debug check
     #[inline(always)]
-    pub const fn decode(v: Value) -> Option<Smi> {
+    pub const fn decode(v: RawValue) -> Option<Smi> {
         if v.is_smi() {
             Some(Self((v.to_bits() as i64) >> 1))
         } else {
@@ -121,10 +121,8 @@ impl Smi {
         }
     }
 
-    /// The `Smi` for an exactly-representable integer `f`, if any: `-0.0`,
-    /// non-integral, out-of-range, NaN and infinite values are `None`.
-    /// The saturating `as i64` plus the round-trip check makes this
-    /// branch-only — no libm `trunc`/`fract`.
+    /// The `Smi` for an exactly-representable integer `f`, if any (`-0.0`,
+    /// non-integral, out-of-range, NaN, and infinities are `None`).
     #[inline(always)]
     pub fn from_f64(f: f64) -> Option<Smi> {
         let r = f as i64;
@@ -134,115 +132,387 @@ impl Smi {
             None
         }
     }
-}
 
-pub struct MaybeWeak<T>(PhantomData<fn() -> T>);
-
-/// A value accepted by a maybe-weak slot store.
-pub trait MaybeWeakStore<'a, T> {
-    fn into_stored(self) -> Tagged<'a, MaybeWeak<T>>;
-}
-
-impl<'a, T> MaybeWeakStore<'a, T> for Tagged<'a, T> {
     #[inline(always)]
-    fn into_stored(self) -> Tagged<'a, MaybeWeak<T>> {
-        self.as_maybe_weak()
+    pub fn into_value<'h>(self) -> Value<'h> {
+        Value::from_smi(self)
     }
 }
 
-impl<'a, T> MaybeWeakStore<'a, T> for Tagged<'a, MaybeWeak<T>> {
-    #[inline(always)]
-    fn into_stored(self) -> Tagged<'a, MaybeWeak<T>> {
-        self
-    }
-}
+/// Lifetime-free marker for any dynamic strong VM value (`Value<'h>`).
+/// `!Send + !Sync` because a dynamic value may point to a `!Sync` heap object.
+pub struct Dynamic(PhantomData<*const ()>);
 
-/// Tagged is a typed Value that is valid for the lifetime `'a` of the
-/// heap borrow it was loaded (or allocated) under: a *flow type*. While
-/// any `Tagged<'a, _>` exists, the borrow checker keeps the `'a` borrow
-/// of the heap alive, so no allocation (and therefore no GC) can happen
-/// through it. To carry a value across a GC safepoint it must be rooted
-/// first: `Tagged<'a, T>` -> `Handle<'scope, T>` (via a handle scope).
+/// Lifetime-free marker for a maybe-weak slot payload.
+/// `Sync` iff `T: Sync`.
+pub struct MaybeWeak<T = Dynamic>(PhantomData<T>);
+
+/// Lifetime-free marker for a property name (`DenseString`, `Atom`, `Symbol`, or `Smi`).
+pub struct SlotName;
+
+/// Common layout contract for every type reachable through a `HeapRef<'h, T>`.
 ///
-/// Safe construction is only possible from Smis, fresh allocation, or
-/// anchored reads (handle slots, GC slots, registers) — never from a
-/// raw `Value`.
-#[repr(transparent)]
-pub struct Tagged<'a, T: 'a = Value> {
-    raw: Value,
-    _phantom: PhantomData<(&'a (), T)>,
+/// # Safety
+/// Every implementor must be `#[repr(C)]` with [`Header`] at offset 0.
+pub unsafe trait GcObject: 'static {
+    /// Bitmask of `ObjectKind` discriminants (0..64) accepted by `cast::<Self>`.
+    const KIND_MASK: u64 = 0;
+
+    /// Check whether a raw kind discriminant from `MapKind` matches `Self`.
+    /// Extensible for runtime-registered types with discriminants >= 64.
+    #[inline(always)]
+    fn matches_kind(raw_kind: u64) -> bool {
+        raw_kind < 64 && (Self::KIND_MASK & (1u64 << raw_kind)) != 0
+    }
+
+    fn header(&self) -> &Header;
 }
-impl<'a, T> Clone for Tagged<'a, T> {
+
+/// The 8-byte common prefix of every GC heap object (`Header` only).
+///
+/// `HeapRef<'h, Object>` (default `HeapRef<'h>`) is the sound erased reference
+/// to any heap object regardless of concrete size. `!Sync` so a `!Sync` object
+/// cannot be laundered across threads via upcast + downcast.
+#[repr(C)]
+pub struct Object {
+    pub header: Header,
+    _not_sync: PhantomData<UnsafeCell<()>>,
+}
+
+impl Object {
+    #[inline(always)]
+    pub fn map<'h>(&self, heap: &'h Heap) -> HeapRef<'h, Map> {
+        self.header.map(heap)
+    }
+}
+
+unsafe impl GcObject for Object {
+    const KIND_MASK: u64 = u64::MAX;
+
+    #[inline(always)]
+    fn matches_kind(_raw_kind: u64) -> bool {
+        true
+    }
+
+    #[inline(always)]
+    fn header(&self) -> &Header {
+        &self.header
+    }
+}
+
+/// Host object identity for write barriers. Only extracts the tagged object
+/// address and never produces a `HeapRef`.
+pub trait WriteHost {
+    fn host_word(&self) -> Word;
+}
+
+impl<T: GcObject> WriteHost for &T {
+    #[inline(always)]
+    fn host_word(&self) -> Word {
+        (*self as *const T as Word) | STRONG_PTR
+    }
+}
+
+impl<T: GcObject> WriteHost for &mut T {
+    #[inline(always)]
+    fn host_word(&self) -> Word {
+        (&**self as *const T as Word) | STRONG_PTR
+    }
+}
+
+impl<T: GcObject> WriteHost for HeapRef<'_, T> {
+    #[inline(always)]
+    fn host_word(&self) -> Word {
+        self.raw().to_bits()
+    }
+}
+
+/// An untagged, safepoint-safe reference to a live GC heap object `T`.
+///
+/// - `Copy`, 1 untagged pointer (no tag-masking on deref).
+/// - `!Send + !Sync` (tied to this thread's `&'h Heap` borrow).
+/// - Auto-derefs to `&T`.
+/// - Cannot be forged from foreign/stack memory in safe code.
+/// - `PartialEq` compares pointer identity.
+#[repr(transparent)]
+pub struct HeapRef<'h, T: GcObject = Object> {
+    ptr: NonNull<T>,
+    _anchor: PhantomData<(&'h Heap, &'h T)>,
+}
+
+impl<'h, T: GcObject> Clone for HeapRef<'h, T> {
+    #[inline(always)]
     fn clone(&self) -> Self {
         *self
     }
 }
-impl<'a, T> Copy for Tagged<'a, T> {}
+impl<'h, T: GcObject> Copy for HeapRef<'h, T> {}
 
-impl<'a, T> core::fmt::Debug for Tagged<'a, T> {
+impl<'h, T: GcObject> core::fmt::Debug for HeapRef<'h, T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("Tagged")
+        f.debug_tuple("HeapRef")
             .field(&core::any::type_name::<T>())
-            .field(&self.raw)
+            .field(&self.ptr)
             .finish()
     }
 }
 
-impl Smi {
-    /// Smis are pointer-free and valid at any lifetime.
-    pub fn into_tagged(self) -> Tagged<'static, Value> {
-        Tagged::from(self)
+impl<'h, T: GcObject> Deref for HeapRef<'h, T> {
+    type Target = T;
+
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        // Safety: anchored to `&'h Heap`, so no GC can move or reclaim `ptr`.
+        unsafe { self.ptr.as_ref() }
     }
 }
 
-impl<'a> From<Smi> for Tagged<'a, Value> {
-    fn from(smi: Smi) -> Self {
-        Tagged {
-            raw: smi.encode(),
-            _phantom: PhantomData,
+impl<'h, 'b, T: GcObject, U: GcObject> PartialEq<HeapRef<'b, U>> for HeapRef<'h, T> {
+    #[inline(always)]
+    fn eq(&self, other: &HeapRef<'b, U>) -> bool {
+        self.ptr.as_ptr() as usize == other.ptr.as_ptr() as usize
+    }
+}
+
+impl<'h, T: GcObject> Eq for HeapRef<'h, T> {}
+
+impl<'h, 'b, T: GcObject> PartialEq<Value<'b>> for HeapRef<'h, T> {
+    #[inline(always)]
+    fn eq(&self, other: &Value<'b>) -> bool {
+        self.raw() == other.raw()
+    }
+}
+
+impl<'h, T: GcObject> PartialEq<RawValue> for HeapRef<'h, T> {
+    #[inline(always)]
+    fn eq(&self, other: &RawValue) -> bool {
+        self.raw() == *other
+    }
+}
+
+impl<'h, T: GcObject> HeapRef<'h, T> {
+    /// # Safety
+    /// `ptr` must point to a live `T` in the GC heap, valid for `'h`.
+    #[inline(always)]
+    pub unsafe fn from_non_null(ptr: NonNull<T>) -> Self {
+        Self {
+            ptr,
+            _anchor: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_object_ptr(self) -> *const T {
+        self.ptr.as_ptr()
+    }
+
+    /// Reference with the full heap-borrow lifetime `'h`.
+    #[inline(always)]
+    pub fn as_ref(self) -> &'h T {
+        unsafe { self.ptr.as_ref() }
+    }
+
+    #[inline(always)]
+    pub fn raw(self) -> RawValue {
+        RawValue::from_bits(self.ptr.as_ptr() as Word | STRONG_PTR)
+    }
+
+    #[inline(always)]
+    pub fn raw_addr(self) -> Word {
+        self.ptr.as_ptr() as Word
+    }
+
+    /// Upcast to the 8-byte `Object` header view.
+    #[inline(always)]
+    pub fn upcast(self) -> HeapRef<'h, Object> {
+        HeapRef {
+            ptr: self.ptr.cast(),
+            _anchor: PhantomData,
+        }
+    }
+
+    /// Widen to a dynamic `Value<'h>`.
+    #[inline(always)]
+    pub fn erase(self) -> Value<'h> {
+        Value {
+            raw: self.raw(),
+            _anchor: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn ptr_eq<U: GcObject>(self, other: HeapRef<'_, U>) -> bool {
+        self.ptr.as_ptr() as usize == other.ptr.as_ptr() as usize
+    }
+
+    #[inline(always)]
+    pub fn as_maybe_weak(self) -> MaybeWeakVal<'h, T> {
+        MaybeWeakVal {
+            raw: self.raw(),
+            _anchor: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_weak(self) -> MaybeWeakVal<'h, T> {
+        MaybeWeakVal {
+            raw: RawValue::from_bits(self.ptr.as_ptr() as Word | WEAK_PTR),
+            _anchor: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_handle<'s>(self, scope: &'s HandleScope<'_>) -> Handle<'s, T> {
+        scope.handle(self)
+    }
+
+    /// # Safety
+    /// Caller guarantees the pointee's runtime layout is valid for `U`.
+    #[inline(always)]
+    pub unsafe fn cast_unchecked<U: GcObject>(self) -> HeapRef<'h, U> {
+        HeapRef {
+            ptr: self.ptr.cast(),
+            _anchor: PhantomData,
         }
     }
 }
 
-impl<'a> From<Smi> for Tagged<'a, Smi> {
+impl<'h> HeapRef<'h, Object> {
+    #[inline(always)]
+    pub fn cast<T: GcObject>(self, heap: &Heap) -> Option<HeapRef<'h, T>> {
+        let raw_kind = self.map(heap).kind().raw_kind();
+        if T::matches_kind(raw_kind) {
+            Some(HeapRef {
+                ptr: self.ptr.cast(),
+                _anchor: PhantomData,
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub fn is<T: GcObject>(self, heap: &Heap) -> bool {
+        T::matches_kind(self.map(heap).kind().raw_kind())
+    }
+}
+
+/// Anchored dynamic strong VM value: either a `Smi` or a strong `HeapRef<'h, Object>`.
+///
+/// 8-byte `#[repr(transparent)]` tagged word, `!Send + !Sync`, `Copy`.
+#[repr(transparent)]
+#[derive(Copy, Clone)]
+pub struct Value<'h> {
+    raw: RawValue,
+    _anchor: PhantomData<&'h Heap>,
+}
+
+impl core::fmt::Debug for Value<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("Value").field(&self.raw).finish()
+    }
+}
+
+impl<'h, 'b> PartialEq<Value<'b>> for Value<'h> {
+    #[inline(always)]
+    fn eq(&self, other: &Value<'b>) -> bool {
+        self.raw == other.raw
+    }
+}
+
+impl Eq for Value<'_> {}
+
+impl<'h, 'b, T: GcObject> PartialEq<HeapRef<'b, T>> for Value<'h> {
+    #[inline(always)]
+    fn eq(&self, other: &HeapRef<'b, T>) -> bool {
+        self.raw == other.raw()
+    }
+}
+
+impl<'h> PartialEq<RawValue> for Value<'h> {
+    #[inline(always)]
+    fn eq(&self, other: &RawValue) -> bool {
+        self.raw == *other
+    }
+}
+
+impl<'h> PartialEq<Value<'h>> for RawValue {
+    #[inline(always)]
+    fn eq(&self, other: &Value<'h>) -> bool {
+        *self == other.raw
+    }
+}
+
+impl<'h> From<Smi> for Value<'h> {
+    #[inline(always)]
     fn from(smi: Smi) -> Self {
         Self::from_smi(smi)
     }
 }
 
-impl<'a, T> Tagged<'a, T> {
+impl<'h, T: GcObject> From<HeapRef<'h, T>> for Value<'h> {
     #[inline(always)]
-    pub unsafe fn from_value_unchecked(value: Value) -> Self {
+    fn from(r: HeapRef<'h, T>) -> Self {
+        r.erase()
+    }
+}
+
+impl<'h> From<Name<'h>> for Value<'h> {
+    #[inline(always)]
+    fn from(name: Name<'h>) -> Self {
+        name.erase()
+    }
+}
+
+impl<'h> Value<'h> {
+    /// # Safety
+    /// `raw` must be a Smi or a live strong heap pointer valid for `'h`.
+    #[inline(always)]
+    pub unsafe fn from_raw_unchecked(raw: RawValue) -> Self {
         debug_assert!(
-            !value.is_weak_ptr(),
-            "weak value in a strong Tagged: use Tagged<MaybeWeak<T>>"
+            !raw.is_weak_ptr(),
+            "weak value in strong Value: use MaybeWeakVal"
         );
         Self {
-            raw: value,
-            _phantom: PhantomData,
+            raw,
+            _anchor: PhantomData,
         }
     }
 
     #[inline(always)]
-    pub fn raw(self) -> Value {
+    pub fn from_smi(smi: Smi) -> Self {
+        Self {
+            raw: smi.encode(),
+            _anchor: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn from_smi_bits(bits: i64) -> Self {
+        debug_assert_eq!(bits & 1, 0, "Smi encoding must keep tag bit clear");
+        Self {
+            raw: RawValue::from_bits(bits as Word),
+            _anchor: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn smi_bits(self) -> Option<i64> {
+        if self.raw.is_smi() {
+            Some(self.raw.to_bits() as i64)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub fn raw(self) -> RawValue {
         self.raw
     }
 
     #[inline(always)]
-    pub fn erase(self) -> Tagged<'a, Value> {
-        debug_assert!(
-            !self.raw.is_weak_ptr(),
-            "erase() on a weak Tagged promotes it to strong; use erase_weak()"
-        );
-        Tagged {
-            raw: self.raw,
-            _phantom: PhantomData,
-        }
-    }
-
-    #[inline(always)]
-    pub unsafe fn cast<U>(self) -> Tagged<'a, U> {
-        unsafe { Tagged::from_value_unchecked(self.raw) }
+    pub const fn raw_addr(self) -> Word {
+        self.raw.raw_addr()
     }
 
     #[inline(always)]
@@ -256,14 +526,328 @@ impl<'a, T> Tagged<'a, T> {
     }
 
     #[inline(always)]
-    /// The raw address bits — the identity key for dedup sets.
+    pub fn is_strong_ptr(self) -> bool {
+        debug_assert!(!self.raw.is_weak_ptr(), "weak pointer in strong value");
+        self.raw.is_ptr()
+    }
+
+    #[inline(always)]
+    pub fn to_i64(self) -> Option<i64> {
+        self.raw.to_i64()
+    }
+
+    #[inline(always)]
+    pub fn as_smi(self) -> Option<Smi> {
+        Smi::decode(self.raw)
+    }
+
+    /// Sound 8-byte `Object` header view for any strong heap pointer.
+    #[inline(always)]
+    pub fn as_object(self) -> Option<HeapRef<'h, Object>> {
+        if self.raw.is_ptr() {
+            debug_assert!(self.raw.is_strong_ptr(), "weak pointer in Value");
+            let ptr = unsafe { NonNull::new_unchecked(self.raw.raw_addr() as *mut Object) };
+            Some(unsafe { HeapRef::from_non_null(ptr) })
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub fn get_as<T: GcObject>(self, heap: &Heap) -> Option<HeapRef<'h, T>> {
+        self.as_object()?.cast::<T>(heap)
+    }
+
+    #[inline(always)]
+    pub fn as_base_object(self, heap: &Heap) -> Option<HeapRef<'h, BaseObject>> {
+        self.get_as::<BaseObject>(heap)
+    }
+
+    #[inline(always)]
+    pub fn as_name(self) -> Name<'h> {
+        Name {
+            raw: self.raw,
+            _anchor: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_maybe_weak(self) -> MaybeWeakVal<'h, Dynamic> {
+        MaybeWeakVal {
+            raw: self.raw,
+            _anchor: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_weak(self) -> MaybeWeakVal<'h, Dynamic> {
+        debug_assert!(self.raw.is_ptr(), "weak reference to a non-pointer");
+        MaybeWeakVal {
+            raw: RawValue::from_bits(self.raw.to_bits() | WEAK_PTR),
+            _anchor: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn ptr_eq(self, other: Value<'_>) -> bool {
+        self.raw.raw_address_word() == other.raw.raw_address_word()
+    }
+
+    #[inline(always)]
+    pub fn as_handle<'s>(self, scope: &'s HandleScope<'_>) -> Handle<'s, Dynamic> {
+        scope.handle(self)
+    }
+}
+
+/// Anchored property name (`DenseString`, `Atom`, `Symbol`, or `Smi`).
+#[repr(transparent)]
+#[derive(Copy, Clone)]
+pub struct Name<'h> {
+    raw: RawValue,
+    _anchor: PhantomData<&'h Heap>,
+}
+
+impl core::fmt::Debug for Name<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("Name").field(&self.raw).finish()
+    }
+}
+
+impl<'h, 'b> PartialEq<Name<'b>> for Name<'h> {
+    #[inline(always)]
+    fn eq(&self, other: &Name<'b>) -> bool {
+        self.raw == other.raw
+    }
+}
+impl Eq for Name<'_> {}
+
+impl<'h, 'b> PartialEq<Value<'b>> for Name<'h> {
+    #[inline(always)]
+    fn eq(&self, other: &Value<'b>) -> bool {
+        self.raw == other.raw()
+    }
+}
+
+impl<'h, 'b> PartialEq<Name<'b>> for Value<'h> {
+    #[inline(always)]
+    fn eq(&self, other: &Name<'b>) -> bool {
+        self.raw == other.raw()
+    }
+}
+
+impl<'h> PartialEq<RawValue> for Name<'h> {
+    #[inline(always)]
+    fn eq(&self, other: &RawValue) -> bool {
+        self.raw == *other
+    }
+}
+
+impl<'h> From<HeapRef<'h, DenseString>> for Name<'h> {
+    #[inline(always)]
+    fn from(s: HeapRef<'h, DenseString>) -> Self {
+        Self {
+            raw: s.raw(),
+            _anchor: PhantomData,
+        }
+    }
+}
+
+impl<'h> From<HeapRef<'h, Atom>> for Name<'h> {
+    #[inline(always)]
+    fn from(a: HeapRef<'h, Atom>) -> Self {
+        Self {
+            raw: a.raw(),
+            _anchor: PhantomData,
+        }
+    }
+}
+
+impl<'h> From<HeapRef<'h, Symbol>> for Name<'h> {
+    #[inline(always)]
+    fn from(s: HeapRef<'h, Symbol>) -> Self {
+        Self {
+            raw: s.raw(),
+            _anchor: PhantomData,
+        }
+    }
+}
+
+impl<'h> From<Smi> for Name<'h> {
+    #[inline(always)]
+    fn from(smi: Smi) -> Self {
+        Self {
+            raw: smi.encode(),
+            _anchor: PhantomData,
+        }
+    }
+}
+
+impl<'h> Name<'h> {
+    #[inline(always)]
+    pub unsafe fn from_raw_unchecked(raw: RawValue) -> Self {
+        debug_assert!(!raw.is_weak_ptr(), "weak value in Name");
+        Self {
+            raw,
+            _anchor: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn raw(self) -> RawValue {
+        self.raw
+    }
+
+    #[inline(always)]
     pub const fn raw_addr(self) -> Word {
         self.raw.raw_addr()
     }
 
     #[inline(always)]
+    pub fn erase(self) -> Value<'h> {
+        Value {
+            raw: self.raw,
+            _anchor: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn to_i64(self) -> Option<i64> {
+        self.raw.to_i64()
+    }
+
+    #[inline(always)]
+    pub fn is_smi(self) -> bool {
+        self.raw.is_smi()
+    }
+
+    /// Array index when this name is a Smi in `0..2^32-1`.
+    #[inline]
+    pub fn as_index(self) -> Option<usize> {
+        let v = self.to_i64()?;
+        (0..u32::MAX as i64).contains(&v).then_some(v as usize)
+    }
+
+    #[inline(always)]
+    pub fn get_as<T: GcObject>(self, heap: &Heap) -> Option<HeapRef<'h, T>> {
+        self.erase().get_as::<T>(heap)
+    }
+
+    #[inline(always)]
+    pub fn as_maybe_weak(self) -> MaybeWeakVal<'h, Dynamic> {
+        MaybeWeakVal {
+            raw: self.raw,
+            _anchor: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_weak(self) -> MaybeWeakVal<'h, Dynamic> {
+        debug_assert!(self.raw.is_ptr(), "weak reference to a non-pointer");
+        MaybeWeakVal {
+            raw: RawValue::from_bits(self.raw.to_bits() | WEAK_PTR),
+            _anchor: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_handle<'s>(self, scope: &'s HandleScope<'_>) -> Handle<'s, SlotName> {
+        scope.handle(self)
+    }
+}
+
+/// Anchored maybe-weak word (weak pointer, strong pointer, Smi, or `CLEARED`).
+/// Separate from `Value<'h>` and `HeapRef<'h, T>` so weak values cannot be
+/// rooted in a `HandleScope` or stored in a strong `GcSlot` at compile time.
+#[repr(transparent)]
+pub struct MaybeWeakVal<'h, T = Dynamic> {
+    raw: RawValue,
+    _anchor: PhantomData<(&'h Heap, fn() -> T)>,
+}
+
+impl<'h, T> Clone for MaybeWeakVal<'h, T> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<'h, T> Copy for MaybeWeakVal<'h, T> {}
+
+impl<'h, T> core::fmt::Debug for MaybeWeakVal<'h, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("MaybeWeakVal")
+            .field(&core::any::type_name::<T>())
+            .field(&self.raw)
+            .finish()
+    }
+}
+
+impl<'h, 'b, T, U> PartialEq<MaybeWeakVal<'b, U>> for MaybeWeakVal<'h, T> {
+    #[inline(always)]
+    fn eq(&self, other: &MaybeWeakVal<'b, U>) -> bool {
+        self.raw == other.raw
+    }
+}
+impl<T> Eq for MaybeWeakVal<'_, T> {}
+
+impl<'h, T> PartialEq<RawValue> for MaybeWeakVal<'h, T> {
+    #[inline(always)]
+    fn eq(&self, other: &RawValue) -> bool {
+        self.raw == *other
+    }
+}
+
+impl<'h, 'b, T> PartialEq<Value<'b>> for MaybeWeakVal<'h, T> {
+    #[inline(always)]
+    fn eq(&self, other: &Value<'b>) -> bool {
+        self.raw == other.raw()
+    }
+}
+
+impl<'h, 'b, T, U: GcObject> PartialEq<HeapRef<'b, U>> for MaybeWeakVal<'h, T> {
+    #[inline(always)]
+    fn eq(&self, other: &HeapRef<'b, U>) -> bool {
+        self.raw == other.raw()
+    }
+}
+
+impl<'h, T> MaybeWeakVal<'h, T> {
+    pub const CLEARED: Self = Self {
+        raw: RawValue::CLEARED,
+        _anchor: PhantomData,
+    };
+
+    #[inline(always)]
+    pub unsafe fn from_raw_unchecked(raw: RawValue) -> Self {
+        Self {
+            raw,
+            _anchor: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn raw(self) -> RawValue {
+        self.raw
+    }
+
+    #[inline(always)]
+    pub fn is_cleared(self) -> bool {
+        self.raw.is_cleared()
+    }
+
+    #[inline(always)]
+    pub fn is_smi(self) -> bool {
+        self.raw.is_smi()
+    }
+
+    #[inline(always)]
+    pub fn is_ptr(self) -> bool {
+        self.raw.is_ptr()
+    }
+
+    #[inline(always)]
     pub fn is_strong_ptr(self) -> bool {
-        self.raw.is_strong_ptr()
+        debug_assert!(!self.raw.is_weak_ptr(), "weak pointer in strong value");
+        self.raw.is_ptr()
     }
 
     #[inline(always)]
@@ -272,229 +856,327 @@ impl<'a, T> Tagged<'a, T> {
     }
 
     #[inline(always)]
-    pub fn ptr_eq<U>(self, other: Tagged<'a, U>) -> bool {
-        self.raw.raw_address_word() == other.raw.raw_address_word()
-    }
-
-    #[inline(always)]
-    pub fn is_weak_ref_to<U>(self, other: Tagged<'a, U>) -> bool {
-        self.raw.to_bits() == (other.raw.to_bits() | WEAK_PTR)
-    }
-
-    #[inline(always)]
     pub fn to_i64(self) -> Option<i64> {
         self.raw.to_i64()
     }
-}
 
-/// Identity equality across anchors and phantom types: two `Tagged`s are
-/// equal iff they carry the same word (the same convention as `Value`).
-impl<'a, 'b, T, U> PartialEq<Tagged<'b, U>> for Tagged<'a, T> {
-    fn eq(&self, other: &Tagged<'b, U>) -> bool {
-        self.raw == other.raw
-    }
-}
-
-impl<'a, T> Eq for Tagged<'a, T> {}
-
-/// A raw word and an anchored word compare by identity too, so `*acc` and
-/// a well-known singleton can be compared without erasing either side.
-impl<'a, T> PartialEq<Value> for Tagged<'a, T> {
-    fn eq(&self, other: &Value) -> bool {
-        self.raw == *other
-    }
-}
-
-impl<'a, T> PartialEq<Tagged<'a, T>> for Value {
-    fn eq(&self, other: &Tagged<'a, T>) -> bool {
-        *self == other.raw
-    }
-}
-
-impl<'a> Tagged<'a, Value> {
-    /// The *encoded* Smi word (`value << 1`, tag bit clear), or `None` for
-    /// a heap pointer. Operations that are linear in the value — add, sub,
-    /// negate, ordered compare — can run directly on this word: the shift
-    /// is a factor common to both sides, so it factors out of the result.
     #[inline(always)]
-    pub fn smi_bits(self) -> Option<i64> {
-        if self.raw.is_smi() {
-            Some(self.raw.to_bits() as i64)
+    pub fn is_weak_ref_to<'b>(self, other: impl Into<Value<'b>>) -> bool {
+        self.raw.to_bits() == (other.into().raw().to_bits() | WEAK_PTR)
+    }
+
+    #[inline(always)]
+    pub fn erase(self) -> MaybeWeakVal<'h, Dynamic> {
+        MaybeWeakVal {
+            raw: self.raw,
+            _anchor: PhantomData,
+        }
+    }
+}
+
+impl<'h> MaybeWeakVal<'h, Smi> {
+    #[inline(always)]
+    pub fn from_smi(smi: Smi) -> Self {
+        Self {
+            raw: smi.encode(),
+            _anchor: PhantomData,
+        }
+    }
+}
+
+impl<'h> From<Smi> for MaybeWeakVal<'h, Smi> {
+    #[inline(always)]
+    fn from(smi: Smi) -> Self {
+        Self::from_smi(smi)
+    }
+}
+
+impl<'h> From<Smi> for MaybeWeakVal<'h, Dynamic> {
+    #[inline(always)]
+    fn from(smi: Smi) -> Self {
+        Self {
+            raw: smi.encode(),
+            _anchor: PhantomData,
+        }
+    }
+}
+
+impl<'h, T: GcObject> From<HeapRef<'h, T>> for MaybeWeakVal<'h, T> {
+    #[inline(always)]
+    fn from(r: HeapRef<'h, T>) -> Self {
+        r.as_maybe_weak()
+    }
+}
+
+impl<'h, T: GcObject> MaybeWeakVal<'h, T> {
+    /// Strong view of a live pointer; `None` for cleared or non-pointer words.
+    #[inline(always)]
+    pub fn as_strong(self) -> Option<HeapRef<'h, T>> {
+        if !self.raw.is_ptr() || self.raw.is_cleared() {
+            return None;
+        }
+        let ptr = unsafe { NonNull::new_unchecked(self.raw.raw_addr() as *mut T) };
+        Some(unsafe { HeapRef::from_non_null(ptr) })
+    }
+}
+
+impl<'h> MaybeWeakVal<'h, Dynamic> {
+    /// Strong view of a live pointer; `None` for cleared or non-pointer words.
+    #[inline(always)]
+    pub fn as_strong(self) -> Option<Value<'h>> {
+        if !self.raw.is_ptr() || self.raw.is_cleared() {
+            return None;
+        }
+        Some(unsafe {
+            Value::from_raw_unchecked(RawValue::from_bits(self.raw.raw_addr() | STRONG_PTR))
+        })
+    }
+}
+
+/// Bridges a lifetime-free slot/handle marker `T` to its anchored type `Anchored<'h>`.
+pub trait GcType: Sized + 'static {
+    type Anchored<'h>;
+
+    /// # Safety
+    /// `raw` must be a valid word of type `Self` loaded under `heap`.
+    unsafe fn decode<'h>(raw: RawValue, heap: &'h Heap) -> Self::Anchored<'h>;
+
+    fn encode<'h>(val: Self::Anchored<'h>, heap: &Heap) -> RawValue;
+
+    #[inline(always)]
+    fn barrier_value<'h>(raw: RawValue) -> Option<Value<'h>> {
+        if raw.is_ptr() && !raw.is_cleared() {
+            Some(unsafe {
+                Value::from_raw_unchecked(RawValue::from_bits(raw.raw_addr() | STRONG_PTR))
+            })
         } else {
             None
         }
     }
+}
 
-    /// A Smi from an already-encoded word. Any even word is a valid Smi
-    /// (the payload is the upper 63 bits), so this cannot fail and cannot
-    /// dangle; the `'a` anchor is therefore unconstrained.
+/// Non-optional, non-weak slot payloads (prevents nested `Option<Option<T>>`).
+pub trait StrongPayload: GcType {
+    const IS_PTR_ONLY: bool = false;
+}
+
+/// Types allowed in strong roots (`Handle`, `AtomicHandle`). Not implemented
+/// for `MaybeWeak<T>` or `Option<T>`.
+pub trait Rootable: GcType {}
+
+/// Reverse mapping from anchored values (`HeapRef<'h, T>`, `Value<'h>`, `Name<'h>`,
+/// `Smi`) to their `Rootable` marker — enables zero-turbofish, heap-free rooting.
+pub trait IntoRoot {
+    type Marker: Rootable;
+    fn into_raw_root(self) -> RawValue;
+}
+
+impl<'h, T: GcObject> IntoRoot for HeapRef<'h, T> {
+    type Marker = T;
+
     #[inline(always)]
-    pub fn from_smi_bits(bits: i64) -> Tagged<'a, Value> {
-        debug_assert_eq!(bits & 1, 0, "Smi encoding must keep the tag bit clear");
-        Tagged {
-            raw: Value::from_bits(bits as Word),
-            _phantom: PhantomData,
-        }
+    fn into_raw_root(self) -> RawValue {
+        self.raw()
+    }
+}
+
+impl<'h> IntoRoot for Value<'h> {
+    type Marker = Dynamic;
+
+    #[inline(always)]
+    fn into_raw_root(self) -> RawValue {
+        self.raw()
+    }
+}
+
+impl<'h> IntoRoot for Name<'h> {
+    type Marker = SlotName;
+
+    #[inline(always)]
+    fn into_raw_root(self) -> RawValue {
+        self.raw()
+    }
+}
+
+impl IntoRoot for Smi {
+    type Marker = Smi;
+
+    #[inline(always)]
+    fn into_raw_root(self) -> RawValue {
+        self.encode()
+    }
+}
+
+impl GcType for Dynamic {
+    type Anchored<'h> = Value<'h>;
+
+    #[inline(always)]
+    unsafe fn decode<'h>(raw: RawValue, _heap: &'h Heap) -> Value<'h> {
+        unsafe { Value::from_raw_unchecked(raw) }
     }
 
     #[inline(always)]
-    pub fn get_as<T: HeapObject>(self, heap: &Heap) -> Option<Tagged<'a, T>> {
-        // strong-pointer witness; every heap object is header-prefixed,
-        // so the map slot is readable under the anchor
-        let obj = self.as_heap_object()?;
-        let raw_kind = obj.map(heap).kind().bits() & MapKind::KIND_MASK;
-        if raw_kind == T::KIND as u64 || (raw_kind < 64 && (T::KIND_MASK & (1u64 << raw_kind)) != 0)
-        {
-            // Safety: the map-kind check above is the type witness.
-            return Some(unsafe { obj.cast::<T>() });
+    fn encode<'h>(val: Value<'h>, _heap: &Heap) -> RawValue {
+        val.raw()
+    }
+
+    #[inline(always)]
+    fn barrier_value<'h>(raw: RawValue) -> Option<Value<'h>> {
+        if raw.is_ptr() {
+            debug_assert!(raw.is_strong_ptr());
+            Some(unsafe { Value::from_raw_unchecked(raw) })
+        } else {
+            None
         }
+    }
+}
+impl StrongPayload for Dynamic {}
+impl Rootable for Dynamic {}
+
+impl GcType for Smi {
+    type Anchored<'h> = Smi;
+
+    #[inline(always)]
+    unsafe fn decode<'h>(raw: RawValue, _heap: &'h Heap) -> Smi {
+        debug_assert!(raw.is_smi(), "GcSlot<Smi> invariant violated: {raw:?}");
+        Smi::new((raw.to_bits() as i64) >> 1)
+    }
+
+    #[inline(always)]
+    fn encode<'h>(val: Smi, _heap: &Heap) -> RawValue {
+        val.encode()
+    }
+
+    #[inline(always)]
+    fn barrier_value<'h>(_raw: RawValue) -> Option<Value<'h>> {
         None
     }
+}
+impl StrongPayload for Smi {}
+impl Rootable for Smi {}
 
-    /// Narrow an anchored value word to a property-name tag (type-level
-    /// only: a name is an interned string, a symbol or a Smi, compared
-    /// by word identity).
-    pub fn as_name(self) -> Tagged<'a, SlotName> {
-        Tagged {
-            raw: self.raw,
-            _phantom: PhantomData,
+impl GcType for SlotName {
+    type Anchored<'h> = Name<'h>;
+
+    #[inline(always)]
+    unsafe fn decode<'h>(raw: RawValue, _heap: &'h Heap) -> Name<'h> {
+        unsafe { Name::from_raw_unchecked(raw) }
+    }
+
+    #[inline(always)]
+    fn encode<'h>(val: Name<'h>, _heap: &Heap) -> RawValue {
+        val.raw()
+    }
+
+    #[inline(always)]
+    fn barrier_value<'h>(raw: RawValue) -> Option<Value<'h>> {
+        if raw.is_ptr() {
+            debug_assert!(raw.is_strong_ptr());
+            Some(unsafe { Value::from_raw_unchecked(raw) })
+        } else {
+            None
+        }
+    }
+}
+impl StrongPayload for SlotName {}
+impl Rootable for SlotName {}
+
+impl<T: GcObject> GcType for T {
+    type Anchored<'h> = HeapRef<'h, T>;
+
+    #[inline(always)]
+    unsafe fn decode<'h>(raw: RawValue, _heap: &'h Heap) -> HeapRef<'h, T> {
+        debug_assert!(
+            raw.is_strong_ptr(),
+            "non-strong pointer in typed GcSlot<{}>: {raw:?}",
+            core::any::type_name::<T>()
+        );
+        let ptr = unsafe { NonNull::new_unchecked(raw.raw_addr() as *mut T) };
+        unsafe { HeapRef::from_non_null(ptr) }
+    }
+
+    #[inline(always)]
+    fn encode<'h>(val: HeapRef<'h, T>, _heap: &Heap) -> RawValue {
+        val.raw()
+    }
+
+    #[inline(always)]
+    fn barrier_value<'h>(raw: RawValue) -> Option<Value<'h>> {
+        debug_assert!(raw.is_strong_ptr());
+        Some(unsafe { Value::from_raw_unchecked(raw) })
+    }
+}
+impl<T: GcObject> StrongPayload for T {
+    const IS_PTR_ONLY: bool = true;
+}
+impl<T: GcObject> Rootable for T {}
+
+impl<T: StrongPayload> GcType for Option<T> {
+    type Anchored<'h> = Option<T::Anchored<'h>>;
+
+    #[inline(always)]
+    unsafe fn decode<'h>(raw: RawValue, heap: &'h Heap) -> Option<T::Anchored<'h>> {
+        if T::IS_PTR_ONLY {
+            if !raw.is_ptr() {
+                return None;
+            }
+            debug_assert!(raw.is_strong_ptr(), "weak pointer in Option<GcObject>");
+            debug_assert!(raw != heap.known().the_hole.raw());
+        } else if raw == heap.known().the_hole.raw() {
+            return None;
+        }
+        Some(unsafe { T::decode(raw, heap) })
+    }
+
+    #[inline(always)]
+    fn encode<'h>(val: Option<T::Anchored<'h>>, heap: &Heap) -> RawValue {
+        match val {
+            Some(v) => T::encode(v, heap),
+            None if T::IS_PTR_ONLY => RawValue::from_bits(0),
+            None => heap.known().the_hole.raw(),
         }
     }
 
     #[inline(always)]
-    pub fn as_heap_object(self) -> Option<Tagged<'a, Object>> {
-        if self.raw.is_strong_ptr() {
-            // Safety: strong pointer; the anchor `'a` proves no GC ran
-            // since the load. No kind check: `Object` is the widest
-            // header-prefixed view, callers narrow further.
-            Some(unsafe { self.cast() })
+    fn barrier_value<'h>(raw: RawValue) -> Option<Value<'h>> {
+        if raw.is_ptr() {
+            debug_assert!(raw.is_strong_ptr());
+            Some(unsafe { Value::from_raw_unchecked(raw) })
         } else {
             None
         }
     }
 }
 
-/// Re-anchor a `Tagged` lifetime to `heap`'s borrow.
+impl<T: StrongPayload> GcType for MaybeWeak<T> {
+    type Anchored<'h> = MaybeWeakVal<'h, T>;
+
+    #[inline(always)]
+    unsafe fn decode<'h>(raw: RawValue, _heap: &'h Heap) -> MaybeWeakVal<'h, T> {
+        unsafe { MaybeWeakVal::from_raw_unchecked(raw) }
+    }
+
+    #[inline(always)]
+    fn encode<'h>(val: MaybeWeakVal<'h, T>, _heap: &Heap) -> RawValue {
+        val.raw()
+    }
+}
+
+/// Re-anchor a `Value` lifetime to `heap`'s borrow.
 #[macro_export]
 macro_rules! extend_lifetime {
     ($heap:expr, $value:expr) => {{
         struct __ExtendLifetime<'b> {
-            value: $crate::Tagged<'b, $crate::Value>,
+            value: $crate::Value<'b>,
             _heap: &'b $crate::Heap,
         }
         let __value = $value;
         let __raw = __value.raw();
         let __extended = __ExtendLifetime {
             // Safety: `__value` was live, so no GC happened since it was read.
-            value: unsafe { $crate::Tagged::from_value_unchecked(__raw) },
+            value: unsafe { $crate::Value::from_raw_unchecked(__raw) },
             _heap: $heap,
         };
         __extended.value
     }};
-}
-
-impl<'a> Tagged<'a, Smi> {
-    pub fn from_smi(smi: Smi) -> Self {
-        unsafe { Self::from_value_unchecked(smi.encode()) }
-    }
-}
-
-impl<'a, T: HeapObject> Tagged<'a, T> {
-    /// A strong `Tagged` for a raw heap pointer, without going through a
-    /// `Value` word.
-    ///
-    /// # Safety
-    /// `ptr` must point at a live `T`, and no GC may run until the end of
-    /// `'a` (the borrow the result is anchored at).
-    pub unsafe fn from_raw_ptr(ptr: NonNull<T>) -> Self {
-        Self {
-            raw: Value::from_bits(ptr.as_ptr() as Word | STRONG_PTR),
-            _phantom: PhantomData,
-        }
-    }
-
-    pub fn from_ptr(_heap: &'a Heap, ptr: NonNull<T>) -> Self {
-        // Safety: `ptr` is a strong heap pointer re-anchored at a live
-        // borrow of the heap — no GC can have run since it was obtained.
-        unsafe { Self::from_raw_ptr(ptr) }
-    }
-
-    #[allow(clippy::should_implement_trait)]
-    pub fn as_ref(self) -> &'a T {
-        // Safety: a `Tagged<'a, T: HeapObject>` is always a strong heap
-        // pointer valid for `'a` (Smi/weak words have no `HeapObject` type).
-        unsafe { &*(self.raw.raw_addr() as *const T) }
-    }
-
-    /// A rooted copy: the value may now cross GC safepoints.
-    pub fn as_handle<'s>(self, scope: &'s HandleScope<'_>) -> Handle<'s, T>
-    where
-        T: 's,
-    {
-        scope.handle(self)
-    }
-}
-
-impl<'a, T: HeapObject> core::ops::Deref for Tagged<'a, T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        self.as_ref()
-    }
-}
-
-impl<'a, T> Tagged<'a, T> {
-    /// The maybe-weak view of this word, without changing it.
-    pub fn as_maybe_weak(self) -> Tagged<'a, MaybeWeak<T>> {
-        Tagged {
-            raw: self.raw,
-            _phantom: PhantomData,
-        }
-    }
-
-    /// The weak view of this word: sets the weak tag bit. Only heap pointers
-    /// may be weak.
-    pub fn as_weak(self) -> Tagged<'a, MaybeWeak<T>> {
-        debug_assert!(self.raw.is_ptr(), "weak reference to a non-pointer");
-        Tagged {
-            raw: Value(self.raw.to_bits() | WEAK_PTR),
-            _phantom: PhantomData,
-        }
-    }
-}
-
-impl<'a, T: 'a> Tagged<'a, MaybeWeak<T>> {
-    /// The cleared weak sentinel: a valid maybe-weak word that names no object.
-    pub const CLEARED: Self = Tagged {
-        raw: Value::CLEARED,
-        _phantom: PhantomData,
-    };
-}
-
-impl<'a, T> Tagged<'a, MaybeWeak<T>> {
-    #[inline(always)]
-    pub unsafe fn from_maybe_weak_unchecked(value: Value) -> Self {
-        Tagged {
-            raw: value,
-            _phantom: PhantomData,
-        }
-    }
-
-    /// The strong view of a live reference; `None` for cleared or
-    /// non-pointer words.
-    #[inline(always)]
-    pub fn as_strong(self) -> Option<Tagged<'a, T>> {
-        if !self.raw.is_ptr() || self.raw.is_cleared() {
-            return None;
-        }
-        // SAFETY: live pointer; the weak bit is cleared.
-        Some(unsafe {
-            Tagged::from_value_unchecked(Value::from_bits(self.raw.raw_addr() | STRONG_PTR))
-        })
-    }
-
-    #[inline(always)]
-    pub fn is_cleared(self) -> bool {
-        self.raw.is_cleared()
-    }
 }

@@ -1,8 +1,9 @@
 use crate::{
-    EdgeVisitable, GcSlot, Handle, HandleScope, Header, Heap, HeapObject, Key, Map, MapKind,
-    ObjectKind, OptionGcSlot, RawCell, SlotName, Smi, Tagged, Value, Visitor,
+    AtomicGcSlot, BaseObject, Dynamic, EdgeVisitable, GcObject, GcSlot, Handle, HandleScope,
+    Header, Heap, HeapObject, HeapRef, Key, Map, MapKind, Name, ObjectKind, RawCell, SlotName, Smi,
+    Value, Visitor,
 };
-use core::{alloc::Layout, cell::UnsafeCell, cmp::Ordering};
+use core::{alloc::Layout, cmp::Ordering};
 
 /// A String exotic own key (ES 10.4.3.4 StringGetOwnProperty): `length` or
 /// an in-range code-unit index. The one-code-unit value is materialized by
@@ -234,14 +235,14 @@ fn string_hash_units(units: impl IntoIterator<Item = u16>) -> i64 {
 pub struct DenseString {
     pub header: Header,
     /// Lazy content hash over code units; Smi 0 = not yet computed.
-    pub hash: GcSlot<Smi>,
+    pub hash: AtomicGcSlot<Smi>,
     /// Length in UTF-16 code units.
-    pub length: GcSlot<Smi>,
-    /// Inline payload: `length` Latin-1 bytes or UTF-16 code units. (written in map)
-    pub data: [UnsafeCell<u8>; 0],
+    pub length: Smi,
+    /// Inline payload: `length` Latin-1 bytes or UTF-16 code units (immutable after init).
+    pub data: [u8; 0],
 }
 
-impl<'a> Tagged<'a, Value> {
+impl<'a> Value<'a> {
     /// Whether the value is the empty string (a non-string is not empty).
     #[inline]
     pub fn is_empty_string(self, heap: &Heap) -> bool {
@@ -251,14 +252,14 @@ impl<'a> Tagged<'a, Value> {
 
 #[derive(Clone, Copy)]
 pub enum StringRef<'a> {
-    Flat(Tagged<'a, DenseString>),
-    Utf8(Tagged<'a, Utf8String>),
-    External(Tagged<'a, ExternalString>),
+    Flat(HeapRef<'a, DenseString>),
+    Utf8(HeapRef<'a, Utf8String>),
+    External(HeapRef<'a, ExternalString>),
 }
 
 impl<'a> StringRef<'a> {
     #[inline]
-    pub fn try_from(heap: &'a Heap, value: Tagged<'a, Value>) -> Option<Self> {
+    pub fn try_from(heap: &'a Heap, value: Value<'a>) -> Option<Self> {
         if let Some(flat) = value.get_as::<DenseString>(heap) {
             return Some(Self::Flat(flat));
         }
@@ -268,10 +269,10 @@ impl<'a> StringRef<'a> {
         value.get_as::<ExternalString>(heap).map(Self::External)
     }
 
-    pub fn from_receiver(heap: &'a Heap, receiver: Tagged<'a, Value>) -> Option<Self> {
-        let obj = receiver.as_heap_object()?;
-        let kind = obj.map(heap).kind();
-        if kind.contains(MapKind::PRIMITIVE_WRAPPER) {
+    pub fn from_receiver(heap: &'a Heap, receiver: Value<'a>) -> Option<Self> {
+        if let Some(obj) = receiver.get_as::<BaseObject>(heap)
+            && obj.map(heap).kind().contains(MapKind::PRIMITIVE_WRAPPER)
+        {
             return Self::try_from(heap, obj.slots.get(heap).at(heap, 0));
         }
         Self::try_from(heap, receiver)
@@ -289,7 +290,7 @@ impl<'a> StringRef<'a> {
         self.len() == 0
     }
 
-    pub fn flat(&self) -> Option<Tagged<'a, DenseString>> {
+    pub fn flat(&self) -> Option<HeapRef<'a, DenseString>> {
         match *self {
             Self::Flat(s) => Some(s),
             _ => None,
@@ -378,10 +379,9 @@ impl<'a> StringRef<'a> {
     }
 
     /// Classify `name` as a String exotic own key (ES 10.4.3.4): `length` or
-    /// an in-range code-unit index. The interned `"length"` name makes the
-    /// common check a single pointer compare.
-    pub fn own_key(&self, heap: &'a Heap, name: Tagged<'a, SlotName>) -> Option<StringOwn> {
-        if name.erase().ptr_eq(heap.known().strings.length.get(heap)) {
+    /// an in-range code-unit index.
+    pub fn own_key(&self, heap: &'a Heap, name: Name<'a>) -> Option<StringOwn> {
+        if name == heap.known().strings.length.get(heap) {
             return Some(StringOwn::Length(self.len()));
         }
         if matches!(self, Self::Utf8(_)) {
@@ -393,21 +393,18 @@ impl<'a> StringRef<'a> {
         }
     }
 
-    /// The one-unit string an index load on a String primitive or wrapper
-    /// yields (ES 5.4.3.1): `"ab"[1]` is "b". `None` for out-of-range keys
-    /// and non-string receivers, which fall through to the ordinary path.
     pub fn index_element<'x>(
         heap: &'x mut Heap,
         scope: &HandleScope<'_>,
-        receiver: Handle<'_, Value>,
+        receiver: Handle<'_, Dynamic>,
         key: Handle<'_, SlotName>,
-    ) -> Option<Tagged<'x, Value>> {
+    ) -> Option<Value<'x>> {
         let unit = {
             let heap: &Heap = heap;
-            let Some(Key::Element(i)) = key.as_tagged(heap).erase().classify_key(heap) else {
+            let Some(Key::Element(i)) = key.get(heap).erase().classify_key(heap) else {
                 return None;
             };
-            let s = StringRef::from_receiver(heap, receiver.as_tagged(heap))?;
+            let s = StringRef::from_receiver(heap, receiver.get(heap))?;
             if matches!(s, StringRef::Utf8(_)) {
                 return None;
             }
@@ -418,7 +415,7 @@ impl<'a> StringRef<'a> {
         }
         Some(
             DenseString::from_units(heap, scope, &[unit])
-                .as_tagged(heap)
+                .get(heap)
                 .erase(),
         )
     }
@@ -427,18 +424,18 @@ impl<'a> StringRef<'a> {
 pub fn flatten<'s>(
     heap: &mut Heap,
     scope: &'s HandleScope<'_>,
-    value: Handle<'_, Value>,
+    value: Handle<'_, Dynamic>,
 ) -> Option<Handle<'s, DenseString>> {
     let units = {
         let heap: &Heap = heap;
-        StringRef::try_from(heap, value.as_tagged(heap))?.to_units(heap)
+        StringRef::try_from(heap, value.get(heap))?.to_units(heap)
     };
     Some(DenseString::from_units(heap, scope, &units))
 }
 
 impl DenseString {
-    fn data_ptr(&self) -> *mut u8 {
-        UnsafeCell::raw_get(self.data.as_ptr())
+    fn data_ptr(&self) -> *const u8 {
+        self.data.as_ptr()
     }
 
     pub fn encoding(&self, heap: &Heap) -> Encoding {
@@ -464,7 +461,7 @@ impl DenseString {
     }
 
     pub fn len(&self) -> usize {
-        self.length.to_smi_unchecked().value() as usize
+        self.length.value() as usize
     }
 
     pub fn is_empty(&self) -> bool {
@@ -476,18 +473,18 @@ impl DenseString {
             Some(h) => h,
             None => {
                 let h = string_content_hash(self.data(heap));
-                self.hash.set(heap, self.tagged(heap), Smi::new(h));
+                self.hash.store_smi(Smi::new(h));
                 h
             }
         }
     }
 
     fn cached_hash(&self) -> Option<i64> {
-        let h = self.hash.to_smi().value();
+        let h = self.hash.load_smi_relaxed().value();
         (h != 0).then_some(h)
     }
 
-    pub fn content_eq(&self, heap: &Heap, other: Tagged<'_, DenseString>) -> bool {
+    pub fn content_eq(&self, heap: &Heap, other: HeapRef<'_, DenseString>) -> bool {
         if let (Some(a), Some(b)) = (self.cached_hash(), other.cached_hash())
             && a != b
         {
@@ -556,13 +553,11 @@ impl DenseString {
     pub fn concat<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
-        a: Handle<'_, Value>,
-        b: Handle<'_, Value>,
+        a: Handle<'_, Dynamic>,
+        b: Handle<'_, Dynamic>,
     ) -> Handle<'s, DenseString> {
-        let sa =
-            StringRef::try_from(heap, a.as_tagged(heap)).expect("concat operand must be a string");
-        let sb =
-            StringRef::try_from(heap, b.as_tagged(heap)).expect("concat operand must be a string");
+        let sa = StringRef::try_from(heap, a.get(heap)).expect("concat operand must be a string");
+        let sb = StringRef::try_from(heap, b.get(heap)).expect("concat operand must be a string");
         let mut units = Vec::with_capacity(sa.len() + sb.len());
         let mut push = |s: StringRef<'_>| {
             if let Some(data) = s.data(heap) {
@@ -574,6 +569,14 @@ impl DenseString {
         push(sa);
         push(sb);
         Self::from_units(heap, scope, &units)
+    }
+}
+
+unsafe impl GcObject for DenseString {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::DenseString as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
     }
 }
 
@@ -597,18 +600,15 @@ impl HeapObject for DenseString {
             config.0.is_compressed(),
             "heap strings are always in the compressed encoding"
         );
-        let host = self.tagged(heap);
         let map = match config.0.encoding() {
             Encoding::Latin1 => heap.known().dense_latin1_string_map.get(heap),
             Encoding::Utf16 => heap.known().dense_utf16_string_map.get(heap),
             Encoding::Utf8 => unreachable!("dense strings never hold UTF-8"),
         };
-        self.header.map.set(heap, host, map);
-        self.hash
-            .init_tagged(Tagged::<Smi>::from(Smi::new(config.1)));
-        self.length
-            .init_tagged(Tagged::<Smi>::from(Smi::new(config.0.len() as i64)));
-        let ptr = self.data_ptr();
+        self.header.map.set(heap, &*self, map);
+        self.hash.store_smi(Smi::new(config.1));
+        self.length = Smi::new(config.0.len() as i64);
+        let ptr = self.data.as_mut_ptr();
         match config.0 {
             StringData::Latin1(b) => unsafe {
                 core::ptr::copy_nonoverlapping(b.as_ptr(), ptr, b.len());
@@ -625,15 +625,8 @@ impl HeapObject for DenseString {
         }
     }
 
-    fn header(&self) -> &Header {
-        &self.header
-    }
-
     fn layout(&self) -> Layout {
-        // Safety: layout callbacks run without a heap borrow; only the
-        // map's kind bits are read and the map cannot move during the
-        // callback.
-        let map = unsafe { Tagged::<Map>::from_value_unchecked(self.header.map.raw()) };
+        let map = unsafe { &*(self.header.map.raw().raw_addr() as *const Map) };
         let values = if map.kind().contains(MapKind::LATIN1) {
             Layout::array::<u8>(self.len() + 1).expect("string layout")
         } else {
@@ -655,36 +648,27 @@ impl EdgeVisitable for DenseString {
 #[repr(C)]
 pub struct Utf8String {
     pub header: Header,
-    /// Lazy content hash over code units; Smi 0 = not yet computed.
-    pub hash: GcSlot<Smi>,
-    /// Length in UTF-16 code units.
-    pub unit_len: GcSlot<Smi>,
-    /// Payload length in bytes, excluding the trailing NUL.
-    pub byte_len: GcSlot<Smi>,
-    /// Inline payload: `byte_len` UTF-8 bytes plus a NUL.
-    pub data: [UnsafeCell<u8>; 0],
+    pub hash: AtomicGcSlot<Smi>,
+    pub unit_len: Smi,
+    pub byte_len: Smi,
+    pub data: [u8; 0],
 }
 
 impl Utf8String {
-    fn data_ptr(&self) -> *mut u8 {
-        UnsafeCell::raw_get(self.data.as_ptr())
-    }
-
     pub fn unit_len(&self) -> usize {
-        self.unit_len.to_smi_unchecked().value() as usize
+        self.unit_len.value() as usize
     }
 
     pub fn byte_len(&self) -> usize {
-        self.byte_len.to_smi_unchecked().value() as usize
+        self.byte_len.value() as usize
     }
 
-    /// The payload bytes, excluding the trailing NUL.
     pub fn bytes<'s>(&'s self, _heap: &Heap) -> &'s [u8] {
         let len = self.byte_len();
         if len == 0 {
             return &[];
         }
-        unsafe { core::slice::from_raw_parts(self.data_ptr(), len) }
+        unsafe { core::slice::from_raw_parts(self.data.as_ptr(), len) }
     }
 
     pub fn code_unit(&self, heap: &Heap, i: usize) -> u16 {
@@ -717,13 +701,13 @@ impl Utf8String {
     }
 
     pub fn hash(&self, heap: &Heap) -> i64 {
-        let cached = self.hash.to_smi().value();
+        let cached = self.hash.load_smi_relaxed().value();
         if cached != 0 {
             return cached;
         }
         let text = core::str::from_utf8(self.bytes(heap)).expect("Utf8String holds valid UTF-8");
         let hash = string_hash_units(text.encode_utf16());
-        self.hash.set(heap, self.tagged(heap), Smi::new(hash));
+        self.hash.store_smi(Smi::new(hash));
         hash
     }
 
@@ -735,7 +719,6 @@ impl Utf8String {
         heap.allocate_handle::<Utf8String>((text.as_bytes(), 0), scope)
     }
 
-    /// Build from bytes; `None` when they are not valid UTF-8.
     pub fn from_bytes<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
@@ -743,6 +726,14 @@ impl Utf8String {
     ) -> Option<Handle<'s, Utf8String>> {
         core::str::from_utf8(bytes).ok()?;
         Some(heap.allocate_handle::<Utf8String>((bytes, 0), scope))
+    }
+}
+
+unsafe impl GcObject for Utf8String {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::Utf8String as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
     }
 }
 
@@ -760,24 +751,17 @@ impl HeapObject for Utf8String {
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
         let text = core::str::from_utf8(config.0).expect("Utf8String init requires valid UTF-8");
-        let host = self.tagged(heap);
         self.header
             .map
-            .set(heap, host, heap.known().utf8_string_map.get(heap));
-        self.hash.set(heap, host, Smi::new(config.1));
-        self.unit_len
-            .set(heap, host, Smi::new(text.encode_utf16().count() as i64));
-        self.byte_len
-            .set(heap, host, Smi::new(config.0.len() as i64));
-        let ptr = self.data_ptr();
+            .set(heap, &*self, heap.known().utf8_string_map.get(heap));
+        self.hash.store_smi(Smi::new(config.1));
+        self.unit_len = Smi::new(text.encode_utf16().count() as i64);
+        self.byte_len = Smi::new(config.0.len() as i64);
+        let ptr = self.data.as_mut_ptr();
         unsafe {
             core::ptr::copy_nonoverlapping(config.0.as_ptr(), ptr, config.0.len());
             *ptr.add(config.0.len()) = 0;
         }
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
     }
 
     fn layout(&self) -> Layout {
@@ -796,38 +780,30 @@ impl EdgeVisitable for Utf8String {
 }
 
 pub struct ExternalStringInit<'a> {
-    /// Absolute address of the payload; it must stay valid while `owner` is
-    /// alive and be NUL-terminated.
     pub address: usize,
-    /// Payload length: bytes for Latin1/UTF-8, code units for UTF-16.
     pub len: usize,
-    /// Length in UTF-16 code units.
     pub unit_len: usize,
     pub encoding: Encoding,
-    /// Object keeping the payload alive (pointer, value, library, ...).
-    pub owner: Option<Tagged<'a, Value>>,
+    pub owner: Option<Value<'a>>,
 }
 
 #[repr(C)]
 pub struct ExternalString {
     pub header: Header,
-    /// Lazy content hash over code units; Smi 0 = not yet computed.
-    pub hash: GcSlot<Smi>,
-    /// Length in UTF-16 code units.
-    pub unit_len: GcSlot<Smi>,
-    /// Payload length in `encoding` units, excluding the terminator.
-    pub len: GcSlot<Smi>,
+    pub hash: AtomicGcSlot<Smi>,
+    pub unit_len: Smi,
+    pub len: Smi,
     pub address: RawCell,
-    pub owner: OptionGcSlot<Value>,
+    pub owner: GcSlot<Option<Dynamic>>,
 }
 
 impl ExternalString {
     pub fn unit_len(&self) -> usize {
-        self.unit_len.to_smi_unchecked().value() as usize
+        self.unit_len.value() as usize
     }
 
     pub fn len(&self) -> usize {
-        self.len.to_smi_unchecked().value() as usize
+        self.len.value() as usize
     }
 
     pub fn address(&self, _heap: &Heap) -> usize {
@@ -925,13 +901,21 @@ impl ExternalString {
     }
 
     pub fn hash(&self, heap: &Heap) -> i64 {
-        let cached = self.hash.to_smi().value();
+        let cached = self.hash.load_smi_relaxed().value();
         if cached != 0 {
             return cached;
         }
         let hash = string_content_hash_units(&self.to_units(heap));
-        self.hash.set(heap, self.tagged(heap), Smi::new(hash));
+        self.hash.store_smi(Smi::new(hash));
         hash
+    }
+}
+
+unsafe impl GcObject for ExternalString {
+    const KIND_MASK: u64 = 1u64 << (ObjectKind::ExternalString as u64);
+
+    fn header(&self) -> &Header {
+        &self.header
     }
 }
 
@@ -944,26 +928,17 @@ impl HeapObject for ExternalString {
     }
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        let host = self.tagged(heap);
         let map = match config.encoding {
             Encoding::Latin1 => heap.known().external_latin1_string_map.get(heap),
             Encoding::Utf16 => heap.known().external_utf16_string_map.get(heap),
             Encoding::Utf8 => heap.known().external_utf8_string_map.get(heap),
         };
-        self.header.map.set(heap, host, map);
-        self.hash.set(heap, host, Smi::new(0));
-        self.unit_len
-            .set(heap, host, Smi::new(config.unit_len as i64));
-        self.len.set(heap, host, Smi::new(config.len as i64));
+        self.header.map.set(heap, &*self, map);
+        self.hash.store_smi(Smi::new(0));
+        self.unit_len = Smi::new(config.unit_len as i64);
+        self.len = Smi::new(config.len as i64);
         self.address.store_raw(config.address as u64);
-        match config.owner {
-            Some(owner) => self.owner.set(heap, host, owner),
-            None => self.owner.clear(heap),
-        }
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
+        self.owner.set(heap, &*self, config.owner);
     }
 
     fn layout(&self) -> Layout {

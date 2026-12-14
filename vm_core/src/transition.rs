@@ -1,15 +1,10 @@
 //! Map transitions and receiver shape updates.
-//!
-//! `Transition::lookup` is lock-free and handle-free (`&Heap`).
-//! `Transition::install` derives once and appends in place via `AppendState`,
-//! or CAS-publishes a replacement table when full. `Transition::apply_edit`,
-//! `Transition::apply`, and `Resolved::try_apply` own all receiver slot/map updates.
 
 use crate::prototype::Prototype;
 use crate::{
-    AccessorPair, Compare, ElementsKind, FixedArray, Handle, HandleScope, Heap, Map, MapInit,
-    MapKind, Object, PartialDescriptor, SlotDescriptor, SlotFlags, SlotName, Smi, Tagged,
-    TransitionArray, Value, WeakFixedArray,
+    AccessorPair, BaseObject, Compare, Dynamic, ElementsKind, FixedArray, Handle, HandleScope,
+    Heap, HeapRef, Map, MapInit, MapKind, Name, PartialDescriptor, RawValue, SlotDescriptor,
+    SlotFlags, SlotName, Smi, TransitionArray, Value, WeakFixedArray,
 };
 use core::{hint, sync::atomic::Ordering};
 
@@ -21,7 +16,6 @@ enum SpecialKey {
     PreventExtensions = -3,
 }
 
-/// Map-visible descriptor payload. Data values live on receivers, not maps.
 #[derive(Clone, Copy)]
 pub enum Row<V> {
     Data,
@@ -51,7 +45,7 @@ pub enum Edit<N, V> {
 
 impl<N, V> Edit<N, V> {
     #[inline(always)]
-    fn plan_slots(&self, source: Tagged<'_, Map>) -> Slots {
+    fn plan_slots(&self, source: HeapRef<'_, Map>) -> Slots {
         let old_slot = match self {
             Self::Replace { index, .. } | Self::Remove { index } => {
                 let row = source.descriptor(*index);
@@ -70,7 +64,7 @@ impl<N, V> Edit<N, V> {
     }
 }
 
-impl<'h> Row<Tagged<'h, Value>> {
+impl<'h> Row<Value<'h>> {
     #[inline(always)]
     fn matches(self, heap: &Heap, flags: SlotFlags, row: &SlotDescriptor) -> bool {
         if row.flags() != flags {
@@ -88,20 +82,20 @@ impl<'h> Row<Tagged<'h, Value>> {
     }
 }
 
-impl<'s> Edit<Handle<'s, SlotName>, Handle<'s, Value>> {
+impl<'s> Edit<Handle<'s, SlotName>, Handle<'s, Dynamic>> {
     #[inline]
-    fn as_tagged<'h>(self, heap: &'h Heap) -> Edit<Tagged<'h, SlotName>, Tagged<'h, Value>> {
-        let map_row = |row: Row<Handle<'s, Value>>| match row {
+    fn get<'h>(self, heap: &'h Heap) -> Edit<Name<'h>, Value<'h>> {
+        let map_row = |row: Row<Handle<'s, Dynamic>>| match row {
             Row::Data => Row::Data,
             Row::Accessor { get, set } => Row::Accessor {
-                get: get.as_tagged(heap),
-                set: set.as_tagged(heap),
+                get: get.get(heap),
+                set: set.get(heap),
             },
-            Row::Native(info) => Row::Native(info.as_tagged(heap)),
+            Row::Native(info) => Row::Native(info.get(heap)),
         };
         match self {
             Self::Add { name, flags, row } => Edit::Add {
-                name: name.as_tagged(heap),
+                name: name.get(heap),
                 flags,
                 row: map_row(row),
             },
@@ -111,7 +105,7 @@ impl<'s> Edit<Handle<'s, SlotName>, Handle<'s, Value>> {
                 row: map_row(row),
             },
             Self::Remove { index } => Edit::Remove { index },
-            Self::Prototype(proto) => Edit::Prototype(proto.as_tagged(heap)),
+            Self::Prototype(proto) => Edit::Prototype(proto.get(heap)),
             Self::Elements(kind) => Edit::Elements(kind),
             Self::PreventExtensions => Edit::PreventExtensions,
         }
@@ -131,19 +125,16 @@ pub struct Resolved<M> {
     pub slots: Slots,
 }
 
-impl Resolved<Tagged<'_, Map>> {
-    /// Apply a transition without allocating. Returns `false` only when
-    /// `Slots::Store` needs more slot capacity.
+impl Resolved<HeapRef<'_, Map>> {
     #[inline]
     pub fn try_apply(
         self,
         heap: &Heap,
-        receiver: Tagged<'_, Object>,
-        value: Option<Tagged<'_, Value>>,
+        receiver: HeapRef<'_, BaseObject>,
+        value: Option<Value<'_>>,
         propagate: MapKind,
     ) -> bool {
         let old_map = receiver.map(heap);
-        let host = receiver.erase();
         match self.slots {
             Slots::Unchanged => {}
             Slots::Store { offset } => {
@@ -163,7 +154,7 @@ impl Resolved<Tagged<'_, Map>> {
             }
         }
         Prototype::invalidate(heap, old_map, propagate);
-        receiver.header.set_map(heap, host, self.target);
+        receiver.header.set_map(heap, receiver, self.target);
         true
     }
 }
@@ -174,9 +165,9 @@ impl Transition {
     #[inline(always)]
     pub fn lookup<'h>(
         heap: &'h Heap,
-        source: Tagged<'h, Map>,
-        edit: Edit<Tagged<'h, SlotName>, Tagged<'h, Value>>,
-    ) -> Option<Resolved<Tagged<'h, Map>>> {
+        source: HeapRef<'h, Map>,
+        edit: Edit<Name<'h>, Value<'h>>,
+    ) -> Option<Resolved<HeapRef<'h, Map>>> {
         let table = source.transition_array(heap)?;
         let count = AppendState::load(table).count();
         let target = find_in_table(heap, source, table, count, edit)?;
@@ -186,14 +177,13 @@ impl Transition {
         })
     }
 
-    /// Derive a private target map without publishing a transition edge.
     pub fn derive<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
         source: Handle<'s, Map>,
-        edit: Edit<Handle<'s, SlotName>, Handle<'s, Value>>,
+        edit: Edit<Handle<'s, SlotName>, Handle<'s, Dynamic>>,
     ) -> Resolved<Handle<'s, Map>> {
-        let slots = edit.plan_slots(source.as_tagged(heap));
+        let slots = edit.plan_slots(source.get(heap));
         let property_row = match edit {
             Edit::Add { flags, row, .. } | Edit::Replace { flags, row, .. } => {
                 let value = match row {
@@ -201,7 +191,7 @@ impl Transition {
                         let Slots::Store { offset } = slots else {
                             unreachable!()
                         };
-                        scope.handle(Smi::new(offset as i64))
+                        scope.handle(Smi::new(offset as i64).into_value())
                     }
                     Row::Accessor { get, set } => heap
                         .allocate_handle::<AccessorPair>((get, set), scope)
@@ -213,7 +203,7 @@ impl Transition {
             _ => None,
         };
 
-        let source_ref = source.as_tagged(heap);
+        let source_ref = source.get(heap);
         let mut kind = source_ref.kind();
         let mut prototype = scope.handle(source_ref.prototype.get(heap));
         let mut rows = Vec::with_capacity(
@@ -232,7 +222,7 @@ impl Transition {
                         && !row.flags().is_accessor()
                         && row.offset() > offset
                     {
-                        scope.handle(Smi::new((row.offset() - 1) as i64))
+                        scope.handle(Smi::new((row.offset() - 1) as i64).into_value())
                     } else {
                         scope.handle(row.value.get(heap))
                     };
@@ -249,7 +239,7 @@ impl Transition {
             Edit::Prototype(proto) => {
                 prototype = proto;
                 kind = kind.without(MapKind::CALLABLE_PARENT.union(MapKind::MULTI_PARENT));
-                if proto.as_tagged(heap).get_as::<FixedArray>(heap).is_some() {
+                if proto.get(heap).get_as::<FixedArray>(heap).is_some() {
                     kind = kind.union(MapKind::MULTI_PARENT);
                 }
             }
@@ -273,36 +263,34 @@ impl Transition {
             scope,
         );
         if matches!(edit, Edit::Prototype(_)) {
-            target.as_tagged(heap).sync_parent_flags(heap);
+            target.get(heap).sync_parent_flags(heap);
         }
         Resolved { target, slots }
     }
 
-    /// Lookup or install `edit` on `source`. Builds at most once; concurrent
-    /// writers for the same edit converge on one target map.
     pub fn install<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
         source: Handle<'s, Map>,
-        edit: Edit<Handle<'s, SlotName>, Handle<'s, Value>>,
+        edit: Edit<Handle<'s, SlotName>, Handle<'s, Dynamic>>,
     ) -> Resolved<Handle<'s, Map>> {
-        if let Some(hit) = Self::lookup(heap, source.as_tagged(heap), edit.as_tagged(heap)) {
+        if let Some(hit) = Self::lookup(heap, source.get(heap), edit.get(heap)) {
             return Resolved {
                 target: scope.handle(hit.target),
                 slots: hit.slots,
             };
         }
         let candidate = Self::derive(heap, scope, source, edit);
-        let child = candidate.target.as_tagged(heap);
-        child.pred.set(heap, child.erase(), source.as_tagged(heap));
+        let child = candidate.target.get(heap);
+        child.pred.set(heap, child, Some(source.get(heap)));
         let mut spare: Option<Handle<'_, WeakFixedArray>> = None;
         loop {
-            let source_ref = source.as_tagged(heap);
-            let tagged_edit = edit.as_tagged(heap);
-            let expected = source_ref.transitions.load_word(heap);
+            let source_ref = source.get(heap);
+            let anchored_edit = edit.get(heap);
+            let expected = source_ref.transitions.load_word(Ordering::Acquire);
             let current = source_ref.transition_array_from_word(heap, expected);
-            let key = edge_key(heap, source_ref, tagged_edit);
-            let child = candidate.target.as_tagged(heap);
+            let key = edge_key(heap, source_ref, anchored_edit);
+            let child = candidate.target.get(heap);
             let mut count = 0;
             if let Some(table) = current {
                 let state = AppendState::load(table);
@@ -311,7 +299,7 @@ impl Transition {
                     continue;
                 }
                 count = state.count();
-                if let Some(winner) = find_in_table(heap, source_ref, table, count, tagged_edit) {
+                if let Some(winner) = find_in_table(heap, source_ref, table, count, anchored_edit) {
                     return Resolved {
                         target: scope.handle(winner),
                         slots: candidate.slots,
@@ -327,7 +315,7 @@ impl Transition {
                 }
             }
 
-            let fresh = spare.map(|h| TransitionArray::new(h.as_tagged(heap)));
+            let fresh = spare.map(|h| TransitionArray::new(h.get(heap)));
             let Some(fresh) = fresh.filter(|t| t.capacity() > count) else {
                 let capacity = count + 1 + (count / 4).max(1);
                 spare =
@@ -344,7 +332,7 @@ impl Transition {
                     };
                     let stored = old.key(heap, i);
                     let stored_key = match stored.to_i64() {
-                        Some(n) => Smi::new(n).into_tagged(),
+                        Some(n) => Smi::new(n).into_value(),
                         None => stored.as_strong().expect("live edge has a strong key"),
                     };
                     write_entry(heap, fresh, live, stored_key, target);
@@ -355,7 +343,7 @@ impl Transition {
             AppendState::publish(fresh, live + 1);
             if source_ref
                 .transitions
-                .publish(heap, source_ref.erase(), expected, fresh.array())
+                .publish(heap, source_ref, expected, fresh.array())
                 .is_ok()
             {
                 return candidate;
@@ -364,23 +352,22 @@ impl Transition {
         }
     }
 
-    /// Apply a resolved transition, growing `receiver.slots` with slack if needed.
     pub fn apply(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
-        receiver: Handle<'_, Object>,
+        receiver: Handle<'_, BaseObject>,
         resolved: Resolved<Handle<'_, Map>>,
-        value: Option<Handle<'_, Value>>,
+        value: Option<Handle<'_, Dynamic>>,
         propagate: MapKind,
     ) {
         let fast = Resolved {
-            target: resolved.target.as_tagged(heap),
+            target: resolved.target.get(heap),
             slots: resolved.slots,
         };
         if fast.try_apply(
             heap,
-            receiver.as_tagged(heap),
-            value.map(|v| v.as_tagged(heap)),
+            receiver.get(heap),
+            value.map(|v| v.get(heap)),
             propagate,
         ) {
             return;
@@ -391,54 +378,48 @@ impl Transition {
         let grown = heap
             .allocate_hole_array(offset + 1 + Map::SLACK_MARGIN)
             .as_handle(scope);
-        let receiver = receiver.as_tagged(heap);
+        let receiver = receiver.get(heap);
         let old_map = receiver.map(heap);
         let old = receiver.slots(heap);
-        let new = grown.as_tagged(heap);
+        let new = grown.get(heap);
         for i in 0..old.len() {
             new.set(heap, i, old.at(heap, i));
         }
         new.set(
             heap,
             offset,
-            value
-                .expect("store transition needs a value")
-                .as_tagged(heap),
+            value.expect("store transition needs a value").get(heap),
         );
-        let host = receiver.erase();
-        receiver.slots.set(heap, host, new);
+        receiver.slots.set(heap, receiver, new);
         Prototype::invalidate(heap, old_map, propagate);
         receiver
             .header
-            .set_map(heap, host, resolved.target.as_tagged(heap));
+            .set_map(heap, receiver, resolved.target.get(heap));
     }
 
-    /// Lookup + apply in place on `&Heap`, falling back to `install` + `apply`.
     pub fn apply_edit<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
-        receiver: Handle<'_, Object>,
-        edit: Edit<Handle<'s, SlotName>, Handle<'s, Value>>,
-        value: Option<Handle<'_, Value>>,
+        receiver: Handle<'_, BaseObject>,
+        edit: Edit<Handle<'s, SlotName>, Handle<'s, Dynamic>>,
+        value: Option<Handle<'_, Dynamic>>,
         propagate: MapKind,
     ) -> Resolved<Handle<'s, Map>> {
-        let obj = receiver.as_tagged(heap);
-        if let Some(hit) = Self::lookup(heap, obj.map(heap), edit.as_tagged(heap))
-            && hit.try_apply(heap, obj, value.map(|v| v.as_tagged(heap)), propagate)
+        let obj = receiver.get(heap);
+        if let Some(hit) = Self::lookup(heap, obj.map(heap), edit.get(heap))
+            && hit.try_apply(heap, obj, value.map(|v| v.get(heap)), propagate)
         {
             return Resolved {
                 target: scope.handle(hit.target),
                 slots: hit.slots,
             };
         }
-        let source = scope.handle(receiver.as_tagged(heap).map(heap));
+        let source = scope.handle(receiver.get(heap).map(heap));
         let resolved = Self::install(heap, scope, source, edit);
         Self::apply(heap, scope, receiver, resolved, value, propagate);
         resolved
     }
 
-    /// `IsCompatiblePropertyDescriptor ( Extensible, Desc, Current )`
-    /// [ES 10.1.6.2](https://tc39.es/ecma262/#sec-iscompatiblepropertydescriptor)
     pub fn is_compatible_property_descriptor(
         heap: &Heap,
         extensible: bool,
@@ -472,8 +453,8 @@ impl Transition {
                 if let Some(v) = desc.value
                     && !Compare::same_value(
                         heap,
-                        v.as_tagged(heap),
-                        current.value.map_or(undefined, |w| w.as_tagged(heap)),
+                        v.get(heap),
+                        current.value.map_or(undefined, |w| w.get(heap)),
                     )
                 {
                     return false;
@@ -483,8 +464,8 @@ impl Transition {
             if let Some(g) = desc.get
                 && !Compare::same_value(
                     heap,
-                    g.as_tagged(heap),
-                    current.get.map_or(undefined, |h| h.as_tagged(heap)),
+                    g.get(heap),
+                    current.get.map_or(undefined, |h| h.get(heap)),
                 )
             {
                 return false;
@@ -492,8 +473,8 @@ impl Transition {
             if let Some(s) = desc.set
                 && !Compare::same_value(
                     heap,
-                    s.as_tagged(heap),
-                    current.set.map_or(undefined, |h| h.as_tagged(heap)),
+                    s.get(heap),
+                    current.set.map_or(undefined, |h| h.get(heap)),
                 )
             {
                 return false;
@@ -506,34 +487,34 @@ impl Transition {
 #[inline(always)]
 fn edge_key<'h>(
     heap: &'h Heap,
-    source: Tagged<'h, Map>,
-    edit: Edit<Tagged<'h, SlotName>, Tagged<'h, Value>>,
-) -> Tagged<'h, Value> {
+    source: HeapRef<'h, Map>,
+    edit: Edit<Name<'h>, Value<'h>>,
+) -> Value<'h> {
     match edit {
         Edit::Add { name, .. } => name.erase(),
         Edit::Replace { index, .. } | Edit::Remove { index } => {
             source.descriptor(index).name(heap).erase()
         }
-        Edit::Prototype(_) => Smi::new(SpecialKey::Prototype as i64).into_tagged(),
-        Edit::Elements(_) => Smi::new(SpecialKey::Elements as i64).into_tagged(),
-        Edit::PreventExtensions => Smi::new(SpecialKey::PreventExtensions as i64).into_tagged(),
+        Edit::Prototype(_) => Smi::new(SpecialKey::Prototype as i64).into_value(),
+        Edit::Elements(_) => Smi::new(SpecialKey::Elements as i64).into_value(),
+        Edit::PreventExtensions => Smi::new(SpecialKey::PreventExtensions as i64).into_value(),
     }
 }
 
 #[inline(always)]
 fn find_in_table<'h>(
     heap: &'h Heap,
-    source: Tagged<'h, Map>,
+    source: HeapRef<'h, Map>,
     table: TransitionArray<'h>,
     count: usize,
-    edit: Edit<Tagged<'h, SlotName>, Tagged<'h, Value>>,
-) -> Option<Tagged<'h, Map>> {
+    edit: Edit<Name<'h>, Value<'h>>,
+) -> Option<HeapRef<'h, Map>> {
     let key_word = edge_key(heap, source, edit).raw().raw_address_word();
     let rows = source.descriptor_count();
     let array = table.array();
     for i in 0..count {
         let slot = TransitionArray::HEADER + 2 * i;
-        if array.element_slot(slot).raw().raw_address_word() != key_word {
+        if array.element_slot(slot).raw_relaxed().raw_address_word() != key_word {
             continue;
         }
         let Some(target) = array
@@ -564,8 +545,6 @@ fn find_in_table<'h>(
     None
 }
 
-// Idle is the nonnegative Smi count expected by STW compaction.
-// Bitwise complement (!count) claims slot `count` while preserving `count()`.
 struct AppendState(i64);
 
 impl AppendState {
@@ -577,7 +556,7 @@ impl AppendState {
             .array()
             .element_slot(Self::INDEX)
             .load_word(Ordering::Acquire);
-        debug_assert!(Value::from_bits(word).is_smi());
+        debug_assert!(RawValue::from_bits(word).is_smi());
         Self((word as i64) >> 1)
     }
 
@@ -617,11 +596,11 @@ fn write_entry(
     heap: &Heap,
     table: TransitionArray<'_>,
     index: usize,
-    key: Tagged<'_, Value>,
-    target: Tagged<'_, Map>,
+    key: Value<'_>,
+    target: HeapRef<'_, Map>,
 ) {
     let array = table.array();
     let slot = TransitionArray::HEADER + 2 * index;
-    array.set(heap, slot, key);
+    array.set(heap, slot, key.as_maybe_weak());
     array.set(heap, slot + 1, target.erase().as_weak());
 }
