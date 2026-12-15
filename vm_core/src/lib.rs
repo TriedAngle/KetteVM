@@ -1,11 +1,16 @@
-use crate::threading::{ThreadRegistry, ThreadRoot};
-use core::{cell::Cell as StdCell, ptr::NonNull};
+use core::{
+    cell::{Cell as StdCell, UnsafeCell},
+    marker::PhantomData,
+    ops::Deref,
+    ptr::NonNull,
+};
 use handle::RootRegistry;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::time::{Duration, Instant};
 use std::{
-    sync::Arc, sync::Condvar, sync::Mutex, sync::Weak, sync::atomic::AtomicBool,
-    sync::atomic::AtomicI32, sync::atomic::AtomicU8, sync::atomic::AtomicU32,
-    sync::atomic::Ordering,
+    sync::Arc, sync::Condvar, sync::Mutex, sync::Weak,
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering},
 };
 
 pub mod access;
@@ -65,23 +70,15 @@ pub use convert::{Convert, Hint, WrapperKind};
 pub use errors::{ErrorKind, Errors, VmError};
 pub use handle::{AtomicHandle, Handle, HandleData, HandleScope, HandleSlice, WeakHandle};
 
-/// Marker error for VM operations that throw guest code exceptions.
-///
-/// `Err(Thrown)` always means `ThreadState::has_pending_exception()` is
-/// true. The exception value itself lives in the thread's rooted
-/// pending-exception register, not in this marker.
+/// Marker indicating a pending guest exception on the current thread.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Thrown;
 
-/// A host-side runtime installation failure.
+/// Runtime setup failure.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct SetupError;
 
-/// VM operation result.
-///
-/// `Err(Thrown)` means an exception is pending on the executing thread.
-/// `Ok(None)` means a normal absence and never an error. Functions that
-/// cannot throw should return their value directly.
+/// VM operation result (`Err(Thrown)` signals a pending exception).
 pub type Result<T, E = Thrown> = core::result::Result<T, E>;
 pub use heap::{AllocToken, AtomicGcSlot, EdgeVisitable, GcSlot, GlobalHeap, Heap, Register};
 pub use interner::StringInterner;
@@ -136,10 +133,9 @@ pub use heap_api::{
 
 pub type Local<'scope, T> = Handle<'scope, T>;
 
-/// Number of slots per handle block.
 pub const HANDLE_BLOCK_SIZE: usize = 1024;
 
-/// The first block is small: most tasks use only a few roots.
+/// Smaller initial block since most tasks use few roots.
 pub const FIRST_HANDLE_BLOCK_SIZE: usize = 64;
 
 const _: () = {
@@ -200,40 +196,27 @@ impl ErasedRuntimeState for UninstalledRuntime {
 
 pub struct SharedVM {
     heap: GlobalHeap,
-    /// Core C FFI: type table, call plans, callbacks.
     ffi: FfiState,
     known: WellKnown,
-    /// Live thread states, id allocation, and the per-OS-thread attach cache.
     threads: ThreadRegistry,
     interner: StringInterner,
     natives: NativeRegistry,
-    /// Installed runtimes in `add` order; a [`RuntimeId`] indexes this.
+    // Indexed by RuntimeId.
     runtimes: [Box<dyn ErasedRuntimeState>; RUNTIME_SLOTS],
     installed: [bool; RUNTIME_SLOTS],
     #[cfg(feature = "jit")]
     jit: JitState,
-    /// Strong and weak handles owned by the VM.
     roots: RootRegistry,
-    /// Source information policy for newly compiled units.
     source_info: AtomicU8,
-    /// Compiled units kept for source queries.
     units: Mutex<Vec<SourceUnit>>,
     next_unit: AtomicU32,
-    /// Informational only: set once `KetteTools.shutdown()` ran. Cancels
-    /// live on the safepoint nodes, not here — the VM stays usable after a
-    /// shutdown.
+    // Informational flag; actual cancels live on safepoint nodes.
     shutdown_requested: AtomicBool,
-    /// Process exit status reported by `os.exit`; `0` unless a program asked
-    /// to exit with another code.
     exit_code: AtomicI32,
-    /// Wakes host-blocked mutators (`join`, `sleep`) on thread lifecycle
-    /// events and shutdown.
+    // Notifies host-blocked mutators on thread lifecycle events.
     thread_event_lock: Mutex<()>,
     thread_event: Condvar,
-    /// Interpreter entry ([[Call]]/[[Construct]] on bytecode callables);
-    /// set once at construction from the `I: Interpreter` type parameter.
     execute: EntryFn,
-    /// Resume a parked task on its live frame.
     resume: ResumeFn,
 }
 
@@ -253,80 +236,451 @@ struct ParkState {
     blocked: bool,
     parked: bool,
     timed_out: bool,
-    /// A nested park waiting on the carrier's own stack.
+    // Nested park blocking on the carrier's own stack.
     pinned: bool,
 }
 
-/// Parking, join and waiter synchronization for one task.
+/// Atomic root slot for passing a `ThreadObject` across threads.
+struct ThreadRoot(AtomicGcSlot<Option<ThreadObject>>);
+
+// Safety: accessed only atomically while rooted in SyncState/ThreadRegistry.
+unsafe impl Send for ThreadRoot {}
+
+impl ThreadRoot {
+    fn new(_heap: &Heap, thread: HeapRef<'_, ThreadObject>) -> Self {
+        Self(unsafe { AtomicGcSlot::from_raw(thread.raw()) })
+    }
+
+    fn load<'h>(&self, heap: &'h Heap) -> Option<HeapRef<'h, ThreadObject>> {
+        self.0.get(heap)
+    }
+
+    fn as_raw(&self) -> &RawCell {
+        self.0.as_raw()
+    }
+}
+
+// Fast non-cryptographic hash for internal u64 thread IDs.
 #[derive(Default)]
+struct FxU64Hasher {
+    hash: u64,
+}
+
+impl Hasher for FxU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(byte as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type StateMap = HashMap<u64, Arc<TaskSlot>, BuildHasherDefault<FxU64Hasher>>;
+
+#[derive(Default)]
+struct ThreadRegistry {
+    states: Mutex<StateMap>,
+    next_id: AtomicUsize,
+    attached: Mutex<HashMap<std::thread::ThreadId, Arc<TaskSlot>>>,
+    wake_queue: Mutex<Vec<ThreadRoot>>,
+    wake_event: Condvar,
+}
+
+impl ThreadRegistry {
+    fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed) as u64
+    }
+
+    fn create_registered(&self, heap: &Heap, id: u64) -> Arc<TaskSlot> {
+        let slot = TaskSlot::new(heap, id);
+        self.states.lock().unwrap().insert(id, Arc::clone(&slot));
+        slot
+    }
+
+    fn mount_attached(&self, heap: &Heap) -> MountedTask {
+        let tid = std::thread::current().id();
+        let slot = {
+            let mut attached = self.attached.lock().unwrap();
+            match attached.get(&tid) {
+                Some(slot) => Arc::clone(slot),
+                None => {
+                    let id = self.next_id();
+                    let slot = self.create_registered(heap, id);
+                    attached.insert(tid, Arc::clone(&slot));
+                    slot
+                }
+            }
+        };
+        slot.try_mount()
+            .expect("OS thread is already attached to this VM")
+    }
+
+    fn sync_for(&self, id: u64) -> Option<Arc<SyncState>> {
+        self.states
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|slot| Arc::clone(slot.sync()))
+    }
+
+    fn try_mount(&self, id: u64) -> Option<MountedTask> {
+        let slot = self.states.lock().unwrap().get(&id).cloned()?;
+        slot.try_mount()
+    }
+
+    fn remove_mounted(&self, task: MountedTask) {
+        let id = task.id();
+        self.states.lock().unwrap().remove(&id);
+        drop(task);
+    }
+
+    fn remove_unmounted(&self, id: u64) {
+        let mut states = self.states.lock().unwrap();
+        if let Some(slot) = states.remove(&id) {
+            assert!(
+                !slot.is_mounted(),
+                "cannot remove a TaskSlot that is still mounted"
+            );
+        }
+    }
+
+    fn push_wake(&self, heap: &Heap, thread: HeapRef<'_, ThreadObject>) {
+        let mut queue = self.wake_queue.lock().unwrap();
+        queue.push(ThreadRoot::new(heap, thread));
+        self.wake_event.notify_all();
+    }
+
+    fn wait_wake(&self) {
+        let mut queue = self.wake_queue.lock().unwrap();
+        while queue.is_empty() {
+            queue = self.wake_event.wait(queue).unwrap();
+        }
+    }
+
+    fn try_take_wake(&self) -> Vec<ThreadRoot> {
+        let mut queue = self.wake_queue.lock().unwrap();
+        core::mem::take(&mut *queue)
+    }
+
+    fn visit_edges(&self, visitor: &mut dyn Visitor) {
+        for slot in self.states.lock().unwrap().values() {
+            // Safety: called during STW GC.
+            unsafe { slot.visit_edges(visitor) };
+        }
+        for slot in self.wake_queue.lock().unwrap().iter() {
+            visitor.visit_atomic(slot.as_raw());
+        }
+    }
+}
+
+/// Cross-thread join and park synchronization for a task.
 struct SyncState {
+    id: u64,
     finished: Mutex<bool>,
     finished_event: Condvar,
-    /// Tasks blocked on this thread's join.
     waiters: Mutex<Vec<ThreadRoot>>,
-    /// Parker state: one permit bit plus whether the task is parked.
     park_state: Mutex<ParkState>,
     park_event: Condvar,
 }
 
+impl SyncState {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            finished: Mutex::new(false),
+            finished_event: Condvar::new(),
+            waiters: Mutex::new(Vec::new()),
+            park_state: Mutex::new(ParkState::default()),
+            park_event: Condvar::new(),
+        }
+    }
+
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn wait_finished(&self, heap: &mut Heap) {
+        let mut finished = self.finished.lock().unwrap();
+        while !*finished {
+            finished = heap.enter_syscall(|| self.finished_event.wait(finished).unwrap());
+        }
+    }
+
+    fn after_mount(&self) -> bool {
+        let mut park = self.park_state.lock().unwrap();
+        if !park.blocked {
+            return true;
+        }
+        park.parked = true;
+        if park.permit {
+            park.permit = false;
+            park.blocked = false;
+            park.parked = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pin_park(&self, request: ParkRequest) {
+        if request != ParkRequest::Park {
+            return;
+        }
+        let mut park = self.park_state.lock().unwrap();
+        if !park.blocked {
+            return;
+        }
+        park.pinned = true;
+        while park.blocked {
+            if park.permit {
+                park.permit = false;
+                park.blocked = false;
+                break;
+            }
+            park = self.park_event.wait(park).unwrap();
+        }
+        park.pinned = false;
+    }
+
+    fn unpark(&self) -> bool {
+        let mut park = self.park_state.lock().unwrap();
+        let woke = if park.pinned {
+            park.blocked = false;
+            park.parked = false;
+            park.permit = false;
+            park.timed_out = false;
+            false
+        } else if park.blocked && park.parked {
+            park.blocked = false;
+            park.parked = false;
+            park.timed_out = false;
+            true
+        } else {
+            park.permit = true;
+            false
+        };
+        drop(park);
+        self.park_event.notify_one();
+        woke
+    }
+
+    fn finish(&self) -> Vec<ThreadRoot> {
+        let mut finished = self.finished.lock().unwrap();
+        *finished = true;
+        self.finished_event.notify_all();
+        core::mem::take(&mut *self.waiters.lock().unwrap())
+    }
+
+    fn try_add_waiter(&self, heap: &Heap, waiter: HeapRef<'_, ThreadObject>) -> bool {
+        let finished = self.finished.lock().unwrap();
+        if *finished {
+            return false;
+        }
+        self.waiters
+            .lock()
+            .unwrap()
+            .push(ThreadRoot::new(heap, waiter));
+        true
+    }
+
+    fn park_virtual(&self, thread: HeapRef<'_, ThreadObject>) -> bool {
+        let mut park = self.park_state.lock().unwrap();
+        park.timed_out = false;
+        park.parked = false;
+        if park.permit {
+            park.permit = false;
+            return false;
+        }
+        park.blocked = true;
+        thread.as_ref().set_state(ThreadStatus::Blocked);
+        true
+    }
+
+    fn park_timed_virtual(&self, duration: Duration) -> bool {
+        let mut park = self.park_state.lock().unwrap();
+        park.timed_out = false;
+        if park.permit {
+            park.permit = false;
+            return false;
+        }
+        if duration.is_zero() {
+            park.timed_out = true;
+            return true;
+        }
+        drop(park);
+        std::thread::sleep(duration);
+        true
+    }
+
+    fn wait_platform_park(&self, heap: &mut Heap, timeout: Option<Duration>) -> bool {
+        // Do not hold `park_state` across `enter_syscall` to avoid deadlocking with GC/unpark.
+        heap.enter_syscall(|| {
+            let mut park = self.park_state.lock().unwrap();
+            let timed_out = match timeout {
+                Some(duration) => {
+                    let deadline = Instant::now() + duration;
+                    loop {
+                        if !park.blocked {
+                            break false;
+                        }
+                        let now = Instant::now();
+                        if now >= deadline {
+                            park.timed_out = true;
+                            park.blocked = false;
+                            break true;
+                        }
+                        let (next, _) = self
+                            .park_event
+                            .wait_timeout(park, deadline - now)
+                            .unwrap();
+                        park = next;
+                    }
+                }
+                None => {
+                    while park.blocked {
+                        park = self.park_event.wait(park).unwrap();
+                    }
+                    false
+                }
+            };
+            park.blocked = false;
+            park.parked = false;
+            park.permit = false;
+            timed_out
+        })
+    }
+
+    fn visit_waiters(&self, visitor: &mut dyn Visitor) {
+        for waiter in self.waiters.lock().unwrap().iter() {
+            visitor.visit(waiter.as_raw());
+        }
+    }
+}
+
+/// Registered task slot enforcing single-carrier mounting of `ThreadState`.
+struct TaskSlot {
+    sync: Arc<SyncState>,
+    mounted: AtomicBool,
+    state: UnsafeCell<ThreadState>,
+}
+
+// Safety: `state` is exclusively accessed via `MountedTask` (CAS on `mounted`) or STW GC.
+unsafe impl Send for TaskSlot {}
+unsafe impl Sync for TaskSlot {}
+
+impl TaskSlot {
+    fn new(heap: &Heap, id: u64) -> Arc<Self> {
+        let sync = Arc::new(SyncState::new(id));
+        Arc::new(Self {
+            state: UnsafeCell::new(ThreadState::new(heap, Arc::clone(&sync))),
+            sync,
+            mounted: AtomicBool::new(false),
+        })
+    }
+
+    fn id(&self) -> u64 {
+        self.sync.id()
+    }
+
+    fn sync(&self) -> &Arc<SyncState> {
+        &self.sync
+    }
+
+    fn is_mounted(&self) -> bool {
+        self.mounted.load(Ordering::Acquire)
+    }
+
+    fn try_mount(self: &Arc<Self>) -> Option<MountedTask> {
+        self.mounted
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(MountedTask {
+            slot: Arc::clone(self),
+            _not_send_sync: PhantomData,
+        })
+    }
+
+    /// # Safety
+    /// Must only be called during STW GC.
+    unsafe fn visit_edges(&self, visitor: &mut dyn Visitor) {
+        let state = unsafe { &*self.state.get() };
+        state.visit_edges(visitor);
+    }
+}
+
+/// Exclusive mount guard for a `TaskSlot` (pinned to one carrier thread).
+struct MountedTask {
+    slot: Arc<TaskSlot>,
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
+impl MountedTask {
+    fn id(&self) -> u64 {
+        self.slot.id()
+    }
+
+    fn state(&self) -> &ThreadState {
+        // Safety: `MountedTask` guarantees exclusive access to `state`.
+        unsafe { &*self.slot.state.get() }
+    }
+}
+
+impl Deref for MountedTask {
+    type Target = ThreadState;
+
+    #[inline(always)]
+    fn deref(&self) -> &ThreadState {
+        self.state()
+    }
+}
+
+impl Drop for MountedTask {
+    fn drop(&mut self) {
+        self.slot.mounted.store(false, Ordering::Release);
+    }
+}
+
+// Fixed layout keeps hot interpreter fields at stable offsets.
+#[repr(C)]
 pub struct ThreadState {
     handles: HandleData,
     stack: Stack,
-    /// The current (innermost) interpreter frame's anchor. Frames are
-    /// self-describing (see [`Stack`]): this cell is the only shadow
-    /// state, written by push/pop/unwind frame switches.
     frame_base: StdCell<usize>,
-    /// Whether an interpreted frame is current (natives inspecting the
-    /// running frame check this).
-    frame_active: StdCell<bool>,
-    /// The accumulator cell: rooted, the GC updates it in place.
     acc: Register,
     pending_exception: Register,
-    has_pending_exception: StdCell<bool>,
-    /// A guest callback threw during an FFI call on this thread; the FFI
-    /// trampoline re-raises once the C call has returned.
-    callback_threw: StdCell<bool>,
-    /// Why this thread's execution terminated, if it did. Set exactly once,
-    /// right before the uncatchable unwind; guest code can never observe or
-    /// intercept it.
-    termination: StdCell<Option<Termination>>,
-    /// Rust stack position of the bottom-most `execute` (0 before the first
-    /// call): the anchor for [`ThreadState::rust_stack_exhausted`].
     rust_stack_base: StdCell<usize>,
-    /// Construct-receiver cache: a `WeakFixedArray` table mapping closures
-    /// to their synthesized initial map identity-keyed per closure since `.prototype` is per-closure.
-    /// Entries are `[closure(weak), fn_map, proto, proto_slot(Smi),
-    /// initial_map]`; a closure's entry is valid while its map and the
-    /// `.prototype` slot value compare equal. The hole = not yet allocated.
+    // 5-slot entries: [closure(weak), fn_map, proto, proto_slot(Smi), initial_map].
     construct_cache: Register<Option<WeakFixedArray>>,
-    /// The guest `Thread` object mounted on this execution context.
     thread_object: Register<Option<ThreadObject>>,
-    /// Debug guard: a task may be mounted by at most one carrier.
-    mounting: AtomicBool,
-    id: u64,
-    sync: SyncState,
-    /// A park/yield requested by a native, settled at the interpreter
-    /// boundary once the native frame is gone.
-    park_request: StdCell<Option<ParkRequest>>,
-    /// Where a resumable interpreter re-enters after a park.
+    sync: Arc<SyncState>,
     resume_pc: StdCell<usize>,
-    /// A resumable interpreter returned from `execute` because of a park.
-    park_pending: StdCell<bool>,
-    /// Number of interpreter entries on the Rust stack. A park at depth 1
-    /// can return to the carrier; deeper parks pin the carrier.
+    // Active interpreter recursion depth; depth > 1 pins the carrier on park.
     execute_depth: StdCell<usize>,
-    /// Base of the task's root frame (the interpreter's `base_anchor`).
     task_base: StdCell<usize>,
+    frame_active: StdCell<bool>,
+    has_pending_exception: StdCell<bool>,
+    // Set when a guest FFI callback throws; re-raised after the C call returns.
+    callback_threw: StdCell<bool>,
+    termination: StdCell<Option<Termination>>,
+    park_request: StdCell<Option<ParkRequest>>,
+    park_pending: StdCell<bool>,
 }
 
 impl ThreadState {
-    pub fn new(heap: &Heap, id: u64) -> Self {
-        // Safety: root-slot reads stored straight into rooted fill cells.
+    fn new(heap: &Heap, sync: Arc<SyncState>) -> Self {
         let the_hole = heap.known().the_hole.get(heap).erase();
         let undefined = heap.known().undefined.get(heap).erase();
         Self {
-            id,
-            sync: SyncState::default(),
+            sync,
             handles: HandleData::new(the_hole),
             stack: Stack::new(undefined),
             park_request: StdCell::new(None),
@@ -344,19 +698,11 @@ impl ThreadState {
             task_base: StdCell::new(0),
             construct_cache: unsafe { Register::new_none() },
             thread_object: unsafe { Register::new_none() },
-            mounting: AtomicBool::new(false),
         }
     }
 
     pub fn id(&self) -> u64 {
-        self.id
-    }
-
-    pub fn wait_finished(&self, heap: &mut Heap) {
-        let mut finished = self.sync.finished.lock().unwrap();
-        while !*finished {
-            finished = heap.enter_syscall(|| self.sync.finished_event.wait(finished).unwrap());
-        }
+        self.sync.id()
     }
 
     #[inline(always)]
@@ -364,86 +710,33 @@ impl ThreadState {
         &self.stack
     }
 
-    /// Claim the single mount slot. Returns false on a concurrent mount.
-    #[inline(always)]
-    pub fn begin_mount(&self) -> bool {
-        self.mounting
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    }
-
-    #[inline(always)]
-    pub fn end_mount(&self) {
-        self.mounting.store(false, Ordering::Release);
-    }
-
-    /// Called by the carrier after the continuation yielded. Publishes the
-    /// park and returns true when this carrier owns resubmission (yield, or a
-    /// permit that arrived while still parking). A fully parked task is left
-    /// to its waker.
+    /// Publishes a park after yield; returns true if the carrier should resubmit the task.
     pub fn after_mount(&self) -> bool {
-        let mut park = self.sync.park_state.lock().unwrap();
-        if !park.blocked {
-            // Yielded (or finished): the mounting carrier owns resubmission.
-            return true;
-        }
-        park.parked = true;
-        if park.permit {
-            park.permit = false;
-            park.blocked = false;
-            park.parked = false;
-            true
-        } else {
-            false
-        }
+        self.sync.after_mount()
     }
 
-    /// Park the current task. `unpark` either leaves a permit or wakes it.
+    /// Parks the current task until unparked.
     pub fn park(&self, heap: &mut Heap) {
-        let Some(thread) = self.thread_object(heap) else {
-            return;
+        let is_virtual = match self.thread_object(heap) {
+            Some(thread) => thread.is_virtual(heap),
+            None => return,
         };
         if !self.is_frame_active() {
             return;
         }
-        if !thread.is_virtual(heap) {
+        if !is_virtual {
             self.park_platform(heap, None);
             return;
         }
-        {
-            let mut park = self.sync.park_state.lock().unwrap();
-            park.timed_out = false;
-            park.parked = false;
-            if park.permit {
-                park.permit = false;
-                return;
-            }
-            park.blocked = true;
-            thread.as_ref().set_state(ThreadStatus::Blocked);
+        let thread = self.thread_object(heap).expect("thread object");
+        if self.sync.park_virtual(thread) {
+            self.park_request.set(Some(ParkRequest::Park));
         }
-        self.park_request.set(Some(ParkRequest::Park));
     }
 
-    /// Park a task whose Rust frames cannot be unwound (a nested
-    /// interpreter entry). The carrier blocks until unpark.
+    /// Blocks the carrier thread until unpark for a nested (un-unwindable) park.
     pub fn pin_park(&self, request: ParkRequest) {
-        if request != ParkRequest::Park {
-            return;
-        }
-        let mut park = self.sync.park_state.lock().unwrap();
-        if !park.blocked {
-            return;
-        }
-        park.pinned = true;
-        while park.blocked {
-            if park.permit {
-                park.permit = false;
-                park.blocked = false;
-                break;
-            }
-            park = self.sync.park_event.wait(park).unwrap();
-        }
-        park.pinned = false;
+        self.sync.pin_park(request);
     }
 
     #[inline(always)]
@@ -522,19 +815,7 @@ impl ThreadState {
         if !thread.is_virtual(heap) {
             return self.park_platform(heap, Some(duration));
         }
-        let mut park = self.sync.park_state.lock().unwrap();
-        park.timed_out = false;
-        if park.permit {
-            park.permit = false;
-            return false;
-        }
-        if duration.is_zero() {
-            park.timed_out = true;
-            return true;
-        }
-        drop(park);
-        std::thread::sleep(duration);
-        true
+        self.sync.park_timed_virtual(duration)
     }
 
     fn park_platform(&self, heap: &mut Heap, timeout: Option<Duration>) -> bool {
@@ -552,88 +833,11 @@ impl ThreadState {
             park.parked = true;
             thread.set_state(ThreadStatus::Blocked);
         }
-        // No park-state lock may be held across `enter_syscall`: the safepoint park
-        // can wait for a collection, while an unparker needs the same lock.
-        heap.enter_syscall(|| {
-            let mut park = self.sync.park_state.lock().unwrap();
-            let timed_out = match timeout {
-                Some(duration) => {
-                    let deadline = Instant::now() + duration;
-                    loop {
-                        if !park.blocked {
-                            break false;
-                        }
-                        let now = Instant::now();
-                        if now >= deadline {
-                            park.timed_out = true;
-                            park.blocked = false;
-                            break true;
-                        }
-                        let (next, _) = self
-                            .sync
-                            .park_event
-                            .wait_timeout(park, deadline - now)
-                            .unwrap();
-                        park = next;
-                    }
-                }
-                None => {
-                    while park.blocked {
-                        park = self.sync.park_event.wait(park).unwrap();
-                    }
-                    false
-                }
-            };
-            park.blocked = false;
-            park.parked = false;
-            park.permit = false;
-            timed_out
-        })
+        self.sync.wait_platform_park(heap, timeout)
     }
 
-    /// Returns true when a parked task must be made runnable. A request that
-    /// arrives while the task is still parking only leaves a permit; the
-    /// carrier resubmits it after the yield (see `after_mount`).
-    pub fn unpark(&self) -> bool {
-        let mut park = self.sync.park_state.lock().unwrap();
-        let woke = if park.pinned {
-            park.blocked = false;
-            park.parked = false;
-            park.permit = false;
-            park.timed_out = false;
-            false
-        } else if park.blocked && park.parked {
-            park.blocked = false;
-            park.parked = false;
-            park.timed_out = false;
-            true
-        } else {
-            park.permit = true;
-            false
-        };
-        drop(park);
-        self.sync.park_event.notify_one();
-        woke
-    }
-
-    pub fn finish(&self) -> Vec<ThreadRoot> {
-        let mut finished = self.sync.finished.lock().unwrap();
-        *finished = true;
-        self.sync.finished_event.notify_all();
-        core::mem::take(&mut *self.sync.waiters.lock().unwrap())
-    }
-
-    pub fn try_add_waiter(&self, heap: &Heap, waiter: HeapRef<'_, ThreadObject>) -> bool {
-        let finished = self.sync.finished.lock().unwrap();
-        if *finished {
-            return false;
-        }
-        self.sync
-            .waiters
-            .lock()
-            .unwrap()
-            .push(ThreadRoot::new(heap, waiter));
-        true
+    fn finish(&self) -> Vec<ThreadRoot> {
+        self.sync.finish()
     }
 
     #[inline(always)]
@@ -663,7 +867,6 @@ impl ThreadState {
         self.frame_active.set(active);
     }
 
-    /// The accumulator cell (see the field docs).
     pub fn acc_slot(&self) -> &Register {
         &self.acc
     }
@@ -830,25 +1033,20 @@ impl ThreadState {
         Some(self.stack.context(heap, self.frame_base()).erase())
     }
 
-    /// A handle scope over this thread's registered root slots.
     #[inline]
-    pub fn scope(&self) -> HandleScope<'_> {
-        // Safety: a live `ThreadState` is reachable from the VM root set, so
-        // its handle slots are visited for the whole scope borrow.
+    fn scope(&self) -> HandleScope<'_> {
+        // Safety: `ThreadState` is only accessible while mounted in a registered `TaskSlot`.
         unsafe { HandleScope::from_raw(NonNull::from(&self.handles)) }
     }
 
     #[inline(always)]
-    pub fn handle_scope<R>(&self, f: impl for<'s> FnOnce(HandleScope<'s>) -> R) -> R {
-        f(self.scope())
+    pub fn handle_scope<R>(&self, f: impl for<'s> FnOnce(&'s HandleScope<'_>) -> R) -> R {
+        let scope = self.scope();
+        f(&scope)
     }
 }
 
 unsafe impl Send for ThreadState {}
-// TODO: can we get rid of this somehow?
-// in practice we seem to need Sync because Heap needs access,
-// in theory full isolation (and passing?) should be possible
-unsafe impl Sync for ThreadState {}
 
 impl SharedVM {
     fn visit_roots(&self, visitor: &mut dyn Visitor) {
@@ -921,16 +1119,14 @@ impl EdgeVisitable for ThreadState {
         visitor.visit_root(self.pending_exception.as_cell());
         visitor.visit_root(self.construct_cache.as_cell());
         visitor.visit_root(self.thread_object.as_cell());
-        for waiter in self.sync.waiters.lock().unwrap().iter() {
-            visitor.visit(waiter.as_raw());
-        }
+        self.sync.visit_waiters(visitor);
     }
 }
 
 pub struct Thread {
     vm: VM,
     heap: Heap,
-    state: Arc<ThreadState>,
+    task: MountedTask,
 }
 
 impl Thread {
@@ -942,23 +1138,21 @@ impl Thread {
         &mut self.heap
     }
 
-    /// Split the thread into its parts (multi-borrow calls).
     pub fn split(&mut self) -> (&VM, &mut Heap, &ThreadState) {
-        (&self.vm, &mut self.heap, &self.state)
+        (&self.vm, &mut self.heap, &self.task)
     }
 
     pub fn take_pending_exception(&self) -> Option<RawValue> {
-        self.state.take_pending_exception()
+        self.task.take_pending_exception()
     }
 
     #[inline(always)]
     pub fn handle_scope<R>(
         &mut self,
-        f: impl for<'s> FnOnce(&VM, &mut Heap, &ThreadState, HandleScope<'s>) -> R,
+        f: impl for<'s> FnOnce(&VM, &mut Heap, &ThreadState, &'s HandleScope<'_>) -> R,
     ) -> R {
-        let state = Arc::clone(&self.state);
-        let scope = state.scope();
-        f(&self.vm, &mut self.heap, &state, scope)
+        let scope = self.task.scope();
+        f(&self.vm, &mut self.heap, &self.task, &scope)
     }
 
     pub fn execute(
@@ -967,83 +1161,28 @@ impl Thread {
         args: &[RawValue],
         runtime: RuntimeId,
     ) -> Result<RawValue, Thrown> {
-        debug_assert_eq!(self.state.stack.top(), 0);
-        debug_assert!(!self.state.is_frame_active());
-
-        let _ = self.state.take_pending_exception();
-        self.state.clear_termination();
-        let _ = self.heap.take_cancel();
-
-        let main_state = Arc::clone(&self.state);
-        if main_state.thread_object(&self.heap).is_none() {
-            threading::create_thread_object(&self.vm, &mut self.heap, &main_state);
-        }
-        let result = main_state.handle_scope(|scope| {
-            let object = main_state
-                .thread_object(&self.heap)
-                .expect("thread object must be installed");
-            let object = scope.handle(object);
-            let is_virtual = object.get(&self.heap).is_virtual(&self.heap);
-            let state = if is_virtual {
-                let id = object.get(&self.heap).tid(&self.heap);
-                let Some(state) = self.vm.thread_state(id as u64) else {
-                    let heap = &self.heap;
-                    return Ok(self.vm.known().undefined.get(heap).raw());
-                };
-                state
-            } else {
-                debug_assert_eq!(
-                    object.get(&self.heap).tid(&self.heap) as u64,
-                    main_state.id()
-                );
-                Arc::clone(&main_state)
-            };
-            object.get(&self.heap).set_runtime(runtime);
-            object.get(&self.heap).set_state(ThreadStatus::Running);
-            state.set_thread_object(object.get(&self.heap));
-            let vm = &self.vm;
-            let heap = &mut self.heap;
-            let runtime_ref = vm.runtime_by_id(runtime);
-            let outcome: Result<RawValue, Thrown> = state
-                .handle_scope(|scope| {
-                    let callable = scope.handle(callable.get(heap));
-                    let args = scope.stage(
-                        &args
-                            .iter()
-                            .map(|value| unsafe { Value::from_raw_unchecked(*value) })
-                            .collect::<Vec<_>>(),
-                    );
-                    vm.execute(runtime_ref, heap, &state, callable, args, None)
-                })
-                .map(|value| value.raw());
-            let keep_exception = outcome.is_err();
-            self.finish_task(object.get(&self.heap), &state, !keep_exception);
-            self.state = Arc::clone(&main_state);
-            if self.state.termination().is_some() {
-                let _ = self.state.take_pending_exception();
-                let heap = &self.heap;
-                return Ok(self.vm.known().undefined.get(heap).raw());
-            }
-            outcome
-        });
-        result
+        execute_raw(&self.vm, &mut self.heap, &self.task, callable, args, runtime)
     }
 
-    fn finish_task(
-        &self,
-        thread: HeapRef<'_, ThreadObject>,
-        state: &ThreadState,
-        take_exception: bool,
-    ) {
-        if take_exception && let Some(exception) = state.take_pending_exception_value(&self.heap) {
-            thread.set_exception(&self.heap, exception);
-        }
-        thread.set_state(ThreadStatus::Terminated);
-        let waiters = state.finish();
-        if thread.is_virtual(&self.heap) {
-            self.vm.remove_thread_state(state.id());
-        }
-        self.vm.wake_waiters(&self.heap, waiters);
+    fn execute_target(&mut self, runtime: RuntimeId) -> Result<RawValue, Thrown> {
+        let vm = &self.vm;
+        let heap = &mut self.heap;
+        let state = &self.task;
+        state.handle_scope(|scope| {
+            let object = state.thread_object(heap).ok_or(Thrown)?;
+            let target = object.as_ref().target(heap);
+            let callable = scope.cast::<Object>(heap, target).ok_or(Thrown)?;
+            execute_raw(vm, heap, state, callable, &[], runtime)
+        })
+    }
+
+    fn finish_and_detach(self) {
+        let Thread { vm, heap, task } = self;
+        let waiters = task.finish();
+        vm.wake_waiters(&heap, waiters);
+        vm.remove_mounted(task);
+        vm.notify_thread_event();
+        drop(heap);
     }
 
     pub fn run_program(
@@ -1051,25 +1190,24 @@ impl Thread {
         program: bytecode::Program,
         runtime: RuntimeId,
     ) -> Result<RawValue, ScriptError> {
-        let state = Arc::clone(&self.state);
-        let scope = state.scope();
-        let empty = self
-            .heap
-            .known()
-            .empty_context
-            .get_handle(&self.heap, &scope);
-        let closure = materialize::Materialize::closure_vm(
-            &self.vm,
-            &mut self.heap,
-            &state,
-            &scope,
-            &program,
-            runtime,
-            empty,
-            None,
-        )
-        .0;
-        self.execute(closure, &[], runtime).map_err(ScriptError::Vm)
+        let vm = &self.vm;
+        let heap = &mut self.heap;
+        let state = &self.task;
+        state.handle_scope(|scope| {
+            let empty = heap.known().empty_context.get_handle(heap, scope);
+            let closure = materialize::Materialize::closure_vm(
+                vm,
+                heap,
+                state,
+                scope,
+                &program,
+                runtime,
+                empty,
+                None,
+            )
+            .0;
+            execute_raw(vm, heap, state, closure, &[], runtime).map_err(ScriptError::Vm)
+        })
     }
 
     fn eval_mode<R: Runtime>(
@@ -1099,7 +1237,72 @@ impl Thread {
     }
 }
 
-/// Failure of any stage of [`Thread::eval`].
+fn execute_raw<'a>(
+    vm: &'a VM,
+    heap: &'a mut Heap,
+    state: &'a ThreadState,
+    callable: Handle<'_, Object>,
+    args: &[RawValue],
+    runtime: RuntimeId,
+) -> Result<RawValue, Thrown> {
+    debug_assert_eq!(state.stack().top(), 0);
+    debug_assert!(!state.is_frame_active());
+    let _ = state.take_pending_exception();
+    state.clear_termination();
+    let _ = heap.take_cancel();
+
+    if state.thread_object(heap).is_none() {
+        threading::create_thread_object(vm, heap, state);
+    }
+    state.handle_scope(|scope| {
+        let object = state
+            .thread_object(heap)
+            .expect("thread object must be installed");
+        let object = scope.handle(object);
+        debug_assert!(
+            !object.get(heap).is_virtual(heap),
+            "Thread::execute runs on a platform thread"
+        );
+        debug_assert_eq!(object.get(heap).tid(heap) as u64, state.id());
+        object.get(heap).set_runtime(runtime);
+        object.get(heap).set_state(ThreadStatus::Running);
+        state.set_thread_object(object.get(heap));
+        let callable = scope.handle(callable.get(heap));
+        let raw_values: Vec<Value<'_>> = args
+            .iter()
+            .map(|value| unsafe { Value::from_raw_unchecked(*value) })
+            .collect();
+        let staged = scope.stage(&raw_values);
+        let runtime_ref = vm.runtime_by_id(runtime);
+        let outcome = vm
+            .execute(runtime_ref, heap, state, callable, staged, None)
+            .map(|value| value.raw());
+        let keep_exception = outcome.is_err();
+        finish_task(vm, heap, object.get(heap), state, !keep_exception);
+        if state.termination().is_some() {
+            let _ = state.take_pending_exception();
+            return Ok(vm.known().undefined.get(heap).raw());
+        }
+        outcome
+    })
+}
+
+fn finish_task(
+    vm: &VM,
+    heap: &Heap,
+    thread: HeapRef<'_, ThreadObject>,
+    state: &ThreadState,
+    take_exception: bool,
+) {
+    if take_exception && let Some(exception) = state.take_pending_exception_value(heap) {
+        thread.set_exception(heap, exception);
+    }
+    thread.set_state(ThreadStatus::Terminated);
+    let waiters = state.finish();
+    vm.wake_waiters(heap, waiters);
+}
+
+/// Error returned by [`Thread::eval`].
 #[derive(Debug)]
 pub enum ScriptError {
     Parse(bytecode::FrontendError),
@@ -1169,7 +1372,7 @@ impl VM {
         bootstrap_basics(&mut local);
         intern_well_known_strings(&mut local, &shared.interner);
         bootstrap_well_known(&mut local);
-        // Promote the bootstrap graph: old-direct objects skip the header barrier.
+        // Promote bootstrap objects to old generation.
         local.collect_minor();
         Ok(Self { shared })
     }
@@ -1189,8 +1392,7 @@ impl VM {
         &self.shared.jit
     }
 
-    /// Register a JIT backend. Hotness requests are only queued while a
-    /// backend is registered; the backend consumes them through [`VM::jit`].
+    /// Registers a JIT backend to enable queuing hotness requests.
     #[cfg(feature = "jit")]
     pub fn register_jit(&self) -> bool {
         self.shared.jit.register()
@@ -1234,25 +1436,20 @@ impl VM {
         self.notify_thread_event();
     }
 
-    /// Record the process exit status a program requested via `os.exit`.
     pub fn set_exit_code(&self, code: i32) {
         self.shared.exit_code.store(code, Ordering::Release);
     }
 
-    /// The process exit status a program requested; `0` by default.
     pub fn exit_code(&self) -> i32 {
         self.shared.exit_code.load(Ordering::Acquire)
     }
 
-    /// Wake every host-blocked mutator waiting on a thread lifecycle event.
     pub fn notify_thread_event(&self) {
         let _guard = self.shared.thread_event_lock.lock().unwrap();
         self.shared.thread_event.notify_all();
     }
 
-    /// Wait up to `timeout` for a lifecycle event. The caller loops on its
-    /// own predicate. Must run inside [`Heap::enter_syscall`] so the safepoint
-    /// does not wait on this thread.
+    /// Waits up to `timeout` for a thread event. Must run inside [`Heap::enter_syscall`].
     pub fn wait_thread_event(&self, timeout: Duration) {
         let guard = self.shared.thread_event_lock.lock().unwrap();
         let _ = self.shared.thread_event.wait_timeout(guard, timeout);
@@ -1267,20 +1464,16 @@ impl VM {
         &self.shared.ffi
     }
 
-    /// The FFI state during setup, before the VM is shared.
     pub fn ffi_mut(&mut self) -> &mut FfiState {
         &mut Arc::get_mut(&mut self.shared)
             .expect("cannot mutate the FFI state on a shared VM")
             .ffi
     }
 
-    /// A weak handle for host state that must not keep the VM alive (FFI
-    /// callback entries).
     pub fn downgrade(&self) -> Weak<SharedVM> {
         Arc::downgrade(&self.shared)
     }
 
-    /// Re-attach to a live VM from [`VM::downgrade`].
     pub fn from_shared_weak(shared: &Weak<SharedVM>) -> Option<VM> {
         shared.upgrade().map(|shared| VM { shared })
     }
@@ -1314,7 +1507,7 @@ impl VM {
             .expect("unknown native function index")
     }
 
-    /// The native function and its leaf tag, from one table load.
+    /// Returns `(fn, is_leaf)` for `index`.
     pub fn native_entry(&self, index: NativeIndex) -> (NativeFn, bool) {
         self.shared
             .natives
@@ -1350,7 +1543,6 @@ impl VM {
         specs.map(|(name, f, arity)| (name, self.register_leaf_native(f), arity))
     }
 
-    /// Creates a strong persistent root (requires `T: Sync`).
     pub fn create_atomic_handle<V: IntoRoot>(&self, value: V) -> AtomicHandle<V::Marker>
     where
         V::Marker: Sync,
@@ -1358,52 +1550,49 @@ impl VM {
         AtomicHandle::new(self, value)
     }
 
-    /// Creates a weak persistent root (requires `T: Sync`).
     pub fn create_weak_handle<T: GcObject + Sync>(&self, value: HeapRef<'_, T>) -> WeakHandle<T> {
         WeakHandle::new(self, value)
     }
 
     pub fn attach(&self) -> Thread {
         let heap = self.shared.heap.new_local(&self.shared.known);
-        let state = match self.shared.threads.attached_state() {
-            Some(state) => state,
-            None => {
-                let id = self.shared.threads.next_id();
-                let state = Arc::new(ThreadState::new(&heap, id));
-                self.shared.threads.register(&state);
-                self.shared.threads.remember_attached(&state);
-                state
-            }
-        };
+        let task = self.shared.threads.mount_attached(&heap);
         Thread {
             vm: self.clone(),
             heap,
-            state,
+            task,
         }
     }
 
-    pub fn attach_with_state(&self, state: Arc<ThreadState>) -> Thread {
+    fn attach_with_slot(&self, slot: Arc<TaskSlot>) -> Thread {
+        let task = slot
+            .try_mount()
+            .expect("cannot attach a task slot that is already mounted");
         let heap = self.shared.heap.new_local(&self.shared.known);
         Thread {
             vm: self.clone(),
             heap,
-            state,
+            task,
         }
     }
 
-    pub fn next_thread_id(&self) -> u64 {
+    fn next_thread_id(&self) -> u64 {
         self.shared.threads.next_id()
     }
 
-    pub fn register_thread_state(&self, state: &Arc<ThreadState>) {
-        self.shared.threads.register(state);
+    fn create_registered_task(&self, heap: &Heap, id: u64) -> Arc<TaskSlot> {
+        self.shared.threads.create_registered(heap, id)
     }
 
-    pub fn thread_state(&self, id: u64) -> Option<Arc<ThreadState>> {
-        self.shared.threads.get(id)
+    fn sync_for(&self, id: u64) -> Option<Arc<SyncState>> {
+        self.shared.threads.sync_for(id)
     }
 
-    pub fn wake_waiters(&self, heap: &Heap, waiters: Vec<ThreadRoot>) {
+    fn try_mount_task(&self, id: u64) -> Option<MountedTask> {
+        self.shared.threads.try_mount(id)
+    }
+
+    fn wake_waiters(&self, heap: &Heap, waiters: Vec<ThreadRoot>) {
         for slot in waiters {
             if let Some(waiter) = slot.load(heap) {
                 waiter.set_state(ThreadStatus::Ready);
@@ -1412,17 +1601,23 @@ impl VM {
         }
     }
 
-    pub fn drain_wake(&self) -> Vec<ThreadRoot> {
-        self.shared.threads.drain_wake()
+    fn wait_wake(&self) {
+        self.shared.threads.wait_wake();
     }
 
-    pub fn remove_thread_state(&self, id: u64) -> Option<Arc<ThreadState>> {
-        self.shared.threads.remove(id)
+    fn try_take_wake(&self) -> Vec<ThreadRoot> {
+        self.shared.threads.try_take_wake()
     }
 
-    /// Run `R`'s setup (native-fn registration + global installation) and
-    /// store its rooted state. Must run before the VM is shared:
-    /// `R::setup` registers native functions, which needs exclusive access.
+    fn remove_mounted(&self, task: MountedTask) {
+        self.shared.threads.remove_mounted(task);
+    }
+
+    fn remove_unmounted(&self, id: u64) {
+        self.shared.threads.remove_unmounted(id);
+    }
+
+    /// Installs runtime `R` before the VM is shared.
     fn install<R: Runtime>(&mut self) -> Result<(), SetupError> {
         assert!(
             !self.has_runtime::<R>(),
@@ -1442,7 +1637,7 @@ impl VM {
         Ok(self)
     }
 
-    /// Run a host-module installer (such as `core_std::install`) before sharing the VM.
+    /// Runs a setup installer before the VM is shared.
     pub fn with(
         mut self,
         install: impl FnOnce(&mut Self) -> Result<(), SetupError>,
@@ -1451,7 +1646,6 @@ impl VM {
         Ok(self)
     }
 
-    /// Look up an installed runtime by its `Runtime::LANGUAGE` name.
     pub fn runtime_by_language(&self, name: &str) -> Option<&dyn ErasedRuntimeState> {
         self.shared
             .runtimes
@@ -1460,19 +1654,16 @@ impl VM {
             .find_map(|(rt, installed)| (installed && rt.language() == Some(name)).then_some(&**rt))
     }
 
-    /// Whether `R` was installed on this VM.
     #[inline]
     pub fn has_runtime<R: Runtime>(&self) -> bool {
         self.shared.installed[R::ID.0 as usize]
     }
 
-    /// The state of the runtime in `id`'s slot.
     #[inline]
     pub fn runtime_by_id(&self, id: RuntimeId) -> &dyn ErasedRuntimeState {
         &*self.shared.runtimes[id.0 as usize]
     }
 
-    /// The state a runtime stored during [`VM::add`].
     #[inline]
     pub fn runtime<R: Runtime>(&self) -> &R {
         self.shared.runtimes[R::ID.0 as usize]
@@ -1481,7 +1672,7 @@ impl VM {
             .expect("runtime not added to this VM")
     }
 
-    /// Arm the `stress-minor-gc` knob (no-op without the feature).
+    /// No-op without the `stress-minor-gc` feature.
     pub fn arm_gc_stress(&self) {
         self.shared.heap.arm_gc_stress();
     }

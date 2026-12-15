@@ -78,13 +78,12 @@ impl<'a> HostCtx<'a> {
     #[inline(always)]
     pub fn handle_scope<R>(
         self,
-        f: impl FnOnce(&'a VM, &'a mut Heap, &'a ThreadState, HandleScope<'_>) -> R,
+        f: impl for<'s> FnOnce(&'a VM, &'a mut Heap, &'a ThreadState, &'s HandleScope<'_>) -> R,
     ) -> R {
-        let scope = self.state.scope();
         let HostCtx {
             vm, heap, state, ..
         } = self;
-        f(vm, heap, state, scope)
+        state.handle_scope(|scope| f(vm, heap, state, scope))
     }
 
     /// Invoke `callable` ([[Call]]) when `new_target` is `None`, or

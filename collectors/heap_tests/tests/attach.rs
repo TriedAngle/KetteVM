@@ -6,16 +6,19 @@ where
     B::Config: Default,
 {
     let vm = heap_tests::vm::<B>(B::Config::default());
-    let mut first = vm.attach();
-    let mut second = vm.attach();
-
-    let (_, _, first_state) = first.split();
-    let (_, _, second_state) = second.split();
-    assert!(std::ptr::eq(first_state, second_state));
-
-    let (_, heap, state) = first.split();
-    // The install-time main thread object is reused by later attaches.
-    assert!(state.thread_object(heap).is_some());
+    let first_ptr = {
+        let mut first = vm.attach();
+        let (_, heap, state) = first.split();
+        // The install-time main thread object is reused by later attaches.
+        assert!(state.thread_object(heap).is_some());
+        state as *const _ as usize
+    };
+    {
+        let mut second = vm.attach();
+        let (_, heap, state) = second.split();
+        assert_eq!(state as *const _ as usize, first_ptr);
+        assert!(state.thread_object(heap).is_some());
+    }
 
     let vm2 = vm.clone();
     let has_object = std::thread::spawn(move || {
@@ -28,4 +31,17 @@ where
     assert!(!has_object);
 }
 
-for_each_backend!(attach_reuses_native_state);
+fn simultaneous_double_attach_panics<B: HeapBackend>()
+where
+    B::Config: Default,
+{
+    let vm = heap_tests::vm::<B>(B::Config::default());
+    let _first = vm.attach();
+    let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm.attach()));
+    assert!(second.is_err(), "second simultaneous attach on the same OS thread must panic");
+}
+
+for_each_backend!(
+    attach_reuses_native_state,
+    simultaneous_double_attach_panics,
+);

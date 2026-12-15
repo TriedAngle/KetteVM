@@ -282,7 +282,7 @@ fn jit_request_info<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> Vm
         ));
     };
     state.handle_scope(|scope| {
-        let info = unsafe { Handle::<CallableInfoObject>::from_location(slot) };
+        let info = unsafe { Handle::<CallableInfoObject>::from_location_stamped(slot, None) };
         match snapshot(vm, heap, &scope, info, token as i64, -1) {
             Some(record) => Ok(record.get(heap)),
             None => Err(Errors::throw_with(

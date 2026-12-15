@@ -1,67 +1,15 @@
 use crate::{
-    Args, AtomicGcSlot, AtomicI64Object, AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit,
-    CallInfo, Convert, DenseString, Dynamic, EdgeVisitable, Float, Handle, HandleScope,
-    HandleSlice, Heap, HeapRef, HostCtx, KetteTools, Map, MapInit, MapKind, Name, Object,
-    PropertyDescriptor, RawCell, Result as VmResult, RuntimeId, SetupError, SlotFlags, Smi,
-    Termination, ThreadKind, ThreadObject, ThreadObjectInit, ThreadState, ThreadStatus, Thrown, VM,
-    Value, Visitor, VmError, bail, extend_lifetime,
+    Args, AtomicI64Object, AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit, CallInfo,
+    Convert, DenseString, Dynamic, Float, Handle, HandleScope, HandleSlice, Heap, HeapRef, HostCtx,
+    KetteTools, Map, MapInit, MapKind, Name, Object, PropertyDescriptor, Result as VmResult,
+    RuntimeId, SetupError, SlotFlags, Smi, SyncState, TaskSlot, Termination, ThreadKind,
+    ThreadObject, ThreadObjectInit, ThreadState, ThreadStatus, Thrown, VM, Value, VmError, bail,
+    extend_lifetime,
 };
-
-/// VM-internal atomic root slot for queuing a [`ThreadObject`] across threads.
-pub struct ThreadRoot(AtomicGcSlot<Option<ThreadObject>>);
-
-// Safety: only accessed via atomic loads/stores while rooted in ThreadState / ThreadRegistry.
-unsafe impl Send for ThreadRoot {}
-
-impl ThreadRoot {
-    pub fn new(_heap: &Heap, thread: HeapRef<'_, ThreadObject>) -> Self {
-        Self(unsafe { AtomicGcSlot::from_raw(thread.raw()) })
-    }
-
-    pub fn load<'h>(&self, heap: &'h Heap) -> Option<HeapRef<'h, ThreadObject>> {
-        self.0.get(heap)
-    }
-
-    pub fn as_raw(&self) -> &RawCell {
-        self.0.as_raw()
-    }
-}
 use std::{
-    collections::HashMap,
-    hash::{BuildHasherDefault, Hasher},
-    sync::{
-        Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, OnceLock, atomic::Ordering},
     time::{Duration, Instant},
 };
-
-/// Fx-style hash for the dense u64 thread ids (internal, not
-/// attacker-controlled).
-#[derive(Default)]
-struct FxU64Hasher {
-    hash: u64,
-}
-
-impl Hasher for FxU64Hasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.hash
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.write_u64(byte as u64);
-        }
-    }
-
-    #[inline]
-    fn write_u64(&mut self, value: u64) {
-        self.hash = (self.hash.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-}
-
-type StateMap = HashMap<u64, Arc<ThreadState>, BuildHasherDefault<FxU64Hasher>>;
 
 static NANO_TIME_ORIGIN: OnceLock<Instant> = OnceLock::new();
 
@@ -278,84 +226,16 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
     })
 }
 
-#[derive(Default)]
-pub struct ThreadRegistry {
-    states: Mutex<StateMap>,
-    next_id: AtomicUsize,
-    attached: Mutex<HashMap<std::thread::ThreadId, Arc<ThreadState>>>,
-    wake_queue: Mutex<Vec<ThreadRoot>>,
-    wake_event: Condvar,
-}
-
-impl ThreadRegistry {
-    pub fn next_id(&self) -> u64 {
-        self.next_id.fetch_add(1, Ordering::Relaxed) as u64
-    }
-
-    pub fn register(&self, state: &Arc<ThreadState>) {
-        self.states
-            .lock()
-            .unwrap()
-            .insert(state.id(), Arc::clone(state));
-    }
-
-    pub fn get(&self, id: u64) -> Option<Arc<ThreadState>> {
-        self.states.lock().unwrap().get(&id).cloned()
-    }
-
-    pub fn remove(&self, id: u64) -> Option<Arc<ThreadState>> {
-        self.states.lock().unwrap().remove(&id)
-    }
-
-    pub fn attached_state(&self) -> Option<Arc<ThreadState>> {
-        self.attached
-            .lock()
-            .unwrap()
-            .get(&std::thread::current().id())
-            .cloned()
-    }
-
-    pub fn remember_attached(&self, state: &Arc<ThreadState>) {
-        self.attached
-            .lock()
-            .unwrap()
-            .insert(std::thread::current().id(), Arc::clone(state));
-    }
-
-    pub fn push_wake(&self, heap: &Heap, thread: HeapRef<'_, ThreadObject>) {
-        let mut queue = self.wake_queue.lock().unwrap();
-        queue.push(ThreadRoot::new(heap, thread));
-        self.wake_event.notify_all();
-    }
-
-    pub fn drain_wake(&self) -> Vec<ThreadRoot> {
-        let mut queue = self.wake_queue.lock().unwrap();
-        while queue.is_empty() {
-            queue = self.wake_event.wait(queue).unwrap();
-        }
-        core::mem::take(&mut *queue)
-    }
-
-    pub fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        for state in self.states.lock().unwrap().values() {
-            state.visit_edges(visitor);
-        }
-        for slot in self.wake_queue.lock().unwrap().iter() {
-            visitor.visit_atomic(slot.as_raw());
-        }
-    }
-}
-
-fn state_for<'h>(
+fn sync_for<'h>(
     vm: &VM,
     heap: &'h Heap,
     object: HeapRef<'h, ThreadObject>,
-) -> Option<Arc<ThreadState>> {
+) -> Option<Arc<SyncState>> {
     let id = object.tid(heap);
     if id < 0 {
         return None;
     }
-    vm.thread_state(id as u64)
+    vm.sync_for(id as u64)
 }
 
 fn init_thread_fields(
@@ -440,8 +320,7 @@ fn thread_new_virtual<'h>(
                 .intern_str(heap, &scope, &format!("thread-{id}"))
                 .erase()
         };
-        let vm_state = Arc::new(ThreadState::new(heap, id as u64));
-        vm.register_thread_state(&vm_state);
+        let slot = vm.create_registered_task(heap, id);
         let object = heap.allocate_handle::<ThreadObject>(
             ThreadObjectInit {
                 kind: ThreadKind::Virtual,
@@ -453,7 +332,10 @@ fn thread_new_virtual<'h>(
             &scope,
         );
         init_thread_fields(heap, vm, &scope, object);
-        vm_state.set_thread_object(object.get(heap));
+        {
+            let mounted = slot.try_mount().expect("fresh virtual task slot");
+            mounted.set_thread_object(object.get(heap));
+        }
         Ok(object.get(heap).erase())
     })
 }
@@ -494,9 +376,11 @@ fn thread_start<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
             return Ok(vm.known().undefined.get(heap).erase());
         }
         let id = object.get(heap).tid(heap) as u64;
-        let platform_state = Arc::new(ThreadState::new(heap, id));
-        vm.register_thread_state(&platform_state);
-        platform_state.set_thread_object(object.get(heap));
+        let slot = vm.create_registered_task(heap, id);
+        {
+            let mounted = slot.try_mount().expect("fresh platform task slot");
+            mounted.set_thread_object(object.get(heap));
+        }
         let runtime = if state.is_frame_active() {
             state
                 .stack()
@@ -513,9 +397,9 @@ fn thread_start<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
             .map(|name| name.as_ref().to_rust_string(heap))
             .unwrap_or_else(|| format!("kette-{id}"));
         let vm_for_thread = vm.clone();
-        let state_for_thread = Arc::clone(&platform_state);
+        let slot_for_thread = Arc::clone(&slot);
         let spawned = std::thread::Builder::new().name(os_name).spawn(move || {
-            run_thread(vm_for_thread, state_for_thread, runtime);
+            run_thread(vm_for_thread, slot_for_thread, runtime);
         });
         match spawned {
             Ok(handle) => {
@@ -524,7 +408,7 @@ fn thread_start<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
             }
             Err(_) => {
                 object.get(heap).set_state(ThreadStatus::New);
-                vm.remove_thread_state(id);
+                vm.remove_unmounted(id);
                 bail!(heap, state, VmError::InvalidOperandType);
             }
         }
@@ -532,32 +416,17 @@ fn thread_start<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
     })
 }
 
-fn run_thread(vm: VM, task_state: Arc<ThreadState>, runtime: RuntimeId) {
-    let mut thread = vm.attach_with_state(Arc::clone(&task_state));
-    task_state.handle_scope(|scope| {
-        let callable = {
-            let (_, heap, state) = thread.split();
-            state.thread_object(heap).and_then(|object| {
-                let target = object.as_ref().target(heap);
-                scope.cast::<Object>(heap, target)
-            })
-        };
-        if let Some(callable) = callable
-            && thread.execute(callable, &[], runtime).is_err()
-        {
-            let (_, heap, state) = thread.split();
-            if let Some(exception) = state.take_pending_exception_value(heap)
-                && let Some(object) = state.thread_object(heap)
-            {
-                object.as_ref().set_exception(heap, exception);
-            }
-        }
+fn run_thread(vm: VM, slot: Arc<TaskSlot>, runtime: RuntimeId) {
+    let mut thread = vm.attach_with_slot(slot);
+    if thread.execute_target(runtime).is_err() {
         let (_, heap, state) = thread.split();
-        let waiters = state.finish();
-        vm.remove_thread_state(state.id());
-        vm.wake_waiters(heap, waiters);
-        vm.notify_thread_event();
-    });
+        if let Some(exception) = state.take_pending_exception_value(heap)
+            && let Some(object) = state.thread_object(heap)
+        {
+            object.as_ref().set_exception(heap, exception);
+        }
+    }
+    thread.finish_and_detach();
 }
 
 fn thread_join<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResult<Value<'h>> {
@@ -579,13 +448,13 @@ fn thread_join<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResul
         let current = current.map(|thread| scope.handle(thread));
         if current_virtual {
             while object.get(heap).state(heap) != ThreadStatus::Terminated {
-                let Some(wait_state) = state_for(vm, heap, object.get(heap)) else {
+                let Some(wait_sync) = sync_for(vm, heap, object.get(heap)) else {
                     break;
                 };
                 let Some(current) = current else {
                     bail!(heap, state, VmError::InvalidOperandType);
                 };
-                if !wait_state.try_add_waiter(heap, current.get(heap)) {
+                if !wait_sync.try_add_waiter(heap, current.get(heap)) {
                     break;
                 }
                 state.park(&mut heap);
@@ -594,9 +463,9 @@ fn thread_join<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResul
                 }
             }
         } else if object.get(heap).state(heap) != ThreadStatus::Terminated
-            && let Some(wait_state) = state_for(vm, heap, object.get(heap))
+            && let Some(wait_sync) = sync_for(vm, heap, object.get(heap))
         {
-            wait_state.wait_finished(&mut heap);
+            wait_sync.wait_finished(&mut heap);
         }
         if vm.is_shutdown() {
             return Err(shutdown_now(vm, heap, state));
@@ -668,7 +537,7 @@ fn thread_park<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResul
     } = ctx;
     let has_task = state
         .thread_object(heap)
-        .is_some_and(|object| state_for(vm, heap, object).is_some());
+        .is_some_and(|object| sync_for(vm, heap, object).is_some());
     if !has_task {
         bail!(heap, state, VmError::InvalidOperandType);
     }
@@ -703,7 +572,13 @@ fn thread_drain_wake<'h>(
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let waiters = heap.enter_syscall(|| vm.drain_wake());
+    let waiters = loop {
+        heap.enter_syscall(|| vm.wait_wake());
+        let batch = vm.try_take_wake();
+        if !batch.is_empty() {
+            break batch;
+        }
+    };
     Ok(state.handle_scope(|scope| {
         let mut values: Vec<Value<'_>> = Vec::with_capacity(waiters.len());
         for slot in &waiters {
@@ -732,7 +607,7 @@ fn thread_unpark<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmRes
     let Some(target) = call.receiver.get(heap).get_as::<ThreadObject>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
-    let Some(task) = state_for(vm, heap, target) else {
+    let Some(task) = sync_for(vm, heap, target) else {
         return Ok(Convert::boolean(heap, false));
     };
     let woke = task.unpark();
@@ -770,9 +645,10 @@ fn thread_mount<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
         if !target.get(heap).is_virtual(heap) {
             bail!(heap, state, VmError::InvalidOperandType);
         }
-        let Some(target_state) = state_for(vm, heap, target.get(heap)) else {
+        let tid = target.get(heap).tid(heap);
+        if tid < 0 || vm.sync_for(tid as u64).is_none() {
             bail!(heap, state, VmError::InvalidOperandType);
-        };
+        }
         let status = target.get(heap).state(heap);
         // The caller is the executing carrier: it has a thread object
         // exactly when it is a registered task. Avoid a second registry
@@ -803,16 +679,9 @@ fn thread_mount<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
             _ => bail!(heap, state, VmError::InvalidOperandType),
         }
 
-        if !target_state.begin_mount() {
-            panic!("concurrent mount of a virtual thread");
-        }
-        struct MountGuard<'h>(&'h ThreadState);
-        impl Drop for MountGuard<'_> {
-            fn drop(&mut self) {
-                self.0.end_mount();
-            }
-        }
-        let _mount_guard = MountGuard(&target_state);
+        let target_state = vm
+            .try_mount_task(tid as u64)
+            .expect("concurrent mount of a virtual thread");
 
         let result = if target_state.is_frame_active() {
             vm.resume(heap, &target_state)
@@ -853,6 +722,7 @@ fn thread_mount<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
             target.get(heap).set_state(ThreadStatus::Terminated);
             let waiters = target_state.finish();
             vm.wake_waiters(heap, waiters);
+            vm.remove_mounted(target_state);
         }
         Ok(Convert::boolean(heap, resubmit))
     })
@@ -866,7 +736,7 @@ fn thread_interrupt<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> Vm
         bail!(heap, state, VmError::InvalidOperandType);
     };
     object.as_ref().set_interrupted(true);
-    let woke = state_for(vm, heap, object).is_some_and(|task| task.unpark());
+    let woke = sync_for(vm, heap, object).is_some_and(|task| task.unpark());
     if woke {
         object.as_ref().set_state(ThreadStatus::Ready);
     }

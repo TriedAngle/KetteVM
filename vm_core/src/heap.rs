@@ -202,13 +202,13 @@ impl<T: Rootable> GcSlot<T> {
 
     #[inline]
     pub fn get_handle<'s>(&self, _heap: &Heap, scope: &'s HandleScope<'_>) -> Handle<'s, T> {
-        unsafe { scope.handle_raw::<T>(self.raw()) }
+        scope.handle_slot(self)
     }
 
     /// The slot itself used as a handle (only for `'static` root-table slots).
     #[inline]
     pub fn root_handle(&'static self) -> Handle<'static, T> {
-        unsafe { Handle::from_location(NonNull::from(self).cast()) }
+        unsafe { Handle::from_location_stamped(NonNull::from(self).cast(), None) }
     }
 
     /// Heap-free initialization without a write barrier.
