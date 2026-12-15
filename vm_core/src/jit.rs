@@ -289,6 +289,11 @@ impl JitState {
         self.enabled.load(Ordering::Acquire)
     }
 
+    #[inline(always)]
+    pub fn is_registered(&self) -> bool {
+        self.registered.load(Ordering::Relaxed)
+    }
+
     /// Mark a JIT backend as active. Hotness counters only queue requests
     /// after this succeeds.
     pub fn register(&self) -> bool {
@@ -312,6 +317,25 @@ impl JitState {
         Some(pointer)
     }
 
+    /// Fast call-path check: returns `true` if execution may continue in the
+    /// interpreter fast path (no compiled code yet and threshold not crossed),
+    /// or `false` to fall back to entering compiled code or queueing compilation.
+    #[inline(always)]
+    pub fn try_note_call_fast(&self, entry: NonNull<JitEntry>) -> bool {
+        if !self.enabled.load(Ordering::Relaxed) || !self.registered.load(Ordering::Relaxed) {
+            return true;
+        }
+        // Safety: entries are owned by this state and live until VM teardown.
+        let entry = unsafe { entry.as_ref() };
+        if entry.code().is_some() {
+            return false;
+        }
+        if entry.state.load(Ordering::Relaxed) != JitEntryState::Cold as u8 {
+            return true;
+        }
+        entry.calls.fetch_add(1, Ordering::Relaxed).wrapping_add(1) < JIT_CALL_THRESHOLD
+    }
+
     /// Count a call into `entry` and request compilation at the threshold.
     #[inline(always)]
     pub fn note_call(&self, heap: &Heap, entry: NonNull<JitEntry>) {
@@ -331,9 +355,9 @@ impl JitState {
         }
     }
 
-    /// Count a loop backedge and request compilation at the threshold.
+    /// Count `hits` loop backedges and request compilation at the threshold.
     #[inline(always)]
-    pub fn note_loop(&self, heap: &Heap, entry: NonNull<JitEntry>) {
+    pub fn note_loop_hits(&self, heap: &Heap, entry: NonNull<JitEntry>, hits: u32) {
         if !self.enabled.load(Ordering::Relaxed) || !self.registered.load(Ordering::Relaxed) {
             return;
         }
@@ -344,13 +368,19 @@ impl JitState {
         }
         let count = entry
             .loop_hits
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1);
+            .fetch_add(hits, Ordering::Relaxed)
+            .wrapping_add(hits);
         if count >= JIT_LOOP_THRESHOLD
             && let Some(info) = entry.callable_info(heap)
         {
             self.request(entry, info, JitRequestReason::Loop);
         }
+    }
+
+    /// Count a loop backedge and request compilation at the threshold.
+    #[inline(always)]
+    pub fn note_loop(&self, heap: &Heap, entry: NonNull<JitEntry>) {
+        self.note_loop_hits(heap, entry, 1);
     }
 
     fn request(

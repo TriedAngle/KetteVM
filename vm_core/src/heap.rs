@@ -765,11 +765,6 @@ impl Heap {
     }
 
     #[inline]
-    pub fn park_for_collection(&self) -> bool {
-        self.local().park_for_collection()
-    }
-
-    #[inline]
     pub fn take_cancel(&self) -> bool {
         self.local().take_cancel()
     }
@@ -801,7 +796,7 @@ impl Heap {
     pub fn safepoint_poll(&mut self) -> bool {
         if self.collection_requested() {
             self.tlab.invalidate();
-            self.park_for_collection() && self.take_cancel()
+            self.local().park_for_collection() && self.take_cancel()
         } else {
             false
         }

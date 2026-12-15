@@ -188,14 +188,20 @@ fn finish_callee_frame<const SAME_RUNTIME: bool>(
     let bytecode = callee.code;
     let code_ptr = bytecode.as_ptr();
     #[cfg(feature = "jit")]
-    let jit_entry = callee.info.jit_entry();
-    // Safety: JIT entries are VM-owned and outlive every callable reference.
-    #[cfg(feature = "jit")]
-    let jit = jit_entry.and_then(|entry| unsafe { entry.as_ref() }.code());
-    #[cfg(feature = "jit")]
-    if let Some(entry) = jit_entry {
-        x.vm().jit().note_call(heap, entry);
-    }
+    let jit = if x.vm().jit().is_registered() {
+        if let Some(entry) = callee.info.jit_entry() {
+            // Safety: JIT entries are VM-owned and outlive every callable reference.
+            let code = unsafe { entry.as_ref() }.code();
+            if code.is_none() {
+                x.vm().jit().note_call(heap, entry);
+            }
+            code
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let regs = if SAME_RUNTIME {
         debug_assert_eq!(bytecode.as_ref().runtime(), x.runtime_id());
         x.switch_frame_same_runtime(frame_base, code_ptr)
@@ -207,8 +213,6 @@ fn finish_callee_frame<const SAME_RUNTIME: bool>(
             cross_runtime,
         )
     };
-    #[cfg(feature = "jit")]
-    x.set_jit_entry(jit_entry);
     if callee.info.needs_bind_this() {
         let recv = regs.get(0, heap);
         if !recv.is_object(heap) {
@@ -283,7 +287,10 @@ pub fn try_call_scatter_fast(
         return None;
     };
     #[cfg(feature = "jit")]
-    if info.jit_entry().is_some() {
+    if x.vm().jit().is_registered()
+        && let Some(entry) = info.jit_entry()
+        && !x.vm().jit().try_note_call_fast(entry)
+    {
         return None;
     }
     if info.needs_bind_this() && !values[0].is_object(heap) {
@@ -304,8 +311,6 @@ pub fn try_call_scatter_fast(
     let code_ptr = code.as_ptr();
     debug_assert_eq!(code.as_ref().runtime(), x.runtime_id());
     let new_regs = x.switch_frame_same_runtime_ptr(frame.base, anchor_ptr, code_ptr);
-    #[cfg(feature = "jit")]
-    x.set_jit_entry(None);
     Some((code_ptr, new_regs))
 }
 
@@ -1035,9 +1040,9 @@ pub fn construct_start(
     }
     let cross_runtime = code.as_ref().runtime() != x.runtime_id();
     #[cfg(feature = "jit")]
-    let jit_entry = info.jit_entry();
-    #[cfg(feature = "jit")]
-    if let Some(entry) = jit_entry {
+    if x.vm().jit().is_registered()
+        && let Some(entry) = info.jit_entry()
+    {
         x.vm().jit().note_call(x.heap(), entry);
     }
     let Some(frame) = x.stack().push_frame(
@@ -1061,8 +1066,6 @@ pub fn construct_start(
         code.as_ref().runtime(),
         cross_runtime,
     );
-    #[cfg(feature = "jit")]
-    x.set_jit_entry(jit_entry);
     Ok(ConstructStart::Frame)
 }
 

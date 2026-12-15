@@ -6,6 +6,8 @@ use crate::utils::{CallFault, ConstructStart, StagedCall};
 
 use bytecode::Opcode;
 use handler_derive::match_step;
+#[cfg(feature = "jit")]
+use vm_core::interpreter::SAFEPOINT_INTERVAL;
 use vm_core::{
     Acc, CallTarget, Callee, Ctx, Dynamic, EntryFn, ErasedRuntimeState, Errors, FrameMeta, Handle,
     HandleSlice, Heap, Interpreter, Object, Ops, Regs, Result, Termination, ThreadState, Thrown,
@@ -327,7 +329,7 @@ fn start<'h>(
                     code,
                 },
                 new_target_value,
-                args.as_values(),
+                args.as_values(heap),
                 false,
             ) {
                 Some(frame) => frame,
@@ -615,11 +617,15 @@ pub fn op_jump_loop<'h, const STRIDE: usize>(
     decode!(JumpLoop, ip, ctx, ops, _next, pc, _next_pc);
     let off = ops.signed::<0>();
     let target_pc = (pc as isize + off as isize) as usize;
-    #[cfg(feature = "jit")]
-    if let Some(entry) = ctx.jit_entry() {
-        ctx.vm().jit().note_loop(ctx.heap(), entry);
-    }
     if ctx.safepoint_tick() {
+        #[cfg(feature = "jit")]
+        if ctx.vm().jit().is_registered()
+            && let Some(entry) = ctx.jit_entry()
+        {
+            ctx.vm()
+                .jit()
+                .note_loop_hits(ctx.heap(), entry, SAFEPOINT_INTERVAL);
+        }
         let state = ctx.state();
         // The accumulator is a raw local: park it in the rooted slot
         // before the poll, which may collect and move its payload.

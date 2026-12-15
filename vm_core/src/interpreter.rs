@@ -235,8 +235,7 @@ fn frame_jit_entry(state: &ThreadState, heap: &Heap, base: usize) -> Option<NonN
 pub struct Ctx<'s> {
     vm: &'s VM,
     state: &'s ThreadState,
-    /// The task's stable heap view; its allocator follows the carrier.
-    heap: *mut Heap,
+    heap: &'s mut Heap,
     /// Anchor of the frame `execute` entered
     base_anchor: usize,
     /// Data pointer of the current frame's bytecode (`ip - code`)
@@ -252,16 +251,13 @@ pub struct Ctx<'s> {
     /// a frame switch only when the runtime changes, so the native path is
     /// one load with no branch.
     runtime: Cell<(RuntimeId, &'s dyn ErasedRuntimeState)>,
-    /// Cached hotness entry of the current frame.
-    #[cfg(feature = "jit")]
-    jit: Cell<Option<NonNull<JitEntry>>>,
     /// Cached realm of `runtime`; updated only on an explicit runtime swap.
     realm: Cell<Option<&'s Realm>>,
 }
 
 impl<'s> Ctx<'s> {
     #[inline(always)]
-    pub fn new(vm: &'s VM, state: &'s ThreadState, heap: &mut Heap, base_anchor: usize) -> Self {
+    pub fn new(vm: &'s VM, state: &'s ThreadState, heap: &'s mut Heap, base_anchor: usize) -> Self {
         let code = state.stack().frame_header(base_anchor).code(heap).as_ptr();
         let runtime_id = frame_runtime_id(state, heap, base_anchor);
         let runtime = vm.runtime_by_id(runtime_id);
@@ -269,15 +265,13 @@ impl<'s> Ctx<'s> {
         Ctx {
             vm,
             state,
-            heap: heap as *mut Heap,
+            heap,
             base_anchor,
             code: Cell::new(code),
             safepoints: Cell::new(SAFEPOINT_INTERVAL),
             throw_pc: Cell::new(0),
             reload_pc: Cell::new(usize::MAX),
             runtime: Cell::new((runtime_id, runtime)),
-            #[cfg(feature = "jit")]
-            jit: Cell::new(frame_jit_entry(state, heap, base_anchor)),
             realm: Cell::new(realm),
         }
     }
@@ -301,18 +295,12 @@ impl<'s> Ctx<'s> {
 
     #[inline(always)]
     pub fn heap(&self) -> &Heap {
-        debug_assert!(!self.heap.is_null(), "task has no heap view");
-        // Safety: the task heap view lives with the task and its allocator
-        // is swapped by the carrier.
-        unsafe { &*self.heap }
+        self.heap
     }
 
     #[inline(always)]
     pub fn heap_mut(&mut self) -> &mut Heap {
-        debug_assert!(!self.heap.is_null(), "task has no heap view");
-        // Safety: the task heap view lives with the task and its allocator
-        // is swapped by the carrier.
-        unsafe { &mut *self.heap }
+        self.heap
     }
 
     #[inline(always)]
@@ -336,15 +324,9 @@ impl<'s> Ctx<'s> {
     }
 
     #[cfg(feature = "jit")]
-    #[inline(always)]
+    #[inline]
     pub fn jit_entry(&self) -> Option<NonNull<JitEntry>> {
-        self.jit.get()
-    }
-
-    #[cfg(feature = "jit")]
-    #[inline(always)]
-    pub fn set_jit_entry(&self, entry: Option<NonNull<JitEntry>>) {
-        self.jit.set(entry);
+        frame_jit_entry(self.state, self.heap, self.state.frame_base())
     }
 
     #[inline(always)]
@@ -372,8 +354,6 @@ impl<'s> Ctx<'s> {
     #[inline(always)]
     pub fn set_frame_base(&self, base: usize) {
         self.state.set_frame_base(base);
-        #[cfg(feature = "jit")]
-        self.jit.set(frame_jit_entry(self.state, self.heap(), base));
         self.set_frame_runtime(frame_runtime_id(self.state, self.heap(), base));
     }
 
@@ -414,8 +394,6 @@ impl<'s> Ctx<'s> {
         let code_ptr = code.as_ptr();
         state.set_frame_base(base);
         self.code.set(code_ptr);
-        #[cfg(feature = "jit")]
-        self.jit.set(frame_jit_entry(state, self.heap(), base));
         (code_ptr, regs, code)
     }
 
@@ -605,7 +583,8 @@ impl<'s> Ctx<'s> {
             if let Some(top) = bump {
                 stack.set_top(top);
             }
-            let nctx = HostCtx::new(vm, state.runtime(vm, self.heap()), self.heap_mut(), state);
+            let runtime = state.runtime(vm, self.heap);
+            let nctx = HostCtx::new(vm, runtime, self.heap, state);
             let v = f(nctx, CallInfo::new(callee, receiver, None), args);
             if bump.is_some() {
                 stack.set_top(saved);

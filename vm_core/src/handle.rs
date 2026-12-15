@@ -384,9 +384,10 @@ impl<'a> HandleSlice<'a> {
         }
     }
 
-    pub fn as_values(&self) -> &[Value<'_>] {
+    pub fn as_values<'h>(&'h self, _heap: &'h Heap) -> &'h [Value<'h>] {
         self.check();
-        // Safety: `Value<'_>` is `#[repr(transparent)]` over `RawValue`.
+        // Safety: `Value<'h>` is `#[repr(transparent)]` over `RawValue`, and
+        // borrowing `_heap` prevents GC relocation/mutation for `'h`.
         unsafe { core::slice::from_raw_parts(self.raw.as_ptr().cast(), self.raw.len()) }
     }
 

@@ -3,6 +3,8 @@
 use crate::{FloatReg, Frame, RootsArg};
 use bytecode::Opcode;
 use handler_derive::{handler, handler_tail_call, tail_call_table};
+#[cfg(feature = "jit")]
+use vm_core::interpreter::SAFEPOINT_INTERVAL;
 use vm_core::{
     Acc, CallTarget, Callee, Ctx, Dynamic, EntryFn, ErasedRuntimeState, Errors, FrameMeta, Handle,
     HandleSlice, Heap, Interpreter, NativeIndex, Object, Ops, Regs, Result, Termination,
@@ -464,7 +466,7 @@ fn enter<'h, 't>(
                     code,
                 },
                 new_target_value,
-                args.as_values(),
+                args.as_values(heap),
                 false,
             ) {
                 Some(frame) => frame,
@@ -656,11 +658,17 @@ pub extern "rust-preserve-none" fn throw_dispatch<'h, const STRIDE: usize>(
 #[handler_tail_call(JumpLoop)]
 fn op_jump_loop(frame: Frame) {
     let target = frame.ip().wrapping_offset(frame.signed::<0>() as isize);
-    #[cfg(feature = "jit")]
-    if let Some(entry) = frame.ctx().jit_entry() {
-        frame.ctx().vm().jit().note_loop(frame.ctx().heap(), entry);
-    }
     if frame.ctx().safepoint_tick() {
+        #[cfg(feature = "jit")]
+        if frame.ctx().vm().jit().is_registered()
+            && let Some(entry) = frame.ctx().jit_entry()
+        {
+            frame
+                .ctx()
+                .vm()
+                .jit()
+                .note_loop_hits(frame.ctx().heap(), entry, SAFEPOINT_INTERVAL);
+        }
         let pc = target as usize - frame.ctx().code_ptr() as usize;
         let fault = frame.ip() as usize - frame.ctx().code_ptr() as usize;
         let state = frame.ctx().state();
