@@ -12,8 +12,6 @@ use vm_core::{
     Result as VmResult, RuntimeId, Site, ThreadState, Thrown, VM, Value, VmError, WellKnown, bail,
 };
 
-/// Invoke a native function object from `execute`: `args` is the call
-/// window (receiver at element 0), `callable` is the function object.
 pub fn call_native_target<'a>(
     vm: &'a VM,
     runtime: &dyn ErasedRuntimeState,
@@ -38,31 +36,32 @@ pub fn call_native_target<'a>(
     )
 }
 
-/// The outcome of a call-site start helper.
 pub enum StagedCall {
-    /// a frame was pushed and made current: enter it at pc 0
-    Frame { code_ptr: *const u8, regs: Regs },
-    /// a frame was pushed and made current, but its sloppy `this` receiver is a
-    /// non-nullish primitive that must be boxed with `ToObject` before pc 0
+    Frame {
+        code_ptr: *const u8,
+        regs: Regs,
+    },
+    /// Callee frame pushed, but sloppy primitive `this` needs `ToObject` before pc 0.
     BoxThis,
-    /// a frame was pushed and the callee has a compiled native entry
     #[cfg(feature = "jit")]
-    Jit { code: NonNull<JitCode> },
-    /// a rooted argument window for a runtime callee; `callee_reg` is the
-    /// callee's register in the current frame
+    Jit {
+        code: NonNull<JitCode>,
+    },
     Native {
         rt: NativeIndex,
         callee_reg: i32,
         staged: Args,
     },
-    /// a proxy apply over a staged window
-    Proxy { callee_reg: i32, staged: Args },
-    /// a bound function over a staged window
-    Bound { callee_reg: i32, staged: Args },
+    Proxy {
+        callee_reg: i32,
+        staged: Args,
+    },
+    Bound {
+        callee_reg: i32,
+        staged: Args,
+    },
 }
 
-/// Outcome of `finish_non_frame_call`: either enter the pushed callee frame at
-/// pc 0 (after boxing sloppy primitive `this`) or resume the caller with `acc`.
 pub enum NonFrameOutcome {
     Enter {
         code_ptr: *const u8,
@@ -72,8 +71,6 @@ pub enum NonFrameOutcome {
     Return(Acc),
 }
 
-/// Complete a non-bytecode `StagedCall` (box-this, native, proxy, bound, JIT,
-/// or fault) out of line so bytecode call handlers stay compact.
 #[inline(never)]
 pub fn finish_non_frame_call(
     ctx: &mut Ctx<'_>,
@@ -121,10 +118,6 @@ pub fn finish_non_frame_call(
     }
 }
 
-/// Enter a compiled native body on the live interpreter frame.
-///
-/// The JIT entry ABI is not wired up yet; this is the single transition
-/// point that will tail-call the machine-code entry.
 #[cfg(feature = "jit")]
 #[cold]
 #[inline(never)]
@@ -132,12 +125,9 @@ pub fn enter_compiled(_ctx: &mut Ctx<'_>, _code: NonNull<JitCode>) -> ! {
     unimplemented!("compiled JIT entry is not implemented yet")
 }
 
-/// Why a call/construct fast path could not produce a staged call.
 #[derive(Copy, Clone, Debug)]
 pub enum CallFault {
-    /// A guest exception is already pending.
     Threw,
-    /// Materialize this engine error at the call boundary.
     Raise(VmError),
 }
 
@@ -152,7 +142,6 @@ pub fn throw_fault(ctx: &mut Ctx<'_>, fault: CallFault) -> Acc {
     }
 }
 
-/// Bind sloppy `this` on a newly entered root frame (`HostCtx::enter`).
 pub fn bind_this_on_enter(
     vm: &VM,
     heap: &mut Heap,
@@ -230,10 +219,6 @@ fn finish_callee_frame<const SAME_RUNTIME: bool>(
     Ok(StagedCall::Frame { code_ptr, regs })
 }
 
-/// Push a callee frame (from a `CallTarget::Bytecode` destructure or a
-/// call-IC hit; the caller is the current frame) and switch to it.
-/// `SAME_RUNTIME` omits the runtime comparison when the caller already proved
-/// the callee runs in the current runtime.
 #[inline(always)]
 pub fn push_callee_frame<'a, const SAME_RUNTIME: bool>(
     x: &'a Ctx<'_>,
@@ -258,11 +243,7 @@ pub fn push_callee_frame<'a, const SAME_RUNTIME: bool>(
     finish_callee_frame::<SAME_RUNTIME>(x, roots, callee, frame.base, cross_runtime)
 }
 
-/// Leaf-safe scattered-call fast path: monomorphic or fast megamorphic
-/// same-runtime bytecode hit with room on the current stack buffer.
-/// Returns `None` on any miss, native/proxy/bound target, JIT entry, non-object
-/// sloppy receiver, or stack growth so the caller tail-calls the slow handler.
-#[cfg(feature = "fast")]
+/// Leaf-safe scattered-call fast path; returns `None` on any slow case.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub fn try_call_scatter_fast(
@@ -314,9 +295,6 @@ pub fn try_call_scatter_fast(
     Some((code_ptr, new_regs))
 }
 
-/// Push with parameters as values: stored straight into the callee's
-/// parameter slots, no intermediate staging window. Always same-runtime
-/// (called only after a same-runtime `CallProbe::Bytecode` hit).
 #[inline(always)]
 pub fn push_callee_frame_values<'a>(
     x: &'a Ctx<'_>,
@@ -340,8 +318,6 @@ pub fn push_callee_frame_values<'a>(
     finish_callee_frame::<true>(x, roots, callee, frame.base, false)
 }
 
-/// The IC-miss resolution (cold): walk the callee's target and record
-/// the hit; the result feeds `resolve_target` like a probe hit.
 #[cold]
 #[inline(never)]
 pub fn call_target_miss<'a>(
@@ -378,12 +354,6 @@ pub fn call_target_miss<'a>(
     target
 }
 
-/// Resolve a walked target over an already-staged argument window —
-/// the cold path (IC miss, `CallNoFeedback`): class constructors and
-/// non-callables raise (as `Err`), bytecode pushes through the shared
-/// helper, natives and proxies carry their staged window into the
-/// exclusive phase. The hot probe arms bypass this and act on the
-/// `CallHit` fields directly.
 #[inline(always)]
 pub fn resolve_target<'a>(
     x: &'a Ctx<'_>,
@@ -430,10 +400,6 @@ pub fn resolve_target<'a>(
     }
 }
 
-/// The scattered call start (`CallMethodN` / `CallFunctionN`):
-/// eagerly-read operand values, shared context. `METHOD` selects the
-/// method form (and its extra operand); everything up to the rooted
-/// or consumed words is allocation-free.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub fn call_scatter_start<'a, const STRIDE: usize, const METHOD: bool>(
@@ -515,9 +481,6 @@ fn call_window_miss<'a>(
     )
 }
 
-/// [`call_scatter_start`] with the caller instruction's byte size and an
-/// optional call-target feedback site, for fused opcodes whose operand
-/// count differs from the call opcodes.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub fn call_scatter_start_sized<'a, const STRIDE: usize, const METHOD: bool, const CACHE: bool>(
@@ -581,7 +544,6 @@ pub fn call_scatter_start_sized<'a, const STRIDE: usize, const METHOD: bool, con
     }
 }
 
-/// Resolve the receiver's operator method into `callee_reg`.
 #[inline(always)]
 pub fn load_operator(
     ctx: &mut Ctx<'_>,
@@ -704,9 +666,7 @@ fn resolve_operator(
             Err(Thrown) => return Err(CallFault::Threw),
         };
         let mut guard_map = None;
-        // Objects from the shared realm (function objects, wrappers, and
-        // primitive prototypes) do not carry Kette operator methods. Fall
-        // back to the Kette object prototype when the receiver chain misses.
+        // Shared-realm objects lack Kette operators; fall back to the realm prototype.
         if let Some(realm) = realm
             && !recv.get(heap).is_nullish(heap)
             && value.get(heap) == heap.known().undefined.get(heap).erase()
@@ -770,8 +730,6 @@ fn resolve_operator(
     })
 }
 
-/// The contiguous-window call start (`Call`): the window lives in the
-/// caller's frame (already rooted), so no staging is needed.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub fn call_window_start<'a, const STRIDE: usize>(
@@ -819,8 +777,6 @@ pub fn call_window_start<'a, const STRIDE: usize>(
     }
 }
 
-/// Apply a callable proxy over a staged window. The window is copied to
-/// the handle block first: the proxy trap may re-enter and grow the stack.
 #[cold]
 #[inline(never)]
 pub fn proxy_apply_staged(x: &mut Ctx<'_>, callee_reg: i32, staged: Args) -> Acc {
@@ -858,8 +814,6 @@ pub fn bound_apply_staged(x: &mut Ctx<'_>, callee_reg: i32, staged: Args) -> Acc
     })
 }
 
-/// Cache the synthesized-receiver map for a closure (identity-keyed),
-/// so subsequent `new` calls can allocate directly.
 fn construct_cache_record(
     heap: &mut Heap,
     roots: &WellKnown,
@@ -868,12 +822,10 @@ fn construct_cache_record(
     callee: Handle<'_, Object>,
     obj: Handle<'_, Object>,
 ) {
-    // The first-use cache-table allocation may collect; take it before
-    // capturing any words that must survive the allocations below.
+    // Allocate the table before capturing any unrooted references below.
     state.construct_cache_ensure_table(heap);
 
     let map = obj.get(heap).map(heap);
-    // find the closure's `.prototype` data-property slot
     let proto_name = roots.strings.prototype.get(heap);
     let closure_map = callee.get(heap).map(heap);
     let mut found = None;
@@ -886,25 +838,18 @@ fn construct_cache_record(
     let Some(offset) = found else { return };
     let proto_word = callee.get(heap).slot(heap, offset).get(heap);
     if !proto_word.is_strong_ptr() {
-        return; // non-object prototype: ES falls back, stays uncached
+        return;
     }
     let proto = scope.handle(proto_word);
 
-    // Allocation-free from here: insert the cache entry through the
-    // already-anchored words.
     state.construct_cache_insert(heap, callee.get(heap), proto.get(heap), offset, map);
 }
 
 // --- construct ---
 
-/// Outcome of a `Construct` fast-path attempt.
 pub enum ConstructStart {
-    /// a constructor frame was pushed (the receiver cache already points
-    /// at it); `op_return` applies the receiver fixup on the way out
     Frame,
-    /// a native constructor: call it directly with `new_target` set
     Native(NativeIndex),
-    /// not an ordinary function constructor: take the general path
     Slow,
 }
 
@@ -939,8 +884,6 @@ fn try_new_construct_receiver<'h>(
     try_alloc_with_slots(heap, map, capacity)
 }
 
-/// Synthesize the `this` (or stage the hole for a derived constructor)
-/// and stage the `[receiver, args...]` parameter window at the stack top.
 fn construct_receiver_args(
     x: &mut Ctx<'_>,
     base: usize,
@@ -957,8 +900,7 @@ fn construct_receiver_args(
         let Some(staged) = state.stack().reserve_construct(heap, count) else {
             return Err(CallFault::Raise(VmError::StackOverflow));
         };
-        // Read the callee after the reservation: a grow may have moved the
-        // stack, so the caller's `regs` view is no longer valid.
+        // Re-read after reservation in case stack growth moved the buffer.
         let callee = state.stack().reg(heap, base, callee_reg);
         if let Some(receiver) = try_new_construct_receiver(heap, state, callee) {
             state
@@ -981,8 +923,6 @@ fn construct_receiver_args(
                 return Err(CallFault::Raise(VmError::NotCallable));
             };
             if let Some(map) = state.construct_initial_map(heap, callee.get(heap)) {
-                // identity-keyed initial-map cache hit: allocate directly,
-                // with the parser's slot estimate as headroom
                 let map = scope.handle(map);
                 let expected = callee
                     .get(heap)
@@ -1025,10 +965,6 @@ fn construct_receiver_args(
     })
 }
 
-/// The `Construct` fast path: constructible bytecode callees push their
-/// frame directly (receiver synthesis cached per closure); native
-/// constructors are called with `new_target`; everything else falls back
-/// to `cold::construct` in `slow_construct`.
 pub fn construct_start(
     x: &mut Ctx<'_>,
     pc: usize,
@@ -1057,8 +993,7 @@ pub fn construct_start(
     }
     let base = x.frame_base();
     let staged = construct_receiver_args(x, base, args_base, count, derived, callee_reg)?;
-    // The receiver synthesis may have collected or moved the stack: re-read
-    // the callee from the current register window and walk its target again.
+    // Re-read callee after receiver allocation/stack growth.
     let callee_word = x.stack().reg(x.heap(), base, callee_reg);
     let Some(CallTarget::Bytecode {
         target,
@@ -1105,8 +1040,6 @@ pub fn construct_start(
     Ok(ConstructStart::Frame)
 }
 
-/// Invoke a native constructor: `undefined` receiver at the window's
-/// element 0, `new_target` rooted over the callee register.
 pub fn construct_native<'a>(
     x: &'a mut Ctx<'_>,
     rt: NativeIndex,
@@ -1146,8 +1079,7 @@ pub fn construct_native<'a>(
         }
         v
     } else {
-        // The constructor may re-enter and move the stack: keep its handles
-        // in the handle block.
+        // Stage in handle block since the constructor may re-enter and grow the stack.
         state.handle_scope(|scope| {
             let heap = x.heap_mut();
             let staged = scope.stage_args(args);

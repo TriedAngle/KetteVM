@@ -275,12 +275,8 @@ impl<M: RefTypes> GcInit<M> for MapInit<'_, M> {
         M: RefMode<'h>,
     {
         // Use raw word so bootstrap can allocate `map_map` before wiring it to itself.
-        let map_word = RawValue::from_bits(
-            heap.known()
-                .map_map
-                .as_raw()
-                .load_atomic(Ordering::Relaxed),
-        );
+        let map_word =
+            RawValue::from_bits(heap.known().map_map.as_raw().load_atomic(Ordering::Relaxed));
         unsafe { dst.header.map.init_raw(map_word) };
         dst.vtable = self.vtable;
         let data_slots = self

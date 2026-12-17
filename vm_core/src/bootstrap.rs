@@ -1,14 +1,13 @@
-use crate::ffi::FfiTypes;
 use crate::{
-    AccessorInfo, AccessorInfoInit, AccessorPair, Atom, AtomicI64Object, AtomicRefObject, CValue,
+    AccessorInfo, AccessorInfoInit, AccessorPair, Atom, AtomicI64Object, AtomicRefObject,
     CallableInfoObject, Cell, CellInit, Code, ContextInit, ContextObject, DataHandler, DenseString,
     Dynamic, Edit, ElementsKind, ExternalString, FeedbackVector, FixedArray, FixedArrayInit,
-    FixedByteArray, Float, ForeignLibrary, GcAlloc, Handle, HandleData, HandleScope, HandleSlice,
-    HandlerTable, Heap, Map, MapInit, MapKind, MaybeWeakVal, NameDictionary, NameToIndexHashTable,
+    FixedByteArray, Float, GcAlloc, Handle, HandleData, HandleScope, HandleSlice, HandlerTable,
+    Heap, Map, MapInit, MapKind, MaybeWeakVal, NameDictionary, NameToIndexHashTable,
     NameToIndexHashTableInit, NumberDictionary, Object, ObjectInit, PropertyDescriptor,
     PrototypeInfo, ProxyObject, ScopeInfo, ScopeInfoInit, ScriptContextTable,
     ScriptContextTableInit, SlotFlags, SlotName, Smi, StringInterner, Symbol, SymbolInit,
-    ThreadObject, Transition, TypeInfo, Utf8String, WeakFixedArray,
+    ThreadObject, Transition, Utf8String, WeakFixedArray,
 };
 use core::ptr::NonNull;
 
@@ -162,14 +161,6 @@ define_roots! {
         pub scope_info_map: Map,
         pub script_context_table_map: Map,
         pub name_index_table_map: Map,
-        /// A loaded foreign library object; `[handle, path]` internal slots.
-        pub foreign_library_map: Map,
-        /// A callable C value (a foreign function).
-        pub c_function_map: Map,
-        /// A guest-visible C type descriptor: one internal `TypeId` slot.
-        pub c_type_map: Map,
-        /// Storage for a C aggregate value.
-        pub c_value_map: Map,
         /// Guest `Thread` objects.
         pub thread_object_map: Map,
         /// 64-bit atomic cells.
@@ -271,7 +262,6 @@ define_roots! {
         pub latin1_chars: FixedArray,
     } nested {
         pub strings: WellKnownStrings,
-        pub ffi_types: FfiTypes,
     }
 }
 
@@ -456,22 +446,6 @@ impl WellKnown {
         // exist before any other object is created (incl. interned strings)
         let smi_map = alloc_map::<Object>(heap, &scope, MapKind::OBJECT);
         let float_map = alloc_map::<Float>(heap, &scope, MapKind::NONE);
-        let foreign_library_map = alloc_map::<ForeignLibrary>(heap, &scope, MapKind::EXTENDABLE);
-        known
-            .foreign_library_map
-            .init_value(foreign_library_map.get(heap));
-        let c_function_map = alloc_map::<CValue>(
-            heap,
-            &scope,
-            MapKind::OBJECT_SUBTYPE
-                .union(MapKind::CALLABLE)
-                .union(MapKind::CUSTOM_CALLABLE),
-        );
-        known.c_function_map.init_value(c_function_map.get(heap));
-        let c_type_map = alloc_map::<TypeInfo>(heap, &scope, MapKind::NONE);
-        known.c_type_map.init_value(c_type_map.get(heap));
-        let c_value_map = alloc_map::<CValue>(heap, &scope, MapKind::OBJECT_SUBTYPE);
-        known.c_value_map.init_value(c_value_map.get(heap));
         let thread_object_map = alloc_map::<ThreadObject>(
             heap,
             &scope,

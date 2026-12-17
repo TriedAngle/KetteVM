@@ -1,5 +1,6 @@
-pub use core_std;
 pub use vm_core::*;
+pub use vm_ffi;
+pub use vm_std;
 
 /// The interpreter the `kettevm` binary runs on: tail-call in fast builds,
 /// loop-call in debug builds, and loop-match in stable release builds.

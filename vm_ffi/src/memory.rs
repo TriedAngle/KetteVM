@@ -1,18 +1,13 @@
-use crate::ffi::{FfiError, FfiResult};
+use crate::{FfiError, FfiResult};
 use core::ptr;
 
 pub struct FfiMemory;
 
 impl FfiMemory {
-    /// Allocate `size` zeroed bytes with at least `align` alignment.
-    ///
-    /// The block is released with [`Self::free`], which is the process allocator C code
-    /// uses, so ownership can be handed across the FFI boundary.
+    /// Allocate `size` zeroed bytes via the C allocator (`Self::free` releases it).
     pub fn alloc_zeroed(size: usize, align: usize) -> FfiResult<*mut u8> {
         let size = size.max(1);
-        // Safety: `calloc` either allocates a zeroed block or returns null.
-        // Callers reject alignments above 16, which is what the allocator
-        // guarantees.
+        // Safety: callers reject align > 16, matching `calloc` guarantees.
         let address = unsafe { libc::calloc(1, size) } as *mut u8;
         if address.is_null() {
             return Err(FfiError::OutOfMemory { size, align });
@@ -33,8 +28,7 @@ impl FfiMemory {
         if out.is_empty() {
             return;
         }
-        // Safety: the caller checked the pointer is live and `out.len()` matches
-        // the C object's size.
+        // Safety: caller verified pointer is live for `out.len()` bytes.
         unsafe { ptr::copy_nonoverlapping(address, out.as_mut_ptr(), out.len()) };
     }
 
@@ -43,8 +37,7 @@ impl FfiMemory {
         if bytes.is_empty() {
             return;
         }
-        // Safety: the caller checked the pointer is live and writable for
-        // `bytes.len()` bytes.
+        // Safety: caller verified pointer is live and writable for `bytes.len()` bytes.
         unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), address, bytes.len()) };
     }
 

@@ -1,19 +1,15 @@
-use crate::ffi::CallPlan;
-use crate::ffi::{FfiError, FfiResult};
-use crate::{
-    Atom, EdgeVisitable, FixedArrayInit, GcSlot, Handle, HandleScope, Heap, HeapRef, MaybeWeak,
-    Smi, TypeFlags, TypeInfo, TypeInfoInit, VM, Value, Visitor,
-};
+use crate::{CallPlan, FfiError, FfiResult, FfiTypes, TypeFlags, TypeInfo, TypeInfoInit};
 use core::alloc::Layout;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use vm_core::{
+    Atom, EdgeVisitable, FixedArrayInit, GcSlot, Handle, HandleScope, Heap, HeapRef, Map,
+    MaybeWeak, Smi, VM, Value, Visitor,
+};
 
-/// Stable handle into the type registry.
-///
-/// Ids are append-only: a type is never removed or renumbered, so an id always
-/// names the same type. Built-in ids are `0..BUILTIN_COUNT`.
+/// Append-only type registry id (`0..BUILTIN_COUNT` are built-ins).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TypeId(u32);
 
@@ -30,13 +26,8 @@ impl TypeId {
     pub const U64: Self = Self(9);
     pub const F32: Self = Self(10);
     pub const F64: Self = Self(11);
-    /// C `char`: one byte, platform-dependent signedness.
     pub const CHAR: Self = Self(12);
-
-    /// C `char16_t`: a 16-bit UTF-16 code unit.
     pub const CHAR16: Self = Self(13);
-
-    /// C `wchar_t`: 16-bit on Windows, 32-bit signed elsewhere.
     pub const WCHAR: Self = if cfg!(windows) {
         Self::CHAR16
     } else {
@@ -58,7 +49,6 @@ impl TypeId {
     }
 }
 
-/// The shape of a C type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum TypeKind {
@@ -81,7 +71,6 @@ pub enum TypeKind {
     Union,
     Array,
     Function,
-    /// A C enum: an integer base type plus atom variants.
     Enum,
 }
 
@@ -114,15 +103,12 @@ impl TypeKind {
         }
     }
 
-    /// Size and alignment of a built-in type.
     pub const fn builtin_layout(self) -> (usize, usize) {
         match self {
             Self::Void => (0, 1),
             Self::Bool | Self::I8 | Self::U8 | Self::Char => (1, 1),
             Self::I16 | Self::U16 | Self::Char16 => (2, 2),
             Self::I32 | Self::U32 | Self::F32 => (4, 4),
-            // 8 on the 64-bit targets KetteVM builds for. i386 SysV aligns
-            // `long long` and `double` to 4.
             Self::I64 | Self::U64 | Self::F64 => (8, 8),
             Self::Pointer
             | Self::Struct
@@ -139,7 +125,6 @@ impl TypeKind {
 
 const POINTER_SIZE: usize = core::mem::size_of::<*const ()>();
 
-/// Calling convention of a function type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Abi {
     C,
@@ -166,7 +151,6 @@ impl fmt::Display for TypeError {
 
 impl std::error::Error for TypeError {}
 
-/// Structural identity of an interned type.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum TypeKey {
     Pointer(TypeId),
@@ -192,15 +176,13 @@ struct RegistryInner {
     interned: HashMap<TypeKey, TypeId>,
 }
 
-// Safety: access is serialized by the enclosing `Mutex` and GC visits the weak
-// slots only during stop-the-world.
+// Safety: guarded by `Mutex`; weak slots are visited only during STW GC.
 unsafe impl Send for RegistryInner {}
 
-/// Owns every C type and interns the structural ones.
-///
-/// Type creation locks; call and access paths read the type directly.
 pub struct TypeRegistry {
     next_id: AtomicU32,
+    builtins: FfiTypes,
+    c_type_map: GcSlot<Option<Map>>,
     inner: Mutex<RegistryInner>,
 }
 
@@ -208,11 +190,27 @@ impl TypeRegistry {
     pub fn new() -> Self {
         Self {
             next_id: AtomicU32::new(TypeId::BUILTIN_COUNT),
+            builtins: FfiTypes::default(),
+            c_type_map: unsafe { GcSlot::new_none() },
             inner: Mutex::new(RegistryInner {
                 types: HashMap::new(),
                 interned: HashMap::new(),
             }),
         }
+    }
+
+    pub fn init_type_map(&self, map: HeapRef<'_, Map>) {
+        self.c_type_map.init_some(map);
+    }
+
+    pub fn c_type_map<'h>(&self, heap: &'h Heap) -> HeapRef<'h, Map> {
+        self.c_type_map
+            .get(heap)
+            .expect("FFI maps are installed during setup")
+    }
+
+    pub fn set_builtin(&self, id: TypeId, ty: HeapRef<'_, TypeInfo>) {
+        self.builtins.set(id, ty);
     }
 
     pub fn len(&self) -> usize {
@@ -225,7 +223,7 @@ impl TypeRegistry {
 
     pub fn get<'h>(&self, heap: &'h Heap, id: TypeId) -> Option<HeapRef<'h, TypeInfo>> {
         if id.index() < TypeKind::BUILTIN_COUNT {
-            return heap.known().ffi_types.get(heap, id);
+            return self.builtins.get(heap, id);
         }
         let inner = self.inner.lock().expect("ffi type registry poisoned");
         inner
@@ -256,8 +254,7 @@ impl TypeRegistry {
         None
     }
 
-    /// Insert `ty` under `key`; returns the existing type if another thread
-    /// won the race.
+    /// Insert `ty` under `key`, returning the winner if another thread raced.
     fn publish<'s>(
         &self,
         heap: &Heap,
@@ -295,9 +292,11 @@ impl TypeRegistry {
             return existing;
         }
         let id = self.reserve_id();
+        let map = scope.handle(self.c_type_map(heap));
         let ty = heap.alloc_handle(
             scope,
             TypeInfoInit {
+                map,
                 kind: TypeKind::Pointer,
                 id,
                 size: POINTER_SIZE,
@@ -338,9 +337,11 @@ impl TypeRegistry {
             return Ok(existing);
         }
         let id = self.reserve_id();
+        let map = scope.handle(self.c_type_map(heap));
         let ty = heap.alloc_handle(
             scope,
             TypeInfoInit {
+                map,
                 kind: TypeKind::Array,
                 id,
                 size: layout.size(),
@@ -390,9 +391,11 @@ impl TypeRegistry {
         let staged = scope.stage_handles(params);
         let params_array = heap.alloc_handle(scope, FixedArrayInit::<_, TypeInfo>::typed(staged));
         let raw = Box::into_raw(Box::new(plan));
+        let map = scope.handle(self.c_type_map(heap));
         let ty = heap.alloc_handle(
             scope,
             TypeInfoInit {
+                map,
                 kind: TypeKind::Function,
                 id,
                 size: 0,
@@ -450,9 +453,11 @@ impl TypeRegistry {
         }
         let pairs = scope.stage(&pairs);
         let fields = heap.alloc_handle(scope, FixedArrayInit::new(pairs));
+        let map = scope.handle(self.c_type_map(heap));
         let ty = heap.alloc_handle(
             scope,
             TypeInfoInit {
+                map,
                 kind: TypeKind::Enum,
                 id,
                 size: base_layout.size(),
@@ -538,9 +543,11 @@ impl TypeRegistry {
         let staged = scope.stage(&values);
         drop(values);
         let field_array = heap.alloc_handle(scope, FixedArrayInit::new(staged));
+        let map = scope.handle(self.c_type_map(heap));
         let ty = heap.alloc_handle(
             scope,
             TypeInfoInit {
+                map,
                 kind: if union {
                     TypeKind::Union
                 } else {
@@ -575,6 +582,8 @@ impl Default for TypeRegistry {
 
 impl EdgeVisitable for TypeRegistry {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
+        self.builtins.visit_edges(visitor);
+        visitor.visit(self.c_type_map.as_raw());
         let inner = self.inner.lock().expect("ffi type registry poisoned");
         for slot in inner.types.values() {
             visitor.visit(slot.as_raw());

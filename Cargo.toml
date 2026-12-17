@@ -9,7 +9,6 @@ members = [
     "collectors/heap_tests",
     "collectors/heap_utils",
     "collectors/mark_sweep",
-    "core_std",
     "gc_derive",
     "handler_derive",
     "interpreter",
@@ -25,6 +24,8 @@ members = [
     "trace",
     "vm",
     "vm_core",
+    "vm_ffi",
+    "vm_std",
     "tools/test-spans",
 ]
 

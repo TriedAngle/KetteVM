@@ -11,7 +11,6 @@ pub mod descriptor;
 pub mod dictionary_name;
 pub mod dictionary_number;
 pub mod feedback;
-pub mod ffi_objects;
 pub mod float;
 pub mod hash;
 pub mod map;
@@ -44,10 +43,6 @@ pub use data_handler::{DataHandler, DataHandlerInit};
 pub use dictionary_name::{NameDictionary, NameDictionaryInit};
 pub use dictionary_number::{NumberDictionary, NumberDictionaryInit};
 pub use feedback::{CallHit, CallProbe, CallRecord, FeedbackVector, FeedbackVectorInit, SiteRead};
-pub use ffi_objects::{
-    CValue, CValueFlags, CValueInit, ForeignLibrary, ForeignLibraryInit, TypeFields, TypeFlags,
-    TypeInfo, TypeInfoInit,
-};
 pub use float::{Float, FloatInit};
 pub use gc_derive::gc_object;
 pub use hash::{Hash, IdentityHash};

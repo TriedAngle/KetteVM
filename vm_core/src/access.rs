@@ -561,12 +561,7 @@ impl Object {
                     .property_dictionary(heap)
                     .expect("slow receiver has a property dictionary"),
             );
-            let value = match desc {
-                PropertyDescriptor::Data { value, .. } => value,
-                PropertyDescriptor::Accessor { get, set, .. } => heap
-                    .alloc_handle(scope, AccessorPairInit { get, set })
-                    .erase(),
-            };
+            let value = descriptor_to_dict_value(heap, scope, desc);
             let table = NameDictionary::insert(heap, scope, &dict, name, value, desc.flags());
             if table.get(heap) != dict.get(heap) {
                 receiver
@@ -578,10 +573,7 @@ impl Object {
             return AddOwnOutcome::AddedSlowOrElement;
         }
         let flags = desc.flags();
-        let (row, value) = match desc {
-            PropertyDescriptor::Data { value, .. } => (Row::Data, Some(value)),
-            PropertyDescriptor::Accessor { get, set, .. } => (Row::Accessor { get, set }, None),
-        };
+        let (row, value) = descriptor_to_row(desc);
         let resolved = Transition::apply_edit(
             heap,
             scope,
@@ -1389,10 +1381,7 @@ fn define_own_apply<'s>(
         }
         Some(OwnPropertyLocation::MapSlot(index)) => {
             let flags = full.flags();
-            let (row, value) = match full {
-                PropertyDescriptor::Data { value, .. } => (Row::Data, Some(value)),
-                PropertyDescriptor::Accessor { get, set, .. } => (Row::Accessor { get, set }, None),
-            };
+            let (row, value) = descriptor_to_row(full);
             Transition::apply_edit(
                 heap,
                 scope,
@@ -1411,14 +1400,10 @@ fn define_own_apply<'s>(
                     .property_dictionary(heap)
                     .expect("slow receiver has a dictionary"),
             );
-            let value = match full {
-                PropertyDescriptor::Data { value, .. } => value,
-                PropertyDescriptor::Accessor { get, set, .. } => heap
-                    .alloc_handle(scope, AccessorPairInit { get, set })
-                    .erase(),
-            };
+            let flags = full.flags();
+            let value = descriptor_to_dict_value(heap, scope, full);
             dict.get(heap)
-                .set_entry(heap, entry, value.get(heap), full.flags());
+                .set_entry(heap, entry, value.get(heap), flags);
             Prototype::invalidate(heap, target.receiver.get(heap).map(heap), MapKind::NONE);
             true
         }
@@ -1444,6 +1429,28 @@ fn define_own_apply<'s>(
             }
             true
         }
+    }
+}
+
+fn descriptor_to_row<'s>(
+    desc: PropertyDescriptor<'s>,
+) -> (Row<Handle<'s, Dynamic>>, Option<Handle<'s, Dynamic>>) {
+    match desc {
+        PropertyDescriptor::Data { value, .. } => (Row::Data, Some(value)),
+        PropertyDescriptor::Accessor { get, set, .. } => (Row::Accessor { get, set }, None),
+    }
+}
+
+fn descriptor_to_dict_value<'s>(
+    heap: &mut Heap,
+    scope: &'s HandleScope<'_>,
+    desc: PropertyDescriptor<'s>,
+) -> Handle<'s, Dynamic> {
+    match desc {
+        PropertyDescriptor::Data { value, .. } => value,
+        PropertyDescriptor::Accessor { get, set, .. } => heap
+            .alloc_handle(scope, AccessorPairInit { get, set })
+            .erase(),
     }
 }
 

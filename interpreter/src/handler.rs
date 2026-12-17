@@ -1,6 +1,8 @@
 use super::*;
 use crate::slow::*;
 use crate::utils::*;
+#[cfg(feature = "jit")]
+use vm_core::interpreter::SAFEPOINT_INTERVAL;
 use vm_core::{Array, Atom, Compare, Float, FloatInit, Handle, HoleArrayInit, ObjectInit};
 
 #[cfg(not(feature = "fast"))]
@@ -617,6 +619,7 @@ pub fn op_store_named_property(frame: Frame) {
     if let Some(vector) = frame.regs().frame_header().feedback(heap)
         && InlineCache::probe_store_fast(
             heap,
+            &roots,
             Site {
                 vector,
                 slot: fb_slot,
@@ -760,6 +763,7 @@ pub fn op_store_named_property_no_shadow(frame: Frame) {
     if let Some(vector) = frame.regs().frame_header().feedback(heap)
         && InlineCache::probe_store_fast(
             heap,
+            &roots,
             Site {
                 vector,
                 slot: fb_slot,
@@ -784,7 +788,7 @@ pub fn op_store_global(frame: Frame) {
     }
     .erase();
     if let Some(vector) = frame.regs().frame_header().feedback(heap) {
-        if InlineCache::probe_store_fast(heap, Site { vector, slot: fb }, global, value) {
+        if InlineCache::probe_store_fast(heap, &roots, Site { vector, slot: fb }, global, value) {
             frame.set_acc(value);
             next!()
         }
@@ -909,11 +913,8 @@ pub fn op_store_in_array_literal(frame: Frame) {
 // --- arithmetic ---
 
 #[inline(always)]
-fn try_box_number<'h>(heap: &'h Heap, val: f64) -> Option<Value<'h>> {
-    if let Some(s) = Smi::from_f64(val) {
-        return Some(s.into_value());
-    }
-    heap.try_alloc(FloatInit(val)).map(HeapRef::erase)
+fn try_box_number<'h>(heap: &'h Heap, roots: &WellKnown, val: f64) -> Option<Value<'h>> {
+    Float::try_box(heap, &roots.float_map, val)
 }
 
 #[handler(Add)]
@@ -931,7 +932,7 @@ pub fn op_add(frame: Frame) {
         && let Some(b) = frame.acc().as_number_with_map(h, float_map)
     {
         let sum = a + b;
-        if let Some(v) = try_box_number(frame.ctx().heap_mut(), sum) {
+        if let Some(v) = try_box_number(frame.ctx().heap_mut(), &roots, sum) {
             frame.set_acc(v);
             next!()
         }
@@ -956,7 +957,7 @@ pub fn op_sub(frame: Frame) {
         && let Some(b) = frame.acc().as_number_with_map(heap, float_map)
     {
         let diff = a - b;
-        if let Some(v) = try_box_number(frame.ctx().heap_mut(), diff) {
+        if let Some(v) = try_box_number(frame.ctx().heap_mut(), &roots, diff) {
             frame.set_acc(v);
             next!()
         }
@@ -1009,7 +1010,7 @@ pub fn op_mul(frame: Frame) {
         && let Some(b) = frame.acc().as_number_with_map(heap, float_map)
     {
         let product = a * b;
-        if let Some(v) = try_box_number(frame.ctx().heap_mut(), product) {
+        if let Some(v) = try_box_number(frame.ctx().heap_mut(), &roots, product) {
             frame.set_acc(v);
             next!()
         }
@@ -1037,7 +1038,7 @@ pub fn op_div(frame: Frame) {
         && let Some(b) = frame.acc().as_number_with_map(heap, float_map)
     {
         let quotient = a / b;
-        if let Some(v) = try_box_number(frame.ctx().heap_mut(), quotient) {
+        if let Some(v) = try_box_number(frame.ctx().heap_mut(), &roots, quotient) {
             frame.set_acc(v);
             next!()
         }
@@ -1080,7 +1081,7 @@ pub fn op_negate(frame: Frame) {
     let float_map = roots.float_map.get(heap);
     if let Some(a) = frame.acc().as_number_with_map(heap, float_map) {
         let neg = -a;
-        if let Some(v) = try_box_number(frame.ctx().heap_mut(), neg) {
+        if let Some(v) = try_box_number(frame.ctx().heap_mut(), &roots, neg) {
             frame.set_acc(v);
             next!()
         }
@@ -1164,7 +1165,7 @@ pub fn op_add_loc(frame: Frame) {
         && let Some(b) = rhs.as_number_with_map(heap, float_map)
     {
         let sum = a + b;
-        if let Some(val) = try_box_number(frame.ctx().heap_mut(), sum) {
+        if let Some(val) = try_box_number(frame.ctx().heap_mut(), &roots, sum) {
             frame.regs().set(dst, val);
             frame.set_acc(val);
             next!()
@@ -1195,7 +1196,7 @@ pub fn op_sub_loc(frame: Frame) {
         && let Some(b) = rhs.as_number_with_map(heap, float_map)
     {
         let diff = a - b;
-        if let Some(val) = try_box_number(frame.ctx().heap_mut(), diff) {
+        if let Some(val) = try_box_number(frame.ctx().heap_mut(), &roots, diff) {
             frame.regs().set(dst, val);
             frame.set_acc(val);
             next!()
@@ -2069,8 +2070,6 @@ pub fn op_pop_context(frame: Frame) {
 
 #[handler(CreateFunctionContext)]
 pub fn op_create_function_context(frame: Frame) {
-    // allocation is the operation and there is no faster path to tail
-    // into: the whole body lives here
     let pc = frame.pc();
     let base = frame.ctx().frame_base();
     let scope_idx = frame.unsigned::<0>();
@@ -2120,4 +2119,290 @@ pub fn op_throw_reference_error_if_hole(frame: Frame) {
         tail!(throw_dispatch)
     }
     next!()
+}
+
+// --- loops & calls ---
+
+#[handler(JumpLoop)]
+#[cold]
+pub fn op_jump_loop_safepoint(frame: Frame) {
+    let target = frame.ip().wrapping_offset(frame.signed::<0>() as isize);
+    #[cfg(feature = "jit")]
+    if frame.ctx().vm().jit().is_registered()
+        && let Some(entry) = frame.ctx().jit_entry()
+    {
+        frame
+            .ctx()
+            .vm()
+            .jit()
+            .note_loop_hits(frame.ctx().heap(), entry, SAFEPOINT_INTERVAL);
+    }
+    let pc = target as usize - frame.ctx().code_ptr() as usize;
+    let fault = frame.pc();
+    let state = frame.ctx().state();
+    let acc_slot = state.acc_slot();
+    acc_slot.store(frame.acc());
+    let shutdown = frame.ctx().heap_mut().safepoint_poll();
+    frame.ctx().reload_code();
+    if shutdown {
+        state.set_termination(Termination::Shutdown);
+        state.set_pending_exception(roots.undefined.get_value(frame.ctx().heap()));
+        throw_at!(fault)
+    }
+    frame.set_acc(acc_slot.get(frame.ctx().heap()));
+    let p = unsafe { frame.ctx().code_ptr().add(pc) };
+    let regs = frame.ctx().regs();
+    dispatch!(p)
+}
+
+#[handler(JumpLoop)]
+pub fn op_jump_loop(frame: Frame) {
+    let target = frame.ip().wrapping_offset(frame.signed::<0>() as isize);
+    if frame.ctx().safepoint_tick() {
+        tail!(op_jump_loop_safepoint)
+    }
+    dispatch!(target)
+}
+
+#[handler(Call)]
+pub fn op_call(frame: Frame) {
+    let pc = frame.pc();
+    let callee = frame.regs().get(frame.signed::<0>(), frame.ctx().heap());
+    let result = utils::call_window_start::<STRIDE>(
+        frame.ctx_ref(),
+        frame.regs(),
+        roots,
+        pc,
+        frame.unsigned::<3>(),
+        frame.signed::<0>(),
+        callee,
+        frame.signed::<1>(),
+        frame.unsigned::<2>(),
+    );
+    call_enter!(result, pc)
+}
+
+#[handler(CallNoFeedback)]
+pub fn op_call_no_feedback(frame: Frame) {
+    let pc = frame.pc();
+    let callee = frame.regs().get(frame.signed::<0>(), frame.ctx().heap());
+    let size = (if STRIDE == 2 { 2 } else { 1 })
+        + STRIDE * const { Opcode::CallNoFeedback.operands().len() };
+    let staged = frame.ctx().stack().window(
+        frame.ctx().frame_base(),
+        frame.signed::<1>(),
+        frame.unsigned::<2>(),
+    );
+    let result = utils::resolve_target(
+        frame.ctx_ref(),
+        roots,
+        pc,
+        size,
+        frame.signed::<0>(),
+        callee.call_target(frame.ctx().heap()),
+        staged,
+    );
+    call_enter!(result, pc)
+}
+
+macro_rules! call_method_handler {
+    ($op:ident, $fast:ident, $slow:ident, $fb_idx:literal, [$($arg_idx:literal),*]) => {
+        #[handler($op)]
+        #[cold]
+        pub fn $slow(frame: Frame) {
+            let pc = frame.pc();
+            let heap = frame.ctx().heap();
+            let callee = frame.regs().get(frame.signed::<0>(), heap);
+            let values = [$(frame.regs().get(frame.signed::<$arg_idx>(), heap)),*];
+            let result = utils::call_scatter_start::<STRIDE, true>(
+                frame.ctx_ref(),
+                frame.regs(),
+                roots,
+                pc,
+                frame.unsigned::<$fb_idx>(),
+                frame.signed::<0>(),
+                callee,
+                &values,
+            );
+            call_enter!(result, pc)
+        }
+
+        #[handler($op)]
+        pub fn $fast(frame: Frame) {
+            let pc = frame.pc();
+            let heap = frame.ctx().heap();
+            let undefined = roots.undefined.get_value(heap);
+            let callee = frame.regs().get(frame.signed::<0>(), heap);
+            let values = [$(frame.regs().get(frame.signed::<$arg_idx>(), heap)),*];
+            let size = (if STRIDE == 2 { 2 } else { 1 })
+                + STRIDE * const { Opcode::$op.operands().len() };
+            if let Some((code_ptr, new_regs)) = utils::try_call_scatter_fast(
+                frame.ctx_ref(),
+                frame.regs(),
+                undefined,
+                pc,
+                size,
+                frame.unsigned::<$fb_idx>(),
+                callee,
+                &values,
+            ) {
+                enter_frame!(code_ptr, new_regs)
+            }
+            tail!($slow)
+        }
+    };
+}
+
+call_method_handler!(CallMethod0, op_call_method0, op_call_method0_slow, 2, [1]);
+call_method_handler!(
+    CallMethod1,
+    op_call_method1,
+    op_call_method1_slow,
+    3,
+    [1, 2]
+);
+call_method_handler!(
+    CallMethod2,
+    op_call_method2,
+    op_call_method2_slow,
+    4,
+    [1, 2, 3]
+);
+
+macro_rules! call_function_handler {
+    ($op:ident, $name:ident, $fb_idx:literal, [$($arg_idx:literal),*]) => {
+        #[handler($op)]
+        pub fn $name(frame: Frame) {
+            let pc = frame.pc();
+            let heap = frame.ctx().heap();
+            let callee = frame.regs().get(frame.signed::<0>(), heap);
+            let recv = roots.undefined.get_value(heap);
+            let values = [recv $(, frame.regs().get(frame.signed::<$arg_idx>(), heap))*];
+            let result = utils::call_scatter_start::<STRIDE, false>(
+                frame.ctx_ref(),
+                frame.regs(),
+                roots,
+                pc,
+                frame.unsigned::<$fb_idx>(),
+                frame.signed::<0>(),
+                callee,
+                &values,
+            );
+            call_enter!(result, pc)
+        }
+    };
+}
+
+call_function_handler!(CallFunction0, op_call_function0, 1, []);
+call_function_handler!(CallFunction1, op_call_function1, 2, [1]);
+call_function_handler!(CallFunction2, op_call_function2, 3, [1, 2]);
+
+#[handler(BinaryOp)]
+pub fn op_binary_op(frame: Frame) {
+    let pc = frame.pc();
+    let size = (if STRIDE == 2 { 2 } else { 1 }) + STRIDE * Opcode::BinaryOp.operands().len();
+    let callee_reg = frame.signed::<0>();
+    let recv_reg = frame.signed::<1>();
+    let arg_reg = frame.signed::<2>();
+    let staged = utils::load_operator(
+        frame.ctx(),
+        frame.regs(),
+        recv_reg,
+        frame.unsigned::<3>(),
+        frame.unsigned::<4>(),
+        callee_reg,
+    )
+    .and_then(|()| {
+        let regs = frame.ctx().regs();
+        let heap = frame.ctx().heap();
+        let callee = regs.get(callee_reg, heap);
+        let recv = regs.get(recv_reg, heap);
+        let arg = regs.get(arg_reg, heap);
+        utils::call_scatter_start_sized::<STRIDE, true, false>(
+            frame.ctx_ref(),
+            regs,
+            roots,
+            pc,
+            size,
+            0,
+            callee_reg,
+            callee,
+            &[recv, arg],
+        )
+    });
+    call_enter!(staged, pc)
+}
+
+#[handler(UnaryOp)]
+pub fn op_unary_op(frame: Frame) {
+    let pc = frame.pc();
+    let size = (if STRIDE == 2 { 2 } else { 1 }) + STRIDE * Opcode::UnaryOp.operands().len();
+    let callee_reg = frame.signed::<0>();
+    let recv_reg = frame.signed::<1>();
+    let staged = utils::load_operator(
+        frame.ctx(),
+        frame.regs(),
+        recv_reg,
+        frame.unsigned::<2>(),
+        frame.unsigned::<3>(),
+        callee_reg,
+    )
+    .and_then(|()| {
+        let regs = frame.ctx().regs();
+        let heap = frame.ctx().heap();
+        let callee = regs.get(callee_reg, heap);
+        let recv = regs.get(recv_reg, heap);
+        utils::call_scatter_start_sized::<STRIDE, true, false>(
+            frame.ctx_ref(),
+            regs,
+            roots,
+            pc,
+            size,
+            0,
+            callee_reg,
+            callee,
+            &[recv],
+        )
+    });
+    call_enter!(staged, pc)
+}
+
+#[handler(Construct)]
+pub fn op_construct(frame: Frame) {
+    let pc = frame.pc();
+    let size =
+        (if STRIDE == 2 { 2 } else { 1 }) + STRIDE * const { Opcode::Construct.operands().len() };
+    let callee_reg = frame.signed::<0>();
+    let args_base = frame.signed::<1>();
+    let count = frame.unsigned::<2>();
+    match utils::construct_start(
+        frame.ctx(),
+        pc,
+        size,
+        frame.regs(),
+        callee_reg,
+        args_base,
+        count,
+    ) {
+        Ok(ConstructStart::Frame) => {
+            let entry = frame.ctx().code_ptr();
+            let regs = frame.ctx().regs();
+            enter_frame!(entry, regs)
+        }
+        Ok(ConstructStart::Native(rt)) => {
+            let val = utils::construct_native(frame.ctx(), rt, callee_reg, args_base, count);
+            reenter!(pc, val)
+        }
+        Ok(ConstructStart::Slow) => {
+            frame.ctx().reload_code();
+            let ip = unsafe { frame.ctx().code_ptr().add(pc) };
+            let regs = frame.ctx().regs();
+            tail!(slow::slow_construct)
+        }
+        Err(fault) => {
+            let _ = utils::throw_fault(frame.ctx(), fault);
+            frame.ctx().reload_code();
+            throw_at!(pc)
+        }
+    }
 }

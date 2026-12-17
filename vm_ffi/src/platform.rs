@@ -1,4 +1,4 @@
-use crate::ffi::FfiError;
+use crate::FfiError;
 #[cfg(unix)]
 use core::ffi::CStr;
 #[cfg(windows)]
@@ -11,8 +11,7 @@ const OPEN_FLAGS: c_int = libc::RTLD_NOW | libc::RTLD_LOCAL;
 
 #[cfg(unix)]
 fn last_error() -> String {
-    // Safety: `dlerror` returns either null or a NUL-terminated string owned
-    // by the loader.
+    // Safety: `dlerror` returns null or a loader-owned NUL-terminated string.
     let message = unsafe { libc::dlerror() };
     if message.is_null() {
         "unknown dynamic loader error".to_string()
@@ -75,8 +74,7 @@ impl FfiPlatform {
                     // Safety: `name` is NUL-terminated.
                     unsafe { LoadLibraryA(name.as_ptr()) }
                 }
-                // Safety: a null module name asks for the current process; the
-                // returned handle is not owned and must not be freed.
+                // Safety: null asks for the current process; handle is not owned.
                 None => unsafe { GetModuleHandleA(ptr::null()) },
             };
             if handle.is_null() {
@@ -86,14 +84,12 @@ impl FfiPlatform {
         }
     }
 
-    /// Resolve `name` in `handle`.
     pub fn symbol(handle: usize, name: &str) -> Result<usize, FfiError> {
         let c = c_name(name)?;
 
         #[cfg(unix)]
         {
-            // Clear any pending error so a null result can be attributed.
-            // Safety: `dlerror` takes no arguments.
+            // Clear pending error so a null result can be attributed.
             unsafe { libc::dlerror() };
             // Safety: `handle` comes from `open`; `c` is NUL-terminated.
             let address = unsafe { libc::dlsym(handle as *mut c_void, c.as_ptr()) };
@@ -122,7 +118,6 @@ impl FfiPlatform {
         }
     }
 
-    /// Release a handle from [`open`].
     pub fn close(handle: usize) -> Result<(), FfiError> {
         #[cfg(unix)]
         {

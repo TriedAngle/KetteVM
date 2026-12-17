@@ -1,15 +1,17 @@
 use mark_sweep::{MarkSweep, MarkSweepConfig};
-use vm::ffi::{TypeId, TypeKind};
+use vm::vm_ffi::{
+    CValueFlags, CValueInit, FfiState, ForeignLibraryInit, TypeFlags, TypeId, TypeInfo,
+    TypeInfoInit, TypeKind,
+};
 use vm::{
-    AccessorInfoInit, AccessorPairInit, AtomicI64ObjectInit, CValueInit, CallableInfoInit,
-    CellInit, ClearedWeakArrayInit, CodeInit, ContextInit, DataHandlerInit, DefaultInterpreter,
-    DenseString, Dynamic, Encoding, ExternalStringInit, FeedbackVectorInit, FixedArrayInit,
-    FixedByteArrayInit, FloatInit, ForeignLibraryInit, HandlerEntryInit, HandlerTableInit,
-    HeapObject, HeapPtr, HeapRef, LanguageMode, MapInit, MapKind, MaybeWeakVal,
-    NameToIndexHashTableInit, NativeIndex, NumberDictionaryInit, ObjectInit, PrototypeInfoInit,
-    ProxyInit, RawCell, RuntimeId, ScopeInfoInit, ScriptContextTableInit, Smi, SymbolInit,
-    ThreadKind, ThreadObjectInit, ThreadStatus, TypeFlags, TypeInfo, TypeInfoInit, Utf8String, VM,
-    Visitor, VmCore,
+    AccessorInfoInit, AccessorPairInit, AtomicI64ObjectInit, CallableInfoInit, CellInit,
+    ClearedWeakArrayInit, CodeInit, ContextInit, DataHandlerInit, DefaultInterpreter, DenseString,
+    Dynamic, Encoding, ExternalStringInit, FeedbackVectorInit, FixedArrayInit, FixedByteArrayInit,
+    FloatInit, HandlerEntryInit, HandlerTableInit, HeapObject, HeapPtr, HeapRef, LanguageMode,
+    MapInit, MapKind, MaybeWeakVal, NameToIndexHashTableInit, NativeIndex, NumberDictionaryInit,
+    ObjectInit, PrototypeInfoInit, ProxyInit, RawCell, RuntimeId, ScopeInfoInit,
+    ScriptContextTableInit, Smi, SymbolInit, ThreadKind, ThreadObjectInit, ThreadStatus,
+    Utf8String, VM, Visitor, VmCore,
 };
 
 struct Visited(Vec<usize>);
@@ -46,6 +48,8 @@ fn test_vm() -> VM {
         .expect("heap")
         .add::<VmCore>()
         .expect("vm core")
+        .add::<FfiState>()
+        .expect("vm ffi")
 }
 
 #[test]
@@ -478,12 +482,15 @@ fn every_object_kind_visits_its_entire_layout() {
             );
         }
 
-        let u8_ty = vm
-            .ffi()
+        let ffi = FfiState::of(&vm);
+        let u8_ty = ffi
             .types()
             .get(heap, TypeId::from_i64(TypeKind::U8 as i64))
             .expect("u8");
         let u8_handle = scope.handle(u8_ty);
+        let c_type_map = scope.handle(ffi.c_type_map(heap));
+        let c_value_map = scope.handle(ffi.c_value_map(heap));
+        let foreign_library_map = scope.handle(ffi.foreign_library_map(heap));
         let type_name = DenseString::from_utf8(heap, &scope, "T");
         let fields = heap.alloc_handle(
             &scope,
@@ -496,6 +503,7 @@ fn every_object_kind_visits_its_entire_layout() {
         let type_info = heap.alloc_handle(
             &scope,
             TypeInfoInit {
+                map: c_type_map,
                 kind: TypeKind::Struct,
                 id: TypeId::from_i64(999),
                 size: 8,
@@ -534,9 +542,9 @@ fn every_object_kind_visits_its_entire_layout() {
             &scope,
             CValueInit {
                 ty: type_info.clone(),
-                map: None,
+                map: c_value_map,
                 address: bytes.get(heap).as_ptr() as *mut u8,
-                flags: vm::CValueFlags::NONE,
+                flags: CValueFlags::NONE,
                 storage: Some(bytes.clone()),
                 library: None,
                 callable: None,
@@ -546,6 +554,7 @@ fn every_object_kind_visits_its_entire_layout() {
         let library = heap.alloc_handle(
             &scope,
             ForeignLibraryInit {
+                map: foreign_library_map,
                 handle: cvalue.clone(),
                 path: library_path,
             },

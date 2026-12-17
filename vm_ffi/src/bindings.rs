@@ -1,14 +1,16 @@
-use crate::ffi::{FfiError, FfiMemory, FfiResult, FfiState, TypeId, TypeKind, ValueRead};
 use crate::{
-    AccessorInfo, Args, Atom, CValue, CallInfo, Errors, FixedArray, FixedByteArray, ForeignLibrary,
-    Handle, HandleScope, Heap, HeapRef, HostCtx, MapInit, MapKind, Name, NativeFn, Object,
-    ObjectInit, PropertyDescriptor, Result as VmResult, SetupError, SlotFlags, Smi, StringRef,
-    ThreadState, Thrown, TypeInfo, Utf8String, VM, Value, VmError, tools::KetteTools,
+    CValue, FfiError, FfiMemory, FfiResult, FfiState, ForeignLibrary, TypeId, TypeInfo, TypeKind,
+    ValueRead,
+};
+use vm_core::{
+    AccessorInfo, Args, Atom, CallInfo, Errors, FixedArray, FixedByteArray, GetRequest, Handle,
+    HandleScope, Heap, HeapRef, HostCtx, MapInit, MapKind, Name, NativeFn, Object, ObjectInit,
+    PropertyDescriptor, Result as VmResult, SetupError, SlotFlags, Smi, StringRef, ThreadState,
+    Thrown, Utf8String, VM, Value, VmError, tools::KetteTools,
 };
 
 impl FfiState {
-    /// Install FFI primitives and natives.
-    pub fn install_bindings(vm: &mut VM) -> Result<(), SetupError> {
+    pub fn install_bindings(&mut self, vm: &mut VM) -> Result<(), SetupError> {
         let ffi_call = vm.register_native(ffi_trampoline);
         let ffi_call_leaf = vm.register_leaf_native(ffi_trampoline);
         let field_get = vm.register_native(c_value_field_get);
@@ -62,10 +64,9 @@ impl FfiState {
             .map(|&(name, read, write)| (name, vm.register_native(read), vm.register_native(write)))
             .collect();
 
-        vm.ffi_mut()
-            .set_natives(ffi_call, ffi_call_leaf, field_get, field_set);
-        vm.ffi_mut().set_enum_natives(enum_value, enum_from_value);
-        let ffi = vm.ffi();
+        self.set_natives(ffi_call, ffi_call_leaf, field_get, field_set);
+        self.set_enum_natives(enum_value, enum_from_value);
+        let ffi: &FfiState = self;
         let mut thread = vm.attach();
         thread.handle_scope(|thread_vm, heap, _, scope| {
             ffi.install(heap, &scope);
@@ -89,13 +90,13 @@ impl FfiState {
 
             let library_prototype = make_object(heap);
             Object::install_methods(thread_vm, heap, &scope, library_prototype, &library_methods);
-            let map = heap.known().foreign_library_map.get(heap);
+            let map = ffi.foreign_library_map(heap);
             map.prototype
                 .set(heap, map, library_prototype.get(heap).erase());
 
             let type_prototype = make_object(heap);
             Object::install_methods(thread_vm, heap, &scope, type_prototype, &type_methods);
-            let map = heap.known().c_type_map.get(heap);
+            let map = ffi.c_type_map(heap);
             map.prototype
                 .set(heap, map, type_prototype.get(heap).erase());
 
@@ -113,7 +114,7 @@ impl FfiState {
                     ("[]=", buffer_set, 2),
                 ],
             );
-            let map = heap.known().c_value_map.get(heap);
+            let map = ffi.c_value_map(heap);
             map.prototype
                 .set(heap, map, buffer_prototype.get(heap).erase());
 
@@ -150,14 +151,7 @@ impl FfiState {
                 ("f32", TypeId::F32),
                 ("f64", TypeId::F64),
             ] {
-                let value = {
-                    let ty = heap
-                        .known()
-                        .ffi_types
-                        .get(heap, id)
-                        .expect("C FFI builtins are installed during VM setup");
-                    scope.handle(ty).erase()
-                };
+                let value = scope.handle(ffi.builtin_type(heap, id)).erase();
                 Object::install_data(
                     thread_vm,
                     heap,
@@ -169,12 +163,7 @@ impl FfiState {
                 );
             }
 
-            let char_type = heap
-                .known()
-                .ffi_types
-                .get(heap, TypeId::CHAR)
-                .expect("C FFI builtins are installed during VM setup");
-            let char_type = scope.handle(char_type);
+            let char_type = scope.handle(ffi.builtin_type(heap, TypeId::CHAR));
             let c_string = ffi.types().pointer_to(heap, &scope, &char_type);
             Object::install_data(
                 thread_vm,
@@ -225,7 +214,7 @@ fn ffi_library<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResul
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     let path = {
         let value = args.get_handle(heap, 0).get(heap);
         if value.is_nullish(heap) {
@@ -257,7 +246,7 @@ fn ffi_cstring<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResul
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     let text = {
         let value = args.get_handle(heap, 0).get(heap);
         match string_of(heap, value) {
@@ -282,7 +271,7 @@ fn ffi_wstring<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResul
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let value = args.get_handle(heap, 0).get(heap);
         let Some(units) = StringRef::try_from(heap, value).map(|text| text.to_units(heap)) else {
@@ -326,7 +315,7 @@ fn ffi_string_at<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmRes
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let value = args.get_handle(heap, 0).get(heap);
         let address = match value_address(heap, value) {
@@ -344,7 +333,7 @@ fn ffi_wstring_at<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmRe
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let value = args.get_handle(heap, 0).get(heap);
         let address = match value_address(heap, value) {
@@ -377,8 +366,7 @@ fn ffi_string<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult
         if address.is_null() {
             return raise_ffi(vm, heap, state, FfiError::NullPointer);
         }
-        // Safety: the caller passes a length from the native buffer that
-        // produced the pointer.
+        // Safety: caller supplies length matching the native buffer at `address`.
         let bytes = unsafe { core::slice::from_raw_parts(address, length as usize) };
         match Utf8String::from_bytes(heap, &scope, bytes) {
             Some(value) => Ok(value.get(heap).erase()),
@@ -392,7 +380,7 @@ fn ffi_pointer<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResul
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let Some(pointee) = args.get_handle(heap, 0).get(heap).get_as::<TypeInfo>(heap) else {
             return raise_ffi(vm, heap, state, FfiError::NotATypeObject);
@@ -403,7 +391,6 @@ fn ffi_pointer<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResul
     })
 }
 
-/// Collect a guest array of C types into handles.
 fn param_types<'s>(
     heap: &Heap,
     scope: &'s HandleScope<'_>,
@@ -431,7 +418,7 @@ fn ffi_fn<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Val
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let Some(result) = args.get_handle(heap, 1).get(heap).get_as::<TypeInfo>(heap) else {
             return raise_ffi(
@@ -458,7 +445,7 @@ fn ffi_callback<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResu
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let params = match param_types(heap, &scope, args.get_handle(heap, 0).get(heap)) {
             Ok(params) => params,
@@ -498,7 +485,7 @@ fn library_fn<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult<
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
 
     let name = {
         let value = args.get_handle(heap, 0).get(heap);
@@ -552,7 +539,7 @@ fn library_symbol<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmRes
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     let name = {
         let value = args.get_handle(heap, 0).get(heap);
         let Some(name) = string_of(heap, value) else {
@@ -586,7 +573,7 @@ fn library_close<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmRes
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let Some(library) = call.receiver.get(heap).get_as::<ForeignLibrary>(heap) else {
             return raise_ffi(vm, heap, state, FfiError::InvalidLibrary);
@@ -618,7 +605,6 @@ fn library_path<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
     })
 }
 
-/// Own named data slots of a shape object, in declaration order.
 fn shape_entries<'h>(
     heap: &'h Heap,
     shape: HeapRef<'h, Object>,
@@ -649,7 +635,7 @@ fn ffi_struct<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let Some(shape) = args.get_handle(heap, 0).get(heap).get_as::<Object>(heap) else {
             return raise_ffi(
@@ -692,7 +678,6 @@ fn ffi_struct<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult
     })
 }
 
-/// Width and signedness of an integer type usable as an enum's underlying type.
 fn enum_underlying(kind: TypeKind) -> Option<(u32, bool)> {
     Some(match kind {
         TypeKind::I8 => (8, true),
@@ -738,7 +723,7 @@ fn ffi_enum_value<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmRes
             vm,
             heap,
             state,
-            crate::GetRequest::new(receiver.erase(), key.erase()),
+            GetRequest::new(receiver.erase(), key.erase()),
         ) {
             Ok(value) => scope.handle(value),
             Err(_) => undefined,
@@ -773,12 +758,8 @@ fn ffi_enum_from_value<'h>(
             if key.get(heap).get_as::<Atom>(heap).is_none() {
                 continue;
             }
-            let value = Object::get_property(
-                vm,
-                heap,
-                state,
-                crate::GetRequest::new(receiver.erase(), key),
-            );
+            let value =
+                Object::get_property(vm, heap, state, GetRequest::new(receiver.erase(), key));
             if let Ok(value) = value
                 && value.to_i64() == Some(raw)
             {
@@ -789,14 +770,13 @@ fn ffi_enum_from_value<'h>(
     }))
 }
 
-/// `FFI.enum([underlying,] { NAME: value, ... })` -> C enum type object.
-/// `Enum.NAME` is atom `:NAME`; `Enum[:NAME]` is the raw integer; `.type`
-/// is the enum type consumed by FFI calls/structs; `.base` is the underlying type.
+/// `FFI.enum([underlying,] { NAME: value, ... })` -> enum object (`Enum.NAME`, `Enum[:NAME]`, `.type`, `.base`).
 fn ffi_enum<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
+        let ffi = FfiState::of(vm);
         let (width, variants) = if args.len() >= 2 {
             (
                 args.get_handle(heap, 0).get(heap),
@@ -804,11 +784,7 @@ fn ffi_enum<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<V
             )
         } else {
             (
-                heap.known()
-                    .ffi_types
-                    .get(heap, TypeId::I32)
-                    .expect("i32 builtin")
-                    .erase(),
+                ffi.builtin_type(heap, TypeId::I32).erase(),
                 args.get_handle(heap, 0).get(heap),
             )
         };
@@ -863,15 +839,13 @@ fn ffi_enum<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<V
         for (name, value) in &constants {
             atom_variants.push((Atom::intern_str(heap, &scope, name), *value));
         }
-        let enum_ty =
-            match vm
-                .ffi()
-                .types()
-                .define_enum(vm, heap, &scope, &width_ty, &atom_variants)
-            {
-                Ok(ty) => ty,
-                Err(error) => return raise_ffi(vm, heap, state, error),
-            };
+        let enum_ty = match ffi
+            .types()
+            .define_enum(vm, heap, &scope, &width_ty, &atom_variants)
+        {
+            Ok(ty) => ty,
+            Err(error) => return raise_ffi(vm, heap, state, error),
+        };
 
         // `type` lives on a per-enum prototype so a variant may be named `type`.
         let object_prototype = scope.handle(heap.known().object_prototype.get(heap));
@@ -912,7 +886,7 @@ fn ffi_enum<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<V
         ) {
             return Err(Thrown);
         }
-        let enum_value = vm.ffi().enum_value();
+        let enum_value = ffi.enum_value();
         Object::install_method(vm, heap, &scope, wrapper.clone(), "value", enum_value, 1);
         Object::install_method(
             vm,
@@ -920,7 +894,7 @@ fn ffi_enum<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<V
             &scope,
             wrapper.clone(),
             "fromValue",
-            vm.ffi().enum_from_value(),
+            ffi.enum_from_value(),
             1,
         );
 
@@ -979,7 +953,7 @@ fn type_callback<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResu
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let Some(ty) = call.receiver.get(heap).get_as::<TypeInfo>(heap) else {
             return raise_ffi(vm, heap, state, FfiError::NotATypeObject);
@@ -1028,7 +1002,7 @@ fn c_type_new<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult<
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let Some(ty) = call.receiver.get(heap).get_as::<TypeInfo>(heap) else {
             return raise_ffi(vm, heap, state, FfiError::NotATypeObject);
@@ -1064,13 +1038,12 @@ fn c_type_new<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult<
     })
 }
 
-/// `value.get("field")`.
 /// `value.get(index | field)` -> array element or struct field.
 fn c_value_get<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let key = args.get_handle(heap, 0).get(heap);
         let index = key.to_i64().and_then(|index| usize::try_from(index).ok());
@@ -1119,7 +1092,7 @@ fn c_value_set<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let key = args.get_handle(heap, 0).get(heap);
         let index = key.to_i64().and_then(|index| usize::try_from(index).ok());
@@ -1167,7 +1140,7 @@ fn ffi_array<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     let Some(count) = args.get_handle(heap, 1).get(heap).to_i64() else {
         return raise_ffi(
             vm,
@@ -1196,7 +1169,6 @@ fn ffi_array<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<
     })
 }
 
-/// The trampoline every C function value maps to.
 fn ffi_trampoline<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
     let HostCtx {
         vm,
@@ -1208,7 +1180,7 @@ fn ffi_trampoline<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmRes
     let Some(callee) = call.callee else {
         return raise_ffi(vm, heap, state, FfiError::NotCallable);
     };
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let raw = match ffi.call_raw(vm, runtime, heap, state, &scope, &callee, args) {
             Ok(raw) => raw,
@@ -1236,12 +1208,11 @@ fn accessor_field<'h>(
     Some((ty, offset))
 }
 
-/// Native getter behind a per-type field accessor.
 fn c_value_field_get<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResult<Value<'h>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let Some(accessor) = call
             .callee
@@ -1281,12 +1252,11 @@ fn c_value_field_get<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> V
     })
 }
 
-/// Native setter behind a per-type field accessor.
 fn c_value_field_set<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|_scope| {
         let Some(accessor) = call
             .callee
@@ -1328,7 +1298,7 @@ fn c_value_add<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let Some(value) = call.receiver.get(heap).get_as::<CValue>(heap) else {
             return raise_ffi(
@@ -1358,7 +1328,7 @@ fn c_value_cast<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResul
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let Some(ty) = args.get_handle(heap, 0).get(heap).get_as::<TypeInfo>(heap) else {
             return raise_ffi(vm, heap, state, FfiError::NotATypeObject);
@@ -1382,7 +1352,7 @@ fn c_value_copy<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let Some(value) = call.receiver.get(heap).get_as::<CValue>(heap) else {
             return raise_ffi(
@@ -1405,7 +1375,7 @@ fn c_type_wrap<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let Some(ty) = call.receiver.get(heap).get_as::<TypeInfo>(heap) else {
             return raise_ffi(vm, heap, state, FfiError::NotATypeObject);
@@ -1438,7 +1408,7 @@ fn c_value_free<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let Some(value) = call.receiver.get(heap).get_as::<CValue>(heap) else {
             return raise_ffi(
@@ -1475,7 +1445,7 @@ fn c_value_dispose<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmR
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let Some(value) = call.receiver.get(heap).get_as::<CValue>(heap) else {
             return raise_ffi(
@@ -1496,7 +1466,6 @@ fn c_value_dispose<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmR
     })
 }
 
-/// Base address and available bytes of a C value.
 fn receiver_window(heap: &Heap, receiver: Value<'_>) -> FfiResult<(*mut u8, usize)> {
     let value = receiver
         .get_as::<CValue>(heap)
@@ -1504,7 +1473,6 @@ fn receiver_window(heap: &Heap, receiver: Value<'_>) -> FfiResult<(*mut u8, usiz
     Ok((value.base(heap)?, value.remaining(heap)))
 }
 
-/// `base + offset`, checked against the receiver's remaining bytes.
 fn checked_span(window: (*mut u8, usize), offset: usize, len: usize) -> FfiResult<*mut u8> {
     let end = offset.checked_add(len).ok_or(FfiError::AddressOverflow)?;
     if end > window.1 {
@@ -1512,13 +1480,6 @@ fn checked_span(window: (*mut u8, usize), offset: usize, len: usize) -> FfiResul
     }
     // Safety: the caller keeps the receiver alive across the access.
     Ok(unsafe { window.0.add(offset) })
-}
-
-fn builtin_type(heap: &Heap, id: TypeId) -> HeapRef<'_, TypeInfo> {
-    heap.known()
-        .ffi_types
-        .get(heap, id)
-        .expect("C FFI builtins are installed during VM setup")
 }
 
 fn byte_offset(heap: &Heap, args: Args, index: usize) -> Option<usize> {
@@ -1538,7 +1499,7 @@ fn scalar_read<'h>(
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let Some(offset) = byte_offset(heap, args, 0) else {
             return raise_ffi(
@@ -1548,10 +1509,7 @@ fn scalar_read<'h>(
                 FfiError::InvalidArgument("expected a byte offset"),
             );
         };
-        let ty = {
-            let ty = builtin_type(heap, id);
-            scope.handle(ty)
-        };
+        let ty = scope.handle(ffi.builtin_type(heap, id));
         let size = ty.get(heap).size();
         let window = match receiver_window(heap, call.receiver.get(heap)) {
             Ok(window) => window,
@@ -1577,7 +1535,7 @@ fn scalar_write<'h>(
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|_scope| {
         let Some(offset) = byte_offset(heap, args, 0) else {
             return raise_ffi(
@@ -1588,7 +1546,7 @@ fn scalar_write<'h>(
             );
         };
         let guest = args.get_handle(heap, 1).get(heap);
-        let ty = builtin_type(heap, id);
+        let ty = ffi.builtin_type(heap, id);
         let size = ty.size();
         let window = match receiver_window(heap, call.receiver.get(heap)) {
             Ok(window) => window,
@@ -1643,7 +1601,7 @@ fn ffi_buffer<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let Some(len) = byte_offset(heap, args, 0) else {
             return raise_ffi(
@@ -1654,7 +1612,7 @@ fn ffi_buffer<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult
             );
         };
         let element = {
-            let ty = builtin_type(heap, TypeId::U8);
+            let ty = ffi.builtin_type(heap, TypeId::U8);
             scope.handle(ty)
         };
         let ty = match ffi.types.array_of(heap, &scope, &element, len) {
@@ -1673,7 +1631,7 @@ fn c_read_bytes<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResul
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let ffi = vm.ffi();
+    let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
         let (Some(offset), Some(len)) = (byte_offset(heap, args, 0), byte_offset(heap, args, 1))
         else {
@@ -1685,7 +1643,7 @@ fn c_read_bytes<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResul
             );
         };
         let element = {
-            let ty = builtin_type(heap, TypeId::U8);
+            let ty = ffi.builtin_type(heap, TypeId::U8);
             scope.handle(ty)
         };
         let ty = match ffi.types.array_of(heap, &scope, &element, len) {

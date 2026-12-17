@@ -6,9 +6,9 @@
 use crate::JitState;
 use crate::{
     AccessorInfo, Args, BindingMode, CallInfo, CallableInfoInit, CallableInfoObject, ContextObject,
-    Convert, Dynamic, EdgeVisitable, FfiState, FixedArray, FixedArrayInit, FunctionKind, Handle,
-    HandleScope, Heap, HeapRef, HostCtx, INFO_GLOBAL, LanguageMode, LookupMode, MapInit, MapKind,
-    Object, ObjectInit, PropertyDescriptor, PropertyLocation, Result, Runtime, RuntimeId,
+    Convert, Dynamic, EdgeVisitable, FixedArray, FixedArrayInit, FunctionKind, Handle, HandleScope,
+    Heap, HeapRef, HostCtx, INFO_GLOBAL, LanguageMode, LookupMode, MapInit, MapKind, Object,
+    ObjectInit, PropertyDescriptor, PropertyLocation, Result, Runtime, RuntimeId,
     ScriptContextTable, SetupError, SlotFlags, Smi, ThreadObject, VM, Value, Visitor, VmError,
     bail, lookup::Hit, lookup::Lookup, tools::KetteTools,
 };
@@ -137,7 +137,6 @@ impl Runtime for VmCore {
                 vm.known().function_map.get(heap),
                 vm.known().non_constructor_function_map.get(heap),
                 vm.known().class_constructor_map.get(heap),
-                vm.known().c_function_map.get(heap),
             ] {
                 map.prototype
                     .set(heap, map, function_prototype.get(heap).erase());
@@ -197,7 +196,6 @@ impl Runtime for VmCore {
         });
         drop(thread);
         KetteTools::install(vm)?;
-        FfiState::install_bindings(vm)?;
         ThreadObject::install(vm)?;
         #[cfg(feature = "jit")]
         JitState::install_tools(vm)?;

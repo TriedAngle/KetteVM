@@ -249,7 +249,7 @@ fn run_test_inner(
         .expect("vm")
         .add::<vm::VmCore>()
         .expect("vm core")
-        .with(vm::core_std::json::install)
+        .with(vm::vm_std::json::install)
         .expect("json")
         .add::<vm::JSRuntime>()
         .expect("vm");

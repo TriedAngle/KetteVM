@@ -1,46 +1,35 @@
-use crate::ffi::{CallPlan, FfiError, FfiMemory, FfiResult, TypeId, TypeKind};
-use crate::objects::CustomCallable;
-use crate::{
-    CallTarget, CallableInfoObject, DenseString, FixedArray, FixedByteArray, GcInit, GcSlot,
-    Header, Heap, HeapRef, Map, Object, RefMode, RefTypes, Smi, StringData, gc_object,
-};
+use crate::{CallPlan, FfiError, FfiMemory, FfiResult, TypeId, TypeKind};
 use bitflags::bitflags;
 use core::alloc::Layout;
+use vm_core::{
+    CallTarget, CallableInfoObject, CustomCallable, DenseString, FixedArray, FixedByteArray,
+    GcInit, GcSlot, Header, Heap, HeapRef, Map, Object, RefMode, RefTypes, Smi, StringData,
+    gc_object,
+};
 
 bitflags! {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct CValueFlags: u8 {
         const NONE = 0;
-        /// The value owns its external storage and must be freed.
         const OWNED = 1 << 0;
-        /// The value was freed.
         const DEAD = 1 << 1;
-        /// The value came from a pointer-typed expression, not from storage.
+        /// Came from a pointer-typed expression rather than storage.
         const POINTER = 1 << 2;
     }
 }
 
 pub struct CValueInit<M: RefTypes> {
-    /// The C type of the bytes this value points at.
     pub ty: M::Ref<TypeInfo>,
-    /// Field accessor map; `None` uses the base `CValue` map.
-    pub map: Option<M::Ref<Map>>,
+    pub map: M::Ref<Map>,
     pub address: *mut u8,
     pub flags: CValueFlags,
-    /// Heap storage that owns the bytes (`FixedByteArray`), when it exists.
     pub storage: Option<M::Ref<FixedByteArray>>,
-    /// The library the address belongs to, when it came from one.
     pub library: Option<M::Ref<ForeignLibrary>>,
-    /// Callable metadata; only function values have it.
     pub callable: Option<M::Ref<CallableInfoObject>>,
 }
 
-/// A typed view over C memory.
-///
-/// `address` is the absolute address of this view, so `base` needs no
-/// offsetting. Bytes are either external (`malloc`'d by the VM or owned by the
-/// C side) or owned by the VM heap, in which case `storage` keeps them alive.
-#[gc_object(base = base, custom_callable)]
+/// Typed view over external or VM-backed C memory (`address` is absolute).
+#[gc_object(crate = vm_core, base = base, custom_callable)]
 pub struct CValue {
     pub base: Object,
 
@@ -85,12 +74,10 @@ impl CValue {
         self.flags().contains(CValueFlags::OWNED)
     }
 
-    /// Whether the value came from a pointer-typed expression.
     pub fn is_pointer(&self) -> bool {
         self.flags().contains(CValueFlags::POINTER)
     }
 
-    /// Mark the value dead; its address is no longer usable.
     pub fn kill(&self, heap: &Heap) {
         let flags = self.flags().union(CValueFlags::DEAD);
         self.set_flags(heap, flags);
@@ -108,12 +95,11 @@ impl CValue {
         self.library.set(heap, self, Some(library));
     }
 
-    /// Callable metadata; only function values have it.
     pub fn callable<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, CallableInfoObject>> {
         self.callable.get(heap)
     }
 
-    /// Bytes available from [`Self::base`]; unbounded without heap storage.
+    /// Bytes remaining from `address`; unbounded without heap storage.
     pub fn remaining(&self, heap: &Heap) -> usize {
         match self.storage(heap) {
             Some(storage) => storage.len().saturating_sub(
@@ -151,10 +137,7 @@ impl<M: RefTypes> GcInit<M> for CValueInit<M> {
     where
         M: RefMode<'h>,
     {
-        let map = self
-            .map
-            .map(|m| M::get(m, heap))
-            .unwrap_or_else(|| heap.known().c_value_map.get(heap));
+        let map = M::get(self.map, heap);
         let empty = heap.known().empty_fixed_array.get(heap);
         dst.base.init_fields::<YOUNG>(heap, map, empty, empty, 0);
         dst.ty
@@ -171,11 +154,12 @@ impl<M: RefTypes> GcInit<M> for CValueInit<M> {
 }
 
 pub struct ForeignLibraryInit<M: RefTypes> {
+    pub map: M::Ref<Map>,
     pub handle: M::Ref<CValue>,
     pub path: M::Ref<DenseString>,
 }
 
-#[gc_object]
+#[gc_object(crate = vm_core)]
 pub struct ForeignLibrary {
     pub header: Header,
     pub handle: GcSlot<CValue>,
@@ -203,9 +187,7 @@ impl<M: RefTypes> GcInit<M> for ForeignLibraryInit<M> {
     where
         M: RefMode<'h>,
     {
-        dst.header
-            .map
-            .init_value(heap.known().foreign_library_map.get(heap));
+        dst.header.map.init_value(M::get(self.map, heap));
         dst.handle
             .write_init::<YOUNG>(heap, &*dst, M::get(self.handle, heap));
         dst.path
@@ -216,12 +198,12 @@ impl<M: RefTypes> GcInit<M> for ForeignLibraryInit<M> {
 bitflags! {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct TypeFlags: u32 {
-        /// The function type accepts extra variadic arguments.
         const VARIADIC = 1 << 0;
     }
 }
 
 pub struct TypeInfoInit<M: RefTypes> {
+    pub map: M::Ref<Map>,
     pub kind: TypeKind,
     pub id: TypeId,
     pub size: usize,
@@ -238,7 +220,7 @@ pub struct TypeInfoInit<M: RefTypes> {
     pub cif: usize,
 }
 
-#[gc_object]
+#[gc_object(crate = vm_core)]
 pub struct TypeInfo {
     pub header: Header,
     pub kind: Smi,
@@ -259,8 +241,7 @@ pub struct TypeInfo {
     pub value_map: GcSlot<Option<Map>>,
 }
 
-/// Iterator over `(name, type)` field pairs. Field storage is
-/// `[name, type, offset]` triples; the offset is not exposed here.
+/// Iterates `(name, type)` pairs from `[name, type, offset]` field triples.
 pub struct TypeFields<'a> {
     fields: Option<HeapRef<'a, FixedArray>>,
     index: usize,
@@ -419,7 +400,7 @@ impl<M: RefTypes> GcInit<M> for TypeInfoInit<M> {
     where
         M: RefMode<'h>,
     {
-        dst.header.map.init_value(heap.known().c_type_map.get(heap));
+        dst.header.map.init_value(M::get(self.map, heap));
         dst.kind = Smi::new(self.kind as i64);
         dst.id = Smi::new(self.id.as_i64());
         dst.size = Smi::new(self.size as i64);
@@ -445,8 +426,6 @@ impl<M: RefTypes> GcInit<M> for TypeInfoInit<M> {
 }
 
 impl CValue {
-    /// A dead value is never usable; a live null value is not
-    /// dereferenceable; a value whose library was closed is dead.
     pub fn check_live(&self, heap: &Heap) -> FfiResult<()> {
         if self.is_dead() {
             return Err(FfiError::DeadPointer);

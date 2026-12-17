@@ -14,7 +14,8 @@ required-features = ["fast"]
 
 [dependencies]
 vm_core = { path = "../vm_core" }
-core_std = { path = "../core_std" }
+vm_ffi = { path = "../vm_ffi" }
+vm_std = { path = "../vm_std" }
 interpreter = { path = "../interpreter" }
 js_runtime = { path = "../js/js_runtime" }
 kette_runtime = { path = "../kette/kette_runtime" }

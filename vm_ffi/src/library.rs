@@ -1,8 +1,8 @@
-use crate::ffi::{FfiError, FfiPlatform, FfiResult, FfiState, TypeId};
 use crate::{
-    CValue, CValueFlags, CValueInit, ForeignLibrary, ForeignLibraryInit, Handle, HandleScope, Heap,
-    TypeInfo, VM,
+    CValue, CValueFlags, CValueInit, FfiError, FfiPlatform, FfiResult, FfiState, ForeignLibrary,
+    ForeignLibraryInit, TypeId, TypeInfo,
 };
+use vm_core::{Handle, HandleScope, Heap, VM};
 
 impl FfiState {
     /// Load a shared library, or the current process when `path` is `None`.
@@ -14,17 +14,13 @@ impl FfiState {
         path: Option<&str>,
     ) -> FfiResult<Handle<'s, ForeignLibrary>> {
         let address = FfiPlatform::open(path)? as *mut u8;
-        let void = heap
-            .known()
-            .ffi_types
-            .get(heap, TypeId::VOID)
-            .expect("C FFI builtins are installed during VM setup");
-        let void = scope.handle(void);
+        let void = scope.handle(self.builtin_type(heap, TypeId::VOID));
+        let map = scope.handle(self.c_value_map(heap));
         let handle = heap.alloc_handle(
             scope,
             CValueInit {
                 ty: void,
-                map: None,
+                map,
                 address,
                 flags: CValueFlags::NONE,
                 storage: None,
@@ -33,10 +29,17 @@ impl FfiState {
             },
         );
         let path = vm.interner().intern_str(heap, scope, path.unwrap_or(""));
-        Ok(heap.alloc_handle(scope, ForeignLibraryInit { handle, path }))
+        let lib_map = scope.handle(self.foreign_library_map(heap));
+        Ok(heap.alloc_handle(
+            scope,
+            ForeignLibraryInit {
+                map: lib_map,
+                handle,
+                path,
+            },
+        ))
     }
 
-    /// Unload a library. Idempotent.
     pub fn close_library(&self, heap: &Heap, library: &Handle<ForeignLibrary>) -> FfiResult<()> {
         let library = library.get(heap);
         let handle = library.handle(heap);
@@ -48,10 +51,7 @@ impl FfiState {
         Ok(())
     }
 
-    /// Resolve `name` in `library` as a value of the pointer type `ty`.
-    ///
-    /// `ty` must be a pointer type: `dlsym` returns an untyped address and the
-    /// caller supplies the interpretation.
+    /// Resolve `name` in `library` using pointer type `ty`.
     pub fn library_symbol<'s>(
         &self,
         heap: &mut Heap,
@@ -74,7 +74,11 @@ impl FfiState {
             Some(pointee) => scope.handle(pointee),
             None => ty.clone(),
         };
-        let map = ty.get(heap).value_map(heap).map(|map| scope.handle(map));
+        let map = scope.handle(
+            ty.get(heap)
+                .value_map(heap)
+                .unwrap_or_else(|| self.c_value_map(heap)),
+        );
         let value = heap.alloc_handle(
             scope,
             CValueInit {

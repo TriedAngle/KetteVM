@@ -1,12 +1,14 @@
-use crate::ffi::{CallPlan, ClosureEntry, EntryPtr, FfiError, FfiResult, FfiState, TypeKind};
-
 use crate::{
-    CValue, CValueFlags, CValueInit, CallTarget, Dynamic, ErasedRuntimeState, GcSlot, Handle,
-    HandleScope, Heap, Object, RuntimeId, ThreadState, TypeInfo, VM,
+    CValue, CValueFlags, CValueInit, CallPlan, ClosureEntry, EntryPtr, FfiError, FfiResult,
+    FfiState, TypeInfo, TypeKind,
 };
 use core::cell::Cell;
 use libffi::middle::Closure;
 use std::ffi::c_void;
+use vm_core::{
+    CallTarget, Dynamic, ErasedRuntimeState, GcSlot, Handle, HandleScope, Heap, Object, RuntimeId,
+    ThreadState, VM,
+};
 
 pub struct CallbackCtx {
     previous: *const CallbackCtx,
@@ -44,27 +46,22 @@ impl CallbackCtx {
         }
     }
 
-    /// Publish this context as the innermost C call on this thread.
     pub fn enter(&mut self) {
         self.previous = INNERMOST_CALL.with(|slot| slot.replace(self));
     }
 
     /// # Safety
-    /// Only valid while this context is the innermost C call on the thread;
-    /// the borrows must not outlive it.
+    /// Only valid while this context is active on the current thread.
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn parts(&self) -> (&FfiState, &VM, &ThreadState, &mut Heap) {
-        // Safety: the pointers are live for the duration of the call.
+        // Safety: pointers stay live for the duration of the C call.
         unsafe { (&*self.ffi, &*self.vm, &*self.state, &mut *self.heap) }
     }
 
-    /// The runtime the C call was made from.
     pub fn runtime(&self) -> &'static dyn ErasedRuntimeState {
         self.runtime
     }
 
-    /// The innermost C call on this thread, if the callback was invoked from
-    /// one. C-owned threads have no context until they attach.
     pub fn try_current() -> Option<&'static CallbackCtx> {
         let innermost = INNERMOST_CALL.with(|slot| slot.get());
         if innermost.is_null() {
@@ -82,7 +79,6 @@ impl Drop for CallbackCtx {
 }
 
 impl FfiState {
-    /// Create a C function pointer that calls `guest` and has `signature`.
     pub fn callback<'s>(
         &self,
         vm: &VM,
@@ -137,11 +133,12 @@ impl FfiState {
         let closure: Closure<'static> = Closure::new(cif, closure_trampoline, userdata);
         let address = *closure.code_ptr() as *const () as *mut u8;
         self.register_closure(entry, Box::new(closure));
+        let map = scope.handle(self.c_value_map(heap));
         Ok(heap.alloc_handle(
             scope,
             CValueInit {
                 ty: signature.clone(),
-                map: None,
+                map,
                 address,
                 flags: CValueFlags::NONE,
                 storage: None,
@@ -152,8 +149,7 @@ impl FfiState {
     }
 }
 
-/// Zero the result buffer; libffi does not initialize it, and early returns
-/// (a guest throw or a panic) leave it untouched.
+/// Zero libffi's uninitialized result buffer before running the callback.
 fn zero_result(entry: &ClosureEntry, result: &mut u8) {
     if entry.result_size > 0 {
         // Safety: libffi guarantees a result buffer of `result_size` bytes.
@@ -161,7 +157,6 @@ fn zero_result(entry: &ClosureEntry, result: &mut u8) {
     }
 }
 
-/// Stage the C arguments, run the guest callback, and encode its result.
 fn invoke(
     entry: &'static ClosureEntry,
     ffi: &FfiState,
@@ -215,24 +210,21 @@ unsafe extern "C" fn closure_trampoline(
 ) {
     let entry = userdata.entry;
     zero_result(entry, result);
-    // Safety: the pointers and the guest values stay valid for this call; a
-    // panic must never unwind through the C frame.
+    // Never unwind across a C frame.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let Some(ctx) = CallbackCtx::try_current() {
             let (ffi, vm, state, heap) = unsafe { ctx.parts() };
             invoke(entry, ffi, vm, ctx.runtime(), state, heap, args, result);
             return;
         }
-        // The callback came from a thread the VM does not know yet (a thread
-        // created by C): attach it for the duration, like another runtime's
-        // callback entry would.
+        // Foreign C thread: attach temporarily for this callback.
         let Some(vm) = VM::from_shared_weak(&userdata.vm) else {
             eprintln!("kettevm: callback invoked after its VM was dropped");
             return;
         };
         let mut thread = vm.attach();
         let (vm, heap, state) = thread.split();
-        let ffi = vm.ffi();
+        let ffi = FfiState::of(&vm);
         let runtime = vm.runtime_by_id(RuntimeId(0));
         let mut ctx = CallbackCtx::new(vm, runtime, heap, state, ffi);
         ctx.enter();

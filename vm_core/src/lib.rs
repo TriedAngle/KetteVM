@@ -23,7 +23,6 @@ pub mod compare;
 pub mod convert;
 pub mod errors;
 pub mod exotic;
-pub mod ffi;
 pub mod handle;
 pub mod heap;
 pub mod ic;
@@ -52,8 +51,6 @@ pub use objects::descriptor::{PartialDescriptor, PropertyDescriptor};
 pub use objects::object::SetApplied;
 pub use objects::script_context::GlobalLexicalProbe;
 pub use objects::string;
-
-pub use ffi::FfiState;
 
 pub use access::{
     AddOwnOutcome, DefineRequest, GetRequest, MissMode, ParentMode, SetRequest, StoreSemantics,
@@ -94,12 +91,11 @@ pub use native::{CallInfo, HostCtx, NativeFn, NativeIndex, NativeRegistry};
 pub use objects::{
     AccessorInfo, AccessorInfoInit, AccessorPair, AccessorPairInit, ArgumentsCreate, Array, Atom,
     AtomInit, AtomicI64Object, AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit,
-    BindingMode, CValue, CValueFlags, CValueInit, CallHit, CallProbe, CallRecord, CallTarget,
-    CallableInfoInit, CallableInfoObject, Cell, CellInit, ClearedWeakArrayInit, Code, CodeInit,
-    ContextInit, ContextObject, CustomHash, DataHandler, DataHandlerInit, DenseString,
-    DenseStringInit, Direct, ElementsKind, Encoding, ExternalString, ExternalStringInit,
-    FeedbackVector, FeedbackVectorInit, FixedArray, FixedArrayInit, FixedByteArray,
-    FixedByteArrayInit, FixedLayout, Float, FloatInit, ForeignLibrary, ForeignLibraryInit,
+    BindingMode, CallHit, CallProbe, CallRecord, CallTarget, CallableInfoInit, CallableInfoObject,
+    Cell, CellInit, ClearedWeakArrayInit, Code, CodeInit, ContextInit, ContextObject,
+    CustomCallable, CustomHash, DataHandler, DataHandlerInit, DenseString, DenseStringInit, Direct,
+    ElementsKind, Encoding, ExternalString, ExternalStringInit, FeedbackVector, FeedbackVectorInit,
+    FixedArray, FixedArrayInit, FixedByteArray, FixedByteArrayInit, FixedLayout, Float, FloatInit,
     FunctionData, FunctionDataVal, FunctionKind, GcAlloc, GcInit, GlobalLexicalBinding,
     HandlerEntry, HandlerEntryInit, HandlerTable, HandlerTableInit, Hash, Header, HoleArrayInit,
     HoleWeakArrayInit, INFO_GLOBAL, INFO_MODE_MASK, IdentityHash, Key, Map, MapInit, MapKind,
@@ -108,8 +104,8 @@ pub use objects::{
     PrototypeInfoInit, ProxyInit, ProxyObject, RefMode, RefTypes, Rooted, ScopeFlags, ScopeInfo,
     ScopeInfoInit, ScriptContextTable, ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags,
     StringData, StringOwn, StringRef, Symbol, SymbolInit, ThreadKind, ThreadObject,
-    ThreadObjectInit, ThreadStatus, TransitionArray, TypeFlags, TypeInfo, TypeInfoInit, Utf8String,
-    Utf8StringInit, WeakFixedArray, gc_object,
+    ThreadObjectInit, ThreadStatus, TransitionArray, Utf8String, Utf8StringInit, WeakFixedArray,
+    gc_object,
 };
 pub use prototype::{ChainGuard, Prototype};
 pub use proxy::Proxy;
@@ -193,7 +189,6 @@ impl ErasedRuntimeState for UninstalledRuntime {
 
 pub struct SharedVM {
     heap: GlobalHeap,
-    ffi: FfiState,
     known: WellKnown,
     threads: ThreadRegistry,
     interner: StringInterner,
@@ -1089,7 +1084,6 @@ impl SharedVM {
                 visitor.visit(callables);
             }
         }
-        self.ffi.visit_edges(visitor);
         for state in &self.runtimes {
             state.visit_edges(visitor);
         }
@@ -1110,7 +1104,8 @@ impl SharedVM {
 
     fn compact_transitions(&self, arrays: &[usize]) {
         self.heap.clear_stub_cache();
-        let hole = (self.known.the_hole.as_raw().load_atomic(Ordering::Relaxed) & !TAG_MASK) as usize;
+        let hole =
+            (self.known.the_hole.as_raw().load_atomic(Ordering::Relaxed) & !TAG_MASK) as usize;
         for &addr in arrays {
             if addr == hole {
                 continue;
@@ -1443,7 +1438,6 @@ impl VM {
         let interner = StringInterner::new();
         let shared = Arc::new(SharedVM {
             heap,
-            ffi: FfiState::default(),
             known: WellKnown::default(),
             threads: ThreadRegistry::default(),
             interner,
@@ -1555,17 +1549,6 @@ impl VM {
 
     pub fn known(&self) -> &WellKnown {
         &self.shared.known
-    }
-
-    #[inline(always)]
-    pub fn ffi(&self) -> &FfiState {
-        &self.shared.ffi
-    }
-
-    pub fn ffi_mut(&mut self) -> &mut FfiState {
-        &mut Arc::get_mut(&mut self.shared)
-            .expect("cannot mutate the FFI state on a shared VM")
-            .ffi
     }
 
     pub fn downgrade(&self) -> Weak<SharedVM> {

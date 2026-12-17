@@ -1,6 +1,7 @@
 use crate::objects::CustomHash;
 use crate::{
-    Atom, DenseString, ExternalString, Float, GcAlloc, GcSlot, Heap, Object, ProxyObject, Smi, Symbol, Utf8String, Value,
+    Atom, DenseString, ExternalString, Float, GcAlloc, GcSlot, Heap, Object, ProxyObject, Smi,
+    Symbol, Utf8String, Value,
 };
 use core::sync::atomic::Ordering;
 

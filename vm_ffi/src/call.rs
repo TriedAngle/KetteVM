@@ -1,18 +1,16 @@
-use crate::ffi::callback::CallbackCtx;
-use crate::ffi::{
-    CallPlan, FfiError, FfiMemory, FfiResult, FfiState, ParamKind, ParamPlan, TypeId, TypeKind,
-};
+use crate::callback::CallbackCtx;
 use crate::{
-    Args, Atom, CValue, CValueFlags, CValueInit, Convert, DenseString, Dynamic, ErasedRuntimeState,
-    FixedByteArray, Float, FloatInit, ForeignLibrary, Handle, HandleScope, Heap, HeapRef, Smi,
-    StringRef, ThreadState, TypeInfo, Utf8String, VM, Value,
+    CValue, CValueFlags, CValueInit, CallPlan, FfiError, FfiMemory, FfiResult, FfiState,
+    ForeignLibrary, ParamKind, ParamPlan, TypeId, TypeInfo, TypeKind,
 };
 use libffi::middle::{Arg, CodePtr, Ret};
+use vm_core::{
+    Args, Atom, Convert, DenseString, Dynamic, ErasedRuntimeState, FixedByteArray, Float,
+    FloatInit, Handle, HandleScope, Heap, HeapRef, Smi, StringRef, ThreadState, Utf8String, VM,
+    Value,
+};
 
-/// Scratch space for one scalar C argument or a result.
-///
-/// Backed by `u128` so the data is 16-byte aligned; `len` is the number of
-/// live bytes. Small slots stay inline, so scalar calls allocate nothing.
+/// 16-byte aligned scratch buffer for one C scalar or result.
 pub struct CallSlot {
     inline: [u128; 1],
     heap: Vec<u128>,
@@ -64,7 +62,6 @@ impl CallSlot {
     }
 }
 
-/// Scratch storage for transcoded string arguments.
 #[derive(Default)]
 struct CallScratch {
     utf8: Vec<Box<[u8]>>,
@@ -83,20 +80,17 @@ impl CallScratch {
     }
 }
 
-/// A raw C value (call result or field read) plus its boxed type.
 pub struct RawValue<'s> {
     pub slot: CallSlot,
     pub ty: Handle<'s, TypeInfo>,
 }
 
-/// A C value read: a scalar waiting to be boxed, or an aggregate view.
 pub enum ValueRead<'s> {
     Raw(RawValue<'s>),
     View(Handle<'s, CValue>),
 }
 
 impl FfiState {
-    /// Run the C call. No guest objects are allocated here.
     pub fn call_raw<'s>(
         &self,
         vm: &VM,
@@ -123,8 +117,6 @@ impl FfiState {
             });
         }
 
-        // Scalars are packed into one aligned buffer; aggregates are passed by
-        // address. Small signatures fit in the inline buffer.
         const INLINE_PARAMS: usize = 16;
         const INLINE_BYTES: usize = 128;
         let count = plan.params.len();
@@ -181,8 +173,7 @@ impl FfiState {
                     slot as *const u8
                 }
             };
-            // Safety: `pointer` is valid for the call: an aggregate points at
-            // its owning C value, a scalar at its 8-byte buffer slot.
+            // Safety: `pointer` stays live across the call (aggregate owner or scalar buffer).
             Ok(unsafe { Arg::new(&*pointer) })
         };
 
@@ -204,9 +195,7 @@ impl FfiState {
         };
         drop(encode);
 
-        // Safety: every argument pointer is valid for the call. The callee was
-        // live-checked, aggregates point at their owner's storage, and scalars
-        // point into `inline`/`heap_buffer`, which outlive the call.
+        // Safety: callee is live-checked and all argument/result pointers outlive the call.
         let code = CodePtr(address.cast());
         let mut context = CallbackCtx::new(vm, runtime, heap, state, self);
         context.enter();
@@ -343,7 +332,11 @@ impl FfiState {
                 } else if pointee.kind() == TypeKind::Char16 {
                     decode_utf16(heap, scope, address.cast())
                 } else {
-                    let map = pointee.value_map(heap).map(|map| scope.handle(map));
+                    let map = scope.handle(
+                        pointee
+                            .value_map(heap)
+                            .unwrap_or_else(|| self.c_value_map(heap)),
+                    );
                     let pointee = scope.handle(pointee);
                     let value = heap.alloc_handle(
                         scope,
@@ -464,7 +457,6 @@ impl FfiState {
         Ok(ValueRead::Raw(RawValue { slot, ty }))
     }
 
-    /// Encode `guest` as `ty` into `out`.
     pub fn write_typed(
         &self,
         heap: &Heap,
@@ -514,7 +506,6 @@ impl FfiState {
 }
 
 impl FfiState {
-    /// Read `value[index]`, treating the value's type as the element type.
     pub fn element_read_raw<'s>(
         &self,
         heap: &Heap,
@@ -540,7 +531,6 @@ impl FfiState {
         })
     }
 
-    /// Write `value[index]`, treating the value's type as the element type.
     pub fn element_write(
         &self,
         heap: &Heap,
@@ -627,7 +617,6 @@ fn decode_utf16<'h>(heap: &'h mut Heap, scope: &HandleScope<'_>, address: *const
         .erase()
 }
 
-/// Encode one scalar argument into its slot.
 fn encode_scalar(
     kind: ParamKind,
     value: Value<'_>,
@@ -678,7 +667,6 @@ fn encode_scalar(
     Ok(())
 }
 
-/// Encode a pointer argument; char pointers also accept strings and bytes.
 fn encode_pointer(
     kind: ParamKind,
     value: Value<'_>,
@@ -709,8 +697,6 @@ fn encode_pointer(
     encode_pointer_value(value, heap, Some(expected))
 }
 
-/// Encode a C pointer value, accepting `null`/`undefined`, void pointers and
-/// (for `char *`) matching byte pointers.
 fn encode_pointer_value(
     value: Value<'_>,
     heap: &Heap,
@@ -795,7 +781,6 @@ fn utf16_argument(
 }
 
 impl CallPlan {
-    /// Encode `guest` as `ty` into `out` (the write path: no call buffer).
     pub fn encode_value(
         heap: &Heap,
         ty: HeapRef<'_, TypeInfo>,

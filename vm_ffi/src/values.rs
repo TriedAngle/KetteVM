@@ -1,7 +1,10 @@
-use crate::ffi::{CallPlan, FfiError, FfiMemory, FfiResult, FfiState, TypeId, TypeKind};
 use crate::{
-    CValue, CValueFlags, CValueInit, CallableInfoInit, DenseString, FixedByteArray, ForeignLibrary,
-    FunctionKind, Handle, HandleScope, Heap, LanguageMode, TypeInfo, Utf8String,
+    CValue, CValueFlags, CValueInit, CallPlan, FfiError, FfiMemory, FfiResult, FfiState,
+    ForeignLibrary, TypeId, TypeInfo, TypeKind,
+};
+use vm_core::{
+    CallableInfoInit, DenseString, FixedByteArray, FunctionKind, Handle, HandleScope, Heap,
+    LanguageMode, Utf8String,
 };
 
 impl FfiState {
@@ -14,12 +17,7 @@ impl FfiState {
         if text.contains('\0') {
             return Err(FfiError::EmbeddedNul);
         }
-        let char_ty = heap
-            .known()
-            .ffi_types
-            .get(heap, TypeId::CHAR)
-            .expect("C FFI builtins are installed during VM setup");
-        let char_ty = scope.handle(char_ty);
+        let char_ty = scope.handle(self.builtin_type(heap, TypeId::CHAR));
         let ty = self.types.array_of(heap, scope, &char_ty, text.len() + 1)?;
         let value = self.value(heap, scope, &ty)?;
         let base = value.get(heap).base(heap)?;
@@ -39,12 +37,7 @@ impl FfiState {
         if units.contains(&0) {
             return Err(FfiError::EmbeddedNul);
         }
-        let char_ty = heap
-            .known()
-            .ffi_types
-            .get(heap, TypeId::CHAR16)
-            .expect("C FFI builtins are installed during VM setup");
-        let char_ty = scope.handle(char_ty);
+        let char_ty = scope.handle(self.builtin_type(heap, TypeId::CHAR16));
         let ty = self
             .types
             .array_of(heap, scope, &char_ty, units.len() + 1)?;
@@ -93,7 +86,6 @@ impl FfiState {
         Ok(DenseString::from_units(heap, scope, &units))
     }
 
-    /// Allocate zeroed external storage for a C object.
     pub fn value<'s>(
         &self,
         heap: &mut Heap,
@@ -109,7 +101,7 @@ impl FfiState {
             return Err(FfiError::UnsupportedAlignment(layout.align()));
         }
         let address = FfiMemory::alloc_zeroed(layout.size(), layout.align())?;
-        let map = map.map(|map| scope.handle(map));
+        let map = scope.handle(map.unwrap_or_else(|| self.c_value_map(heap)));
         Ok(heap.alloc_handle(
             scope,
             CValueInit {
@@ -124,10 +116,7 @@ impl FfiState {
         ))
     }
 
-    /// A view `delta` bytes into `value`, typed as `ty`.
-    ///
-    /// The view borrows the storage: heap storage stays alive through the
-    /// value, external storage stays valid as long as the owner does.
+    /// Borrowed view `delta` bytes into `value`, typed as `ty`.
     pub fn view<'s>(
         &self,
         heap: &mut Heap,
@@ -148,7 +137,7 @@ impl FfiState {
         };
         let storage = storage.map(|storage| scope.handle(storage));
         let library = library.map(|library| scope.handle(library));
-        let map = map.map(|map| scope.handle(map));
+        let map = scope.handle(map.unwrap_or_else(|| self.c_value_map(heap)));
         heap.alloc_handle(
             scope,
             CValueInit {
@@ -201,7 +190,6 @@ impl FfiState {
         self.view(heap, scope, value, ty, 0)
     }
 
-    /// A detached copy of a value, with its own external storage.
     pub fn copy_value<'s>(
         &self,
         heap: &mut Heap,
@@ -227,7 +215,6 @@ impl FfiState {
         Ok(copy)
     }
 
-    /// A borrowed view over `value`, typed as `ty`.
     pub fn wrap_value<'s>(
         &self,
         heap: &mut Heap,
@@ -248,7 +235,11 @@ impl FfiState {
             });
         }
         value.get(heap).check_live(heap)?;
-        let map = ty.get(heap).value_map(heap).map(|map| scope.handle(map));
+        let map = scope.handle(
+            ty.get(heap)
+                .value_map(heap)
+                .unwrap_or_else(|| self.c_value_map(heap)),
+        );
         let storage = value.get(heap).storage(heap).map(|s| scope.handle(s));
         let library = value.get(heap).library(heap).map(|l| scope.handle(l));
         Ok(heap.alloc_handle(
@@ -265,7 +256,6 @@ impl FfiState {
         ))
     }
 
-    /// A borrowed view over VM-owned bytes, typed as `ty`.
     pub fn wrap_bytes<'s>(
         &self,
         heap: &mut Heap,
@@ -274,7 +264,11 @@ impl FfiState {
         bytes: &Handle<FixedByteArray>,
     ) -> Handle<'s, CValue> {
         let address = bytes.get(heap).as_ptr() as *mut u8;
-        let map = ty.get(heap).value_map(heap).map(|map| scope.handle(map));
+        let map = scope.handle(
+            ty.get(heap)
+                .value_map(heap)
+                .unwrap_or_else(|| self.c_value_map(heap)),
+        );
         heap.alloc_handle(
             scope,
             CValueInit {
@@ -289,7 +283,6 @@ impl FfiState {
         )
     }
 
-    /// Release external storage owned by `value`; idempotent.
     pub fn free_value(&self, heap: &Heap, value: &Handle<CValue>) -> FfiResult<()> {
         let value = value.get(heap);
         if value.is_dead() {
@@ -303,7 +296,6 @@ impl FfiState {
         Ok(())
     }
 
-    /// A callable C function object for an already-resolved target.
     pub fn function<'s>(
         &self,
         heap: &mut Heap,
@@ -333,13 +325,13 @@ impl FfiState {
         callable
             .get(heap)
             .set_metadata_full(heap, None, arity, arity, FunctionKind::Normal);
-        let map = heap.known().c_function_map.get_handle(heap, scope);
+        let map = scope.handle(self.c_function_map(heap));
         let storage = target.get(heap).storage(heap).map(|s| scope.handle(s));
         Ok(heap.alloc_handle(
             scope,
             CValueInit {
                 ty: signature.clone(),
-                map: Some(map),
+                map,
                 address: target.get(heap).address(),
                 flags: CValueFlags::NONE,
                 storage,

@@ -1,68 +1,33 @@
-use crate::ffi::{TypeError, TypeId};
+use crate::{TypeError, TypeId};
 use core::fmt;
 
 pub type FfiResult<T> = Result<T, FfiError>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FfiError {
-    /// The pointer is live but its address is `NULL`.
     NullPointer,
-    /// The pointer was killed (its library was closed, storage was freed, ...).
     DeadPointer,
-    /// Freeing a pointer whose storage this VM does not own.
     NotOwned,
-    /// The pointer's library was closed.
     LibraryClosed,
-    /// The object was not produced by a load operation.
     InvalidLibrary,
-    /// A dynamic loader could not open a library.
     LoadFailed(String),
-    /// A symbol name is not present in the library.
-    SymbolNotFound {
-        name: String,
-        message: String,
-    },
-    /// The value is not callable as a C function.
+    SymbolNotFound { name: String, message: String },
     NotCallable,
-    /// A type used as a call signature is not a function type.
     NotAFunction(TypeId),
-    /// A variadic signature cannot be used as a callback.
     VariadicCallback,
-    /// The call uses a type the current implementation does not pass yet.
     UnsupportedType(TypeId),
-    /// Wrong number of arguments for the C signature.
-    ArgCount {
-        expected: usize,
-        found: usize,
-    },
-    /// A guest value cannot be converted to the C parameter type.
+    ArgCount { expected: usize, found: usize },
     InvalidArgument(&'static str),
-    /// A pointer argument points to a different C type.
-    MismatchedType {
-        expected: TypeId,
-        found: TypeId,
-    },
-    /// A string passed to C contains an interior NUL byte.
+    MismatchedType { expected: TypeId, found: TypeId },
     EmbeddedNul,
     InvalidUtf8,
-    /// A value is not a guest C type descriptor.
     NotATypeObject,
-    /// A struct, union, or array has no such field.
     UnknownField(String),
-    /// An index is outside an array type's length.
     IndexOutOfBounds,
-    /// Pointer arithmetic overflowed the address space.
     AddressOverflow,
-    /// The value is not an array view.
     NotAnArray(TypeId),
-    /// External allocation failed.
-    OutOfMemory {
-        size: usize,
-        align: usize,
-    },
-    /// A C type alignment exceeds what byte-array storage guarantees.
+    OutOfMemory { size: usize, align: usize },
     UnsupportedAlignment(usize),
-    /// A C type is not a complete object type (e.g. a function type).
     NotAnObject(TypeId),
     Type(TypeError),
 }

@@ -1,6 +1,4 @@
-use crate::{
-    GcInit, GcSlot, Header, Heap, MaybeWeak, MaybeWeakVal, RefMode, Smi, gc_object,
-};
+use crate::{GcInit, GcSlot, Header, Heap, MaybeWeak, MaybeWeakVal, RefMode, Smi, gc_object};
 
 #[gc_object]
 pub struct Cell {

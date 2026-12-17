@@ -100,15 +100,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "core_std"
-version = "0.1.0"
-dependencies = [
- "bitflags",
- "libc",
- "vm_core",
-]
-
-[[package]]
 name = "countme"
 version = "3.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1315,7 +1306,6 @@ name = "vm"
 version = "0.1.0"
 dependencies = [
  "bytecode",
- "core_std",
  "heap_api",
  "interpreter",
  "js_runtime",
@@ -1323,6 +1313,8 @@ dependencies = [
  "mark_sweep",
  "trace",
  "vm_core",
+ "vm_ffi",
+ "vm_std",
 ]
 
 [[package]]
@@ -1334,10 +1326,28 @@ dependencies = [
  "gc_derive",
  "heap_api",
  "libc",
- "libffi",
  "structures",
  "syscalls",
  "trace",
+]
+
+[[package]]
+name = "vm_ffi"
+version = "0.1.0"
+dependencies = [
+ "bitflags",
+ "libc",
+ "libffi",
+ "vm_core",
+]
+
+[[package]]
+name = "vm_std"
+version = "0.1.0"
+dependencies = [
+ "bitflags",
+ "libc",
+ "vm_core",
 ]
 
 [[package]]

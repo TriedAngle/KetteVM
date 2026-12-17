@@ -1,9 +1,10 @@
 [package]
-name = "core_std"
+name = "vm_ffi"
 version = "0.1.0"
 edition.workspace = true
 
 [dependencies]
 bitflags = { workspace = true }
 libc = { workspace = true }
+libffi = "5"
 vm_core = { path = "../vm_core" }

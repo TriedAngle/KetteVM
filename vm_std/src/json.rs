@@ -1,9 +1,3 @@
-//! JSON.parse / JSON.stringify.
-//!
-//! The parser normalizes every guest string to UTF-8 first. UTF-16 and Latin-1
-//! strings are copied through `to_rust_string`, which keeps one parser for all
-//! Kette and JS string representations.
-
 use vm_core::{
     Args, Array, Atom, CallInfo, DenseString, Dynamic, Errors, Float, GetRequest, Handle,
     HandleScope, Heap, HostCtx, MapInit, MapKind, Object, ObjectInit, PropertyDescriptor, Result,

@@ -1,27 +1,89 @@
 //! Dispatch-table generators for the interpreter backends.
 
 use proc_macro::TokenStream;
-use quote::quote;
-use syn::{Token, parse_macro_input, punctuated::Punctuated};
+use quote::{format_ident, quote};
+use syn::{
+    Ident, Path, Token, parse::Parse, parse::ParseStream, parse_macro_input, punctuated::Punctuated,
+};
 
-/// `tail_call_table!(Load => handler::op_load, ...)`
+struct OpcodeEntry {
+    reload_regs: bool,
+    op: Ident,
+    func: Ident,
+}
+
+impl Parse for OpcodeEntry {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let mut reload_regs = false;
+        if input.peek(Ident) {
+            let fork = input.fork();
+            let kw: Ident = fork.parse()?;
+            if kw == "regs" {
+                let _: Ident = input.parse()?;
+                reload_regs = true;
+            }
+        }
+        let op: Ident = input.parse()?;
+        input.parse::<Token![=>]>()?;
+        let func: Ident = input.parse()?;
+        Ok(Self {
+            reload_regs,
+            op,
+            func,
+        })
+    }
+}
+
+struct TableInput {
+    wide: Option<Path>,
+    ret: Path,
+    entries: Punctuated<OpcodeEntry, Token![,]>,
+}
+
+impl Parse for TableInput {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let mut wide = None;
+        if input.peek(Ident) {
+            let fork = input.fork();
+            let kw: Ident = fork.parse()?;
+            if kw == "wide" {
+                let _: Ident = input.parse()?;
+                input.parse::<Token![=>]>()?;
+                wide = Some(input.parse()?);
+                input.parse::<Token![,]>()?;
+            }
+        }
+        let kw: Ident = input.parse()?;
+        if kw != "ret" {
+            return Err(syn::Error::new(kw.span(), "expected `ret => <path>;`"));
+        }
+        input.parse::<Token![=>]>()?;
+        let ret: Path = input.parse()?;
+        input.parse::<Token![;]>()?;
+        let entries = Punctuated::<OpcodeEntry, Token![,]>::parse_terminated(input)?;
+        Ok(Self { wide, ret, entries })
+    }
+}
+
 pub fn tail_call_table(input: TokenStream) -> TokenStream {
-    let entries =
-        parse_macro_input!(input with Punctuated::<TableEntry, Token![,]>::parse_terminated);
-    let narrow = entries.iter().map(|entry| {
-        let op = &entry.op;
-        let handler = &entry.handler;
-        quote!(t[Opcode::#op as usize] = #handler::<1> as Handler;)
+    let TableInput { wide, ret, entries } = parse_macro_input!(input as TableInput);
+    let wide = wide.expect("tail_call_table requires `wide => <path>,`");
+    let narrow = entries.iter().map(|e| {
+        let op = &e.op;
+        let func = &e.func;
+        quote!(t[Opcode::#op as usize] = handler::#func::<1> as Handler;)
     });
-    let wide = entries.iter().map(|entry| {
-        let op = &entry.op;
-        let handler = &entry.handler;
-        quote!(t[Opcode::#op as usize] = #handler::<2> as Handler;)
+    let wide_arms = entries.iter().map(|e| {
+        let op = &e.op;
+        let func = &e.func;
+        quote!(t[Opcode::#op as usize] = handler::#func::<2> as Handler;)
     });
     quote! {
         #[rustfmt::skip]
         const fn __tail_call_narrow() -> [Handler; 256] {
             let mut t = [op_trap::<1> as Handler; 256];
+            t[Opcode::Wide as usize] = #wide::<1> as Handler;
+            t[Opcode::Return as usize] = #ret::<1> as Handler;
             #(#narrow)*
             t
         }
@@ -29,31 +91,34 @@ pub fn tail_call_table(input: TokenStream) -> TokenStream {
         #[rustfmt::skip]
         const fn __tail_call_wide() -> [Handler; 256] {
             let mut t = [op_trap::<2> as Handler; 256];
-            #(#wide)*
+            t[Opcode::Wide as usize] = #wide::<2> as Handler;
+            t[Opcode::Return as usize] = #ret::<2> as Handler;
+            #(#wide_arms)*
             t
         }
     }
     .into()
 }
 
-/// `loop_call_table!(Load => handler::match_op_load, ...)`
 pub fn loop_call_table(input: TokenStream) -> TokenStream {
-    let entries =
-        parse_macro_input!(input with Punctuated::<TableEntry, Token![,]>::parse_terminated);
-    let narrow = entries.iter().map(|entry| {
-        let op = &entry.op;
-        let handler = &entry.handler;
-        quote!(t[Opcode::#op as usize] = #handler::<1> as DebugHandler;)
+    let TableInput { wide, ret, entries } = parse_macro_input!(input as TableInput);
+    let wide = wide.expect("loop_call_table requires `wide => <path>,`");
+    let narrow = entries.iter().map(|e| {
+        let op = &e.op;
+        let func = format_ident!("match_{}", e.func);
+        quote!(t[Opcode::#op as usize] = handler::#func::<1> as DebugHandler;)
     });
-    let wide = entries.iter().map(|entry| {
-        let op = &entry.op;
-        let handler = &entry.handler;
-        quote!(t[Opcode::#op as usize] = #handler::<2> as DebugHandler;)
+    let wide_arms = entries.iter().map(|e| {
+        let op = &e.op;
+        let func = format_ident!("match_{}", e.func);
+        quote!(t[Opcode::#op as usize] = handler::#func::<2> as DebugHandler;)
     });
     quote! {
         #[rustfmt::skip]
         const fn __loop_call_narrow() -> [DebugHandler; 256] {
             let mut t = [debug_trap::<1> as DebugHandler; 256];
+            t[Opcode::Wide as usize] = #wide::<1> as DebugHandler;
+            t[Opcode::Return as usize] = #ret::<1> as DebugHandler;
             #(#narrow)*
             t
         }
@@ -61,7 +126,9 @@ pub fn loop_call_table(input: TokenStream) -> TokenStream {
         #[rustfmt::skip]
         const fn __loop_call_wide() -> [DebugHandler; 256] {
             let mut t = [debug_trap::<2> as DebugHandler; 256];
-            #(#wide)*
+            t[Opcode::Wide as usize] = #wide::<2> as DebugHandler;
+            t[Opcode::Return as usize] = #ret::<2> as DebugHandler;
+            #(#wide_arms)*
             t
         }
 
@@ -71,84 +138,51 @@ pub fn loop_call_table(input: TokenStream) -> TokenStream {
     .into()
 }
 
-struct TableEntry {
-    op: syn::Ident,
-    handler: syn::Path,
-}
-
-impl syn::parse::Parse for TableEntry {
-    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
-        let op = input.parse()?;
-        input.parse::<Token![=>]>()?;
-        let handler = input.parse()?;
-        Ok(Self { op, handler })
-    }
-}
-
-/// `match_step!(Load => handler::match_op_load::<STRIDE>, ...)`
 pub fn match_step(input: TokenStream) -> TokenStream {
-    let entries =
-        parse_macro_input!(input with Punctuated::<StepEntry, Token![,]>::parse_terminated);
-    let arms = entries.iter().map(|entry| {
-        let op = &entry.op;
-        match &entry.kind {
-            StepKind::Plain(handler) => {
-                quote!(Opcode::#op => #handler(*ip, *regs, acc, ctx, roots),)
-            }
-            StepKind::Regs(handler) => quote! {
+    let TableInput { ret, entries, .. } = parse_macro_input!(input as TableInput);
+    let arms = entries.iter().map(|e| {
+        let op = &e.op;
+        let func = format_ident!("match_{}", e.func);
+        if e.reload_regs {
+            quote! {
                 Opcode::#op => {
-                    let next = #handler(*ip, *regs, acc, ctx, roots);
+                    let next = handler::#func::<STRIDE>(*ip, *regs, acc, ctx, roots);
                     *regs = ctx.regs();
                     *frame_base = ctx.frame_base();
                     next
                 }
-            },
-            StepKind::Wide => quote! {
+            }
+        } else {
+            quote!(Opcode::#op => handler::#func::<STRIDE>(*ip, *regs, acc, ctx, roots),)
+        }
+    });
+    quote! {
+        #[inline(always)]
+        fn step<'h, const STRIDE: usize>(
+            ctx: &mut Ctx<'h>,
+            ip: &mut *const u8,
+            regs: &mut Regs,
+            acc: &mut Acc,
+            frame_base: &mut usize,
+            roots: RootsArg<'h>,
+        ) {
+            let op = unsafe {
+                Opcode::from_byte_unchecked(*(*ip).add(if STRIDE == 2 { 1 } else { 0 }))
+            };
+            *ip = match op {
                 Opcode::Wide => {
                     step::<2>(ctx, ip, regs, acc, frame_base, roots);
                     *ip
                 }
-            },
+                Opcode::Return => {
+                    let next = #ret::<STRIDE>(*ip, *regs, acc, ctx, roots);
+                    *regs = ctx.regs();
+                    *frame_base = ctx.frame_base();
+                    next
+                }
+                #(#arms)*
+            };
         }
-    });
-    quote! {
-        *ip = match op {
-            #(#arms)*
-        };
     }
     .into()
-}
-
-struct StepEntry {
-    op: syn::Ident,
-    kind: StepKind,
-}
-
-enum StepKind {
-    Plain(syn::Expr),
-    Regs(syn::Expr),
-    Wide,
-}
-
-impl syn::parse::Parse for StepEntry {
-    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
-        let op = input.parse()?;
-        input.parse::<Token![=>]>()?;
-        let kind = if input.peek(syn::Ident) {
-            let fork = input.fork();
-            let marker: syn::Ident = fork.parse()?;
-            if marker == "regs" {
-                input.parse::<syn::Ident>()?;
-                StepKind::Regs(input.parse()?)
-            } else if marker == "wide" {
-                input.parse::<syn::Ident>()?;
-                StepKind::Wide
-            } else {
-                StepKind::Plain(input.parse()?)
-            }
-        } else {
-            StepKind::Plain(input.parse()?)
-        };
-        Ok(Self { op, kind })
-    }
 }

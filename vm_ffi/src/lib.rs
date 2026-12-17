@@ -4,6 +4,7 @@ mod callback;
 mod error;
 mod library;
 pub mod memory;
+pub mod objects;
 mod platform;
 mod ty;
 mod values;
@@ -11,21 +12,28 @@ mod values;
 pub use call::{CallSlot, ValueRead};
 pub use error::{FfiError, FfiResult};
 pub use memory::FfiMemory;
+pub use objects::{
+    CValue, CValueFlags, CValueInit, ForeignLibrary, ForeignLibraryInit, TypeFields, TypeFlags,
+    TypeInfo, TypeInfoInit,
+};
 pub use platform::FfiPlatform;
 pub use ty::{Abi, TypeError, TypeId, TypeKind, TypeRegistry};
 
-use crate::{
-    AccessorInfoInit, CValue, DenseString, EdgeVisitable, FixedArray, FixedArrayInit, GcSlot,
-    Handle, HandleScope, Heap, HeapRef, MapInit, MapKind, NativeIndex, Object, SharedVM, SlotFlags,
-    Smi, TypeFlags, TypeInfo, TypeInfoInit, VM, Visitor,
-};
 use libffi::middle::{Cif, Type};
-use std::sync::Mutex;
-use std::sync::Weak;
+use std::sync::{Mutex, Weak};
+use vm_core::{
+    AccessorInfoInit, DenseString, EdgeVisitable, FixedArray, FixedArrayInit, GcSlot, Handle,
+    HandleScope, Heap, HeapRef, Map, MapInit, MapKind, NativeIndex, Object, Runtime, RuntimeId,
+    SetupError, SharedVM, SlotFlags, Smi, VM, Visitor,
+};
 
 pub struct FfiTypes {
     slots: [GcSlot<Option<TypeInfo>>; TypeKind::BUILTIN_COUNT],
 }
+
+// Safety: populated once during VM setup before sharing, then read-only and GC-visited.
+unsafe impl Send for FfiTypes {}
+unsafe impl Sync for FfiTypes {}
 
 impl Default for FfiTypes {
     fn default() -> Self {
@@ -56,59 +64,91 @@ impl EdgeVisitable for FfiTypes {
     }
 }
 
-/// A guest callback registered with C: the guarded entry libffi points at.
 pub struct ClosureEntry {
-    /// The parameter array of the function type the callback was made from.
     pub params: GcSlot<FixedArray<TypeInfo>>,
-    /// Always present: `void` is a `Void` type, not `None`.
     pub result: GcSlot<TypeInfo>,
-    /// Result bytes to zero before the guest runs; 0 for `void`.
+    /// Result bytes to zero before invoking the callback (0 for `void`).
     pub result_size: usize,
     pub callback: GcSlot<Object>,
 }
 
-/// The `userdata` libffi hands to the trampoline.
-///
-/// Borrowing the leaked entry through this wrapper yields a `'static`
-/// reference, so the entry's root slots can be used as handles directly.
-/// The weak VM lets a callback invoked on a C-owned thread attach a fresh
-/// guest thread without keeping the VM alive through the leak.
+/// Libffi closure userdata; `vm` is weak so leaked entries do not keep the VM alive.
 pub struct EntryPtr {
     pub entry: &'static ClosureEntry,
     pub vm: Weak<SharedVM>,
 }
 
-/// A live libffi closure plus its GC-visible entry.
 struct ClosureSlot {
     entry: &'static ClosureEntry,
-    /// Kept alive for the process; the code pointer above points into it.
     _closure: Box<libffi::middle::Closure<'static>>,
 }
 
-// Safety: the raw pointers are only used while the VM is alive and the FFI
-// state is shared between threads; libffi closures are immutable once created.
+// Safety: libffi closures are immutable once created and entries stay valid for the VM lifetime.
 unsafe impl Send for ClosureSlot {}
 unsafe impl Sync for ClosureSlot {}
 
-/// C FFI state shared by every runtime: the type table, call plans and
-/// guest callbacks.
 pub struct FfiState {
     types: TypeRegistry,
-    /// Native getter/setter for per-type field accessors;
+    foreign_library_map: GcSlot<Option<Map>>,
+    c_function_map: GcSlot<Option<Map>>,
+    c_value_map: GcSlot<Option<Map>>,
     accessors: (NativeIndex, NativeIndex),
-    /// The reentrant C-function trampoline and its leaf twin.
     trampoline: NativeIndex,
     leaf_trampoline: NativeIndex,
-    /// Enum helper methods installed on each enum prototype.
     enum_value: NativeIndex,
     enum_from_value: NativeIndex,
-    /// Guest callbacks and the libffi closures that call them.
     closures: Mutex<Vec<ClosureSlot>>,
 }
 
+impl Runtime for FfiState {
+    const ID: RuntimeId = RuntimeId(3);
+
+    fn setup(vm: &mut VM, state: &mut Self) -> Result<(), SetupError> {
+        state.install_bindings(vm)
+    }
+}
+
 impl FfiState {
+    #[inline(always)]
+    pub fn of(vm: &VM) -> &Self {
+        vm.runtime::<Self>()
+    }
+
     pub fn types(&self) -> &TypeRegistry {
         &self.types
+    }
+
+    #[inline]
+    pub fn foreign_library_map<'h>(&self, heap: &'h Heap) -> HeapRef<'h, Map> {
+        self.foreign_library_map
+            .get(heap)
+            .expect("FFI maps are installed during setup")
+    }
+
+    #[inline]
+    pub fn c_function_map<'h>(&self, heap: &'h Heap) -> HeapRef<'h, Map> {
+        self.c_function_map
+            .get(heap)
+            .expect("FFI maps are installed during setup")
+    }
+
+    #[inline]
+    pub fn c_value_map<'h>(&self, heap: &'h Heap) -> HeapRef<'h, Map> {
+        self.c_value_map
+            .get(heap)
+            .expect("FFI maps are installed during setup")
+    }
+
+    #[inline]
+    pub fn c_type_map<'h>(&self, heap: &'h Heap) -> HeapRef<'h, Map> {
+        self.types.c_type_map(heap)
+    }
+
+    #[inline]
+    pub fn builtin_type<'h>(&self, heap: &'h Heap, id: TypeId) -> HeapRef<'h, TypeInfo> {
+        self.types
+            .get(heap, id)
+            .expect("C FFI builtins are installed during VM setup")
     }
 
     pub fn register_closure(
@@ -125,7 +165,6 @@ impl FfiState {
             });
     }
 
-    /// Set the FFI natives; run once during install.
     pub fn set_natives(
         &mut self,
         trampoline: NativeIndex,
@@ -152,12 +191,51 @@ impl FfiState {
     }
 
     pub fn install(&self, heap: &mut Heap, scope: &HandleScope<'_>) {
+        let null = heap.known().null.get_handle(heap, scope).erase();
+        let function_prototype = heap
+            .known()
+            .function_prototype
+            .get_handle(heap, scope)
+            .erase();
+
+        let foreign_library_map = heap.alloc_handle(
+            scope,
+            MapInit::for_type::<ForeignLibrary>(MapKind::EXTENDABLE, &[], null),
+        );
+        self.foreign_library_map
+            .init_some(foreign_library_map.get(heap));
+
+        let c_function_map = heap.alloc_handle(
+            scope,
+            MapInit::for_type::<CValue>(
+                MapKind::OBJECT_SUBTYPE
+                    .union(MapKind::CALLABLE)
+                    .union(MapKind::CUSTOM_CALLABLE),
+                &[],
+                function_prototype,
+            ),
+        );
+        self.c_function_map.init_some(c_function_map.get(heap));
+
+        let c_type_map = heap.alloc_handle(
+            scope,
+            MapInit::for_type::<TypeInfo>(MapKind::NONE, &[], null),
+        );
+        self.types.init_type_map(c_type_map.get(heap));
+
+        let c_value_map = heap.alloc_handle(
+            scope,
+            MapInit::for_type::<CValue>(MapKind::OBJECT_SUBTYPE, &[], null),
+        );
+        self.c_value_map.init_some(c_value_map.get(heap));
+
         for index in 0..TypeKind::BUILTIN_COUNT {
             let kind = TypeKind::from_u8(index as u8);
             let (size, align) = kind.builtin_layout();
             let ty = heap.alloc_handle(
                 scope,
                 TypeInfoInit {
+                    map: c_type_map,
                     kind,
                     id: TypeId::from_i64(index as i64),
                     size,
@@ -173,9 +251,8 @@ impl FfiState {
                     cif: 0,
                 },
             );
-            heap.known()
-                .ffi_types
-                .set(TypeId::from_i64(index as i64), ty.get(heap));
+            self.types
+                .set_builtin(TypeId::from_i64(index as i64), ty.get(heap));
         }
     }
 
@@ -192,7 +269,6 @@ impl FfiState {
         Ok(ty)
     }
 
-    /// Build the per-type map with one native accessor per named field.
     fn ensure_value_map(&self, heap: &mut Heap, scope: &HandleScope<'_>, ty: &Handle<TypeInfo>) {
         let (kind, fields, already) = {
             let info = ty.get(heap);
@@ -259,7 +335,7 @@ impl FfiState {
         }
 
         let prototype = {
-            let map = heap.known().c_value_map.get(heap);
+            let map = self.c_value_map(heap);
             scope.handle(map.prototype.get_acquire(heap))
         };
         let map = heap.alloc_handle(
@@ -278,6 +354,9 @@ impl Default for FfiState {
     fn default() -> Self {
         Self {
             types: TypeRegistry::new(),
+            foreign_library_map: unsafe { GcSlot::new_none() },
+            c_function_map: unsafe { GcSlot::new_none() },
+            c_value_map: unsafe { GcSlot::new_none() },
             accessors: (NativeIndex(0), NativeIndex(0)),
             trampoline: NativeIndex(0),
             leaf_trampoline: NativeIndex(0),
@@ -291,6 +370,9 @@ impl Default for FfiState {
 impl EdgeVisitable for FfiState {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
         self.types.visit_edges(visitor);
+        visitor.visit(self.foreign_library_map.as_raw());
+        visitor.visit(self.c_function_map.as_raw());
+        visitor.visit(self.c_value_map.as_raw());
         let closures = self.closures.lock().expect("ffi closures poisoned");
         for slot in closures.iter() {
             visitor.visit(slot.entry.params.as_raw());
@@ -308,50 +390,33 @@ impl std::fmt::Debug for FfiState {
     }
 }
 
-/// How one parameter is packed for a call.
-///
-/// Scalars keep their [`TypeKind`]; the rest are the decisions the type cannot
-/// express: how a pointer is marshalled, and whether the argument is passed by
-/// address.
 #[derive(Clone, Copy, Debug)]
 pub enum ParamKind {
-    /// Passed by value: never `Pointer`, `Struct`, `Union`, `Array`, `Void` or
-    /// `Function`.
     Scalar(TypeKind),
-    /// `char *`: accepts strings, byte arrays and matching pointers.
     CharPointer,
-    /// `char16_t *`: accepts strings and matching pointers.
     Char16Pointer,
-    /// Any pointer (`void *`, or a pointee the caller cannot get wrong).
     PointerAny,
-    /// A pointer whose pointee type must match this id.
     PointerTo(TypeId),
-    /// A struct/union/array passed by value: the argument is its address.
     Aggregate(TypeId),
-    /// An enum passed as its underlying integer, with atom translation.
     Enum(TypeId),
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct ParamPlan {
     pub kind: ParamKind,
-    /// Offset of the scalar slot in the call buffer; unused for aggregates.
+    /// Scalar slot byte offset in the call buffer (unused for aggregates).
     pub offset: usize,
 }
 
-/// A prepared libffi signature.
 pub struct CallPlan {
     pub cif: Cif,
-    /// Parameter lowering, computed once when the function type is created.
     pub params: Vec<ParamPlan>,
     pub result_void: bool,
-    /// Bytes needed for the scalar argument slots and the result slot.
     pub buffer_len: usize,
     pub result_offset: usize,
 }
 
-// Safety: an `ffi_cif` is built once and is read-only during `ffi_call`;
-// libffi does not mutate a prepared cif while calls are in flight.
+// Safety: a prepared `ffi_cif` is immutable during `ffi_call`.
 unsafe impl Send for CallPlan {}
 unsafe impl Sync for CallPlan {}
 
@@ -403,7 +468,6 @@ impl CallPlan {
 }
 
 impl CallPlan {
-    /// Build the cif of a function type, lowering its parameters and result.
     pub fn cif_for_signature(heap: &Heap, signature: HeapRef<'_, TypeInfo>) -> FfiResult<Cif> {
         let params = signature
             .params(heap)
@@ -424,9 +488,7 @@ impl CallPlan {
         Ok(build_cif(lowered, params.len(), lowered_result, variadic))
     }
 
-    /// Whether a call to this function type can invoke guest code (a callback
-    /// passed directly or inside a pointer/aggregate). Variadic signatures are
-    /// conservatively reentrant.
+    /// True if a call may invoke a guest callback (variadics are conservative).
     pub fn signature_may_reenter(heap: &Heap, signature: HeapRef<'_, TypeInfo>) -> bool {
         if signature.is_variadic() {
             return true;
@@ -456,7 +518,6 @@ impl CallPlan {
     }
 }
 
-/// Build the cif for a lowered signature.
 fn build_cif(lowered: Vec<Type>, fixed: usize, result: Type, variadic: bool) -> Cif {
     if variadic {
         Cif::new_variadic(lowered, fixed, result)
@@ -482,9 +543,7 @@ fn type_has_function(heap: &Heap, ty: HeapRef<'_, TypeInfo>) -> bool {
 }
 
 fn lower(heap: &Heap, ty: HeapRef<'_, TypeInfo>) -> FfiResult<Type> {
-    // libffi cannot represent a zero-size aggregate, and C gives zero-size
-    // objects no by-value ABI: a zero-length array is only usable as a struct
-    // field, where it contributes no bytes and is not part of the ABI shape.
+    // libffi has no zero-size aggregate ABI.
     if matches!(
         ty.kind(),
         TypeKind::Struct | TypeKind::Union | TypeKind::Array
@@ -520,13 +579,12 @@ fn lower(heap: &Heap, ty: HeapRef<'_, TypeInfo>) -> FfiResult<Type> {
             }
             Type::structure(elements)
         }
-        // libffi has no array node: a fixed array is a struct of elements.
+        // libffi has no array node; model fixed arrays as structs of elements.
         TypeKind::Array => {
             let element = ty.element(heap).ok_or(FfiError::UnsupportedType(ty.id()))?;
             let lowered = lower(heap, element)?;
             Type::structure((0..ty.len()).map(|_| lowered.clone()))
         }
-        // libffi has no union node.
         TypeKind::Enum => {
             let base = ty.element(heap).ok_or(FfiError::UnsupportedType(ty.id()))?;
             return lower(heap, base);

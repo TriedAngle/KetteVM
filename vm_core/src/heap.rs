@@ -88,6 +88,13 @@ impl<T: GcType> GcSlot<T> {
         self.cell.store_atomic(raw.to_bits(), order);
     }
 
+    /// Initialize a fresh slot by copying the raw tagged word from another slot of the same type.
+    #[inline(always)]
+    pub fn init_from(&self, src: &Self) {
+        self.cell
+            .store_atomic(src.cell.load_atomic(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
     #[inline(always)]
     pub fn write_init<const YOUNG: bool>(
         &self,
@@ -110,7 +117,12 @@ impl<T: GcType> GcSlot<T> {
         self.cell.store_atomic(raw.to_bits(), Ordering::Relaxed);
     }
 
-    pub fn swap<'h>(&self, heap: &'h Heap, host: impl WriteHost, value: T::Anchored<'_>) -> T::Anchored<'h> {
+    pub fn swap<'h>(
+        &self,
+        heap: &'h Heap,
+        host: impl WriteHost,
+        value: T::Anchored<'_>,
+    ) -> T::Anchored<'h> {
         let raw = T::encode(value, heap);
         if let Some(word) = T::barrier_word(raw) {
             heap.write_barrier_raw(host.host_word(), &self.cell, word);
@@ -163,7 +175,9 @@ impl<T: Rootable> GcSlot<T> {
     #[inline(always)]
     pub fn get_value<'h>(&self, _heap: &'h Heap) -> Value<'h> {
         unsafe {
-            Value::from_raw_unchecked(RawValue::from_bits(self.cell.load_atomic(Ordering::Relaxed)))
+            Value::from_raw_unchecked(RawValue::from_bits(
+                self.cell.load_atomic(Ordering::Relaxed),
+            ))
         }
     }
 
@@ -210,8 +224,10 @@ impl<T: GcObject> GcSlot<Option<T>> {
 impl GcSlot<Smi> {
     #[inline]
     pub fn to_smi(&self) -> Smi {
-        Smi::decode(RawValue::from_bits(self.cell.load_atomic(Ordering::Relaxed)))
-            .expect("GcSlot<Smi> invariant violated")
+        Smi::decode(RawValue::from_bits(
+            self.cell.load_atomic(Ordering::Relaxed),
+        ))
+        .expect("GcSlot<Smi> invariant violated")
     }
 
     #[inline(always)]

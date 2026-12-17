@@ -185,9 +185,6 @@ impl InlineCache {
         None
     }
 
-    /// Leaf-safe load IC probe for the inline fast cases (own `Field`,
-    /// `ArrayLength`, and guarded prototype `DataHandler::Field` across mono
-    /// and up to 4 polymorphic entries). Never makes an out-of-line call.
     #[inline(always)]
     pub fn probe_load_fast<'h>(
         heap: &'h Heap,
@@ -200,7 +197,7 @@ impl InlineCache {
             return None;
         };
         let map = any.map(heap);
-        let handler = find_load_handler_inline(heap, roots, site, map).ok()?;
+        let handler = find_handler_inline(heap, roots, site, map)?;
         try_load_fast_handler(heap, any, map, handler)
     }
 
@@ -214,10 +211,8 @@ impl InlineCache {
             return LoadProbe::Miss;
         };
         let map = any.map(heap);
-        let handler = match find_load_handler_inline(heap, heap.known(), site, map) {
-            Ok(handler) => handler,
-            Err(Some(pairs)) => return probe_load_poly_tail(heap, pairs, map, any),
-            Err(None) => return LoadProbe::Miss,
+        let Some(handler) = find_handler_inline(heap, heap.known(), site, map) else {
+            return LoadProbe::Miss;
         };
         if let Some(value) = try_load_fast_handler(heap, any, map, handler) {
             return LoadProbe::Value(value);
@@ -344,6 +339,7 @@ impl InlineCache {
     #[inline(always)]
     pub fn probe_store_fast<'h>(
         heap: &'h Heap,
+        roots: &WellKnown,
         site: Site<HeapRef<'h, FeedbackVector>>,
         receiver: Value<'h>,
         value: Value<'h>,
@@ -351,37 +347,11 @@ impl InlineCache {
         let Some(any) = receiver.as_heap_object() else {
             return false;
         };
-        let map = any.map(heap);
-        let state = site.vector.read_site(heap, site.slot);
-        let handler = if state.is_weak_ref_to(map) {
-            site.vector.read_site(heap, site.slot + 1)
-        } else if state.is_weak_ptr() {
+        let Some(handler) = find_handler_inline(heap, roots, site, any.map(heap)) else {
             return false;
-        } else {
-            let Some(pairs) = state
-                .as_strong()
-                .and_then(|s| s.get_as::<WeakFixedArray>(heap))
-            else {
-                return false;
-            };
-            let len = pairs.len();
-            if len >= 2 && pairs.get(heap, 0).is_weak_ref_to(map) {
-                pairs.get(heap, 1)
-            } else if len >= 4 && pairs.get(heap, 2).is_weak_ref_to(map) {
-                pairs.get(heap, 3)
-            } else if len > 4 {
-                return probe_store_fast_poly_tail(heap, pairs, map, any, value);
-            } else {
-                return false;
-            }
         };
-        if let Some(v) = handler.to_i64() {
-            if (v & 0xff) == HandlerKind::Field as i64 {
-                let recv = unsafe { any.cast_unchecked::<Object>() };
-                recv.slots(heap).set(heap, (v >> 8) as usize, value);
-                return true;
-            }
-            return false;
+        if let Some(hit) = try_store_field(heap, any, value, handler) {
+            return hit;
         }
         probe_store_fast_transition(heap, any, value, handler)
     }
@@ -400,47 +370,15 @@ impl InlineCache {
         let Some(handler) = site.vector.probe_handler(heap, site.slot, any.map(heap)) else {
             return StoreProbe::Miss;
         };
-        if let Some(v) = handler.to_i64() {
-            if (v & 0xff) == HandlerKind::Field as i64 {
-                let recv = unsafe { any.cast_unchecked::<Object>() };
-                recv.slots(heap).set(heap, (v >> 8) as usize, value);
-                return StoreProbe::Done;
-            }
-            return StoreProbe::Miss;
-        }
-        if handler.is_weak_ptr() {
-            let Some(strong) = handler.as_strong() else {
-                return StoreProbe::Miss;
+        if let Some(hit) = try_store_field(heap, any, value, handler) {
+            return if hit {
+                StoreProbe::Done
+            } else {
+                StoreProbe::Miss
             };
-            if let Some(target) = strong.get_as::<Map>(heap) {
-                let (kind, keyed_name) = match op {
-                    StoreOp::Named(kind) => (kind, None),
-                    StoreOp::Keyed { kind, name } => (kind, Some(name)),
-                };
-                if kind == StoreKind::Set && !target.is_prototype_validity_cell_valid(heap) {
-                    return StoreProbe::Miss;
-                }
-                if let Some(name) = keyed_name {
-                    let count = target.descriptor_count();
-                    if count == 0 || target.descriptor(count - 1).name(heap) != name {
-                        return StoreProbe::Miss;
-                    }
-                }
-                let Some(offset) = target.value_slot_count().checked_sub(1) else {
-                    return StoreProbe::Miss;
-                };
-                let resolved = Resolved {
-                    target,
-                    slots: Slots::Store { offset },
-                };
-                let recv = unsafe { any.cast_unchecked::<Object>() };
-                return if resolved.try_apply(heap, recv, Some(value), MapKind::NONE) {
-                    StoreProbe::Done
-                } else {
-                    StoreProbe::GrowTransition { target, offset }
-                };
-            }
-            return probe_store_cold(heap, handler, mode);
+        }
+        if let Some(probe) = try_store_transition(heap, any, value, handler, op) {
+            return probe;
         }
         probe_store_cold(heap, handler, mode)
     }
@@ -659,13 +597,7 @@ impl InlineCache {
             let allow_oob = (index >= obj.length() || hole_miss)
                 && Prototype::chain_has_no_elements(heap, map.get(heap))
                 && Prototype::attach_chain_cell(heap, scope, map);
-            let mut payload = ElemFlags::empty();
-            if holey {
-                payload |= ElemFlags::HOLEY;
-            }
-            if allow_oob {
-                payload |= ElemFlags::CLEAN;
-            }
+            let payload = elem_flags(holey, allow_oob, false);
             Handler::Smi(HandlerKind::Element.encode(payload.bits()))
         } else {
             return;
@@ -735,16 +667,7 @@ impl InlineCache {
         let holey = map.get(heap).kind().is_holey();
         let clean = Prototype::chain_has_no_elements(heap, map.get(heap))
             && Prototype::attach_chain_cell(heap, scope, map);
-        let mut payload = ElemFlags::empty();
-        if holey {
-            payload |= ElemFlags::HOLEY;
-        }
-        if clean {
-            payload |= ElemFlags::CLEAN;
-            if grew {
-                payload |= ElemFlags::STORE_GROW;
-            }
-        }
+        let payload = elem_flags(holey, clean, clean && grew);
         let handler = Handler::Smi(HandlerKind::ElementStore.encode(payload.bits()));
         update_site(heap, scope, site, &map, &handler);
     }
@@ -837,47 +760,116 @@ impl InlineCache {
 }
 
 #[inline(always)]
-fn find_load_handler_inline<'h>(
+fn elem_flags(holey: bool, clean: bool, grow: bool) -> ElemFlags {
+    let mut flags = ElemFlags::empty();
+    if holey {
+        flags |= ElemFlags::HOLEY;
+    }
+    if clean {
+        flags |= ElemFlags::CLEAN;
+    }
+    if grow {
+        flags |= ElemFlags::STORE_GROW;
+    }
+    flags
+}
+
+#[inline(always)]
+fn find_handler_inline<'h>(
     heap: &'h Heap,
     roots: &WellKnown,
     site: Site<HeapRef<'h, FeedbackVector>>,
     map: HeapRef<'h, Map>,
-) -> Result<MaybeWeakVal<'h, Dynamic>, Option<HeapRef<'h, WeakFixedArray>>> {
+) -> Option<MaybeWeakVal<'h, Dynamic>> {
     let state = site.vector.read_site(heap, site.slot);
     if state.is_weak_ref_to(map) {
-        return Ok(site.vector.read_site(heap, site.slot + 1));
+        return Some(site.vector.read_site(heap, site.slot + 1));
     }
+    core::hint::cold_path();
     if state.is_weak_ptr() {
-        return Err(None);
+        return None;
     }
-    let Some(strong) = state.as_strong() else {
-        return Err(None);
-    };
+    let strong = state.as_strong()?;
     if strong == roots.the_hole.get_value(heap)
         || strong == roots.megamorphic_symbol.get_value(heap)
     {
-        return Err(None);
+        return None;
     }
-    let Some(obj) = strong.as_heap_object() else {
-        return Err(None);
-    };
+    let obj = strong.as_heap_object()?;
     debug_assert!(obj.is::<WeakFixedArray>(heap));
-    // Safety: a strong non-hole, non-megamorphic load-site state is always a `WeakFixedArray`.
+    // Safety: a strong non-hole, non-megamorphic site state is always a `WeakFixedArray`.
     let pairs = unsafe { obj.cast_unchecked::<WeakFixedArray>() };
     let len = pairs.len();
+    debug_assert!(len <= 2 * MAX_POLYMORPHIC_ENTRIES);
     if len >= 2 && pairs.get(heap, 0).is_weak_ref_to(map) {
-        Ok(pairs.get(heap, 1))
+        Some(pairs.get(heap, 1))
     } else if len >= 4 && pairs.get(heap, 2).is_weak_ref_to(map) {
-        Ok(pairs.get(heap, 3))
+        Some(pairs.get(heap, 3))
     } else if len >= 6 && pairs.get(heap, 4).is_weak_ref_to(map) {
-        Ok(pairs.get(heap, 5))
+        Some(pairs.get(heap, 5))
     } else if len >= 8 && pairs.get(heap, 6).is_weak_ref_to(map) {
-        Ok(pairs.get(heap, 7))
-    } else if len > 8 {
-        Err(Some(pairs))
+        Some(pairs.get(heap, 7))
     } else {
-        Err(None)
+        None
     }
+}
+
+#[inline(always)]
+fn try_store_field<'h>(
+    heap: &'h Heap,
+    any: HeapRef<'h, HeapObject>,
+    value: Value<'h>,
+    handler: MaybeWeakVal<'h, Dynamic>,
+) -> Option<bool> {
+    let v = handler.to_i64()?;
+    if (v & 0xff) == HandlerKind::Field as i64 {
+        let recv = unsafe { any.cast_unchecked::<Object>() };
+        recv.slots(heap).set(heap, (v >> 8) as usize, value);
+        return Some(true);
+    }
+    Some(false)
+}
+
+#[inline(always)]
+fn try_store_transition<'h>(
+    heap: &'h Heap,
+    any: HeapRef<'h, HeapObject>,
+    value: Value<'h>,
+    handler: MaybeWeakVal<'h, Dynamic>,
+    op: StoreOp<'h>,
+) -> Option<StoreProbe<'h>> {
+    if !handler.is_weak_ptr() {
+        return None;
+    }
+    let target = handler.as_strong()?.get_as::<Map>(heap)?;
+    let (kind, keyed_name) = match op {
+        StoreOp::Named(kind) => (kind, None),
+        StoreOp::Keyed { kind, name } => (kind, Some(name)),
+    };
+    if kind == StoreKind::Set && !target.is_prototype_validity_cell_valid(heap) {
+        return Some(StoreProbe::Miss);
+    }
+    if let Some(name) = keyed_name {
+        let count = target.descriptor_count();
+        if count == 0 || target.descriptor(count - 1).name(heap) != name {
+            return Some(StoreProbe::Miss);
+        }
+    }
+    let Some(offset) = target.value_slot_count().checked_sub(1) else {
+        return Some(StoreProbe::Miss);
+    };
+    let resolved = Resolved {
+        target,
+        slots: Slots::Store { offset },
+    };
+    let recv = unsafe { any.cast_unchecked::<Object>() };
+    Some(
+        if resolved.try_apply(heap, recv, Some(value), MapKind::NONE) {
+            StoreProbe::Done
+        } else {
+            StoreProbe::GrowTransition { target, offset }
+        },
+    )
 }
 
 #[inline(always)]
@@ -925,78 +917,16 @@ fn try_load_fast_handler<'h>(
 
 #[cold]
 #[inline(never)]
-fn probe_load_poly_tail<'h>(
-    heap: &'h Heap,
-    pairs: HeapRef<'h, WeakFixedArray>,
-    map: HeapRef<'h, Map>,
-    obj: HeapRef<'h, HeapObject>,
-) -> LoadProbe<'h> {
-    let len = pairs.len();
-    let mut i = 8;
-    while i + 1 < len {
-        if pairs.get(heap, i).is_weak_ref_to(map) {
-            return apply_load_handler(heap, obj, pairs.get(heap, i + 1));
-        }
-        i += 2;
-    }
-    LoadProbe::Miss
-}
-
-#[cold]
-#[inline(never)]
-fn probe_store_fast_poly_tail<'h>(
-    heap: &'h Heap,
-    pairs: HeapRef<'h, WeakFixedArray>,
-    map: HeapRef<'h, Map>,
-    any: HeapRef<'h, HeapObject>,
-    value: Value<'h>,
-) -> bool {
-    let len = pairs.len();
-    let mut i = 4;
-    while i + 1 < len {
-        if pairs.get(heap, i).is_weak_ref_to(map) {
-            let handler = pairs.get(heap, i + 1);
-            if let Some(v) = handler.to_i64() {
-                if (v & 0xff) == HandlerKind::Field as i64 {
-                    let recv = unsafe { any.cast_unchecked::<Object>() };
-                    recv.slots(heap).set(heap, (v >> 8) as usize, value);
-                    return true;
-                }
-                return false;
-            }
-            return probe_store_fast_transition(heap, any, value, handler);
-        }
-        i += 2;
-    }
-    false
-}
-
-#[cold]
-#[inline(never)]
 fn probe_store_fast_transition<'h>(
     heap: &'h Heap,
     any: HeapRef<'h, HeapObject>,
     value: Value<'h>,
     handler: MaybeWeakVal<'h, Dynamic>,
 ) -> bool {
-    if !handler.is_weak_ptr() {
-        return false;
-    }
-    let Some(target) = handler.as_strong().and_then(|s| s.get_as::<Map>(heap)) else {
-        return false;
-    };
-    if !target.is_prototype_validity_cell_valid(heap) {
-        return false;
-    }
-    let Some(offset) = target.value_slot_count().checked_sub(1) else {
-        return false;
-    };
-    let resolved = Resolved {
-        target,
-        slots: Slots::Store { offset },
-    };
-    let recv = unsafe { any.cast_unchecked::<Object>() };
-    resolved.try_apply(heap, recv, Some(value), MapKind::NONE)
+    matches!(
+        try_store_transition(heap, any, value, handler, StoreOp::Named(StoreKind::Set)),
+        Some(StoreProbe::Done)
+    )
 }
 
 #[cold]
@@ -1118,14 +1048,16 @@ fn apply_load_handler<'h>(
 ) -> LoadProbe<'h> {
     if !handler.is_ptr() {
         return match HandlerKind::decode(handler) {
-            Some((HandlerKind::Field, payload)) => {
-                let obj = unsafe { receiver.cast_unchecked::<Object>() };
-                LoadProbe::Value(obj.slot(heap, payload as usize).get(heap))
-            }
-            Some((HandlerKind::ArrayLength, _)) => {
-                let obj = unsafe { receiver.cast_unchecked::<Object>() };
-                LoadProbe::Value(obj.length.get_value(heap))
-            }
+            Some((HandlerKind::Field, payload)) => receiver
+                .cast::<Object>(heap)
+                .map_or(LoadProbe::Miss, |obj| {
+                    LoadProbe::Value(obj.slot(heap, payload as usize).get(heap))
+                }),
+            Some((HandlerKind::ArrayLength, _)) => receiver
+                .cast::<Object>(heap)
+                .map_or(LoadProbe::Miss, |obj| {
+                    LoadProbe::Value(obj.length.get_value(heap))
+                }),
             Some((HandlerKind::NonExistent, _)) => LoadProbe::NotFound,
             _ => LoadProbe::Miss,
         };
@@ -1226,7 +1158,7 @@ fn update_site(
                     site.vector.get(heap).set_megamorphic(heap, site.slot);
                     return;
                 }
-                let new_len = 2 * (live + 1);
+                let new_len = 2 * (live + usize::from(!found));
                 let arr = heap.alloc_handle(scope, ClearedWeakArrayInit::<Dynamic>::new(new_len));
                 let arr_ref = arr.get(heap);
                 let pairs_t = pairs.get(heap);

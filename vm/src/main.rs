@@ -3,7 +3,7 @@ use mark_sweep::{MarkSweep, MarkSweepConfig};
 use std::{io::Write, path::Path};
 use vm::{
     DefaultInterpreter, Float, Heap, JSRuntime, KetteRuntime, Name, Object, Runtime, ScriptError,
-    Thread, VM, Value, VmCore, core_std,
+    Thread, VM, Value, VmCore, vm_ffi, vm_std,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,8 +84,10 @@ fn main() {
         .expect("failed to create heap")
         .add::<VmCore>()
         .expect("failed to install the VM core")
-        .with(core_std::install)
-        .expect("failed to install core std")
+        .with(vm_std::install)
+        .expect("failed to install vm std")
+        .add::<vm_ffi::FfiState>()
+        .expect("failed to install vm ffi")
         .add::<JSRuntime>()
         .expect("failed to install js runtime")
         .add::<KetteRuntime>()

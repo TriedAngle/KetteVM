@@ -5,13 +5,13 @@ use handler_derive::handler_loop_match as handler;
 #[cfg(feature = "fast")]
 use handler_derive::handler_tail_call as handler;
 use vm_core::{
-    AccessorInfo, AccessorPair, Args, Array, CallInfo, Compare, ContextInit, ContextObject,
-    Convert, DefineRequest, DenseString, Dynamic, Errors, Float, GetRequest, Handle, HandleScope,
-    Heap, HeapRef, Hint, Hit, HoleArrayInit, HostCtx, InlineCache, Key, LanguageMode, LoadProbe,
-    LoadRecord, Lookup, LookupMode, MissMode, Name, Object, ParentMode, PartialDescriptor,
-    PropertyDescriptor, Prototype, Proxy, ProxyObject, Realm, ScriptContextTable, SetApplied,
-    SetRequest, Site, SlotName, Smi, StoreKind, StoreOp, StoreProbe, StoreSemantics, StringRef,
-    ThreadState, Thrown, VM, Value, VmError, bail, extend_lifetime,
+    AccessorInfo, AccessorPair, Args, Array, CallInfo, Compare, ContextInit, Convert,
+    DefineRequest, DenseString, Dynamic, ErasedRuntimeState, Errors, FeedbackVector, Float,
+    GetRequest, Handle, HandleScope, Heap, Hint, Hit, HoleArrayInit, HostCtx, InlineCache, Key,
+    LanguageMode, LoadProbe, LoadRecord, Lookup, LookupMode, MissMode, Object, ParentMode,
+    PartialDescriptor, Proxy, ProxyObject, Realm, ScriptContextTable, SetApplied, SetRequest, Site,
+    SlotName, Smi, StoreKind, StoreOp, StoreProbe, StoreSemantics, StringRef, ThreadState, Thrown,
+    VM, Value, VmError, bail, extend_lifetime,
 };
 
 #[cfg(all(feature = "fast", feature = "star_fusion"))]
@@ -22,17 +22,46 @@ use crate::{Acc, Ctx};
 use crate::{Acc, Ctx, TableArg, throw_dispatch};
 #[cfg(feature = "fast")]
 use crate::{
-    acc, call_enter, dispatch, dispatch_frame, float, ip, next, pc, reenter, regs, set_acc,
-    set_acc_result, set_acc_smi, set_float, tail,
+    acc, call_enter, dispatch, dispatch_frame, enter_frame, float, ip, next, pc, reenter, regs,
+    set_acc, set_acc_result, set_acc_smi, set_float, tail, throw_at,
 };
 
+fn frame_feedback<'s>(
+    state: &ThreadState,
+    heap: &Heap,
+    scope: &'s HandleScope<'_>,
+    base: usize,
+) -> Option<Handle<'s, FeedbackVector>> {
+    state
+        .stack()
+        .frame_header(base)
+        .feedback(heap)
+        .map(|v| scope.handle(v))
+}
+
+fn frame_const_name<'s>(
+    state: &ThreadState,
+    heap: &Heap,
+    scope: &'s HandleScope<'_>,
+    base: usize,
+    idx: usize,
+) -> Handle<'s, SlotName> {
+    scope.handle(
+        state
+            .stack()
+            .frame_header(base)
+            .constants(heap)
+            .at(heap, idx)
+            .as_name(),
+    )
+}
+
 #[inline(always)]
-pub fn add_body<'a>(
+fn add_body<'a>(
     vm: &'a VM,
     heap: &'a mut Heap,
     state: &'a ThreadState,
     scope: &HandleScope<'_>,
-    roots: RootsArg<'_>,
     lhs: Handle<'_, Dynamic>,
     rhs: Handle<'_, Dynamic>,
 ) -> vm_core::Result<Value<'a>> {
@@ -51,7 +80,6 @@ pub fn add_body<'a>(
         let Some(b) = rhs.get(heap).to_number(heap) else {
             bail!(heap, state, VmError::CannotConvertToNumber);
         };
-        // IEEE `-0 + -0` yields +0; the spec demands -0
         let r = a + b;
         let r = if r == 0.0 && a.is_sign_negative() && b.is_sign_negative() {
             -0.0
@@ -62,11 +90,10 @@ pub fn add_body<'a>(
     }
 }
 
-pub fn bitwise_body<'a>(
+fn bitwise_body<'a>(
     vm: &'a VM,
     heap: &'a mut Heap,
     state: &'a ThreadState,
-    roots: RootsArg<'_>,
     kind: u8,
     lhs: Handle<'_, Dynamic>,
     rhs: Handle<'_, Dynamic>,
@@ -74,23 +101,20 @@ pub fn bitwise_body<'a>(
     let a = Object::to_numeric(vm, heap, state, lhs)?;
     let b = Object::to_numeric(vm, heap, state, rhs)?;
     let (ai, bi) = (Convert::number_to_int32(a), Convert::number_to_uint32(b));
-    // kind: 0 = `|`, 1 = `^`, 2 = `&`, 3 = `<<`, 4 = `>>`, 5 = `>>>`
     let r: i64 = match kind {
         0 => (ai | (bi as i32)) as i64,
         1 => (ai ^ (bi as i32)) as i64,
         2 => (ai & (bi as i32)) as i64,
         3 => ai.wrapping_shl(bi & 31) as i64,
         4 => ai.wrapping_shr(bi & 31) as i64,
-        // >>>: the uint32 result is always non-negative
         _ => Convert::number_to_uint32(a).wrapping_shr(bi & 31) as i64,
     };
     Ok(Smi::new(r).into_value())
 }
 
-/// compare cold tail: `cmp` selects the relation (0 = loose `==`,
-/// 1 = strict `===`, 2 = `<`, 3 = `<=`, 4 = `>`, 5 = `>=`). Returns the
-/// boolean result value or the sentinel (a coercion threw).
-pub fn compare_body<'a>(
+/// Relation selector: 0 = `==`, 1 = `===`, 2 = `<`, 3 = `<=`, 4 = `>`, 5 = `>=`.
+#[allow(clippy::too_many_arguments)]
+fn compare_body<'a>(
     vm: &'a VM,
     heap: &'a mut Heap,
     state: &'a ThreadState,
@@ -100,29 +124,27 @@ pub fn compare_body<'a>(
     lhs: Handle<'_, Dynamic>,
     rhs: Handle<'_, Dynamic>,
 ) -> vm_core::Result<Value<'a>> {
-    let x = lhs;
-    let y = rhs;
     if cmp == 1 {
-        let b = Compare::strict_equal(heap, x.get(heap), y.get(heap));
+        let b = Compare::strict_equal(heap, lhs.get(heap), rhs.get(heap));
         return Ok(Convert::boolean(heap, b));
     }
     let loose = cmp == 0;
-    let x_obj = Compare::is_object_operand(heap, x.get(heap));
-    let y_obj = Compare::is_object_operand(heap, y.get(heap));
+    let x_obj = Compare::is_object_operand(heap, lhs.get(heap));
+    let y_obj = Compare::is_object_operand(heap, rhs.get(heap));
     if loose && x_obj && y_obj {
-        let b = Compare::strict_equal(heap, x.get(heap), y.get(heap));
+        let b = Compare::strict_equal(heap, lhs.get(heap), rhs.get(heap));
         return Ok(Convert::boolean(heap, b));
     }
     let hint = if loose { Hint::Default } else { Hint::Number };
     let x = if x_obj {
-        scope.handle(Object::to_primitive(vm, heap, state, x, hint)?)
+        scope.handle(Object::to_primitive(vm, heap, state, lhs, hint)?)
     } else {
-        x
+        lhs
     };
     let y = if y_obj {
-        scope.handle(Object::to_primitive(vm, heap, state, y, hint)?)
+        scope.handle(Object::to_primitive(vm, heap, state, rhs, hint)?)
     } else {
-        y
+        rhs
     };
     let b = match cmp {
         0 => Some(Compare::equal(heap, &roots, x.get(heap), y.get(heap))),
@@ -142,72 +164,40 @@ pub fn compare_body<'a>(
     }
 }
 
-/// The `IncLoc`/`DecLoc` cold tail shared by both handlers: writes the
-/// incremented register and returns the numeric *old* value (postfix
-/// semantics). The smi tail covers tagged-range overflow.
 #[allow(clippy::too_many_arguments)]
-pub fn incdec_body<'a>(
+fn incdec_body<'a>(
     vm: &'a VM,
     heap: &'a mut Heap,
     state: &'a ThreadState,
     scope: &HandleScope<'_>,
-    roots: RootsArg<'_>,
     base: usize,
     r: i32,
     old: Handle<'_, Dynamic>,
     delta: f64,
 ) -> vm_core::Result<Value<'a>> {
-    // the old value is rooted by the caller; a Smi never moves anyway
     if let Some(bits) = old.get(heap).smi_bits() {
         let new = Float::from_f64(heap, (bits >> 1) as f64 + delta);
         Regs::on_stack(state.stack(), base).set(r, new);
         return Ok(old.get(heap));
     }
     let n = Object::to_numeric(vm, heap, state, old)?;
-    let old_num: Handle<'_, Dynamic> =
+    let old_num =
         if n.fract() == 0.0 && Smi::in_range(n as i64) && !(n == 0.0 && n.is_sign_negative()) {
             scope.handle(Smi::new(n as i64).into_value())
         } else {
             scope.handle(Float::from_f64(heap, n))
         };
     let new = Float::from_f64(heap, n + delta);
-    // `to_numeric` may have re-entered guest code and moved the stack.
     Regs::on_stack(state.stack(), base).set(r, new);
     Ok(old_num.get(heap))
 }
 
-/// The named-store tail: generic `[[Set]]` (setters, traps, defines),
-/// then the IC fill (a transition is cached against the map the store
-/// produced; a setter ran before the fill).
 #[allow(clippy::too_many_arguments)]
-pub fn store_named_tail_body<'a>(
+fn store_named_tail<'a>(
     vm: &'a VM,
     heap: &'a mut Heap,
     state: &'a ThreadState,
     scope: &HandleScope<'_>,
-    roots: RootsArg<'_>,
-    base: usize,
-    recv: Handle<'_, Dynamic>,
-    name: Handle<'_, SlotName>,
-    value: Handle<'_, Dynamic>,
-    fb_slot: Option<usize>,
-    semantics: StoreSemantics,
-    mode: LanguageMode,
-) -> vm_core::Result<Value<'a>> {
-    store_named_tail(
-        vm, heap, state, scope, roots, base, recv, name, value, fb_slot, semantics, false, mode,
-    )
-}
-
-/// [`store_named_tail_body`] with the contextual-store flag (strict
-/// undeclared globals raise `ReferenceError` inside).
-#[allow(clippy::too_many_arguments)]
-pub fn store_named_tail<'a>(
-    vm: &'a VM,
-    heap: &'a mut Heap,
-    state: &'a ThreadState,
-    scope: &HandleScope<'_>,
-    _roots: RootsArg<'_>,
     base: usize,
     recv: Handle<'_, Dynamic>,
     name: Handle<'_, SlotName>,
@@ -237,15 +227,9 @@ pub fn store_named_tail<'a>(
             mode,
         },
     )?;
-    if let (Some(fb), Some(prev), Some(vector)) = (
-        fb_slot,
-        prev,
-        state
-            .stack()
-            .frame_header(base)
-            .feedback(heap)
-            .map(|v| scope.handle(v)),
-    ) {
+    if let (Some(fb), Some(prev), Some(vector)) =
+        (fb_slot, prev, frame_feedback(state, heap, scope, base))
+    {
         InlineCache::record_store(
             heap,
             scope,
@@ -257,11 +241,71 @@ pub fn store_named_tail<'a>(
     Ok(value.get(heap))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn probe_and_apply_store<'s>(
+    vm: &VM,
+    heap: &mut Heap,
+    state: &ThreadState,
+    roots: RootsArg<'_>,
+    scope: &'s HandleScope<'_>,
+    base: usize,
+    fb: usize,
+    recv: Handle<'_, Dynamic>,
+    value: Handle<'s, Dynamic>,
+    mode: LanguageMode,
+) -> Option<vm_core::Result<Handle<'s, Dynamic>>> {
+    let vector = state.stack().frame_header(base).feedback(heap)?;
+    let hit = InlineCache::probe_store(
+        heap,
+        Site { vector, slot: fb },
+        recv.get(heap),
+        value.get(heap),
+        mode,
+        StoreOp::Named(StoreKind::Set),
+    );
+    match hit {
+        StoreProbe::Miss => None,
+        StoreProbe::Done => Some(Ok(value)),
+        StoreProbe::GrowTransition { target, offset } => {
+            let target = scope.handle(target);
+            InlineCache::apply_grow_transition(heap, scope, recv, target, offset, value);
+            Some(Ok(value))
+        }
+        StoreProbe::Setter(setter) => {
+            let setter = scope.handle(setter);
+            let args = scope.stage(&[recv.get(heap), value.get(heap)]);
+            Some(
+                HostCtx::enter(vm, state.runtime(vm, heap), heap, state, setter, args, None)
+                    .map(|v| scope.handle(v)),
+            )
+        }
+        StoreProbe::NativeSetter { index, info } => {
+            let accessor = scope.handle(info);
+            let args = scope.stage(&[value.get(heap)]).as_args();
+            let call = CallInfo {
+                callee: Some(accessor),
+                receiver: recv,
+                new_target: None,
+            };
+            let result = match vm.native(index)(
+                HostCtx::new(vm, state.runtime(vm, heap), heap, state),
+                call,
+                args,
+            ) {
+                Ok(v) => scope.handle(v),
+                Err(e) => return Some(Err(e)),
+            };
+            if result.get(heap) == roots.false_object.get(heap) && mode.is_strict() {
+                Some(Err(Errors::throw(heap, state, VmError::CannotSetProperty)))
+            } else {
+                Some(Ok(value))
+            }
+        }
+    }
+}
+
 // --- arithmetic ---
 
-/// Box an already-computed `f64` when the inline `try_new_float` failed.
-/// One instantiation per opcode: `reenter!` advances by the opcode's
-/// size, so `Add`/`Sub`/`Mul`/`Div`/`Negate` each need their own.
 macro_rules! box_number_slow {
     ($op:ident, $name:ident) => {
         #[handler($op)]
@@ -274,19 +318,12 @@ macro_rules! box_number_slow {
     };
 }
 
-#[handler(Add)]
-#[cold]
-pub fn slow_box_number(frame: Frame) {
-    let pc = frame.pc();
-    frame.set_acc(Float::from_f64(frame.ctx().heap_mut(), frame.float()));
-    reenter!(pc)
-}
+box_number_slow!(Add, slow_box_number);
 box_number_slow!(Sub, slow_box_number_sub);
 box_number_slow!(Mul, slow_box_number_mul);
 box_number_slow!(Div, slow_box_number_div);
 box_number_slow!(Negate, slow_box_number_negate);
 
-/// The full numeric cold tails, one handler per opcode.
 macro_rules! numeric_slow {
     ($op:ident, $name:ident, |$a:ident, $b:ident| $body:expr) => {
         #[handler($op)]
@@ -298,8 +335,7 @@ macro_rules! numeric_slow {
             let val = state.handle_scope(|scope| {
                 let lhs = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
                 let rhs = scope.handle(frame.acc());
-                let heap = frame.ctx().heap_mut();
-                Object::numeric_op(vm, heap, state, lhs, rhs, |$a, $b| $body)
+                Object::numeric_op(vm, frame.ctx().heap_mut(), state, lhs, rhs, |$a, $b| $body)
             });
             reenter!(pc, val)
         }
@@ -314,8 +350,7 @@ macro_rules! numeric_slow {
             let val = state.handle_scope(|scope| {
                 let lhs = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
                 let rhs = scope.handle(Smi::new(frame.signed::<1>() as i64).into_value());
-                let heap = frame.ctx().heap_mut();
-                Object::numeric_op(vm, heap, state, lhs, rhs, |$a, $b| $body)
+                Object::numeric_op(vm, frame.ctx().heap_mut(), state, lhs, rhs, |$a, $b| $body)
             });
             reenter!(pc, val)
         }
@@ -359,7 +394,7 @@ pub fn slow_add(frame: Frame) {
     let v = state.handle_scope(|scope| {
         let lhs = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let rhs = scope.handle(frame.acc());
-        add_body(vm, frame.ctx().heap_mut(), state, &scope, roots, lhs, rhs)
+        add_body(vm, frame.ctx().heap_mut(), state, &scope, lhs, rhs)
     });
     reenter!(pc, v)
 }
@@ -373,15 +408,13 @@ pub fn slow_add_immediate(frame: Frame) {
     let v = state.handle_scope(|scope| {
         let lhs = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let rhs = scope.handle(Smi::new(frame.signed::<1>() as i64).into_value());
-        add_body(vm, frame.ctx().heap_mut(), state, &scope, roots, lhs, rhs)
+        add_body(vm, frame.ctx().heap_mut(), state, &scope, lhs, rhs)
     });
     reenter!(pc, v)
 }
 
 // --- local arithmetic ---
 
-/// Box the `f64` the hot `AddLoc`/`SubLoc` already stored in the float
-/// register, writing it back into the destination register.
 macro_rules! box_loc_slow {
     ($op:ident, $name:ident) => {
         #[handler($op)]
@@ -400,10 +433,6 @@ macro_rules! box_loc_slow {
 box_loc_slow!(AddLoc, slow_box_add_loc);
 box_loc_slow!(SubLoc, slow_box_sub_loc);
 
-/// The `AddLoc`/`SubLoc` cold tails: numeric add/sub, then write the
-/// result back into the destination register unless it threw. The
-/// sentinel is compared as a raw word through the `'static` known table,
-/// so the check needs no second heap borrow while the result is live.
 macro_rules! loc_slow {
     ($op:ident, $name:ident, $sub:expr) => {
         #[handler($op)]
@@ -421,7 +450,7 @@ macro_rules! loc_slow {
                 let val = if $sub {
                     Object::numeric_op(vm, heap, state, lhs, rhs, |a, b| a - b)
                 } else {
-                    add_body(vm, heap, state, &scope, roots, lhs, rhs)
+                    add_body(vm, heap, state, &scope, lhs, rhs)
                 };
                 if let Ok(v) = val {
                     window.set(dst, v);
@@ -449,7 +478,7 @@ macro_rules! bitwise_slow {
             let val = state.handle_scope(|scope| {
                 let lhs = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
                 let rhs = scope.handle(frame.acc());
-                bitwise_body(vm, frame.ctx().heap_mut(), state, roots, $kind, lhs, rhs)
+                bitwise_body(vm, frame.ctx().heap_mut(), state, $kind, lhs, rhs)
             });
             reenter!(pc, val)
         }
@@ -464,7 +493,7 @@ macro_rules! bitwise_slow {
             let val = state.handle_scope(|scope| {
                 let lhs = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
                 let rhs = scope.handle(Smi::new(frame.signed::<1>() as i64).into_value());
-                bitwise_body(vm, frame.ctx().heap_mut(), state, roots, $kind, lhs, rhs)
+                bitwise_body(vm, frame.ctx().heap_mut(), state, $kind, lhs, rhs)
             });
             reenter!(pc, val)
         }
@@ -506,29 +535,6 @@ bitwise_slow!(
 
 // --- comparisons ---
 
-#[handler(Equal)]
-#[cold]
-pub fn slow_equal(frame: Frame) {
-    let pc = frame.pc();
-    let vm = frame.ctx().vm();
-    let state = frame.ctx().state();
-    let v = state.handle_scope(|scope| {
-        let lhs = scope.handle(frame.acc());
-        let rhs = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
-        compare_body(
-            vm,
-            frame.ctx().heap_mut(),
-            state,
-            &scope,
-            roots,
-            0,
-            lhs,
-            rhs,
-        )
-    });
-    reenter!(pc, v)
-}
-
 macro_rules! compare_slow {
     ($op:ident, $name:ident, $cmp:expr) => {
         #[handler($op)]
@@ -556,6 +562,7 @@ macro_rules! compare_slow {
     };
 }
 
+compare_slow!(Equal, slow_equal, 0);
 compare_slow!(LessThan, slow_less_than, 2);
 compare_slow!(GreaterThan, slow_greater_than, 4);
 compare_slow!(LessThanOrEqual, slow_less_than_or_equal, 3);
@@ -593,39 +600,30 @@ pub fn slow_compare_jump(frame: Frame) {
         let heap = frame.ctx().heap();
         let lhs = frame.acc();
         let other = frame.regs().get(r, heap);
-        let special = if cmp == 1 {
-            Some(Compare::strict_equal(heap, lhs, other))
+        if cmp == 1 {
+            Compare::strict_equal(heap, lhs, other)
+        } else if let (Some(a), Some(b)) = (lhs.as_number(heap), other.as_number(heap)) {
+            match cmp {
+                0 | 1 => a == b,
+                2 => a < b,
+                3 => a <= b,
+                4 => a > b,
+                _ => a >= b,
+            }
         } else {
-            None
-        };
-        if let Some(b) = special {
-            b
-        } else {
-            match (lhs.as_number(heap), other.as_number(heap)) {
-                (Some(a), Some(b)) => match cmp {
-                    0 | 1 => a == b,
-                    2 => a < b,
-                    3 => a <= b,
-                    4 => a > b,
-                    _ => a >= b,
-                },
-                _ => {
-                    let vm = frame.ctx().vm();
-                    let state = frame.ctx().state();
-                    let truthy = state.handle_scope(|scope| -> vm_core::Result<bool> {
-                        let lhs = scope.handle(frame.acc());
-                        let rhs = scope.handle(frame.regs().get(r, frame.ctx().heap()));
-                        let heap = frame.ctx().heap_mut();
-                        let v = scope
-                            .handle(compare_body(vm, heap, state, &scope, roots, cmp, lhs, rhs)?);
-                        Ok(v.get(heap).is_truthy(heap))
-                    });
-                    match truthy {
-                        Ok(b) => b,
-                        Err(Thrown) => {
-                            reenter!(pc, Err(Thrown))
-                        }
-                    }
+            let vm = frame.ctx().vm();
+            let state = frame.ctx().state();
+            let truthy = state.handle_scope(|scope| -> vm_core::Result<bool> {
+                let lhs = scope.handle(frame.acc());
+                let rhs = scope.handle(frame.regs().get(r, frame.ctx().heap()));
+                let heap = frame.ctx().heap_mut();
+                let v = scope.handle(compare_body(vm, heap, state, &scope, roots, cmp, lhs, rhs)?);
+                Ok(v.get(heap).is_truthy(heap))
+            });
+            match truthy {
+                Ok(b) => b,
+                Err(Thrown) => {
+                    reenter!(pc, Err(Thrown))
                 }
             }
         }
@@ -649,7 +647,7 @@ pub fn slow_compare_jump(frame: Frame) {
     dispatch!(dest)
 }
 
-// --- literals ---
+// --- literals & locals ---
 
 #[handler(CreateBlockContext)]
 #[cold]
@@ -677,254 +675,110 @@ pub fn slow_create_block_context(frame: Frame) {
     reenter!(pc)
 }
 
-// --- locals ---
-
-#[handler(IncLoc)]
-#[cold]
-pub fn slow_inc_loc(frame: Frame) {
-    let pc = frame.pc();
-    let r = frame.signed::<0>();
-    let vm = frame.ctx().vm();
-    let state = frame.ctx().state();
-    let base = frame.ctx().frame_base();
-    let v = state.handle_scope(|scope| {
-        let old = scope.handle(frame.regs().get(r, frame.ctx().heap()));
-        incdec_body(
-            vm,
-            frame.ctx().heap_mut(),
-            state,
-            &scope,
-            roots,
-            base,
-            r,
-            old,
-            1.0,
-        )
-    });
-    reenter!(pc, v)
+macro_rules! incdec_slow {
+    ($op:ident, $name:ident, $delta:expr) => {
+        #[handler($op)]
+        #[cold]
+        pub fn $name(frame: Frame) {
+            let pc = frame.pc();
+            let r = frame.signed::<0>();
+            let vm = frame.ctx().vm();
+            let state = frame.ctx().state();
+            let base = frame.ctx().frame_base();
+            let v = state.handle_scope(|scope| {
+                let old = scope.handle(frame.regs().get(r, frame.ctx().heap()));
+                incdec_body(
+                    vm,
+                    frame.ctx().heap_mut(),
+                    state,
+                    &scope,
+                    base,
+                    r,
+                    old,
+                    $delta,
+                )
+            });
+            reenter!(pc, v)
+        }
+    };
 }
 
-#[handler(DecLoc)]
-#[cold]
-pub fn slow_dec_loc(frame: Frame) {
-    let pc = frame.pc();
-    let r = frame.signed::<0>();
-    let vm = frame.ctx().vm();
-    let state = frame.ctx().state();
-    let base = frame.ctx().frame_base();
-    let v = state.handle_scope(|scope| {
-        let old = scope.handle(frame.regs().get(r, frame.ctx().heap()));
-        incdec_body(
-            vm,
-            frame.ctx().heap_mut(),
-            state,
-            &scope,
-            roots,
-            base,
-            r,
-            old,
-            -1.0,
-        )
-    });
-    reenter!(pc, v)
+incdec_slow!(IncLoc, slow_inc_loc, 1.0);
+incdec_slow!(DecLoc, slow_dec_loc, -1.0);
+
+// --- index fallback helpers ---
+
+fn lookup_index_method<'s>(
+    vm: &VM,
+    heap: &mut Heap,
+    state: &ThreadState,
+    scope: &'s HandleScope<'_>,
+    recv: Handle<'_, Dynamic>,
+    realm: Option<&Realm>,
+    is_store: bool,
+) -> vm_core::Result<Option<Handle<'s, Dynamic>>> {
+    let strings = &heap.known().strings;
+    let name = if is_store {
+        strings.index_set.get_handle(heap, scope).erase()
+    } else {
+        strings.index_get.get_handle(heap, scope).erase()
+    };
+    let method = scope.handle(Object::get_property(
+        vm,
+        heap,
+        state,
+        GetRequest {
+            realm,
+            ..GetRequest::new(recv, name)
+        },
+    )?);
+    let undefined = heap.known().undefined.get(heap);
+    Ok((method.get(heap) != undefined).then_some(method))
 }
 
-// --- loads ---
-
-#[allow(clippy::too_many_arguments)]
-fn load_keyed_body<'a>(
+fn call_getter<'a>(
     vm: &'a VM,
     heap: &'a mut Heap,
     state: &'a ThreadState,
-    roots: RootsArg<'_>,
-    realm: Option<&'a Realm>,
     scope: &HandleScope<'_>,
-    base: usize,
-    fb: usize,
-    recv: Handle<'_, Dynamic>,
-    key: Handle<'_, Dynamic>,
-    fallback: bool,
-    or_hole: bool,
+    receiver: Handle<'_, Dynamic>,
+    getter: Handle<'_, Dynamic>,
 ) -> vm_core::Result<Value<'a>> {
-    debug_assert!(
-        !(fallback && or_hole),
-        "the index fallback cannot report holes"
-    );
-    {
-        let recv = scope.handle(recv.get(heap));
-        let key = scope.handle(key.get(heap));
-        if let Some(Key::Element(i)) = key.get(heap).classify_key(heap) {
-            if let Some(vector) = state
-                .stack()
-                .frame_header(base)
-                .feedback(heap)
-                .map(|v| scope.handle(v))
-            {
-                let site = Site { vector, slot: fb };
-                if fallback {
-                    InlineCache::record_indexed_load(heap, scope, site, recv, i);
-                } else {
-                    InlineCache::record_element_load(heap, scope, site, recv, i);
-                }
-            }
-            let name = scope.handle(key.get(heap).as_name());
-            if realm.is_some()
-                && let Some(s) = StringRef::from_receiver(heap, recv.get(heap))
-                && let Some(bytes) = s.utf8_bytes(heap)
-                && i < bytes.len()
-            {
-                return Ok(Smi::new(bytes[i] as i64).into_value());
-            }
-            if let Some(unit) = StringRef::index_element(heap, scope, recv, name) {
-                return Ok(scope.handle(unit).get(heap));
-            }
-        }
-        if fallback {
-            if recv
-                .get(heap)
-                .as_heap_object()
-                .is_some_and(|object| object.map(heap).is_indexable())
-            {
-                let name = heap
-                    .known()
-                    .strings
-                    .index_get
-                    .get_handle(heap, scope)
-                    .erase();
-                let method = match Object::get_property(
-                    vm,
-                    heap,
-                    state,
-                    GetRequest {
-                        realm,
-                        ..GetRequest::new(recv, name)
-                    },
-                ) {
-                    Ok(value) => scope.handle(value),
-                    Err(error) => return Err(Thrown),
-                };
-                let undefined = heap.known().undefined.get_handle(heap, scope).erase();
-                if method.get(heap) == undefined.get(heap) {
-                    return Err(Errors::throw_with(
-                        heap,
-                        state,
-                        VmError::InvalidOperandType,
-                        "indexable object has no [] method",
-                    ));
-                }
-                return call_index_get(vm, heap, state, scope, recv, key, method);
-            }
-            let hit = Lookup::find_value(
-                heap,
-                recv.get(heap),
-                key.get(heap),
-                LookupMode::Chain { realm },
-            );
-            if matches!(hit, Hit::Miss) {
-                if recv
-                    .get(heap)
-                    .as_object(heap)
-                    .is_some_and(|obj| obj.is_array_exotic(heap))
-                {
-                    return Ok(heap.known().undefined.get(heap).erase());
-                }
-                let name = heap
-                    .known()
-                    .strings
-                    .index_get
-                    .get_handle(heap, scope)
-                    .erase();
-                let method = match Object::get_property(
-                    vm,
-                    heap,
-                    state,
-                    GetRequest {
-                        realm,
-                        ..GetRequest::new(recv, name)
-                    },
-                ) {
-                    Ok(v) => scope.handle(v),
-                    Err(e) => return Err(Thrown),
-                };
-                let undefined = heap.known().undefined.get_handle(heap, scope).erase();
-                if method.get(heap) != undefined.get(heap) {
-                    let args = scope.stage(&[recv.get(heap), key.get(heap)]);
-                    return match HostCtx::enter(
-                        vm,
-                        state.runtime(vm, heap),
-                        heap,
-                        state,
-                        method,
-                        args,
-                        None,
-                    ) {
-                        Ok(v) => Ok(scope.handle(v).get(heap)),
-                        Err(Thrown) => Err(Thrown),
-                    };
-                }
-                return Ok(heap.known().undefined.get(heap).erase());
-            }
-        }
-        let out = Object::get_property(
-            vm,
-            heap,
-            state,
-            GetRequest {
-                holder: recv,
-                receiver: recv,
-                key,
-                realm: if or_hole { None } else { realm },
-                identity: None,
-                on_miss: if or_hole {
-                    MissMode::Hole
-                } else {
-                    MissMode::Undefined
-                },
-            },
-        );
-        let out = match out {
-            Ok(v) => scope.handle(v),
-            Err(e) => return Err(Thrown),
-        };
-        Ok(out.get(heap))
-    }
+    let args = scope.stage(&[receiver.get(heap)]);
+    let v = HostCtx::enter(vm, state.runtime(vm, heap), heap, state, getter, args, None)?;
+    Ok(scope.handle(v).get(heap))
 }
 
-#[handler(LoadKeyedProperty)]
-#[cold]
-pub fn slow_keyed_load(frame: Frame) {
-    let pc = frame.pc();
-    let base = frame.ctx().frame_base();
-    let fb = frame.unsigned::<1>();
-    let vm = frame.ctx().vm();
-    let state = frame.ctx().state();
-    let realm = frame.ctx().realm();
-    let v = state.handle_scope(|scope| {
-        let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
-        let raw_key = scope.handle(frame.acc());
-        let heap = frame.ctx().heap_mut();
-        // GetValue's ToObject(base) runs before ToPropertyKey(key)
-        if recv.get(heap).is_nullish(heap) {
-            bail!(heap, state, VmError::CannotGetPropertyOfNullish);
-        }
-        let key = scope.handle(Object::to_property_key(vm, heap, state, raw_key)?);
-        load_keyed_body(
-            vm,
-            heap,
-            state,
-            roots,
-            realm,
-            &scope,
-            base,
-            fb,
-            recv,
-            key.erase(),
-            false,
-            false,
-        )
-    });
-    reenter!(pc, v)
+pub fn call_index_get<'a>(
+    vm: &'a VM,
+    heap: &'a mut Heap,
+    state: &'a ThreadState,
+    scope: &HandleScope<'_>,
+    receiver: Handle<'_, Dynamic>,
+    key: Handle<'_, Dynamic>,
+    method: Handle<'_, Dynamic>,
+) -> vm_core::Result<Value<'a>> {
+    let args = scope.stage(&[receiver.get(heap), key.get(heap)]);
+    let v = HostCtx::enter(vm, state.runtime(vm, heap), heap, state, method, args, None)?;
+    Ok(scope.handle(v).get(heap))
 }
+
+pub fn call_index_set<'a>(
+    vm: &'a VM,
+    heap: &'a mut Heap,
+    state: &'a ThreadState,
+    scope: &HandleScope<'_>,
+    receiver: Handle<'_, Dynamic>,
+    key: Handle<'_, Dynamic>,
+    value: Handle<'_, Dynamic>,
+    method: Handle<'_, Dynamic>,
+) -> vm_core::Result<Value<'a>> {
+    let args = scope.stage(&[receiver.get(heap), key.get(heap), value.get(heap)]);
+    HostCtx::enter(vm, state.runtime(vm, heap), heap, state, method, args, None)?;
+    Ok(value.get(heap))
+}
+
+// --- loads ---
 
 fn array_slice<'a>(
     heap: &'a mut Heap,
@@ -934,8 +788,7 @@ fn array_slice<'a>(
     end: i64,
     inclusive: bool,
 ) -> Option<Result<Value<'a>, VmError>> {
-    let object = recv.get(heap).as_object(heap)?;
-    let object = scope.handle(object);
+    let object = scope.handle(recv.get(heap).as_object(heap)?);
     if !object.get(heap).is_array_exotic(heap) {
         return None;
     }
@@ -965,9 +818,145 @@ fn array_slice<'a>(
         values.push(scope.handle(value));
         current = current.saturating_add(step);
     }
-    // TODO: return a view instead of copying the elements.
     let staged = scope.stage_handles(&values);
     Some(Ok(Array::from_values(heap, scope, staged).erase()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_keyed_body<'a>(
+    vm: &'a VM,
+    heap: &'a mut Heap,
+    state: &'a ThreadState,
+    runtime: Option<&'a dyn ErasedRuntimeState>,
+    realm: Option<&'a Realm>,
+    scope: &HandleScope<'_>,
+    base: usize,
+    fb: usize,
+    recv: Handle<'_, Dynamic>,
+    raw_key: Handle<'_, Dynamic>,
+    key_ready: bool,
+    fallback: bool,
+) -> vm_core::Result<Value<'a>> {
+    if let Some(rt) = runtime
+        && let Some((start, end, inclusive)) = rt.range_bounds(heap, raw_key.get(heap))
+        && let Some(result) = array_slice(&mut *heap, scope, recv, start, end, inclusive)
+    {
+        return Ok(match result {
+            Ok(value) => extend_lifetime!(heap, value),
+            Err(error) => bail!(heap, state, error),
+        });
+    }
+    let key = if key_ready {
+        scope.handle(raw_key.get(heap))
+    } else {
+        // GetValue's ToObject(base) runs before ToPropertyKey(key).
+        if recv.get(heap).is_nullish(heap) {
+            bail!(heap, state, VmError::CannotGetPropertyOfNullish);
+        }
+        scope
+            .handle(Object::to_property_key(vm, heap, state, raw_key)?)
+            .erase()
+    };
+    let recv = scope.handle(recv.get(heap));
+    if let Some(Key::Element(i)) = key.get(heap).classify_key(heap) {
+        if let Some(vector) = frame_feedback(state, heap, scope, base) {
+            let site = Site { vector, slot: fb };
+            if fallback {
+                InlineCache::record_indexed_load(heap, scope, site, recv, i);
+            } else {
+                InlineCache::record_element_load(heap, scope, site, recv, i);
+            }
+        }
+        let name = scope.handle(key.get(heap).as_name());
+        if realm.is_some()
+            && let Some(s) = StringRef::from_receiver(heap, recv.get(heap))
+            && let Some(bytes) = s.utf8_bytes(heap)
+            && i < bytes.len()
+        {
+            return Ok(Smi::new(bytes[i] as i64).into_value());
+        }
+        if let Some(unit) = StringRef::index_element(heap, scope, recv, name) {
+            return Ok(scope.handle(unit).get(heap));
+        }
+    }
+    if fallback {
+        if recv
+            .get(heap)
+            .as_heap_object()
+            .is_some_and(|o| o.map(heap).is_indexable())
+        {
+            let Some(method) = lookup_index_method(vm, heap, state, scope, recv, realm, false)?
+            else {
+                return Err(Errors::throw_with(
+                    heap,
+                    state,
+                    VmError::InvalidOperandType,
+                    "indexable object has no [] method",
+                ));
+            };
+            return call_index_get(vm, heap, state, scope, recv, key, method);
+        }
+        if matches!(
+            Lookup::find_value(
+                heap,
+                recv.get(heap),
+                key.get(heap),
+                LookupMode::Chain { realm }
+            ),
+            Hit::Miss
+        ) {
+            if !recv
+                .get(heap)
+                .as_object(heap)
+                .is_some_and(|obj| obj.is_array_exotic(heap))
+                && let Some(method) =
+                    lookup_index_method(vm, heap, state, scope, recv, realm, false)?
+            {
+                return call_index_get(vm, heap, state, scope, recv, key, method);
+            }
+            return Ok(heap.known().undefined.get(heap).erase());
+        }
+    }
+    let out = scope.handle(Object::get_property(
+        vm,
+        heap,
+        state,
+        GetRequest {
+            realm,
+            ..GetRequest::new(recv, key)
+        },
+    )?);
+    Ok(out.get(heap))
+}
+
+#[handler(LoadKeyedProperty)]
+#[cold]
+pub fn slow_keyed_load(frame: Frame) {
+    let pc = frame.pc();
+    let base = frame.ctx().frame_base();
+    let fb = frame.unsigned::<1>();
+    let vm = frame.ctx().vm();
+    let state = frame.ctx().state();
+    let realm = frame.ctx().realm();
+    let v = state.handle_scope(|scope| {
+        let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
+        let key = scope.handle(frame.acc());
+        load_keyed_body(
+            vm,
+            frame.ctx().heap_mut(),
+            state,
+            None,
+            realm,
+            &scope,
+            base,
+            fb,
+            recv,
+            key,
+            false,
+            false,
+        )
+    });
+    reenter!(pc, v)
 }
 
 #[handler(LoadIndexed)]
@@ -979,36 +968,22 @@ pub fn slow_indexed_load(frame: Frame) {
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
     let runtime = frame.ctx().runtime();
-    let realm = runtime.realm();
     let v = state.handle_scope(|scope| {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
-        let raw_key = scope.handle(frame.acc());
-        let heap = frame.ctx().heap_mut();
-        if let Some((start, end, inclusive)) = runtime.range_bounds(heap, raw_key.get(heap))
-            && let Some(result) = array_slice(&mut *heap, &scope, recv, start, end, inclusive)
-        {
-            return Ok(match result {
-                Ok(value) => extend_lifetime!(heap, value),
-                Err(error) => bail!(heap, state, error),
-            });
-        }
-        if recv.get(heap).is_nullish(heap) {
-            bail!(heap, state, VmError::CannotGetPropertyOfNullish);
-        }
-        let key = scope.handle(Object::to_property_key(vm, heap, state, raw_key)?);
+        let key = scope.handle(frame.acc());
         load_keyed_body(
             vm,
-            heap,
+            frame.ctx().heap_mut(),
             state,
-            roots,
-            realm,
+            Some(runtime),
+            runtime.realm(),
             &scope,
             base,
             fb,
             recv,
-            key.erase(),
-            true,
+            key,
             false,
+            true,
         )
     });
     reenter!(pc, v)
@@ -1023,35 +998,20 @@ pub fn slow_keyed_load_reg(frame: Frame) {
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
     let runtime = frame.ctx().runtime();
-    let realm = runtime.realm();
     let v = state.handle_scope(|scope| {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
-        let raw_key = scope.handle(frame.regs().get(frame.signed::<1>(), frame.ctx().heap()));
-        let heap = frame.ctx().heap_mut();
-        if let Some((start, end, inclusive)) = runtime.range_bounds(heap, raw_key.get(heap))
-            && let Some(result) = array_slice(&mut *heap, &scope, recv, start, end, inclusive)
-        {
-            return Ok(match result {
-                Ok(value) => extend_lifetime!(heap, value),
-                Err(error) => bail!(heap, state, error),
-            });
-        }
-        // GetValue's ToObject(base) runs before ToPropertyKey(key)
-        if recv.get(heap).is_nullish(heap) {
-            bail!(heap, state, VmError::CannotGetPropertyOfNullish);
-        }
-        let key = scope.handle(Object::to_property_key(vm, heap, state, raw_key)?);
+        let key = scope.handle(frame.regs().get(frame.signed::<1>(), frame.ctx().heap()));
         load_keyed_body(
             vm,
-            heap,
+            frame.ctx().heap_mut(),
             state,
-            roots,
-            realm,
+            Some(runtime),
+            runtime.realm(),
             &scope,
             base,
             fb,
             recv,
-            key.erase(),
+            key,
             false,
             false,
         )
@@ -1060,6 +1020,7 @@ pub fn slow_keyed_load_reg(frame: Frame) {
 }
 
 #[handler(LoadElementImm)]
+#[cold]
 pub fn slow_keyed_load_imm(frame: Frame) {
     let pc = frame.pc();
     let base = frame.ctx().frame_base();
@@ -1070,21 +1031,19 @@ pub fn slow_keyed_load_imm(frame: Frame) {
     let realm = frame.ctx().realm();
     let v = state.handle_scope(|scope| {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
-        let heap = frame.ctx().heap_mut();
-        let smi = Smi::new(idx as i64).into_value();
-        let key = scope.handle(smi.as_name());
+        let key = scope.handle(Smi::new(idx as i64).into_value());
         load_keyed_body(
             vm,
-            heap,
+            frame.ctx().heap_mut(),
             state,
-            roots,
+            None,
             realm,
             &scope,
             base,
             fb,
             recv,
-            key.erase(),
-            false,
+            key,
+            true,
             false,
         )
     });
@@ -1100,8 +1059,7 @@ pub fn slow_named_getter(frame: Frame) {
     let v = state.handle_scope(|scope| {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let getter = scope.handle(frame.acc());
-        let heap = frame.ctx().heap_mut();
-        call_getter(vm, heap, state, &scope, recv, getter)
+        call_getter(vm, frame.ctx().heap_mut(), state, &scope, recv, getter)
     });
     reenter!(pc, v)
 }
@@ -1116,10 +1074,11 @@ pub fn slow_named_native_getter(frame: Frame) {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let accessor = scope.handle(frame.acc());
         let heap = frame.ctx().heap_mut();
-        let Some(info) = accessor.get(heap).get_as::<AccessorInfo>(heap) else {
-            return Ok(heap.known().undefined.get(heap).erase());
-        };
-        let Some(index) = info.getter() else {
+        let Some(index) = accessor
+            .get(heap)
+            .get_as::<AccessorInfo>(heap)
+            .and_then(|info| info.getter())
+        else {
             return Ok(heap.known().undefined.get(heap).erase());
         };
         vm.native(index)(
@@ -1134,6 +1093,7 @@ pub fn slow_named_native_getter(frame: Frame) {
     });
     reenter!(pc, v)
 }
+
 #[handler(LoadGlobal)]
 #[cold]
 pub fn slow_global_getter(frame: Frame) {
@@ -1143,95 +1103,77 @@ pub fn slow_global_getter(frame: Frame) {
     let v = state.handle_scope(|scope| {
         let recv = scope.handle(roots.global_object.get(frame.ctx().heap()).erase());
         let getter = scope.handle(frame.acc());
-        let heap = frame.ctx().heap_mut();
-        call_getter(vm, heap, state, &scope, recv, getter)
+        call_getter(vm, frame.ctx().heap_mut(), state, &scope, recv, getter)
     });
     reenter!(pc, v)
 }
 
-macro_rules! named_load_slow {
-    ($op:ident, $name:ident) => {
-        #[handler($op)]
-        pub fn $name(frame: Frame) {
-            let pc = frame.pc();
-            let base = frame.ctx().frame_base();
-            let name_idx = frame.unsigned::<1>();
-            let fb_slot = frame.unsigned::<2>();
-            let vm = frame.ctx().vm();
-            let state = frame.ctx().state();
-            let realm = frame.ctx().realm();
-            let v = state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
-                let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
-                let heap = frame.ctx().heap_mut();
-                let name = scope.handle(
-                    state
-                        .stack()
-                        .callable(heap, base)
-                        .constant_slot_name(heap, name_idx),
-                );
-                let identity = InlineCache::origin(heap, recv.get(heap), realm)
-                    .map(|(id, _)| scope.handle(id));
-                let holder = match realm {
-                    Some(realm) => match recv
-                        .get(heap)
-                        .primitive_kind(heap)
-                        .and_then(|kind| realm.primitive_prototype(heap, kind))
-                    {
-                        Some(proto) => scope.handle(proto),
-                        None => recv,
-                    },
-                    None => recv,
-                };
-                let (out, feedback) = Object::get_property_with_feedback(
-                    vm,
-                    heap,
-                    state,
-                    &scope,
-                    GetRequest {
-                        holder,
-                        receiver: recv,
-                        key: name.erase(),
-                        realm,
-                        identity,
-                        on_miss: MissMode::Undefined,
-                    },
-                )?;
-                if let (Some(vector), Some(identity)) = (
-                    state
-                        .stack()
-                        .frame_header(base)
-                        .feedback(heap)
-                        .map(|v| scope.handle(v)),
+#[handler(LoadNamedProperty)]
+#[cold]
+pub fn slow_named_load(frame: Frame) {
+    let pc = frame.pc();
+    let base = frame.ctx().frame_base();
+    let name_idx = frame.unsigned::<1>();
+    let fb_slot = frame.unsigned::<2>();
+    let vm = frame.ctx().vm();
+    let state = frame.ctx().state();
+    let realm = frame.ctx().realm();
+    let v = state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
+        let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
+        let heap = frame.ctx().heap_mut();
+        let name = scope.handle(
+            state
+                .stack()
+                .callable(heap, base)
+                .constant_slot_name(heap, name_idx),
+        );
+        let identity =
+            InlineCache::origin(heap, recv.get(heap), realm).map(|(id, _)| scope.handle(id));
+        let holder = realm
+            .and_then(|realm| {
+                recv.get(heap)
+                    .primitive_kind(heap)
+                    .and_then(|kind| realm.primitive_prototype(heap, kind))
+            })
+            .map_or(recv, |proto| scope.handle(proto));
+        let (out, feedback) = Object::get_property_with_feedback(
+            vm,
+            heap,
+            state,
+            &scope,
+            GetRequest {
+                holder,
+                receiver: recv,
+                key: name.erase(),
+                realm,
+                identity,
+                on_miss: MissMode::Undefined,
+            },
+        )?;
+        if let (Some(vector), Some(identity)) =
+            (frame_feedback(state, heap, &scope, base), identity)
+        {
+            InlineCache::record_load(
+                heap,
+                &scope,
+                Site {
+                    vector,
+                    slot: fb_slot,
+                },
+                LoadRecord {
                     identity,
-                ) {
-                    InlineCache::record_load(
-                        heap,
-                        &scope,
-                        Site {
-                            vector,
-                            slot: fb_slot,
-                        },
-                        LoadRecord {
-                            identity,
-                            name: scope.handle(name.get(heap).erase().as_name()),
-                            feedback,
-                            cache_non_existent: true,
-                            guard_map: None,
-                        },
-                    );
-                }
-                Ok(out.get(heap))
-            });
-            reenter!(pc, v)
+                    name,
+                    feedback,
+                    cache_non_existent: true,
+                    guard_map: None,
+                },
+            );
         }
-    };
+        Ok(out.get(heap))
+    });
+    reenter!(pc, v)
 }
 
-named_load_slow!(LoadNamedProperty, slow_named_load);
-
-/// Cold tail for `LoadNamedProperty`: runs full IC probe (poly tail, getters,
-/// non-existent), primitive IC, and stub cache before falling back to
-/// `slow_named_load`.
 #[handler(LoadNamedProperty)]
 #[cold]
 pub fn slow_named_load_dispatch(frame: Frame) {
@@ -1299,7 +1241,7 @@ pub fn slow_invalid_store_context_slot(frame: Frame) {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn global_load_body<'a>(
+fn global_load_body<'a>(
     vm: &'a VM,
     heap: &'a mut Heap,
     state: &'a ThreadState,
@@ -1311,26 +1253,19 @@ pub fn global_load_body<'a>(
     throws: bool,
 ) -> vm_core::Result<Value<'a>> {
     state.handle_scope(|scope| {
-        let global = realm
-            .map(|realm| realm.global_object.get(heap))
-            .unwrap_or_else(|| roots.global_object.get(heap));
-        let name = scope.handle(
-            state
-                .stack()
-                .frame_header(base)
-                .constants(heap)
-                .at(heap, name_idx)
-                .as_name(),
+        let global = scope.handle(
+            realm
+                .map(|r| r.global_object.get(heap))
+                .unwrap_or_else(|| roots.global_object.get(heap)),
         );
-        let global_handle = scope.handle(global);
-        let global_value = scope.handle(global_handle.get(heap).erase());
-        let name_value = name.get(heap).erase();
-        let realm_table = realm.map(|realm| realm.script_context_table.get(heap));
-        let lexical = match ScriptContextTable::lexical_get(realm_table, heap, name_value) {
-            Ok(Some((value, binding))) => Some((scope.handle(value), binding)),
-            Ok(None) => None,
-            Err(err) => bail!(heap, state, err),
-        };
+        let name = frame_const_name(state, heap, &scope, base, name_idx);
+        let realm_table = realm.map(|r| r.script_context_table.get(heap));
+        let lexical =
+            match ScriptContextTable::lexical_get(realm_table, heap, name.get(heap).erase()) {
+                Ok(Some((value, binding))) => Some((scope.handle(value), binding)),
+                Ok(None) => None,
+                Err(err) => bail!(heap, state, err),
+            };
         if let Some((value, binding)) = lexical {
             if let Some(vector) = state.stack().frame_header(base).feedback(heap) {
                 ScriptContextTable::record_lexical(
@@ -1344,8 +1279,9 @@ pub fn global_load_body<'a>(
             }
             return Ok(value.get(heap));
         }
-        let identity = scope.handle(global_handle.get(heap).map(heap));
-        let (out, feedback) = match Object::get_property_with_feedback(
+        let identity = scope.handle(global.get(heap).map(heap));
+        let global_value = global.erase();
+        let (out, feedback) = Object::get_property_with_feedback(
             vm,
             heap,
             state,
@@ -1362,16 +1298,8 @@ pub fn global_load_body<'a>(
                     MissMode::Undefined
                 },
             },
-        ) {
-            Ok(pair) => pair,
-            Err(e) => return Err(Thrown),
-        };
-        if let Some(vector) = state
-            .stack()
-            .frame_header(base)
-            .feedback(heap)
-            .map(|v| scope.handle(v))
-        {
+        )?;
+        if let Some(vector) = frame_feedback(state, heap, &scope, base) {
             InlineCache::record_load(
                 heap,
                 &scope,
@@ -1392,63 +1320,45 @@ pub fn global_load_body<'a>(
     })
 }
 
-#[handler(LoadGlobal)]
-#[cold]
-pub fn slow_global_load(frame: Frame) {
-    let pc = frame.pc();
-    let base = frame.ctx().frame_base();
-    let name_idx = frame.unsigned::<0>();
-    let fb_slot = frame.unsigned::<1>();
-    let vm = frame.ctx().vm();
-    let state = frame.ctx().state();
-    let realm = frame.ctx().realm();
-    let val = global_load_body(
-        vm,
-        frame.ctx().heap_mut(),
-        state,
-        roots,
-        realm,
-        base,
-        name_idx,
-        fb_slot,
-        true,
-    );
-    reenter!(pc, val)
+macro_rules! global_load_slow {
+    ($op:ident, $name:ident, $throws:expr) => {
+        #[handler($op)]
+        #[cold]
+        pub fn $name(frame: Frame) {
+            let pc = frame.pc();
+            let base = frame.ctx().frame_base();
+            let name_idx = frame.unsigned::<0>();
+            let fb_slot = frame.unsigned::<1>();
+            let vm = frame.ctx().vm();
+            let state = frame.ctx().state();
+            let realm = frame.ctx().realm();
+            let val = global_load_body(
+                vm,
+                frame.ctx().heap_mut(),
+                state,
+                roots,
+                realm,
+                base,
+                name_idx,
+                fb_slot,
+                $throws,
+            );
+            reenter!(pc, val)
+        }
+    };
 }
 
-#[handler(LoadGlobalNoThrow)]
-#[cold]
-pub fn slow_global_load_no_throw(frame: Frame) {
-    let pc = frame.pc();
-    let base = frame.ctx().frame_base();
-    let name_idx = frame.unsigned::<0>();
-    let fb_slot = frame.unsigned::<1>();
-    let vm = frame.ctx().vm();
-    let state = frame.ctx().state();
-    let realm = frame.ctx().realm();
-    let val = global_load_body(
-        vm,
-        frame.ctx().heap_mut(),
-        state,
-        roots,
-        realm,
-        base,
-        name_idx,
-        fb_slot,
-        false,
-    );
-    reenter!(pc, val)
-}
+global_load_slow!(LoadGlobal, slow_global_load, true);
+global_load_slow!(LoadGlobalNoThrow, slow_global_load_no_throw, false);
 
 // --- stores ---
 
 #[allow(clippy::too_many_arguments)]
-pub fn keyed_store_body<'a>(
+fn keyed_store_body<'a>(
     vm: &'a VM,
     heap: &'a mut Heap,
     state: &'a ThreadState,
     scope: &HandleScope<'_>,
-    roots: RootsArg<'_>,
     base: usize,
     fb: usize,
     recv: Handle<'_, Dynamic>,
@@ -1458,7 +1368,6 @@ pub fn keyed_store_body<'a>(
     mode: LanguageMode,
     fallback: bool,
 ) -> vm_core::Result<Value<'a>> {
-    // PutValue's ToObject(base) runs before ToPropertyKey(key)
     if recv.get(heap).is_nullish(heap) {
         bail!(heap, state, VmError::CannotSetPropertyOfNullish);
     }
@@ -1472,75 +1381,38 @@ pub fn keyed_store_body<'a>(
         if recv
             .get(heap)
             .as_heap_object()
-            .is_some_and(|object| object.map(heap).is_indexable())
+            .is_some_and(|o| o.map(heap).is_indexable())
         {
-            let name = heap
-                .known()
-                .strings
-                .index_set
-                .get_handle(heap, scope)
-                .erase();
-            let method = match Object::get_property(vm, heap, state, GetRequest::new(recv, name)) {
-                Ok(value) => scope.handle(value),
-                Err(error) => return Err(Thrown),
-            };
-            let undefined = heap.known().undefined.get_handle(heap, scope).erase();
-            if method.get(heap) == undefined.get(heap) {
+            let Some(method) = lookup_index_method(vm, heap, state, scope, recv, None, true)?
+            else {
                 return Err(Errors::throw_with(
                     heap,
                     state,
                     VmError::InvalidOperandType,
                     "indexable object has no []= method",
                 ));
-            }
-            let key = scope.handle(key.get(heap).erase());
-            return call_index_set(vm, heap, state, scope, recv, key, value, method);
-        }
-        let hit = Lookup::find_value(
-            heap,
-            recv.get(heap),
-            key.get(heap).erase(),
-            LookupMode::Chain { realm: None },
-        );
-        if matches!(hit, Hit::Miss) {
-            let name = heap
-                .known()
-                .strings
-                .index_set
-                .get_handle(heap, scope)
-                .erase();
-            let method = match Object::get_property(vm, heap, state, GetRequest::new(recv, name)) {
-                Ok(v) => scope.handle(v),
-                Err(e) => return Err(Thrown),
             };
-            let undefined = heap.known().undefined.get_handle(heap, scope).erase();
-            if method.get(heap) != undefined.get(heap) {
-                let args = scope.stage(&[recv.get(heap), key.get(heap).erase(), value.get(heap)]);
-                match HostCtx::enter(vm, state.runtime(vm, heap), heap, state, method, args, None) {
-                    Ok(_) => {
-                        if key.get(heap).as_index().is_some()
-                            && let Some(vector) = state
-                                .stack()
-                                .frame_header(base)
-                                .feedback(heap)
-                                .map(|v| scope.handle(v))
-                        {
-                            InlineCache::record_indexed_store(
-                                heap,
-                                scope,
-                                Site { vector, slot: fb },
-                                recv,
-                            );
-                        }
-                        return Ok(value.get(heap));
-                    }
-                    Err(e) => return Err(Thrown),
-                }
+            return call_index_set(vm, heap, state, scope, recv, key.erase(), value, method);
+        }
+        if matches!(
+            Lookup::find_value(
+                heap,
+                recv.get(heap),
+                key.get(heap).erase(),
+                LookupMode::Chain { realm: None }
+            ),
+            Hit::Miss
+        ) && let Some(method) = lookup_index_method(vm, heap, state, scope, recv, None, true)?
+        {
+            call_index_set(vm, heap, state, scope, recv, key.erase(), value, method)?;
+            if key.get(heap).as_index().is_some()
+                && let Some(vector) = frame_feedback(state, heap, scope, base)
+            {
+                InlineCache::record_indexed_store(heap, scope, Site { vector, slot: fb }, recv);
             }
+            return Ok(value.get(heap));
         }
     }
-    // Fresh array/list construction is the hot no-shadow case: a dense
-    // array element can be stored directly without walking the chain.
     if semantics == StoreSemantics::WriteThrough
         && let Some(i) = key.get(heap).as_index()
         && let Some(obj) = recv.get(heap).as_object(heap)
@@ -1550,12 +1422,7 @@ pub fn keyed_store_body<'a>(
         let grew = i >= obj.length();
         let obj = scope.handle(obj);
         Object::store_array_element(heap, scope, &obj, i, &value);
-        if let Some(vector) = state
-            .stack()
-            .frame_header(base)
-            .feedback(heap)
-            .map(|v| scope.handle(v))
-        {
+        if let Some(vector) = frame_feedback(state, heap, scope, base) {
             InlineCache::record_element_store(heap, scope, Site { vector, slot: fb }, recv, grew);
         }
         return Ok(value.get(heap));
@@ -1566,7 +1433,7 @@ pub fn keyed_store_body<'a>(
             .as_object(heap)
             .is_some_and(|obj| obj.is_array_exotic(heap) && i >= obj.length())
     });
-    let applied = match Object::set_property(
+    let applied = Object::set_property(
         vm,
         heap,
         state,
@@ -1579,277 +1446,123 @@ pub fn keyed_store_body<'a>(
             contextual: false,
             mode,
         },
-    ) {
-        Ok(applied) => applied,
-        Err(e) => return Err(Thrown),
-    };
+    )?;
     if !matches!(applied, SetApplied::CallSetter)
         && element.is_some()
         && recv
             .get(heap)
             .as_object(heap)
             .is_some_and(|obj| obj.is_array_exotic(heap))
-        && let Some(vector) = state
-            .stack()
-            .frame_header(base)
-            .feedback(heap)
-            .map(|v| scope.handle(v))
+        && let Some(vector) = frame_feedback(state, heap, scope, base)
     {
         InlineCache::record_element_store(heap, scope, Site { vector, slot: fb }, recv, grew);
     }
     Ok(value.get(heap))
 }
 
-#[handler(StoreKeyedProperty)]
-pub fn slow_keyed_store(frame: Frame) {
-    let mode = frame.ctx().language_mode();
-    let pc = frame.pc();
-    let base = frame.ctx().frame_base();
-    let fb = frame.unsigned::<2>();
-    let vm = frame.ctx().vm();
-    let state = frame.ctx().state();
-    let val = state.handle_scope(|scope| {
-        let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
-        let raw_key = scope.handle(frame.regs().get(frame.signed::<1>(), frame.ctx().heap()));
-        let value = scope.handle(frame.acc());
-        keyed_store_body(
-            vm,
-            frame.ctx().heap_mut(),
-            state,
-            &scope,
-            roots,
-            base,
-            fb,
-            recv,
-            raw_key,
-            value,
-            StoreSemantics::Shadow,
-            mode,
-            false,
-        )
-    });
-    reenter!(pc, val)
-}
-
-#[handler(StoreIndexed)]
-pub fn slow_indexed_store(frame: Frame) {
-    let mode = frame.ctx().language_mode();
-    let pc = frame.pc();
-    let base = frame.ctx().frame_base();
-    let fb = frame.unsigned::<2>();
-    let vm = frame.ctx().vm();
-    let state = frame.ctx().state();
-    let val = state.handle_scope(|scope| {
-        let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
-        let raw_key = scope.handle(frame.regs().get(frame.signed::<1>(), frame.ctx().heap()));
-        let value = scope.handle(frame.acc());
-        keyed_store_body(
-            vm,
-            frame.ctx().heap_mut(),
-            state,
-            &scope,
-            roots,
-            base,
-            fb,
-            recv,
-            raw_key,
-            value,
-            StoreSemantics::WriteThrough,
-            mode,
-            true,
-        )
-    });
-    reenter!(pc, val)
-}
-
-#[handler(StoreKeyedPropertyNoShadow)]
-pub fn slow_keyed_store_no_shadow(frame: Frame) {
-    let mode = frame.ctx().language_mode();
-    let pc = frame.pc();
-    let base = frame.ctx().frame_base();
-    let fb = frame.unsigned::<2>();
-    let vm = frame.ctx().vm();
-    let state = frame.ctx().state();
-    let val = state.handle_scope(|scope| {
-        let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
-        let raw_key = scope.handle(frame.regs().get(frame.signed::<1>(), frame.ctx().heap()));
-        let value = scope.handle(frame.acc());
-        keyed_store_body(
-            vm,
-            frame.ctx().heap_mut(),
-            state,
-            &scope,
-            roots,
-            base,
-            fb,
-            recv,
-            raw_key,
-            value,
-            StoreSemantics::WriteThrough,
-            mode,
-            false,
-        )
-    });
-    reenter!(pc, val)
-}
-
-pub fn call_getter<'a>(
-    vm: &'a VM,
-    heap: &'a mut Heap,
-    state: &'a ThreadState,
-    scope: &HandleScope<'_>,
-    receiver: Handle<'_, Dynamic>,
-    getter: Handle<'_, Dynamic>,
-) -> vm_core::Result<Value<'a>> {
-    let args = scope.stage(&[receiver.get(heap)]);
-    match HostCtx::enter(vm, state.runtime(vm, heap), heap, state, getter, args, None) {
-        Ok(v) => Ok(scope.handle(v).get(heap)),
-        Err(e) => Err(Thrown),
-    }
-}
-
-pub fn call_index_get<'a>(
-    vm: &'a VM,
-    heap: &'a mut Heap,
-    state: &'a ThreadState,
-    scope: &HandleScope<'_>,
-    receiver: Handle<'_, Dynamic>,
-    key: Handle<'_, Dynamic>,
-    method: Handle<'_, Dynamic>,
-) -> vm_core::Result<Value<'a>> {
-    let args = scope.stage(&[receiver.get(heap), key.get(heap)]);
-    match HostCtx::enter(vm, state.runtime(vm, heap), heap, state, method, args, None) {
-        Ok(v) => Ok(scope.handle(v).get(heap)),
-        Err(e) => Err(Thrown),
-    }
-}
-
-pub fn call_index_set<'a>(
-    vm: &'a VM,
-    heap: &'a mut Heap,
-    state: &'a ThreadState,
-    scope: &HandleScope<'_>,
-    receiver: Handle<'_, Dynamic>,
-    key: Handle<'_, Dynamic>,
-    value: Handle<'_, Dynamic>,
-    method: Handle<'_, Dynamic>,
-) -> vm_core::Result<Value<'a>> {
-    let args = scope.stage(&[receiver.get(heap), key.get(heap), value.get(heap)]);
-    match HostCtx::enter(vm, state.runtime(vm, heap), heap, state, method, args, None) {
-        Ok(_) => Ok(value.get(heap)),
-        Err(e) => Err(Thrown),
-    }
-}
-
-macro_rules! apply_store_hit {
-    ($vm:expr, $heap:expr, $state:expr, $roots:expr, $scope:expr, $recv:expr, $value:expr, $hit:expr, $mode:expr) => {
-        match $hit {
-            StoreProbe::Done => Ok($value.get($heap)),
-            StoreProbe::GrowTransition { target, offset } => {
-                let target = $scope.handle(target);
-                InlineCache::apply_grow_transition($heap, $scope, $recv, target, offset, $value);
-                Ok($value.get($heap))
-            }
-            StoreProbe::Setter(setter) => {
-                let setter = $scope.handle(setter);
-                let args = $scope.stage(&[$recv.get($heap), $value.get($heap)]);
-                let v = HostCtx::enter(
-                    $vm,
-                    $state.runtime($vm, $heap),
-                    $heap,
-                    $state,
-                    setter,
-                    args,
-                    None,
-                )?;
-                Ok($scope.handle(v).get($heap))
-            }
-            StoreProbe::NativeSetter { index, info } => {
-                let accessor = $scope.handle(info);
-                let args = $scope.stage(&[$value.get($heap)]).as_args();
-                let info = CallInfo {
-                    callee: Some(accessor),
-                    receiver: $recv,
-                    new_target: None,
-                };
-                let result = $scope.handle($vm.native(index)(
-                    HostCtx::new($vm, $state.runtime($vm, $heap), $heap, $state),
-                    info,
-                    args,
-                )?);
-                if result.get($heap) == $roots.false_object.get($heap) && $mode.is_strict() {
-                    Err(Errors::throw($heap, $state, VmError::CannotSetProperty))
-                } else {
-                    Ok($value.get($heap))
-                }
-            }
-            StoreProbe::Miss => unreachable!(),
+macro_rules! keyed_store_slow {
+    ($op:ident, $name:ident, $semantics:expr, $fallback:expr) => {
+        #[handler($op)]
+        #[cold]
+        pub fn $name(frame: Frame) {
+            let mode = frame.ctx().language_mode();
+            let pc = frame.pc();
+            let base = frame.ctx().frame_base();
+            let fb = frame.unsigned::<2>();
+            let vm = frame.ctx().vm();
+            let state = frame.ctx().state();
+            let val = state.handle_scope(|scope| {
+                let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
+                let raw_key =
+                    scope.handle(frame.regs().get(frame.signed::<1>(), frame.ctx().heap()));
+                let value = scope.handle(frame.acc());
+                keyed_store_body(
+                    vm,
+                    frame.ctx().heap_mut(),
+                    state,
+                    &scope,
+                    base,
+                    fb,
+                    recv,
+                    raw_key,
+                    value,
+                    $semantics,
+                    mode,
+                    $fallback,
+                )
+            });
+            reenter!(pc, val)
         }
     };
 }
 
-macro_rules! cached_store {
-    ($vm:expr, $heap:expr, $state:expr, $roots:expr, $scope:expr, $base:expr, $fb:expr, $recv:expr, $_name:expr, $value:expr, $mode:expr) => {{
-        if let Some(vector) = $state.stack().frame_header($base).feedback($heap) {
-            let hit = InlineCache::probe_store(
-                $heap,
-                Site { vector, slot: $fb },
-                $recv.get($heap),
-                $value.get($heap),
-                $mode,
-                StoreOp::Named(StoreKind::Set),
-            );
-            if !matches!(hit, StoreProbe::Miss) {
-                return apply_store_hit!(
-                    $vm, $heap, $state, $roots, $scope, $recv, $value, hit, $mode
-                );
-            }
+keyed_store_slow!(
+    StoreKeyedProperty,
+    slow_keyed_store,
+    StoreSemantics::Shadow,
+    false
+);
+keyed_store_slow!(
+    StoreIndexed,
+    slow_indexed_store,
+    StoreSemantics::WriteThrough,
+    true
+);
+keyed_store_slow!(
+    StoreKeyedPropertyNoShadow,
+    slow_keyed_store_no_shadow,
+    StoreSemantics::WriteThrough,
+    false
+);
+
+macro_rules! store_named_slow {
+    ($op:ident, $name:ident, $semantics:expr) => {
+        #[handler($op)]
+        #[cold]
+        pub fn $name(frame: Frame) {
+            let mode = frame.ctx().language_mode();
+            let pc = frame.pc();
+            let base = frame.ctx().frame_base();
+            let name_idx = frame.unsigned::<1>();
+            let fb_slot = frame.unsigned::<2>();
+            let vm = frame.ctx().vm();
+            let state = frame.ctx().state();
+            let v = state.handle_scope(|scope| {
+                let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
+                let value = scope.handle(frame.acc());
+                let heap = frame.ctx().heap_mut();
+                let name = frame_const_name(state, heap, &scope, base, name_idx);
+                if let Some(res) = probe_and_apply_store(
+                    vm, heap, state, roots, &scope, base, fb_slot, recv, value, mode,
+                ) {
+                    return res.map(|h| h.get(heap));
+                }
+                store_named_tail(
+                    vm,
+                    heap,
+                    state,
+                    &scope,
+                    base,
+                    recv,
+                    name,
+                    value,
+                    Some(fb_slot),
+                    $semantics,
+                    false,
+                    mode,
+                )
+            });
+            reenter!(pc, v)
         }
-    }};
+    };
 }
 
-#[handler(StoreNamedProperty)]
-pub fn slow_store_named(frame: Frame) {
-    let mode = frame.ctx().language_mode();
-    let pc = frame.pc();
-    let base = frame.ctx().frame_base();
-    let name_idx = frame.unsigned::<1>();
-    let fb_slot = frame.unsigned::<2>();
-    let vm = frame.ctx().vm();
-    let state = frame.ctx().state();
-    let v = state.handle_scope(|scope| {
-        let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
-        let value = scope.handle(frame.acc());
-        let heap = frame.ctx().heap_mut();
-        let name = scope.handle(
-            state
-                .stack()
-                .frame_header(base)
-                .constants(heap)
-                .at(heap, name_idx)
-                .as_name(),
-        );
-
-        cached_store!(
-            vm, heap, state, roots, &scope, base, fb_slot, recv, name, value, mode
-        );
-        store_named_tail_body(
-            vm,
-            heap,
-            state,
-            &scope,
-            roots,
-            base,
-            recv,
-            name,
-            value,
-            Some(fb_slot),
-            StoreSemantics::Shadow,
-            mode,
-        )
-    });
-    reenter!(pc, v)
-}
+store_named_slow!(StoreNamedProperty, slow_store_named, StoreSemantics::Shadow);
+store_named_slow!(
+    StoreNamedPropertyNoShadow,
+    slow_store_named_no_shadow,
+    StoreSemantics::WriteThrough
+);
 
 fn define_descriptor<'s>(
     heap: &Heap,
@@ -1894,42 +1607,28 @@ pub fn slow_define_named_own_property(frame: Frame) {
     let fb = frame.unsigned::<3>();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
-    let val = state.handle_scope(|scope| {
+    let val = state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let value = scope.handle(frame.acc());
         let heap = frame.ctx().heap_mut();
-        let name = scope.handle(
-            state
-                .stack()
-                .frame_header(base)
-                .constants(heap)
-                .at(heap, name_idx)
-                .as_name(),
-        );
-        let feedback = state
-            .stack()
-            .frame_header(base)
-            .feedback(heap)
-            .map(|v| scope.handle(v));
+        let name = frame_const_name(state, heap, &scope, base, name_idx);
+        let feedback = frame_feedback(state, heap, &scope, base);
         let prev_map = recv
             .get(heap)
             .as_heap_object()
             .map(|o| scope.handle(o.map(heap)));
-        let name_value = scope.handle(name.get(heap).erase());
         let partial = define_descriptor(heap, &scope, value, flags);
-        if let Err(e) = Object::define_property_or_throw(
+        Object::define_property_or_throw(
             vm,
             heap,
             state,
             &scope,
             DefineRequest {
                 target: recv,
-                key: name_value,
+                key: name.erase(),
                 descriptor: partial,
             },
-        ) {
-            return Err(Thrown);
-        }
+        )?;
         if let (Some(vector), Some(prev_map)) = (feedback, prev_map) {
             InlineCache::record_define_own(
                 heap,
@@ -1960,11 +1659,7 @@ pub fn slow_define_keyed_own_property(frame: Frame) {
         let value = scope.handle(frame.acc());
         let heap = frame.ctx().heap_mut();
         let key = scope.handle(Object::to_property_key(vm, heap, state, raw_key)?);
-        let feedback = state
-            .stack()
-            .frame_header(base)
-            .feedback(heap)
-            .map(|v| scope.handle(v));
+        let feedback = frame_feedback(state, heap, &scope, base);
         let (element_index, is_name) = match key.get(heap).erase().classify_key(heap) {
             Some(Key::Element(index)) => (Some(index), false),
             Some(Key::Name(_)) => (None, true),
@@ -2008,7 +1703,6 @@ pub fn slow_define_keyed_own_property(frame: Frame) {
                 .as_object(heap)
                 .is_some_and(|o| index >= o.length())
         });
-        let key_value = scope.handle(key.get(heap).erase());
         let partial = define_descriptor(heap, &scope, value, flags);
         Object::define_property_or_throw(
             vm,
@@ -2017,7 +1711,7 @@ pub fn slow_define_keyed_own_property(frame: Frame) {
             &scope,
             DefineRequest {
                 target: recv,
-                key: key_value,
+                key: key.erase(),
                 descriptor: partial,
             },
         )?;
@@ -2047,11 +1741,7 @@ pub fn slow_store_in_array_literal(frame: Frame) {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let value = scope.handle(frame.acc());
         let heap = frame.ctx().heap_mut();
-        let feedback = state
-            .stack()
-            .frame_header(base)
-            .feedback(heap)
-            .map(|v| scope.handle(v));
+        let feedback = frame_feedback(state, heap, &scope, base);
         let grew = recv
             .get(heap)
             .as_object(heap)
@@ -2077,6 +1767,7 @@ pub fn slow_store_in_array_literal(frame: Frame) {
 }
 
 #[handler(StoreGlobal)]
+#[cold]
 pub fn slow_store_global(frame: Frame) {
     let mode = frame.ctx().language_mode();
     let pc = frame.pc();
@@ -2089,21 +1780,18 @@ pub fn slow_store_global(frame: Frame) {
     let val = state.handle_scope(|scope| {
         let value = scope.handle(frame.acc());
         let heap = frame.ctx().heap_mut();
-        let name = scope.handle(
-            state
-                .stack()
-                .frame_header(base)
-                .constants(heap)
-                .at(heap, name_idx)
-                .as_name(),
-        );
+        let name = frame_const_name(state, heap, &scope, base, name_idx);
         let global = realm
-            .map(|realm| realm.global_object.get_handle(heap, &scope))
+            .map(|r| r.global_object.get_handle(heap, &scope))
             .unwrap_or_else(|| roots.global_object.get_handle(heap, &scope))
             .erase();
-        let name_value = name.get(heap).erase();
-        let realm_table = realm.map(|realm| realm.script_context_table.get(heap));
-        match ScriptContextTable::lexical_set(realm_table, heap, name_value, value.get(heap)) {
+        let realm_table = realm.map(|r| r.script_context_table.get(heap));
+        match ScriptContextTable::lexical_set(
+            realm_table,
+            heap,
+            name.get(heap).erase(),
+            value.get(heap),
+        ) {
             Ok(Some(binding)) => {
                 if let Some(vector) = state.stack().frame_header(base).feedback(heap) {
                     ScriptContextTable::record_lexical(
@@ -2120,17 +1808,16 @@ pub fn slow_store_global(frame: Frame) {
             Ok(None) => {}
             Err(err) => bail!(heap, state, err),
         }
-        cached_store!(
-            vm, heap, state, roots, &scope, base, fb_slot, global, name, value, mode
-        );
-        // contextual store: a strict undeclared global raises
-        // ReferenceError inside `Object::set_property`
+        if let Some(res) = probe_and_apply_store(
+            vm, heap, state, roots, &scope, base, fb_slot, global, value, mode,
+        ) {
+            return res.map(|h| h.get(heap));
+        }
         store_named_tail(
             vm,
             heap,
             state,
             &scope,
-            roots,
             base,
             global,
             name,
@@ -2138,48 +1825,6 @@ pub fn slow_store_global(frame: Frame) {
             Some(fb_slot),
             StoreSemantics::WriteThrough,
             true,
-            mode,
-        )
-    });
-    reenter!(pc, val)
-}
-
-#[handler(StoreNamedPropertyNoShadow)]
-pub fn slow_store_named_no_shadow(frame: Frame) {
-    let mode = frame.ctx().language_mode();
-    let pc = frame.pc();
-    let base = frame.ctx().frame_base();
-    let name_idx = frame.unsigned::<1>();
-    let fb_slot = frame.unsigned::<2>();
-    let vm = frame.ctx().vm();
-    let state = frame.ctx().state();
-    let val = state.handle_scope(|scope| {
-        let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
-        let value = scope.handle(frame.acc());
-        let heap = frame.ctx().heap_mut();
-        let name = scope.handle(
-            state
-                .stack()
-                .frame_header(base)
-                .constants(heap)
-                .at(heap, name_idx)
-                .as_name(),
-        );
-        cached_store!(
-            vm, heap, state, roots, &scope, base, fb_slot, recv, name, value, mode
-        );
-        store_named_tail_body(
-            vm,
-            heap,
-            state,
-            &scope,
-            roots,
-            base,
-            recv,
-            name,
-            value,
-            Some(fb_slot),
-            StoreSemantics::WriteThrough,
             mode,
         )
     });
@@ -2199,14 +1844,7 @@ pub fn slow_add_parent(frame: Frame) {
         let receiver = scope.handle(frame.regs().get(recv_reg, frame.ctx().heap()));
         let value = scope.handle(frame.acc());
         let heap = frame.ctx().heap_mut();
-        let name = scope.handle(
-            state
-                .stack()
-                .frame_header(base)
-                .constants(heap)
-                .at(heap, name_idx)
-                .as_name(),
-        );
+        let name = frame_const_name(state, heap, &scope, base, name_idx);
         let Some(receiver) = scope.cast::<Object>(heap, receiver.get(heap)) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
@@ -2219,6 +1857,7 @@ pub fn slow_add_parent(frame: Frame) {
 // --- construct ---
 
 #[handler(Construct)]
+#[cold]
 pub fn slow_construct(frame: Frame) {
     let pc = frame.pc();
     let callee_reg = frame.signed::<0>();
@@ -2254,8 +1893,6 @@ pub fn slow_construct(frame: Frame) {
                 Some(callee),
             );
         }
-        // a derived constructor's `this` is the hole until `super()` binds
-        // it; ordinary and base-class constructors synthesize the receiver
         let derived = obj.map(heap).kind().is_class_constructor()
             && obj
                 .cast::<Object>(heap)

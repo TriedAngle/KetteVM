@@ -6,7 +6,6 @@ edition.workspace = true
 [dependencies]
 bitflags = { workspace = true }
 gc_derive = { path = "../gc_derive" }
-libffi = "5"
 libc = { workspace = true }
 heap_api = { path = "../collectors/heap_api" }
 bytecode = { path = "../bytecode" }

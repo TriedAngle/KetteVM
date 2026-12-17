@@ -1,93 +1,7 @@
-//! `#[handler]` — write tail-call dispatch handlers and their slow
-//! paths against a single receiver (`frame: Frame`) instead of the raw
-//! multi-argument `rust-preserve-none` signature.
+//! Proc macros for interpreter opcode handlers and dispatch tables.
 //!
-//! # Dispatch handlers: `#[handler(Add)]`
-//!
-//! ```ignore
-//! #[handler(Add)]
-//! fn op_add(frame: Frame) -> Acc {
-//!     let lhs = frame.regs().get(frame.signed::<0>(), frame.heap());
-//!     ...
-//!     slow!(slow_add)
-//! }
-//! ```
-//!
-//! expands to
-//!
-//! ```ignore
-//! #[rustfmt::skip]
-//! #[rustc_align(32)]
-//! extern "rust-preserve-none" fn op_add<'h, const STRIDE: usize>(
-//!     ip: *const u8, regs: Regs, acc: Acc, ctx: &mut Ctx<'_>,
-//!     table: TableArg<'h>, roots: RootsArg<'h>, float: FloatReg,
-//! ) -> Acc { /* body with receiver calls and exit macros expanded */ }
-//! ```
-//!
-//! # Trampolines: bare `#[handler]`
-//!
-//! ```ignore
-//! #[handler]
-//! #[cold]
-//! #[inline(never)]
-//! fn throw_dispatch(frame: Frame) -> Acc { ... }
-//! ```
-//!
-//! the full dispatch ABI and stride without an opcode: hand-written
-//! attributes (`#[cold]`, `#[rustc_align(32)]`, ...) pass through.
-//! Trampolines may dispatch (`dispatch!`, `dispatch_frame!`) and
-//! decode operands, but not use
-//! the size-computing exits (`next!`, `reenter!` need
-//! the opcode).
-//!
-//! # Slow paths
-//!
-//! A slow path is the same `#[handler(Opcode)]` form plus `#[cold]`
-//! and not listed in `tail-call table`. The hot handler tail-calls it
-//! with `tail!(path)`; the slow path owns its continuation — it
-//! computes a result and re-enters with `set_acc` +
-//! `reenter!` (keeping the advance compile-time via the opcode).
-//!
-//! # Receiver syntax
-//!
-//! - `frame.method(..)` — the closed set of reads and writes over the
-//!   generated parameters (see the `macro_rules!` shims and the arms
-//!   of `expand_method`): `ip`, `regs`, `acc`, `float`,
-//!   `pc`, `ctx`, `signed::<I>()`, `unsigned::<I>()`,
-//!   `opcode_check()`, and the writes `set_acc*` / `set_float`
-//!   (dispatch handlers only). Everything else on `Ctx` goes through
-//!   `frame.ctx().heap()` and friends — an explicit hop, since
-//!   `frame.ctx()` is the `ctx` parameter itself.
-//! - `next!()` / `dispatch!(p)` / `slow!(path)` / `reenter!(pc)` /
-//!   `dispatch_frame!(pc)` — control transfers that
-//!   never return. The
-//!   rewrite turns the short form into a call of the module-level
-//!   `macro_rules!` (`dispatch!`, `next!`, `reenter!`, `slow!`,
-//!   `dispatch_frame!`) defined by the consumer
-//!   next to the handlers, filling in the opcode and the parameters:
-//!   `next!()` becomes `next!(Add, ip, regs, ctx, table, roots, float,
-//!   acc)`. The macro bodies (including their `star_fusion` cfg
-//!   blocks, resolved against the consumer's features) are therefore
-//!   written once, commented, in the interpreter crate.
-//!
-//! `tail!(path)` instantiates the target at the handler's
-//! stride (`path::<STRIDE>`); do not write the turbofish yourself.
-//!
-//! The receiver may use any name that does not collide with a
-//! generated parameter (`ip`, `regs`, `acc`, `ctx`, `table`, `roots`,
-//! `float`, `STRIDE`); `frame` is the convention. The handwritten
-//! signature is pure documentation; it is never compiled. The macro
-//! never binds the receiver: every `frame.method(..)` call is
-//! rewritten into an expression over the generated parameters, so any
-//! other use of the receiver fails with E0425. Bodies must not shadow
-//! the receiver, the parameter names, or the handler's dependencies
-//! (`Ops`, `Opcode`, `Acc`, `FloatReg`, `Regs`, `ThreadState`,
-//! `star_lookahead`, `throw_dispatch`). Rewriting is token-level (no
-//! re-parsing), which keeps `become` — an unstable keyword syn cannot
-//! express — usable in the consumer's macro bodies. The rewritten
-//! tokens keep the source spans of the written name, `!`, argument
-//! group, and method identifier wherever they survive, so IDEs can
-//! map call sites onto the expansion.
+//! `#[handler(Opcode)]` and `#[handler]` rewrite a `fn op(frame: Frame)` body
+//! into the tail-call and/or match-loop backend signatures.
 
 use proc_macro::TokenStream;
 use proc_macro2::{
@@ -120,24 +34,17 @@ const EXITS: &[&str] = &[
     "reenter",
     "dispatch_frame",
     "call_enter",
+    "enter_frame",
+    "throw_at",
 ];
 
 const PARAM_NAMES: &[&str] = &[
     "ip", "regs", "acc", "ctx", "table", "roots", "float", "STRIDE",
 ];
 
-/// The two handler forms; every form has the full dispatch ABI and
-/// the stride. What a form may use follows from the one thing it may
-/// not know: the opcode (instruction-size math).
 #[derive(Clone)]
 enum HandlerForm {
-    /// `#[handler(Add)]`: opcode known. Hot handlers are listed in
-    /// `tail-call table`; cold ones (`#[cold]`) are tail-called through
-    /// `tail!` and own their continuation (`set_acc` + `reenter!`).
     Dispatch(Ident),
-    /// `#[handler]`: no opcode (trampolines such as `op_trap`,
-    /// `throw_dispatch`, a future `op_wide`). May dispatch and decode
-    /// operands, but not use the size-computing exits.
     Trampoline,
 }
 
@@ -298,10 +205,6 @@ fn expand(form: HandlerForm, func: &syn::ItemFn) -> syn::Result<TokenStream2> {
     } else {
         quote!(float)
     };
-    // every generated fn is 32-byte aligned; the handler form governs
-    // only the rewriting — the emission is one shape
-    // `ip` is the running frame's instruction pointer: its validity is the
-    // dispatch invariant, so the body may deref it without being `unsafe`.
     Ok(quote! {
         #(#attrs)*
         #[rustfmt::skip]
@@ -321,11 +224,6 @@ fn expand(form: HandlerForm, func: &syn::ItemFn) -> syn::Result<TokenStream2> {
     })
 }
 
-/// The handwritten signature is `fn <name>(<recv>: Frame)` (the
-/// `-> Acc` return type is optional — the macro generates it): the
-/// receiver may have any name that does not collide with a generated
-/// parameter. It is discarded, so anything fancier is rejected to
-/// keep the source form greppable.
 fn validate_sig(func: &syn::ItemFn) -> syn::Result<(Ident, TokenStream2)> {
     let sig = &func.sig;
     if !sig.generics.params.is_empty() || sig.generics.where_clause.is_some() {
@@ -362,8 +260,6 @@ fn validate_sig(func: &syn::ItemFn) -> syn::Result<(Ident, TokenStream2)> {
             "#[handler] takes a single `<name>: Frame` parameter",
         ));
     }
-    // the return type is optional (`Acc`); `-> !` is also accepted
-    // for fns whose every path must transfer control away
     let ret = match &sig.output {
         syn::ReturnType::Default => quote!(-> Acc),
         syn::ReturnType::Type(_, ty) if matches!(&**ty, syn::Type::Never(_)) => quote!(-> !),
@@ -379,8 +275,6 @@ fn validate_sig(func: &syn::ItemFn) -> syn::Result<(Ident, TokenStream2)> {
 }
 
 struct Rewriter {
-    /// `Some(opcode)` when the handler knows its instruction; slow
-    /// paths and trampolines decode operands from the instruction.
     op: Option<Ident>,
     recv: String,
     mut_acc: bool,
@@ -395,10 +289,6 @@ impl Rewriter {
         while i < tts.len() {
             if let Some((method, turbo, args, group, next)) = match_method(&tts, i, &self.recv) {
                 let args = self.rewrite(args);
-                // reads and writes expand to documented `macro_rules!`
-                // like the exits; the remaining rewrites are plain
-                // expressions. Both re-span the emitted call so IDEs
-                // can map it onto the written `frame.m(..)`.
                 let bang = method.span();
                 match self.expand_method(&method, turbo, args) {
                     Ok(ts) => out.extend(respan_exit(ts, bang, group)),
@@ -427,15 +317,7 @@ impl Rewriter {
         out.into_iter().collect()
     }
 
-    // ---- exit macros ---------------------------------------------------
-
-    /// Expand the short exit form into a call of the module-level
-    /// macro with the opcode and parameters filled in. The emitted
-    /// call re-uses the written name, `!`, and argument group, so IDEs
-    /// can map the call site onto the expansion and resolve it to the
-    /// (documented) `macro_rules!` definition.
     fn expand_exit(&mut self, name: &Ident, args: TokenStream2) -> syn::Result<TokenStream2> {
-        // the size-computing exits need the opcode
         if matches!(name.to_string().as_str(), "next" | "reenter") && self.op.is_none() {
             return Err(syn::Error::new(
                 name.span(),
@@ -501,11 +383,22 @@ impl Rewriter {
                     #name!(#op, #result, #pc, regs, acc, ctx, table, roots, float)
                 ))
             }
+            "enter_frame" => match split_args(args).as_slice() {
+                [code_ptr, new_regs] if !code_ptr.is_empty() && !new_regs.is_empty() => Ok(quote!(
+                    #name!(#code_ptr, #new_regs, ctx, table, roots, float)
+                )),
+                _ => Err(syn::Error::new(
+                    name.span(),
+                    "`enter_frame!(code_ptr, regs)` takes two arguments",
+                )),
+            },
+            "throw_at" => {
+                let pc = one_arg(name, args)?;
+                Ok(quote!(#name!(#pc, regs, acc, ctx, table, roots, float)))
+            }
             _ => unreachable!("match_exit only yields known exit names"),
         }
     }
-
-    // ---- frame.method() reads and writes ------------------------------------
 
     fn expand_method(
         &mut self,
@@ -515,10 +408,6 @@ impl Rewriter {
     ) -> syn::Result<TokenStream2> {
         let op = &self.op;
         match method.to_string().as_str() {
-            // zero-argument reads and one-argument writes: expand to
-            // the documented `macro_rules!` defined next to the exits,
-            // with the generated parameters passed explicitly
-            // (macro hygiene hides locals)
             "ip" => no_args(method, &args).map(|_| quote!(#method!(ip))),
             "regs" => no_args(method, &args).map(|_| quote!(#method!(regs))),
             "acc" => no_args(method, &args).map(|_| quote!(#method!(acc, ctx))),
@@ -527,7 +416,6 @@ impl Rewriter {
             "ctx" => no_args(method, &args).map(|_| quote!(ctx)),
             "ctx_ref" => no_args(method, &args).map(|_| quote!(&*ctx)),
 
-            // opcode-known handlers only
             "opcode_check" => {
                 if self.op.is_none() {
                     return Err(syn::Error::new(
@@ -539,7 +427,6 @@ impl Rewriter {
                     .map(|_| quote!(unsafe { Ops::<STRIDE>::new(ip, Opcode::#op) }))
             }
 
-            // accumulator / float writes
             "set_acc" | "set_acc_smi" | "set_acc_result" => {
                 self.mut_acc = true;
                 one_arg(method, args).map(|a| quote!(#method!(acc, #a)))
@@ -549,9 +436,6 @@ impl Rewriter {
                 one_arg(method, args).map(|a| quote!(#method!(float, #a)))
             }
 
-            // operand decode: the opcode-known form can assert the
-            // instruction; slow paths and trampolines read it from the
-            // instruction.
             "signed" | "unsigned" => {
                 no_args(method, &args)?;
                 let n = const_arg(method, turbo)?;
@@ -578,12 +462,6 @@ impl Rewriter {
     }
 }
 
-/// Match `recv . method [::< .. >] (args)` starting at `i`. The
-/// receiver must not be a field access (`x.recv`). Returns the method
-/// name, an optional turbofish, the arguments, the span of the
-/// argument group (so the emitted call can map back onto the written
-/// one), and the next index.
-/// Match-loop expansion of the same handler body.
 struct MatchRewriter {
     op: Ident,
     recv: String,
@@ -697,8 +575,8 @@ impl MatchRewriter {
             "tail" => {
                 let path = one_arg(name, args)?;
                 reject_turbofish(name, &path)?;
-                let path: Ident = syn::parse2(path)?;
-                if path == "throw_dispatch" {
+                let mut target: syn::Path = syn::parse2(path)?;
+                if target.is_ident("throw_dispatch") {
                     return Ok(quote!(
                         return {
                             let __pc = ip as usize - ctx.code_ptr() as usize;
@@ -707,54 +585,49 @@ impl MatchRewriter {
                         };
                     ));
                 }
-                if !path.to_string().starts_with("slow_") {
-                    return Err(syn::Error::new(
-                        path.span(),
-                        "match handler_both currently only supports tailing to `slow_*` handlers",
-                    ));
-                }
                 if self.prefixed {
-                    let target = format_ident!("match_{}", path);
-                    Ok(quote!(
-                        return slow::#target::<STRIDE>(ip, regs, acc, ctx, roots, float);
-                    ))
-                } else {
-                    Ok(quote!(
-                        return #path::<STRIDE>(ip, regs, acc, ctx, roots, float);
-                    ))
+                    let single_seg = target.segments.len() == 1;
+                    let last = target.segments.last_mut().unwrap();
+                    let is_single_slow = single_seg && last.ident.to_string().starts_with("slow_");
+                    last.ident = format_ident!("match_{}", last.ident);
+                    if is_single_slow {
+                        let seg = last.clone();
+                        return Ok(quote!(
+                            return slow::#seg::<STRIDE>(ip, regs, acc, ctx, roots, float);
+                        ));
+                    }
                 }
+                Ok(quote!(
+                    return #target::<STRIDE>(ip, regs, acc, ctx, roots, float);
+                ))
             }
             "reenter" => match split_args(args).as_slice() {
                 [pc] if !pc.is_empty() => Ok(quote!(
                     return {
-                        let __next_pc = #pc
+                        let __pc = #pc;
+                        let __next_pc = __pc
                             + vm_core::Ops::<STRIDE>::base()
                             + STRIDE * const { bytecode::Opcode::#op.operands().len() };
-                        let __threw = acc.is_exception();
-                        ctx.reload_code();
-                        if __threw {
-                            ctx.set_throw_pc(#pc);
-                            loop_match::throw_ptr()
-                        } else {
-                            loop_match::reenter_offset(ctx, regs, __next_pc)
-                        }
+                        loop_match::reenter_acc(ctx, regs, acc, __pc, __next_pc)
                     };
                 )),
                 [pc, res] if !pc.is_empty() && !res.is_empty() => Ok(quote!(
-                    return match #res {
-                        Ok(__v) => {
-                            *acc = vm_core::Acc::set(__v);
-                            let __next_pc = #pc
-                                + vm_core::Ops::<STRIDE>::base()
-                                + STRIDE * const { bytecode::Opcode::#op.operands().len() };
-                            ctx.reload_code();
-                            loop_match::reenter_offset(ctx, regs, __next_pc)
-                        }
-                        Err(_) => {
-                            *acc = vm_core::Acc::EXCEPTION;
-                            ctx.reload_code();
-                            ctx.set_throw_pc(#pc);
-                            loop_match::throw_ptr()
+                    return {
+                        let __pc = #pc;
+                        let __next_pc = __pc
+                            + vm_core::Ops::<STRIDE>::base()
+                            + STRIDE * const { bytecode::Opcode::#op.operands().len() };
+                        match #res {
+                            Ok(__v) => {
+                                *acc = vm_core::Acc::set(__v);
+                                loop_match::reenter_acc(ctx, regs, acc, __pc, __next_pc)
+                            }
+                            Err(_) => {
+                                *acc = vm_core::Acc::EXCEPTION;
+                                ctx.reload_code();
+                                ctx.set_throw_pc(__pc);
+                                loop_match::throw_ptr()
+                            }
                         }
                     };
                 )),
@@ -763,9 +636,45 @@ impl MatchRewriter {
                     "`reenter!` takes `(pc)` or `(pc, result)`",
                 )),
             },
-            "call_enter" | "dispatch_frame" => Err(syn::Error::new(
+            "call_enter" => match split_args(args).as_slice() {
+                [result, pc] if !result.is_empty() && !pc.is_empty() => Ok(quote!(
+                    return {
+                        let __pc = #pc;
+                        let __next_pc = __pc
+                            + vm_core::Ops::<STRIDE>::base()
+                            + STRIDE * const { bytecode::Opcode::#op.operands().len() };
+                        loop_match::call_enter(#result, __pc, __next_pc, acc, ctx, roots)
+                    };
+                )),
+                _ => Err(syn::Error::new(
+                    name.span(),
+                    "`call_enter!(result, pc)` takes two arguments",
+                )),
+            },
+            "enter_frame" => match split_args(args).as_slice() {
+                [code_ptr, _new_regs] if !code_ptr.is_empty() => Ok(quote!(
+                    return {
+                        *acc = vm_core::Acc::set(roots.undefined.get_value(ctx.heap()));
+                        #code_ptr
+                    };
+                )),
+                _ => Err(syn::Error::new(
+                    name.span(),
+                    "`enter_frame!(code_ptr, regs)` takes two arguments",
+                )),
+            },
+            "throw_at" => {
+                let pc = one_arg(name, args)?;
+                Ok(quote!(
+                    return {
+                        ctx.set_throw_pc(#pc);
+                        loop_match::throw_ptr()
+                    };
+                ))
+            }
+            "dispatch_frame" => Err(syn::Error::new(
                 name.span(),
-                format!("`{name}!` is not implemented for the match backend yet"),
+                "`dispatch_frame!` is only supported on the tail-call backend",
             )),
             _ => unreachable!("match_exit only yields known exit names"),
         }
@@ -887,11 +796,6 @@ fn is_punct(tt: Option<&TokenTree>, c: char) -> bool {
     matches!(tt, Some(TokenTree::Punct(p)) if p.as_char() == c)
 }
 
-/// Match `exit ! (args)` for a known control-transfer name (or a
-/// removed one, so it can error well). The name must not be part of a
-/// path (`::exit!`) or field access (`.exit!`). Returns the name, the
-/// spans of the `!` and the argument group (so the emitted call can
-/// map back onto the written one), the arguments, and the next index.
 fn match_exit(tts: &[TokenTree], i: usize) -> Option<(Ident, Span, TokenStream2, Span, usize)> {
     let TokenTree::Ident(name) = &tts[i] else {
         return None;
@@ -917,12 +821,7 @@ fn match_exit(tts: &[TokenTree], i: usize) -> Option<(Ident, Span, TokenStream2,
     Some((name.clone(), bang.span(), g.stream(), g.span(), i + 3))
 }
 
-/// Move the `!` and the argument group of the emitted macro call onto
-/// the spans of the written ones: together with the interpolated name
-/// ident this makes the whole `exit!(..)` map onto its source range,
-/// so IDEs highlight and hover it as one resolved macro call. Tokens
-/// that are not a macro call (plain identifiers, method chains) pass
-/// through untouched.
+/// Re-span `!` and args on an emitted macro call back to the source site.
 fn respan_exit(ts: TokenStream2, bang: Span, group: Span) -> TokenStream2 {
     let mut out: Vec<TokenTree> = Vec::new();
     for (i, tt) in ts.into_iter().enumerate() {
@@ -987,8 +886,6 @@ fn split_args(args: TokenStream2) -> Vec<TokenStream2> {
     out
 }
 
-/// `slow!` instantiates its path at the handler's stride; a
-/// hand-written turbofish would fight that.
 fn reject_turbofish(name: &Ident, path: &TokenStream2) -> syn::Result<()> {
     let tts: Vec<TokenTree> = path.clone().into_iter().collect();
     if tts.windows(3).any(|w| {
@@ -1002,8 +899,6 @@ fn reject_turbofish(name: &Ident, path: &TokenStream2) -> syn::Result<()> {
     Ok(())
 }
 
-/// Operand indices are const generics, so the turbofish must be a
-/// single integer literal.
 fn const_arg(method: &Ident, turbo: Option<TokenStream2>) -> syn::Result<TokenTree> {
     let tts: Vec<TokenTree> = turbo.unwrap_or_default().into_iter().collect();
     match tts.as_slice() {
