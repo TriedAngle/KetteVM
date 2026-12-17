@@ -1,18 +1,19 @@
 use core::alloc::Layout;
 use vm_core::{
-    CustomHash, GcInit, GcSlot, Hash, Header, Heap, HeapRef, Map, RefMode, RefTypes, Smi, gc_object,
+    Alloc, CustomHash, GcInit, GcSlot, Hash, Header, Heap, HeapRef, InlineArray, Map, RefMode,
+    RefTypes, gc_object,
 };
 
 /// Immutable bit string: inline bytes or a view into an inline root.
 /// Bits are MSB-first.
-#[gc_object(crate = vm_core, hash, layout = self.compute_layout())]
+#[gc_object(crate = vm_core, hash, layout = Self::layout_for(self.values.len()))]
 pub struct BitArray {
     pub header: Header,
-    pub bit_offset: Smi,
-    pub bit_len: Smi,
+    pub bit_offset: u32,
+    pub bit_len: u32,
     /// None for inline values, root for views.
     pub origin: GcSlot<Option<BitArray>>,
-    pub values: [u8; 0],
+    pub values: InlineArray<u8>,
 }
 
 pub enum BitArrayInit<'a, M: RefTypes> {
@@ -30,23 +31,19 @@ pub enum BitArrayInit<'a, M: RefTypes> {
 }
 
 impl BitArray {
-    fn inline_layout(len: usize) -> Layout {
-        let values = Layout::array::<u8>(len).expect("bit array layout");
-        Layout::new::<Self>()
-            .extend(values)
-            .expect("bit array layout")
-            .0
-            .pad_to_align()
+    #[inline(always)]
+    pub fn layout_for(byte_len: usize) -> Layout {
+        InlineArray::<u8>::layout_for::<Self>(byte_len)
     }
 
     #[inline(always)]
     pub fn bit_len(&self) -> usize {
-        self.bit_len.value() as usize
+        self.bit_len as usize
     }
 
     #[inline(always)]
     pub fn bit_offset(&self) -> usize {
-        self.bit_offset.value() as usize
+        self.bit_offset as usize
     }
 
     #[inline(always)]
@@ -70,7 +67,7 @@ impl BitArray {
         while let Some(origin) = current.origin(heap) {
             current = origin.as_ref();
         }
-        unsafe { core::slice::from_raw_parts(current.values.as_ptr(), current.byte_len()) }
+        current.values.as_slice()
     }
 
     #[inline]
@@ -112,13 +109,6 @@ impl BitArray {
         }
         current
     }
-    fn compute_layout(&self) -> Layout {
-        if self.origin.is_some() {
-            Layout::new::<Self>()
-        } else {
-            Self::inline_layout(self.byte_len())
-        }
-    }
 }
 
 impl CustomHash for BitArray {
@@ -141,12 +131,12 @@ impl<M: RefTypes> GcInit<M> for BitArrayInit<'_, M> {
 
     fn layout(&self) -> Layout {
         match self {
-            BitArrayInit::Inline { bytes, .. } => BitArray::inline_layout(bytes.len()),
-            BitArrayInit::View { .. } => Layout::new::<BitArray>(),
+            BitArrayInit::Inline { bytes, .. } => BitArray::layout_for(bytes.len()),
+            BitArrayInit::View { .. } => BitArray::layout_for(0),
         }
     }
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut BitArray, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, BitArray>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {
@@ -157,16 +147,10 @@ impl<M: RefTypes> GcInit<M> for BitArrayInit<'_, M> {
                 bit_len,
             } => {
                 dst.header.map.init_value(M::get(map, heap));
-                dst.bit_offset = Smi::new(0);
-                dst.bit_len = Smi::new(bit_len as i64);
+                dst.bit_offset = 0;
+                dst.bit_len = u32::try_from(bit_len).expect("bit array bit_len overflow");
                 dst.origin.clear(heap);
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        dst.values.as_mut_ptr(),
-                        bytes.len(),
-                    );
-                }
+                dst.init_inline_copy(|o| &mut o.values, bytes);
             }
             BitArrayInit::View {
                 map,
@@ -175,10 +159,11 @@ impl<M: RefTypes> GcInit<M> for BitArrayInit<'_, M> {
                 bit_len,
             } => {
                 dst.header.map.init_value(M::get(map, heap));
-                dst.bit_offset = Smi::new(bit_offset as i64);
-                dst.bit_len = Smi::new(bit_len as i64);
+                dst.bit_offset = u32::try_from(bit_offset).expect("bit array bit_offset overflow");
+                dst.bit_len = u32::try_from(bit_len).expect("bit array bit_len overflow");
                 dst.origin
                     .write_init::<YOUNG>(heap, &*dst, Some(M::get(origin, heap)));
+                dst.init_inline_copy(|o| &mut o.values, &[]);
             }
         }
     }

@@ -9,12 +9,9 @@ use syn::{
 struct GcObjectArgs {
     crate_path: Option<Path>,
     layout: Option<Expr>,
-    vtable_type: Option<Type>,
-    vtable_name: Option<LitStr>,
     base: Option<Ident>,
     custom_matches: Option<Expr>,
     custom_visit: bool,
-    leaf: bool,
     hash: bool,
     custom_callable: bool,
 }
@@ -24,12 +21,9 @@ impl Parse for GcObjectArgs {
         let mut args = Self {
             crate_path: None,
             layout: None,
-            vtable_type: None,
-            vtable_name: None,
             base: None,
             custom_matches: None,
             custom_visit: false,
-            leaf: false,
             hash: false,
             custom_callable: false,
         };
@@ -45,14 +39,6 @@ impl Parse for GcObjectArgs {
                         input.parse::<Token![=]>()?;
                         args.layout = Some(input.parse()?);
                     }
-                    "vtable_type" => {
-                        input.parse::<Token![=]>()?;
-                        args.vtable_type = Some(input.parse()?);
-                    }
-                    "vtable_name" => {
-                        input.parse::<Token![=]>()?;
-                        args.vtable_name = Some(input.parse()?);
-                    }
                     "base" => {
                         input.parse::<Token![=]>()?;
                         args.base = Some(input.parse()?);
@@ -62,7 +48,6 @@ impl Parse for GcObjectArgs {
                         args.custom_matches = Some(input.parse()?);
                     }
                     "custom_visit" => args.custom_visit = true,
-                    "leaf" => args.leaf = true,
                     "hash" => args.hash = true,
                     "custom_callable" => args.custom_callable = true,
                     other => {
@@ -85,6 +70,7 @@ enum SlotKind {
     None,
     Header,
     Slot,
+    InlineArray,
 }
 
 fn is_smi_arg(args: &PathArguments) -> bool {
@@ -119,6 +105,7 @@ fn classify_field(ty: &Type) -> SlotKind {
                 SlotKind::Slot
             }
         }
+        "InlineArray" => SlotKind::InlineArray,
         _ => SlotKind::None,
     }
 }
@@ -137,14 +124,7 @@ pub fn gc_object(attr: TokenStream, item: TokenStream) -> TokenStream {
     let name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let vtable_ident = format_ident!("__GC_VTABLE_{}", name.to_string().to_uppercase());
-    let vtable_name = args
-        .vtable_name
-        .clone()
-        .unwrap_or_else(|| LitStr::new(&name.to_string(), name.span()));
-    let vtable_ty = match &args.vtable_type {
-        Some(ty) => quote!(#ty),
-        None => quote!(#name #ty_generics),
-    };
+    let vtable_name = LitStr::new(&name.to_string(), name.span());
 
     let Fields::Named(fields) = &input.fields else {
         return syn::Error::new_spanned(&input, "#[gc_object] requires a struct with named fields")
@@ -153,12 +133,10 @@ pub fn gc_object(attr: TokenStream, item: TokenStream) -> TokenStream {
     };
 
     let mut visit_stmts = Vec::new();
-    let mut has_non_header_edges = false;
     for field in &fields.named {
         let ident = field.ident.as_ref().unwrap();
         if args.base.as_ref().is_some_and(|b| b == ident) {
             visit_stmts.push(quote!(self.#ident.visit_edges(visitor);));
-            has_non_header_edges = true;
             continue;
         }
         match classify_field(&field.ty) {
@@ -167,7 +145,9 @@ pub fn gc_object(attr: TokenStream, item: TokenStream) -> TokenStream {
             }
             SlotKind::Slot => {
                 visit_stmts.push(quote!(visitor.visit(self.#ident.as_raw());));
-                has_non_header_edges = true;
+            }
+            SlotKind::InlineArray => {
+                visit_stmts.push(quote!(self.#ident.visit_edges(visitor);));
             }
             SlotKind::None => {}
         }
@@ -177,23 +157,17 @@ pub fn gc_object(attr: TokenStream, item: TokenStream) -> TokenStream {
         Some(path) => quote!(#path),
         None => quote!(crate),
     };
-    let is_leaf = args.leaf || (!args.custom_visit && !has_non_header_edges);
-    let vtable_ctor = if is_leaf {
-        quote!(#krate::ObjectVtable::leaf::<#vtable_ty>)
-    } else {
-        quote!(#krate::ObjectVtable::new::<#vtable_ty>)
-    };
     let fixed_layout = if args.layout.is_some() {
         quote!(None)
     } else {
-        quote!(Some(core::alloc::Layout::new::<#vtable_ty>()))
+        quote!(Some(core::alloc::Layout::new::<#name>()))
     };
-    let mut vtable_expr = quote!(#vtable_ctor(#vtable_name, #fixed_layout));
+    let mut vtable_expr = quote!(#krate::ObjectVtable::new::<#name>(#vtable_name, #fixed_layout));
     if args.hash {
-        vtable_expr = quote!(#vtable_expr.with_hash::<#vtable_ty>());
+        vtable_expr = quote!(#vtable_expr.with_hash::<#name>());
     }
     if args.custom_callable {
-        vtable_expr = quote!(#vtable_expr.with_custom_callable::<#vtable_ty>());
+        vtable_expr = quote!(#vtable_expr.with_custom_callable::<#name>());
     }
 
     let header_expr = match &args.base {

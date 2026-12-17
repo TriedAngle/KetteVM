@@ -13,6 +13,7 @@ pub mod dictionary_number;
 pub mod feedback;
 pub mod float;
 pub mod hash;
+pub mod inline_array;
 pub mod map;
 pub mod object;
 pub mod prototype_info;
@@ -25,7 +26,7 @@ pub mod transition_array;
 
 pub use array::{
     Array, ClearedWeakArrayInit, FixedArray, FixedArrayInit, HoleArrayInit, HoleWeakArrayInit,
-    WeakFixedArray,
+    TypedArrayInit, WeakFixedArray,
 };
 pub use atom::{Atom, AtomInit};
 pub use atomic::{AtomicI64Object, AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit};
@@ -46,6 +47,7 @@ pub use feedback::{CallHit, CallProbe, CallRecord, FeedbackVector, FeedbackVecto
 pub use float::{Float, FloatInit};
 pub use gc_derive::gc_object;
 pub use hash::{Hash, IdentityHash};
+pub use inline_array::{Alloc, InlineArray, InlineLen};
 pub use map::{
     AccessorInfo, AccessorInfoInit, AccessorPair, AccessorPairInit, ElementsKind, Key, Map,
     MapInit, MapKind, SlotDescriptor, SlotFlags,
@@ -83,8 +85,7 @@ type CallableInfoFn =
 /// Per-type runtime descriptor attached to every [`Map`].
 #[repr(C)]
 pub struct ObjectVtable {
-    /// `None` for leaf objects (only `header.map` is visited).
-    visit: Option<VisitFn>,
+    visit: VisitFn,
     fixed_layout: Option<Layout>,
     layout: LayoutFn,
     pub name: &'static str,
@@ -117,7 +118,7 @@ impl ObjectVtable {
             unsafe { obj.cast_unchecked::<T>() }.visit_edges(visitor)
         }
         Self {
-            visit: Some(visit_fn::<T>),
+            visit: visit_fn::<T>,
             fixed_layout,
             layout: layout_fn::<T>,
             name,
@@ -126,13 +127,6 @@ impl ObjectVtable {
             callable_info: None,
             _unique: AtomicU8::new(0),
         }
-    }
-
-    /// Descriptor for a leaf object whose only GC edge is `header.map`.
-    pub const fn leaf<T: GcAlloc>(name: &'static str, fixed_layout: Option<Layout>) -> Self {
-        let mut vt = Self::new::<T>(name, fixed_layout);
-        vt.visit = None;
-        vt
     }
 
     pub const fn with_hash<T: CustomHash>(mut self) -> Self {
@@ -181,10 +175,7 @@ impl<'h> HeapRef<'h, HeapObject> {
 
     #[inline(always)]
     pub fn visit_edges(self, visitor: &mut dyn Visitor) {
-        match self.vtable_no_heap().visit {
-            Some(visit) => unsafe { visit(self, visitor) },
-            None => visitor.visit(self.header.map.as_raw()),
-        }
+        unsafe { (self.vtable_no_heap().visit)(self, visitor) }
     }
 
     #[inline(always)]
@@ -287,7 +278,7 @@ pub trait GcInit<M> {
     }
 
     /// Initialize `dst`; omits generational barriers when `YOUNG` is true.
-    fn init<'h, const YOUNG: bool>(self, dst: &mut Self::Target, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, Self::Target>, heap: &'h Heap)
     where
         M: RefMode<'h>;
 }

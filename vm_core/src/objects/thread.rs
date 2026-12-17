@@ -1,5 +1,6 @@
 use crate::{
-    Dynamic, GcInit, GcSlot, Heap, Object, RefMode, RefTypes, RuntimeId, Smi, Value, gc_object,
+    Alloc, Dynamic, GcInit, GcSlot, Heap, Object, RefMode, RefTypes, RuntimeId, Smi, Value,
+    gc_object,
 };
 use core::sync::atomic::{AtomicU16, Ordering};
 
@@ -143,7 +144,7 @@ impl ThreadObject {
 impl<M: RefTypes> GcInit<M> for ThreadObjectInit<M> {
     type Target = ThreadObject;
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut ThreadObject, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, ThreadObject>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {

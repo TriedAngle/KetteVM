@@ -1,19 +1,34 @@
 use crate::{
-    Dynamic, EdgeVisitable, GcInit, GcSlot, Handle, HandleScope, Header, Heap, HeapRef, RefMode,
-    SlotFlags, Smi, Value, Visitor, gc_object,
+    Alloc, Dynamic, EdgeVisitable, GcInit, GcSlot, Handle, HandleScope, Header, Heap, HeapRef,
+    InlineArray, RefMode, SlotFlags, Smi, Value, Visitor, gc_object,
 };
 use bitflags::bitflags;
 use core::alloc::Layout;
 
+#[repr(C)]
+pub struct NumberEntry {
+    pub key: GcSlot<Dynamic>,
+    pub value: GcSlot<Dynamic>,
+    pub details: GcSlot<Dynamic>,
+}
+
+impl EdgeVisitable for NumberEntry {
+    #[inline(always)]
+    fn visit_edges(&self, visitor: &mut dyn Visitor) {
+        visitor.visit(self.key.as_raw());
+        visitor.visit(self.value.as_raw());
+        visitor.visit(self.details.as_raw());
+    }
+}
+
 /// Sparse-array elements backing store: open-addressing hash table keyed by array index.
-#[gc_object(custom_visit, layout = Self::layout_for(self.capacity()))]
+#[gc_object(layout = Self::layout_for(self.capacity()))]
 pub struct NumberDictionary {
     pub header: Header,
-    pub capacity: Smi,
     pub nof: GcSlot<Smi>,
     pub nod: GcSlot<Smi>,
     pub flags: GcSlot<Smi>,
-    pub entries: [GcSlot<Dynamic>; 0],
+    pub entries: InlineArray<NumberEntry>,
 }
 
 pub const ENTRY_WORDS: usize = 3;
@@ -38,17 +53,13 @@ pub struct NumberDictionaryInit {
 impl NumberDictionary {
     pub const ENTRY_SIZE: usize = ENTRY_WORDS;
 
+    #[inline(always)]
     pub fn layout_for(capacity: usize) -> Layout {
-        let entries =
-            Layout::array::<GcSlot<Dynamic>>(capacity * ENTRY_WORDS).expect("entries layout");
-        Layout::new::<Self>()
-            .extend(entries)
-            .expect("dictionary layout")
-            .0
+        InlineArray::<NumberEntry>::layout_for::<Self>(capacity)
     }
 
     pub fn capacity(&self) -> usize {
-        self.capacity.value() as usize
+        self.entries.len()
     }
 
     pub fn nof(&self) -> usize {
@@ -108,26 +119,16 @@ impl NumberDictionary {
         }
     }
 
-    fn entry_ptr(&self, entry: usize) -> *mut GcSlot<Dynamic> {
-        debug_assert!(entry < self.capacity());
-        unsafe { self.entries.as_ptr().add(entry * ENTRY_WORDS) as *mut GcSlot<Dynamic> }
-    }
-
     fn key_slot(&self, entry: usize) -> &GcSlot<Dynamic> {
-        unsafe { &*self.entry_ptr(entry) }
+        &self.entries.at(entry).key
     }
 
     fn value_slot(&self, entry: usize) -> &GcSlot<Dynamic> {
-        unsafe { &*self.entry_ptr(entry).add(1) }
+        &self.entries.at(entry).value
     }
 
     fn details_slot(&self, entry: usize) -> &GcSlot<Dynamic> {
-        unsafe { &*self.entry_ptr(entry).add(2) }
-    }
-
-    fn entry_slots(&self) -> &[GcSlot<Dynamic>] {
-        let len = self.capacity() * ENTRY_WORDS;
-        unsafe { core::slice::from_raw_parts(self.entries.as_ptr(), len) }
+        &self.entries.at(entry).details
     }
 
     fn key_word<'a>(&self, heap: &'a Heap, entry: usize) -> Value<'a> {
@@ -382,34 +383,30 @@ impl<M> GcInit<M> for NumberDictionaryInit {
         NumberDictionary::layout_for(self.capacity)
     }
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut NumberDictionary, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, NumberDictionary>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {
         dst.header
             .map
             .init_value(heap.known().number_dictionary_map.get(heap));
-        dst.capacity = Smi::new(self.capacity as i64);
         dst.nof.set_smi(Smi::new(0));
         dst.nod.set_smi(Smi::new(0));
         dst.flags.set_smi(Smi::new(0));
-        let undefined = heap.known().undefined.get(heap).erase();
-        for entry in 0..self.capacity {
-            dst.key_slot(entry)
-                .write_init::<YOUNG>(heap, &*dst, undefined);
-            dst.value_slot(entry)
-                .write_init::<YOUNG>(heap, &*dst, undefined);
-            dst.details_slot(entry)
-                .write_init::<YOUNG>(heap, &*dst, undefined);
-        }
-    }
-}
-
-impl EdgeVisitable for NumberDictionary {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
-        for slot in self.entry_slots() {
-            visitor.visit(slot.as_raw());
-        }
+        let undefined = heap.known().undefined.get(heap).erase().raw();
+        dst.init_inline_with(
+            |o| &mut o.entries,
+            Smi::new(self.capacity as i64),
+            |_| {
+                // Safety: `NumberEntry` lives inside `NumberDictionary`, and `undefined` is immortal.
+                unsafe {
+                    NumberEntry {
+                        key: GcSlot::from_raw(undefined),
+                        value: GcSlot::from_raw(undefined),
+                        details: GcSlot::from_raw(undefined),
+                    }
+                }
+            },
+        );
     }
 }

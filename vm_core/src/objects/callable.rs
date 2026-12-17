@@ -1,15 +1,16 @@
 #[cfg(feature = "jit")]
 use crate::JitEntry;
 use crate::{
-    Code, DenseString, FeedbackVector, FixedArray, GcInit, GcSlot, GcType, Handle, HandlerTable,
-    Header, Heap, HeapRef, LanguageMode, Name, NativeIndex, RawValue, RefMode, RefTypes, Smi,
-    StrongPayload, Word, gc_object,
+    Alloc, Code, DenseString, FeedbackVector, FixedArray, GcInit, GcSlot, GcType, Handle,
+    HandlerTable, Header, Heap, HeapRef, LanguageMode, Name, NativeIndex, RawValue, RefMode,
+    RefTypes, Smi, StrongPayload, Word, gc_object,
 };
 use core::cell::Cell;
 #[cfg(feature = "jit")]
-use core::ptr::NonNull;
-#[cfg(feature = "jit")]
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::{
+    ptr::NonNull,
+    sync::atomic::{AtomicPtr, Ordering},
+};
 
 /// Packed frame facts and callable flags.
 ///
@@ -344,7 +345,7 @@ pub enum CallableInfoInit<M: RefTypes> {
 impl<M: RefTypes> GcInit<M> for CallableInfoInit<M> {
     type Target = CallableInfoObject;
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut CallableInfoObject, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, CallableInfoObject>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {
@@ -453,17 +454,6 @@ impl CallableInfoObject {
             FunctionDataVal::Code(code) => Some(code),
             FunctionDataVal::Native(_) => None,
         }
-    }
-
-    #[cfg(feature = "jit")]
-    #[inline(always)]
-    pub fn jit_entry(&self) -> Option<NonNull<JitEntry>> {
-        NonNull::new(self.jit_entry.load(Ordering::Acquire))
-    }
-
-    #[cfg(feature = "jit")]
-    pub fn attach_jit_entry(&self, entry: NonNull<JitEntry>) {
-        self.jit_entry.store(entry.as_ptr(), Ordering::Release);
     }
 
     /// The packed frame facts for a frame push.
@@ -591,5 +581,17 @@ impl CallableInfoObject {
             .get_as::<DenseString>(heap)
             .expect("property name constant must be an interned string");
         name.into()
+    }
+}
+
+#[cfg(feature = "jit")]
+impl CallableInfoObject {
+    #[inline(always)]
+    pub fn jit_entry(&self) -> Option<NonNull<JitEntry>> {
+        NonNull::new(self.jit_entry.load(Ordering::Acquire))
+    }
+
+    pub fn attach_jit_entry(&self, entry: NonNull<JitEntry>) {
+        self.jit_entry.store(entry.as_ptr(), Ordering::Release);
     }
 }

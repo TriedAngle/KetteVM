@@ -995,46 +995,11 @@ struct FunctionGen<'c, 'a, 'p> {
     context_saves: Vec<Reg>,
 }
 
-/// RAII guard for one structural context pushed by a class / for-head /
-/// object-home construct. Construction emits `PushContext`; drop emits the
-/// matching `PopContext` and removes the host from the emission-time chain.
-///
-/// # Safety contract
-///
-/// The guard borrows the generator through a raw pointer so the generator can
-/// keep emitting while the guard lives (the borrow checker cannot express
-/// "borrow only for the destructor"). Consequently:
-///
-/// - the `FunctionGen` must not move while a guard is alive,
-/// - guards must be dropped in LIFO order (the normal Rust drop order does
-///   this for lexically nested scopes),
-/// - no other code may pop a context while its guard is alive; per-iteration
-///   replacement goes through [`ContextScope::replace_block`].
-struct ContextScope<'c, 'a, 'p> {
-    generator: *mut FunctionGen<'c, 'a, 'p>,
+/// Token for a pushed structural context; pass to `pop_context` on exit.
+#[must_use]
+struct ContextScope {
     save: Reg,
     host: ContextHost,
-}
-
-impl<'c, 'a, 'p> ContextScope<'c, 'a, 'p> {
-    /// Replace this context with a fresh sibling (same host and depth),
-    /// keeping the guard alive. Used by per-iteration lexical loop heads.
-    fn replace_block(&self, slots: u32, save_into: Option<Reg>) {
-        // SAFETY: the guard's generator is alive and not moved; this is the
-        // same exclusive access the emitting code already holds.
-        unsafe {
-            (*self.generator).replace_context_block(self.save, self.host, slots, save_into);
-        }
-    }
-}
-
-impl<'c, 'a, 'p> Drop for ContextScope<'c, 'a, 'p> {
-    fn drop(&mut self) {
-        // SAFETY: the generator outlives the guard (see the type contract).
-        unsafe {
-            (*self.generator).pop_context_checked(self.save, self.host);
-        }
-    }
 }
 
 impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
@@ -1142,26 +1107,14 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         }
     }
 
-    /// Push a structural context, returning its RAII guard. Control-flow
-    /// restores (`PopContext` with a saved context register) are not
-    /// structural and continue to be emitted directly: they return to an
-    /// existing context instead of removing one from the chain.
-    fn context_scope(&mut self, save: Reg, host: ContextHost) -> ContextScope<'c, 'a, 'p> {
+    fn context_scope(&mut self, save: Reg, host: ContextHost) -> ContextScope {
         self.b.push_context(save);
         self.contexts.push(host);
         self.context_saves.push(save);
-        ContextScope {
-            generator: self,
-            save,
-            host,
-        }
+        ContextScope { save, host }
     }
 
-    fn enter_block_context(
-        &mut self,
-        scope: Option<ScopeId>,
-        save: Reg,
-    ) -> Option<ContextScope<'c, 'a, 'p>> {
+    fn enter_block_context(&mut self, scope: Option<ScopeId>, save: Reg) -> Option<ContextScope> {
         let scope = scope?;
         let locals = self.c.layouts[self.fid.0 as usize]
             .block_slots
@@ -1173,6 +1126,12 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         }));
         self.b.create_function_context(idx);
         Some(self.context_scope(save, ContextHost::Block(scope)))
+    }
+
+    fn pop_context(&mut self, scope: Option<ContextScope>) {
+        if let Some(scope) = scope {
+            self.pop_context_checked(scope.save, scope.host);
+        }
     }
 
     /// Drop-time half of [`Self::context_scope`].
@@ -4100,9 +4059,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         }
 
         // pop the class context; member closures already captured it
-        if let Some(guard) = ctx_guard {
-            drop(guard);
-        }
+        self.pop_context(ctx_guard);
 
         // outer binding for declarations (the class value in acc)
         self.b.load(ctor);
@@ -4291,9 +4248,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             self.b.load(obj);
             self.b.store_context_slot(0, 0);
         }
-        if let Some(guard) = ctx_guard {
-            drop(guard);
-        }
+        self.pop_context(ctx_guard);
         if let Some(fb) = lit_fb {
             self.b.finalize_object_literal(obj, fb);
         }
@@ -4361,7 +4316,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                 for s in &b.body {
                     self.stmt(s)?;
                 }
-                drop(guard);
+                self.pop_context(guard);
                 Ok(())
             }
             Statement::IfStatement(s) => {
@@ -4623,10 +4578,10 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             // a fresh sibling (same outer) and initialize the binding
             // there — a fresh binding per iteration
             if per_iteration {
-                ctx_guard
+                let guard = ctx_guard
                     .as_ref()
-                    .expect("per-iteration loops own a context")
-                    .replace_block(slots, None);
+                    .expect("per-iteration loops own a context");
+                g.replace_context_block(guard.save, guard.host, slots, None);
             }
 
             // assign the key to the target (per iteration), then the body
@@ -4646,9 +4601,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             // depth (labelled jumps past nested loop pops)
             let (breaks, _) = g.end_breakable();
             g.b.bind(breaks);
-            if let Some(guard) = ctx_guard {
-                drop(guard);
-            }
+            g.pop_context(ctx_guard);
 
             Ok(())
         })
@@ -4858,9 +4811,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             // depth (labelled jumps past nested loop pops)
             let (breaks, _) = g.end_breakable();
             g.b.bind(breaks);
-            if let Some(guard) = ctx_guard {
-                drop(guard);
-            }
+            g.pop_context(ctx_guard);
             Ok(())
         })
     }
@@ -4870,7 +4821,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
     /// fresh sibling (holes) and write the values back in.
     fn emit_iteration_context_copy(
         &mut self,
-        guard: &ContextScope<'c, 'a, 'p>,
+        guard: &ContextScope,
         iter_ctx: Option<Reg>,
         count: u32,
         copies: &[Reg],
@@ -4879,7 +4830,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             self.b.load_context_slot(slot, 0);
             self.b.store(copies[slot as usize]);
         }
-        guard.replace_block(count, iter_ctx);
+        self.replace_context_block(guard.save, guard.host, count, iter_ctx);
         for slot in 0..count {
             self.b.load(copies[slot as usize]);
             self.b.store_context_slot(slot, 0);
@@ -4988,7 +4939,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
 
         let (breaks, _) = self.end_breakable();
         self.b.bind(breaks);
-        drop(guard);
+        self.pop_context(guard);
         Ok(())
     }
 
@@ -5019,7 +4970,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                 g.stmt(st)?;
             }
             g.b.end_try(t);
-            drop(try_guard);
+            g.pop_context(try_guard);
 
             let end = g.b.new_label();
             g.b.jump(end);
@@ -5057,8 +5008,8 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                 for st in &h.body.body {
                     g.stmt(st)?;
                 }
-                drop(body_guard);
-                drop(catch_guard);
+                g.pop_context(body_guard);
+                g.pop_context(catch_guard);
             }
 
             g.b.bind(end);

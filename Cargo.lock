@@ -1129,6 +1129,7 @@ dependencies = [
 name = "syscalls"
 version = "0.1.0"
 dependencies = [
+ "bitflags",
  "libc",
 ]
 
@@ -1345,8 +1346,7 @@ dependencies = [
 name = "vm_std"
 version = "0.1.0"
 dependencies = [
- "bitflags",
- "libc",
+ "syscalls",
  "vm_core",
 ]
 

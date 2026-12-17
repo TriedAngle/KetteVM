@@ -1,4 +1,6 @@
-use vm_core::{GcInit, GcSlot, Header, Heap, IdentityHash, Map, RefMode, RefTypes, Smi, gc_object};
+use vm_core::{
+    Alloc, GcInit, GcSlot, Header, Heap, IdentityHash, Map, RefMode, RefTypes, Smi, gc_object,
+};
 
 #[gc_object(crate = vm_core, hash)]
 pub struct Range {
@@ -90,7 +92,7 @@ impl IdentityHash for Range {
 impl<M: RefTypes> GcInit<M> for RangeInit<M> {
     type Target = Range;
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut Range, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, Range>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {

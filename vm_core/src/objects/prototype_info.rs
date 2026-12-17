@@ -1,4 +1,6 @@
-use crate::{GcInit, GcSlot, Header, Heap, HeapRef, Map, RefMode, WeakFixedArray, gc_object};
+use crate::{
+    Alloc, GcInit, GcSlot, Header, Heap, HeapRef, Map, RefMode, WeakFixedArray, gc_object,
+};
 
 #[gc_object]
 pub struct PrototypeInfo {
@@ -23,7 +25,7 @@ impl<M> GcInit<M> for PrototypeInfoInit {
     type Target = PrototypeInfo;
 
     #[inline]
-    fn init<'h, const YOUNG: bool>(self, dst: &mut PrototypeInfo, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, PrototypeInfo>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {

@@ -87,11 +87,17 @@ struct ClosureSlot {
 unsafe impl Send for ClosureSlot {}
 unsafe impl Sync for ClosureSlot {}
 
+vm_core::define_roots! {
+    struct FfiMaps {
+        foreign_library_map: Map,
+        c_function_map: Map,
+        c_value_map: Map,
+    }
+}
+
 pub struct FfiState {
     types: TypeRegistry,
-    foreign_library_map: GcSlot<Option<Map>>,
-    c_function_map: GcSlot<Option<Map>>,
-    c_value_map: GcSlot<Option<Map>>,
+    maps: FfiMaps,
     accessors: (NativeIndex, NativeIndex),
     trampoline: NativeIndex,
     leaf_trampoline: NativeIndex,
@@ -120,23 +126,17 @@ impl FfiState {
 
     #[inline]
     pub fn foreign_library_map<'h>(&self, heap: &'h Heap) -> HeapRef<'h, Map> {
-        self.foreign_library_map
-            .get(heap)
-            .expect("FFI maps are installed during setup")
+        self.maps.foreign_library_map.get(heap)
     }
 
     #[inline]
     pub fn c_function_map<'h>(&self, heap: &'h Heap) -> HeapRef<'h, Map> {
-        self.c_function_map
-            .get(heap)
-            .expect("FFI maps are installed during setup")
+        self.maps.c_function_map.get(heap)
     }
 
     #[inline]
     pub fn c_value_map<'h>(&self, heap: &'h Heap) -> HeapRef<'h, Map> {
-        self.c_value_map
-            .get(heap)
-            .expect("FFI maps are installed during setup")
+        self.maps.c_value_map.get(heap)
     }
 
     #[inline]
@@ -202,8 +202,9 @@ impl FfiState {
             scope,
             MapInit::for_type::<ForeignLibrary>(MapKind::EXTENDABLE, &[], null),
         );
-        self.foreign_library_map
-            .init_some(foreign_library_map.get(heap));
+        self.maps
+            .foreign_library_map
+            .init_value(foreign_library_map.get(heap));
 
         let c_function_map = heap.alloc_handle(
             scope,
@@ -215,7 +216,9 @@ impl FfiState {
                 function_prototype,
             ),
         );
-        self.c_function_map.init_some(c_function_map.get(heap));
+        self.maps
+            .c_function_map
+            .init_value(c_function_map.get(heap));
 
         let c_type_map = heap.alloc_handle(
             scope,
@@ -227,7 +230,7 @@ impl FfiState {
             scope,
             MapInit::for_type::<CValue>(MapKind::OBJECT_SUBTYPE, &[], null),
         );
-        self.c_value_map.init_some(c_value_map.get(heap));
+        self.maps.c_value_map.init_value(c_value_map.get(heap));
 
         for index in 0..TypeKind::BUILTIN_COUNT {
             let kind = TypeKind::from_u8(index as u8);
@@ -354,9 +357,7 @@ impl Default for FfiState {
     fn default() -> Self {
         Self {
             types: TypeRegistry::new(),
-            foreign_library_map: unsafe { GcSlot::new_none() },
-            c_function_map: unsafe { GcSlot::new_none() },
-            c_value_map: unsafe { GcSlot::new_none() },
+            maps: FfiMaps::default(),
             accessors: (NativeIndex(0), NativeIndex(0)),
             trampoline: NativeIndex(0),
             leaf_trampoline: NativeIndex(0),
@@ -370,9 +371,7 @@ impl Default for FfiState {
 impl EdgeVisitable for FfiState {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
         self.types.visit_edges(visitor);
-        visitor.visit(self.foreign_library_map.as_raw());
-        visitor.visit(self.c_function_map.as_raw());
-        visitor.visit(self.c_value_map.as_raw());
+        self.maps.visit_edges(visitor);
         let closures = self.closures.lock().expect("ffi closures poisoned");
         for slot in closures.iter() {
             visitor.visit(slot.entry.params.as_raw());

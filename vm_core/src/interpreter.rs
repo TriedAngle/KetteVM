@@ -1,8 +1,3 @@
-//! The per-execution interpreter context shared by the interpreter
-//! implementations. Hot accessors are `#[inline(always)]` so they
-//! keep inlining into interpreter crates across the crate boundary;
-//! raise paths stay cold and out of line.
-
 #[cfg(feature = "jit")]
 use crate::JitEntry;
 #[cfg(debug_assertions)]
@@ -21,9 +16,7 @@ use core::ptr::NonNull;
 /// Loop back-edge ticks between safepoint polls.
 pub const SAFEPOINT_INTERVAL: u32 = 1 << 12;
 
-/// The frame's register window: signed indices are anchor-relative
-/// slot offsets (negative = locals below the frame header, positive =
-/// parameters above it, receiver = 0).
+/// Frame register window (signed anchor-relative offsets: locals < 0, params >= 0).
 #[derive(Clone, Copy)]
 pub struct Regs {
     ptr: *mut Register,
@@ -32,8 +25,6 @@ pub struct Regs {
 }
 
 impl Regs {
-    /// A stamped window over `base` on `stack` (debug builds reject use
-    /// after the buffer moved).
     #[inline(always)]
     pub fn on_stack(stack: &Stack, base: usize) -> Regs {
         #[cfg(debug_assertions)]
@@ -110,9 +101,7 @@ impl Regs {
     }
 }
 
-/// A const-stride operand cursor over one instruction's operand stream.
-/// `STRIDE` is 1 for narrow instructions and 2 for `Wide`-prefixed ones;
-/// for wide instructions `ip` points at the `Wide` prefix.
+/// Operand cursor with byte stride `STRIDE` (1 narrow, 2 wide).
 pub struct Ops<const STRIDE: usize> {
     ip: *const u8,
     #[cfg(debug_assertions)]
@@ -236,22 +225,13 @@ pub struct Ctx<'s> {
     vm: &'s VM,
     state: &'s ThreadState,
     heap: &'s mut Heap,
-    /// Anchor of the frame `execute` entered
     base_anchor: usize,
-    /// Data pointer of the current frame's bytecode (`ip - code`)
     code: Cell<*const u8>,
     safepoints: Cell<u32>,
-    /// Faulting pc of the last match-loop throw. The match loop signals
-    /// throws with a sentinel successor pointer; the pc rides here so
-    /// the per-instruction dispatch path stays two pointer compares.
     throw_pc: Cell<usize>,
-    /// Resume pc of a cold handler that moved the stack, or `usize::MAX`.
+    /// Resume pc after a stack-moving handler, or `usize::MAX`.
     reload_pc: Cell<usize>,
-    /// The executing frame's runtime and its resolved state: re-resolved on
-    /// a frame switch only when the runtime changes, so the native path is
-    /// one load with no branch.
     runtime: Cell<(RuntimeId, &'s dyn ErasedRuntimeState)>,
-    /// Cached realm of `runtime`; updated only on an explicit runtime swap.
     realm: Cell<Option<&'s Realm>>,
 }
 
@@ -281,13 +261,11 @@ impl<'s> Ctx<'s> {
         self.runtime.get().0
     }
 
-    /// The runtime whose bytecode is executing.
     #[inline(always)]
     pub fn runtime(&self) -> &'s dyn ErasedRuntimeState {
         self.runtime.get().1
     }
 
-    /// The executing realm, when the current runtime owns one.
     #[inline(always)]
     pub fn realm(&self) -> Option<&'s Realm> {
         self.realm.get()
@@ -334,7 +312,6 @@ impl<'s> Ctx<'s> {
         self.base_anchor
     }
 
-    /// Explicit cross-language runtime swap (cold path only).
     #[cold]
     #[inline(never)]
     pub fn swap_runtime(&self, id: RuntimeId) {
@@ -350,22 +327,18 @@ impl<'s> Ctx<'s> {
         }
     }
 
-    /// Switch the current frame (after a push, pop, or unwind).
     #[inline(always)]
     pub fn set_frame_base(&self, base: usize) {
         self.state.set_frame_base(base);
         self.set_frame_runtime(frame_runtime_id(self.state, self.heap(), base));
     }
 
-    /// The current frame's pc origin (one load; the header chain runs
-    /// only at the refresh edges).
     #[inline(always)]
     pub fn code_ptr(&self) -> *const u8 {
         self.code.get()
     }
 
-    /// Reload the pc origin from the current frame's header — after a
-    /// point that may have collected and moved the bytecode.
+    /// Reload cached bytecode pointer after a possible GC.
     #[inline(always)]
     pub fn reload_code(&self) {
         let state = self.state;
@@ -376,16 +349,13 @@ impl<'s> Ctx<'s> {
         self.code.set(code.as_ptr());
     }
 
-    /// Switch to the frame at `base` (resume/unwind).
     #[inline(always)]
     pub fn switch_frame(&self, base: usize) {
         let (_, _, code) = self.switch_frame_return_raw(base);
         self.set_frame_runtime(code.as_ref().runtime());
     }
 
-    /// Switch to the caller frame at `base` without checking cross-runtime
-    /// state; returns `(code_ptr, regs, code)` so leaf return handlers can
-    /// tail-call cross-runtime swap only when `raw_pc < 0`.
+    /// Switch to caller frame without checking cross-runtime state.
     #[inline(always)]
     pub fn switch_frame_return_raw(&self, base: usize) -> (*const u8, Regs, HeapRef<'_, Code>) {
         let state = self.state;
@@ -397,8 +367,6 @@ impl<'s> Ctx<'s> {
         (code_ptr, regs, code)
     }
 
-    /// Return to the caller frame at `base`, swapping runtime only when the
-    /// popped frame recorded a cross-language boundary.
     #[inline(always)]
     pub fn switch_frame_return(&self, base: usize, crossed: bool) -> (*const u8, Regs) {
         let (code_ptr, regs, code) = self.switch_frame_return_raw(base);
@@ -410,8 +378,6 @@ impl<'s> Ctx<'s> {
         (code_ptr, regs)
     }
 
-    /// Switch to a freshly pushed same-language frame using its already-computed
-    /// anchor pointer (avoids reloading `state` and `slots_ptr`).
     #[inline(always)]
     pub fn switch_frame_same_runtime_ptr(
         &self,
@@ -425,7 +391,6 @@ impl<'s> Ctx<'s> {
         unsafe { Regs::from_ptr(state.stack(), anchor_ptr) }
     }
 
-    /// Switch to a freshly pushed same-language frame and return its `Regs`.
     #[inline(always)]
     pub fn switch_frame_same_runtime(&self, base: usize, code: *const u8) -> Regs {
         let state = self.state;
@@ -435,7 +400,6 @@ impl<'s> Ctx<'s> {
         regs
     }
 
-    /// Switch to a freshly pushed frame, swapping runtime only when `cross_runtime` is set.
     #[inline(always)]
     pub fn switch_frame_code(
         &self,
@@ -453,9 +417,6 @@ impl<'s> Ctx<'s> {
         regs
     }
 
-    /// The current frame's language mode, read from its callable info.
-    /// Only mode-sensitive handlers (delete, store slow paths) call this;
-    /// the hot store fast paths never consult it.
     #[inline(always)]
     pub fn language_mode(&self) -> LanguageMode {
         debug_assert!(
@@ -484,7 +445,6 @@ impl<'s> Ctx<'s> {
         self.stack().frame_header(self.frame_base()).constants(heap)
     }
 
-    /// The current frame's register window, stamped against a move.
     #[inline(always)]
     pub fn regs(&self) -> Regs {
         Regs::on_stack(self.stack(), self.frame_base())
@@ -502,26 +462,22 @@ impl<'s> Ctx<'s> {
         }
     }
 
-    /// Record the faulting pc for the match loop's throw sentinel.
     #[inline(always)]
     pub fn set_throw_pc(&self, pc: usize) {
         self.throw_pc.set(pc);
     }
 
-    /// Read the faulting pc recorded by the last throw sentinel.
     #[inline(always)]
     pub fn throw_pc(&self) -> usize {
         self.throw_pc.get()
     }
 
-    /// Ask the dispatch loop to rebase its register window before `pc`.
-    /// The request rides the throw sentinel.
+    /// Signal the dispatch loop to rebase its register window at `pc`.
     #[inline(always)]
     pub fn request_reload(&self, pc: usize) {
         self.reload_pc.set(pc);
     }
 
-    /// Consume a pending rebase request.
     #[inline(always)]
     pub fn take_reload(&self) -> Option<usize> {
         let pc = self.reload_pc.replace(usize::MAX);
@@ -591,13 +547,14 @@ impl<'s> Ctx<'s> {
             }
             Acc::from_result(v)
         } else {
-            let scope = state.scope();
-            let heap = self.heap_mut();
-            let receiver = scope.handle(receiver.get(heap));
-            let callee = callee.map(|callee| scope.handle(callee.get(heap)));
-            let args = scope.stage_args(args);
-            let nctx = HostCtx::new(vm, state.runtime(vm, heap), heap, state);
-            Acc::from_result(f(nctx, CallInfo::new(callee, receiver, None), args))
+            state.handle_scope(|scope| {
+                let heap = self.heap_mut();
+                let receiver = scope.handle(receiver.get(heap));
+                let callee = callee.map(|callee| scope.handle(callee.get(heap)));
+                let args = scope.stage_args(args);
+                let nctx = HostCtx::new(vm, state.runtime(vm, heap), heap, state);
+                Acc::from_result(f(nctx, CallInfo::new(callee, receiver, None), args))
+            })
         };
         if state.execute_depth() > 1 && state.park_requested() {
             return self.park_after_native(acc);
@@ -613,15 +570,16 @@ impl<'s> Ctx<'s> {
     #[inline(never)]
     fn park_after_native(&mut self, acc: Acc) -> Result<Value<'_>> {
         let state = self.state;
-        let scope = state.scope();
-        let rooted = (!acc.is_exception()).then(|| scope.handle(acc.get(self.heap)));
-        if let Some(request) = state.take_park_request() {
-            state.pin_park(self.heap, request);
-        }
-        match rooted {
-            Some(r) => Ok(r.get(self.heap)),
-            None => Err(Thrown),
-        }
+        state.handle_scope(|scope| {
+            let rooted = (!acc.is_exception()).then(|| scope.handle(acc.get(self.heap)));
+            if let Some(request) = state.take_park_request() {
+                state.pin_park(self.heap, request);
+            }
+            match rooted {
+                Some(r) => Ok(r.get(self.heap)),
+                None => Err(Thrown),
+            }
+        })
     }
 
     #[inline(always)]

@@ -14,7 +14,7 @@ use vm_core::{
 
 pub fn call_native_target<'a>(
     vm: &'a VM,
-    runtime: &dyn ErasedRuntimeState,
+    runtime: &'a dyn ErasedRuntimeState,
     heap: &'a mut Heap,
     state: &'a ThreadState,
     rt: NativeIndex,
@@ -23,8 +23,6 @@ pub fn call_native_target<'a>(
     new_target: Option<Handle<'a, Dynamic>>,
 ) -> VmResult<Value<'a>> {
     let f = vm.native(rt);
-    // Safety: the runtime state is owned by the VM, which outlives this call.
-    let runtime: &'a dyn ErasedRuntimeState = unsafe { core::mem::transmute(runtime) };
     let receiver = args
         .get(0)
         .unwrap_or_else(|| unsafe { heap.known().undefined.root_handle().erase() });
@@ -88,7 +86,7 @@ pub fn finish_non_frame_call(
                 Ok(()) => {
                     #[cfg(feature = "jit")]
                     if let Some(entry) = ctx.jit_entry()
-                        && let Some(code) = unsafe { entry.as_ref() }.code()
+                        && let Some(code) = vm.jit().compiled_code(entry)
                     {
                         enter_compiled(ctx, code);
                     }
@@ -179,8 +177,7 @@ fn finish_callee_frame<const SAME_RUNTIME: bool>(
     #[cfg(feature = "jit")]
     let jit = if x.vm().jit().is_registered() {
         if let Some(entry) = callee.info.jit_entry() {
-            // Safety: JIT entries are VM-owned and outlive every callable reference.
-            let code = unsafe { entry.as_ref() }.code();
+            let code = x.vm().jit().compiled_code(entry);
             if code.is_none() {
                 x.vm().jit().note_call(heap, entry);
             }

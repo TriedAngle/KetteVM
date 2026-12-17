@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 /// Rooted reference to a `T` that survives GC relocation.
 pub struct Handle<'scope, T: Rootable = Dynamic> {
-    location: NonNull<RawValue>,
+    location: NonNull<Register>,
     #[cfg(debug_assertions)]
     stamp: Option<StackStamp>,
     _phantom: PhantomData<(&'scope (), T)>,
@@ -36,7 +36,7 @@ impl<'s, T: Rootable> Handle<'s, T> {
     /// `location` must point to a rooted strong `T` slot (matching `stamp` if `Some`).
     #[inline(always)]
     pub unsafe fn from_location_stamped(
-        location: NonNull<RawValue>,
+        location: NonNull<Register>,
         stamp: Option<StackStamp>,
     ) -> Self {
         let _ = stamp;
@@ -62,15 +62,22 @@ impl<'s, T: Rootable> Handle<'s, T> {
 
     #[inline(always)]
     pub fn get<'h>(self, heap: &'h Heap) -> T::Anchored<'h> {
-        self.check();
         // Safety: handle slots hold rooted strong words valid for `'h`.
-        unsafe { T::decode(*self.location.as_ptr(), heap) }
+        unsafe { T::decode(self.raw(), heap) }
     }
 
     #[inline(always)]
     pub fn raw(self) -> RawValue {
         self.check();
-        unsafe { *self.location.as_ptr() }
+        // Safety: `location` is valid for `'s`.
+        unsafe { self.location.as_ref() }.raw()
+    }
+
+    #[inline(always)]
+    fn copy_to(self, dst: &Register) {
+        self.check();
+        // Safety: `location` is valid for `'s`.
+        dst.copy_from(unsafe { self.location.as_ref() });
     }
 
     #[inline(always)]
@@ -109,15 +116,15 @@ pub struct HandleData {
 }
 
 struct HandleBlock {
-    slots: Box<[GcSlot]>,
+    slots: Box<[Register]>,
     used: usize,
 }
 
 struct HandleDataImpl {
-    // Boxed so block addresses stay stable across Vec growth.
-    blocks: Vec<HandleBlock>,
-    next: *mut RawValue,
-    limit: *mut RawValue,
+    // Active block lives inline so handle alloc/drop never bounds-check `full`.
+    active: HandleBlock,
+    // Boxed slices keep slot addresses stable across Vec growth.
+    full: Vec<HandleBlock>,
     fill: Register,
     depth: usize,
 }
@@ -129,96 +136,84 @@ fn outer_scope_allocation_panic() -> ! {
 }
 
 impl HandleDataImpl {
-    #[inline]
-    fn allocate_slot(&mut self, scope_depth: usize) -> *mut RawValue {
+    fn new_block(fill: RawValue, size: usize) -> HandleBlock {
+        // Safety: `HandleBlock` is GC-visited by `HandleData::visit_edges`.
+        let slots = (0..size)
+            .map(|_| unsafe { Register::from_raw(fill) })
+            .collect::<Box<[Register]>>();
+        HandleBlock { slots, used: 0 }
+    }
+
+    #[inline(always)]
+    fn allocate_slot(&mut self, scope_depth: usize) -> NonNull<Register> {
         if self.depth != scope_depth {
             outer_scope_allocation_panic();
         }
-        if self.next == self.limit {
-            self.extend();
+        let idx = self.active.used;
+        if let Some(slot) = self.active.slots.get(idx) {
+            self.active.used = idx + 1;
+            return NonNull::from(slot);
         }
-        let slot = self.next;
-        self.next = slot.wrapping_add(1);
-        slot
+        self.extend_and_allocate_slot()
     }
 
-    fn extend(&mut self) {
-        let size = if self.blocks.is_empty() {
-            FIRST_HANDLE_BLOCK_SIZE
-        } else {
-            HANDLE_BLOCK_SIZE
-        };
-        self.extend_sized(size);
+    #[cold]
+    #[inline(never)]
+    fn extend_and_allocate_slot(&mut self) -> NonNull<Register> {
+        self.extend_sized(HANDLE_BLOCK_SIZE);
+        self.active.used = 1;
+        NonNull::from(&self.active.slots[0])
     }
 
+    #[cold]
+    #[inline(never)]
     fn extend_sized(&mut self, size: usize) {
-        let live = self.live_in_active();
-        if let Some(block) = self.blocks.last_mut() {
-            block.used = live;
-        }
-        let fill = self.fill.raw();
-        let block = (0..size)
-            .map(|_| unsafe { GcSlot::from_raw(fill) })
-            .collect::<Box<[GcSlot]>>();
-        self.next = block.as_ptr() as *mut RawValue;
-        self.limit = self.next.wrapping_add(block.len());
-        self.blocks.push(HandleBlock {
-            slots: block,
-            used: 0,
-        });
-    }
-
-    fn live_in_active(&self) -> usize {
-        let Some(block) = self.blocks.last() else {
-            return 0;
-        };
-        let start = block.slots.as_ptr() as *mut RawValue;
-        debug_assert!(start <= self.next && self.next <= self.limit);
-        (self.next as usize - start as usize) / core::mem::size_of::<RawValue>()
+        let next = Self::new_block(self.fill.raw(), size);
+        let prev = core::mem::replace(&mut self.active, next);
+        self.full.push(prev);
     }
 
     #[inline]
-    fn allocate_block(&mut self, scope_depth: usize, n: usize) -> *mut RawValue {
+    fn allocate_block(&mut self, scope_depth: usize, n: usize) -> NonNull<[Register]> {
         if self.depth != scope_depth {
             outer_scope_allocation_panic();
         }
-        let avail = (self.limit.addr() - self.next.addr()) / core::mem::size_of::<RawValue>();
-        if n > HANDLE_BLOCK_SIZE {
-            self.extend_sized(n);
-        } else if n > avail {
-            self.extend();
+        let start = self.active.used;
+        if let Some(slice) = self.active.slots.get(start..start + n) {
+            self.active.used = start + n;
+            return NonNull::from(slice);
         }
-        let start = self.next;
-        self.next = start.wrapping_add(n);
-        start
+        self.extend_sized(n.max(HANDLE_BLOCK_SIZE));
+        self.active.used = n;
+        NonNull::from(&self.active.slots[..n])
     }
 
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
         visitor.visit_root(self.fill.as_cell());
-        let Some((active, full)) = self.blocks.split_last() else {
-            return;
-        };
-        for block in full {
+        for block in &self.full {
             for slot in &block.slots[..block.used] {
-                visitor.visit(slot.as_raw());
+                visitor.visit_root(slot.as_cell());
             }
         }
-        for slot in &active.slots[..self.live_in_active()] {
-            visitor.visit(slot.as_raw());
+        for slot in &self.active.slots[..self.active.used] {
+            visitor.visit_root(slot.as_cell());
         }
     }
 }
 
 impl HandleData {
-    pub fn new(fill: Value<'_>) -> Self {
-        let mut inner = HandleDataImpl {
-            blocks: Vec::new(),
-            next: std::ptr::null_mut(),
-            limit: std::ptr::null_mut(),
+    /// # Safety
+    /// Caller must ensure `visit_edges` runs on every GC while any handle from
+    /// this `HandleData` is live.
+    pub unsafe fn new(fill: Value<'_>) -> Self {
+        let raw = fill.raw();
+        let inner = HandleDataImpl {
+            active: HandleDataImpl::new_block(raw, FIRST_HANDLE_BLOCK_SIZE),
+            full: Vec::new(),
+            // Safety: caller guarantees `visit_edges` runs on every GC.
             fill: unsafe { Register::from_value(fill) },
             depth: 0,
         };
-        inner.extend();
         Self {
             inner: UnsafeCell::new(inner),
         }
@@ -226,7 +221,25 @@ impl HandleData {
 
     #[allow(clippy::mut_from_ref)]
     fn inner(&self) -> &mut HandleDataImpl {
+        // Safety: `HandleData` is single-threaded; GC only reads during STW.
         unsafe { &mut *self.inner.get() }
+    }
+
+    /// Run `f` inside a LIFO handle scope; all handles allocated in `scope` are
+    /// released when `f` returns.
+    #[inline(always)]
+    pub fn scope<R>(&self, f: impl for<'s> FnOnce(&'s HandleScope<'_>) -> R) -> R {
+        let inner = self.inner();
+        let depth = inner.depth + 1;
+        inner.depth = depth;
+        let scope = HandleScope {
+            data: self,
+            prev_used: inner.active.used,
+            prev_full_len: inner.full.len(),
+            depth,
+            _phantom: PhantomData,
+        };
+        f(&scope)
     }
 }
 
@@ -238,61 +251,57 @@ impl EdgeVisitable for HandleData {
 }
 
 pub struct HandleScope<'d> {
-    data: NonNull<HandleData>,
-    prev_next: *mut RawValue,
-    prev_limit: *mut RawValue,
-    prev_block_count: usize,
+    data: &'d HandleData,
+    prev_used: usize,
+    prev_full_len: usize,
     depth: usize,
     _phantom: PhantomData<fn(&'d ()) -> &'d ()>,
 }
 
 impl<'d> HandleScope<'d> {
-    /// # Safety
-    /// `data` must outlive `'d` and scopes must drop in LIFO order.
-    #[inline(always)]
-    pub unsafe fn from_raw(data: NonNull<HandleData>) -> Self {
-        let inner = unsafe { &*data.as_ptr() }.inner();
-        let depth = inner.depth + 1;
-        inner.depth = depth;
-        Self {
-            data,
-            prev_next: inner.next,
-            prev_limit: inner.limit,
-            prev_block_count: inner.blocks.len(),
-            depth,
-            _phantom: PhantomData,
-        }
-    }
-
     /// Root a strong value in this scope.
     #[inline(always)]
     pub fn handle<V: IntoRoot>(&self, value: V) -> Handle<'_, V::Marker> {
-        unsafe { self.allocate_raw::<V::Marker>(value.into_raw_root()) }
+        self.allocate_strong::<V::Marker>(value.into_raw_root())
     }
 
     /// Root the current value of `slot`.
     #[inline(always)]
     pub fn handle_slot<T: Rootable>(&self, slot: &GcSlot<T>) -> Handle<'_, T> {
         let raw = RawValue::from_bits(slot.as_raw().load_atomic(Ordering::Relaxed));
-        unsafe { self.allocate_raw::<T>(raw) }
+        self.allocate_strong::<T>(raw)
     }
 
-    /// # Safety
-    /// `raw` must be a live strong `T`.
     #[inline(always)]
-    unsafe fn allocate_raw<T: Rootable>(&self, raw: RawValue) -> Handle<'_, T> {
-        debug_assert!(!raw.is_weak_ptr(), "weak value cannot be rooted");
-        let data = unsafe { &*self.data.as_ptr() };
-        let slot = data.inner().allocate_slot(self.depth);
-        unsafe { *slot = raw };
-        let location = unsafe { NonNull::new_unchecked(slot) };
-        unsafe { Handle::from_location_stamped(location, None) }
+    fn allocate_strong<T: Rootable>(&self, raw: RawValue) -> Handle<'_, T> {
+        let location = self.data.inner().allocate_slot(self.depth);
+        // Safety: `location` is a freshly allocated rooted slot valid for this scope,
+        // and callers only supply live strong `T` words.
+        unsafe {
+            location.as_ref().store_raw(raw);
+            Handle::from_location_stamped(location, None)
+        }
+    }
+
+    #[inline(always)]
+    fn alloc_slice(&self, len: usize) -> &[Register] {
+        let ptr = self.data.inner().allocate_block(self.depth, len);
+        // Safety: `HandleBlock` slices live until this `HandleScope` drops.
+        unsafe { ptr.as_ref() }
     }
 
     /// Root `values` in contiguous slots.
     #[inline(always)]
     pub fn stage(&self, values: &[Value<'_>]) -> HandleSlice<'_> {
-        unsafe { self.stage_words(values.len(), |i| values[i].raw()) }
+        let slots = self.alloc_slice(values.len());
+        for (slot, &value) in slots.iter().zip(values) {
+            slot.store(value);
+        }
+        HandleSlice {
+            raw: slots,
+            #[cfg(debug_assertions)]
+            stamp: None,
+        }
     }
 
     /// Copy `args` into contiguous scope slots so they survive stack growth.
@@ -302,30 +311,21 @@ impl<'d> HandleScope<'d> {
             return Args::EMPTY;
         }
         args.check();
-        let data = unsafe { &*self.data.as_ptr() };
-        let start = data.inner().allocate_block(self.depth, args.len());
-        unsafe { args.copy_to(start) };
-        let ptr = unsafe { NonNull::new_unchecked(start) };
-        unsafe { Args::from_raw(ptr, args.len()) }
+        let slots = self.alloc_slice(args.len());
+        args.copy_to(slots);
+        // Safety: `slots` is non-empty and rooted for this scope.
+        unsafe { Args::from_raw(NonNull::from(&slots[0]), slots.len()) }
     }
 
     /// Root `handles` in contiguous slots.
     #[inline(always)]
     pub fn stage_handles<T: Rootable>(&self, handles: &[Handle<'_, T>]) -> HandleSlice<'_> {
-        unsafe { self.stage_words(handles.len(), |i| handles[i].raw()) }
-    }
-
-    #[inline(always)]
-    unsafe fn stage_words(&self, len: usize, word: impl Fn(usize) -> RawValue) -> HandleSlice<'_> {
-        let data = unsafe { &*self.data.as_ptr() };
-        let start = data.inner().allocate_block(self.depth, len);
-        for i in 0..len {
-            let w = word(i);
-            debug_assert!(!w.is_weak_ptr(), "weak value staged for a call");
-            unsafe { *start.add(i) = w };
+        let slots = self.alloc_slice(handles.len());
+        for (slot, &handle) in slots.iter().zip(handles) {
+            handle.copy_to(slot);
         }
         HandleSlice {
-            raw: unsafe { core::slice::from_raw_parts(start, len) },
+            raw: slots,
             #[cfg(debug_assertions)]
             stamp: None,
         }
@@ -337,20 +337,18 @@ impl<'d> HandleScope<'d> {
     where
         F: FnMut(usize, &mut Heap) -> Value<'_>,
     {
-        let data = unsafe { &*self.data.as_ptr() };
-        let inner = data.inner();
-        let start = inner.allocate_block(self.depth, len);
-        let fill = inner.fill.raw();
-        for i in 0..len {
-            unsafe { *start.add(i) = fill };
+        let slots = self.alloc_slice(len);
+        {
+            let fill = &self.data.inner().fill;
+            for slot in slots {
+                slot.copy_from(fill);
+            }
         }
-        for i in 0..len {
-            let w = word(i, heap).raw();
-            debug_assert!(!w.is_weak_ptr(), "weak value staged for a call");
-            unsafe { *start.add(i) = w };
+        for (i, slot) in slots.iter().enumerate() {
+            slot.store(word(i, heap));
         }
         HandleSlice {
-            raw: unsafe { core::slice::from_raw_parts(start, len) },
+            raw: slots,
             #[cfg(debug_assertions)]
             stamp: None,
         }
@@ -364,31 +362,31 @@ impl<'d> HandleScope<'d> {
 
 #[cold]
 #[inline(never)]
-fn truncate_blocks(blocks: &mut Vec<HandleBlock>, prev_block_count: usize) {
-    blocks.truncate(prev_block_count);
+fn rewind_blocks(inner: &mut HandleDataImpl, prev_full_len: usize) {
+    inner.full.truncate(prev_full_len + 1);
+    inner.active = inner.full.pop().expect("saved handle block");
 }
 
 impl Drop for HandleScope<'_> {
     #[inline]
     fn drop(&mut self) {
-        let inner = unsafe { &*self.data.as_ptr() }.inner();
+        let inner = self.data.inner();
         debug_assert_eq!(
             inner.depth, self.depth,
             "HandleScope dropped out of LIFO order"
         );
         inner.depth -= 1;
-        inner.next = self.prev_next;
-        inner.limit = self.prev_limit;
-        if inner.blocks.len() != self.prev_block_count {
-            truncate_blocks(&mut inner.blocks, self.prev_block_count);
+        if inner.full.len() != self.prev_full_len {
+            rewind_blocks(inner, self.prev_full_len);
         }
+        inner.active.used = self.prev_used;
     }
 }
 
 /// Borrowed view of rooted slots.
 #[derive(Copy, Clone)]
 pub struct HandleSlice<'a> {
-    raw: &'a [RawValue],
+    raw: &'a [Register],
     #[cfg(debug_assertions)]
     stamp: Option<StackStamp>,
 }
@@ -426,7 +424,7 @@ impl<'a> HandleSlice<'a> {
 
     pub fn as_values<'h>(&'h self, _heap: &'h Heap) -> &'h [Value<'h>] {
         self.check();
-        // Safety: `Value` is transparent over `RawValue`; `&'h Heap` prevents GC for `'h`.
+        // Safety: `Register` and `Value` are transparent over `Word`; `&'h Heap` prevents GC for `'h`.
         unsafe { core::slice::from_raw_parts(self.raw.as_ptr().cast(), self.raw.len()) }
     }
 
@@ -451,7 +449,7 @@ impl<'a> HandleSlice<'a> {
     /// # Safety
     /// `raw` must point to rooted strong values on `stack`.
     #[inline(always)]
-    pub unsafe fn from_stack(raw: &'a [RawValue], stack: &Stack) -> Self {
+    pub unsafe fn from_stack(raw: &'a [Register], stack: &Stack) -> Self {
         let _ = stack;
         Self {
             raw,
@@ -462,16 +460,16 @@ impl<'a> HandleSlice<'a> {
 
     pub fn get(&self, index: usize) -> Option<Handle<'a, Dynamic>> {
         self.check();
-        let word = self.raw.get(index)?;
-        Some(unsafe { Handle::from_location_stamped(NonNull::from(word), self.handle_stamp()) })
+        let slot = self.raw.get(index)?;
+        Some(unsafe { Handle::from_location_stamped(NonNull::from(slot), self.handle_stamp()) })
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Handle<'a, Dynamic>> + 'a {
         self.check();
-        let raw: &'a [RawValue] = self.raw;
+        let raw: &'a [Register] = self.raw;
         let stamp = self.handle_stamp();
         raw.iter()
-            .map(move |word| unsafe { Handle::from_location_stamped(NonNull::from(word), stamp) })
+            .map(move |slot| unsafe { Handle::from_location_stamped(NonNull::from(slot), stamp) })
     }
 
     pub fn len(&self) -> usize {

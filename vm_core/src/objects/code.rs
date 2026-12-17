@@ -1,13 +1,11 @@
-use crate::{GcInit, Header, Heap, RefMode, RuntimeId, Smi, gc_object};
+use crate::{Alloc, GcInit, Header, Heap, InlineArray, RefMode, RuntimeId, Smi, gc_object};
 use core::alloc::Layout;
 
-#[gc_object(leaf, layout = Self::layout_for(self.len()))]
+#[gc_object(layout = Self::layout_for(self.len()))]
 pub struct Code {
     pub header: Header,
-    pub size: Smi,
-    /// The runtime whose bytecode this is (see [`RuntimeId`]).
     pub runtime: Smi,
-    pub values: [u8; 0],
+    pub values: InlineArray<u8>,
 }
 
 pub struct CodeInit<'a> {
@@ -16,12 +14,9 @@ pub struct CodeInit<'a> {
 }
 
 impl Code {
+    #[inline(always)]
     pub fn layout_for(len: usize) -> Layout {
-        let values_layout = Layout::array::<u8>(len).expect("code layout");
-        Layout::new::<Self>()
-            .extend(values_layout)
-            .expect("code layout")
-            .0
+        InlineArray::<u8>::layout_for::<Self>(len)
     }
 
     #[inline(always)]
@@ -31,12 +26,12 @@ impl Code {
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.size.value() as usize
+        self.values.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.values.is_empty()
     }
 
     #[inline(always)]
@@ -46,7 +41,7 @@ impl Code {
 
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
-        unsafe { core::slice::from_raw_parts(self.values.as_ptr(), self.len()) }
+        self.values.as_slice()
     }
 }
 
@@ -59,21 +54,14 @@ impl<M> GcInit<M> for CodeInit<'_> {
     }
 
     #[inline]
-    fn init<'h, const YOUNG: bool>(self, dst: &mut Code, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, Code>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {
         dst.header
             .map
             .write_init::<YOUNG>(heap, &*dst, heap.known().code_map.get(heap));
-        dst.size = Smi::new(self.bytes.len() as i64);
         dst.runtime = Smi::new(self.runtime.0 as i64);
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                self.bytes.as_ptr(),
-                dst.values.as_mut_ptr(),
-                self.bytes.len(),
-            );
-        }
+        dst.init_inline_copy(|o| &mut o.values, self.bytes);
     }
 }

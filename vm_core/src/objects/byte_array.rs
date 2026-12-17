@@ -1,60 +1,56 @@
-use crate::{GcInit, Header, Heap, RefMode, Smi, gc_object};
-use core::{alloc::Layout, cell::UnsafeCell};
+use crate::{Alloc, GcInit, Header, Heap, InlineArray, RefMode, Smi, gc_object};
+use core::{alloc::Layout, cell::Cell};
 
-#[gc_object(leaf, layout = Self::layout_for(self.len()))]
+// 16-byte aligned so VM-owned C data can store any C aggregate directly.
+#[repr(C, align(16))]
+#[gc_object(layout = Self::layout_for(self.len()))]
 pub struct FixedByteArray {
     pub header: Header,
-    pub size: Smi,
-    pub values: [UnsafeCell<u8>; 0],
+    pub values: InlineArray<Cell<u8>>,
 }
 
 pub struct FixedByteArrayInit<'a>(pub &'a [u8]);
 
 impl FixedByteArray {
+    #[inline(always)]
     pub fn layout_for(len: usize) -> Layout {
-        // 16-byte aligned payload so VM-owned C data can store any C aggregate directly.
-        let values_layout = Layout::from_size_align(len, 16).expect("values layout");
-        let (layout, _) = Layout::new::<Self>()
-            .extend(values_layout)
-            .expect("bytearray layout");
-        layout.pad_to_align()
+        InlineArray::<Cell<u8>>::layout_for::<Self>(len)
     }
 
     #[inline(always)]
     pub fn len(&self) -> usize {
-        self.size.value() as usize
+        self.values.len()
     }
 
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    #[inline(always)]
-    fn data_ptr(&self) -> *mut u8 {
-        UnsafeCell::raw_get(self.values.as_ptr())
+        self.values.is_empty()
     }
 
     #[inline(always)]
     pub fn get(&self, i: usize) -> u8 {
-        debug_assert!(i < self.len());
-        unsafe { *self.data_ptr().add(i) }
+        self.values.at(i).get()
     }
 
     #[inline(always)]
     pub fn set(&self, i: usize, b: u8) {
-        debug_assert!(i < self.len());
-        unsafe { *self.data_ptr().add(i) = b }
+        self.values.at(i).set(b);
     }
 
     #[inline(always)]
     pub fn as_ptr(&self) -> *const u8 {
-        self.data_ptr()
+        self.values.as_ptr().cast()
+    }
+
+    #[inline(always)]
+    pub fn as_cells(&self) -> &[Cell<u8>] {
+        self.values.as_slice()
     }
 
     #[inline(always)]
     pub fn as_slice(&self) -> &[u8] {
-        unsafe { core::slice::from_raw_parts(self.data_ptr(), self.len()) }
+        // Safety: `Cell<u8>` has identical layout to `u8` and callers hold `&self` without concurrent mutation.
+        unsafe { core::slice::from_raw_parts(self.as_ptr(), self.len()) }
     }
 }
 
@@ -67,16 +63,17 @@ impl<M> GcInit<M> for FixedByteArrayInit<'_> {
     }
 
     #[inline]
-    fn init<'h, const YOUNG: bool>(self, dst: &mut FixedByteArray, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, FixedByteArray>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {
         dst.header
             .map
             .write_init::<YOUNG>(heap, &*dst, heap.known().byte_array_map.get(heap));
-        dst.size = Smi::new(self.0.len() as i64);
-        unsafe {
-            core::ptr::copy_nonoverlapping(self.0.as_ptr(), dst.data_ptr(), self.0.len());
-        }
+        dst.init_inline_with(
+            |o| &mut o.values,
+            Smi::new(self.0.len() as i64),
+            |i| Cell::new(self.0[i]),
+        );
     }
 }

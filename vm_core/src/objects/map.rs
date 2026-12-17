@@ -1,12 +1,27 @@
 use crate::{
-    Atom, Cell, DenseString, Dynamic, EdgeVisitable, ExternalString, FixedArray, GcAlloc, GcInit,
-    GcSlot, Header, Heap, HeapRef, MaybeWeak, MaybeWeakVal, Name, NativeIndex, Object,
-    ObjectVtable, PrototypeInfo, RawValue, RefMode, RefTypes, SlotName, Smi, StringRef, Symbol,
-    TransitionArray, Utf8String, Value, Visitor, WeakFixedArray, WithMap, gc_object,
+    Alloc, Atom, Cell, DenseString, Dynamic, EdgeVisitable, ExternalString, FixedArray, GcAlloc,
+    GcInit, GcSlot, Header, Heap, HeapRef, InlineArray, InlineLen, MaybeWeak, MaybeWeakVal, Name,
+    NativeIndex, Object, ObjectVtable, PrototypeInfo, RawValue, RefMode, RefTypes, SlotName, Smi,
+    StringRef, Symbol, TransitionArray, Utf8String, Value, Visitor, WeakFixedArray, WithMap,
+    gc_object,
 };
 use bitflags::bitflags;
 use core::alloc::Layout;
 use core::sync::atomic::Ordering;
+
+#[repr(C)]
+pub struct MapCounts {
+    pub descriptor_count: u16,
+    pub value_slot_count: u16,
+    pub internal_slot_count: u16,
+}
+
+impl InlineLen for MapCounts {
+    #[inline(always)]
+    fn inline_len(&self) -> usize {
+        self.descriptor_count as usize
+    }
+}
 
 #[gc_object(custom_visit, layout = Self::layout_for(self.descriptor_count()))]
 pub struct Map {
@@ -14,9 +29,6 @@ pub struct Map {
     /// Object capability flags and atomic dynamic flags.
     pub flags: GcSlot<Smi>,
     pub vtable: &'static ObjectVtable,
-    descriptor_count: u16,
-    value_slot_count: u16,
-    internal_slot_count: u16,
     /// The prototype(s) for property lookup:
     /// - an object: single parent (JS `[[Prototype]]`)
     /// - a `FixedArray` of objects: multiple parents in priority order
@@ -27,8 +39,10 @@ pub struct Map {
     pub transitions: GcSlot<Option<WeakFixedArray>>,
     pub pred: GcSlot<Option<Map>>,
     pub prototype_info: GcSlot<Option<PrototypeInfo>>,
-    pub descriptors: [SlotDescriptor; 0],
+    pub descriptors: InlineArray<SlotDescriptor, MapCounts>,
 }
+
+const _: () = assert!(core::mem::size_of::<Map>() == 72);
 
 // Safety: all mutable fields on `Map` are atomic slots; `value_slot_count`,
 // `descriptor_count`, `pred`, and `descriptors` are immutable after init.
@@ -43,13 +57,9 @@ impl Map {
     /// Extra slots reserved beyond the parser's property estimate.
     pub const SLACK_MARGIN: usize = 8;
 
+    #[inline(always)]
     pub fn layout_for(descriptor_count: usize) -> Layout {
-        let descriptors_layout =
-            Layout::array::<SlotDescriptor>(descriptor_count).expect("descriptors layout");
-        Layout::new::<Self>()
-            .extend(descriptors_layout)
-            .expect("map layout")
-            .0
+        InlineArray::<SlotDescriptor, MapCounts>::layout_for::<Self>(descriptor_count)
     }
 
     #[inline(always)]
@@ -64,17 +74,17 @@ impl Map {
 
     #[inline(always)]
     pub fn value_slot_count(&self) -> usize {
-        self.value_slot_count as usize
+        self.descriptors.header().value_slot_count as usize
     }
 
     #[inline(always)]
     pub fn descriptor_count(&self) -> usize {
-        self.descriptor_count as usize
+        self.descriptors.len()
     }
 
     #[inline(always)]
     pub fn internal_slot_count(&self) -> usize {
-        self.internal_slot_count as usize
+        self.descriptors.header().internal_slot_count as usize
     }
 
     #[inline(always)]
@@ -164,19 +174,14 @@ impl Map {
             .store(heap, self, Self::NO_VALIDITY_CELL, Ordering::Relaxed);
     }
 
-    fn data_ptr(&self) -> *mut SlotDescriptor {
-        self.descriptors.as_ptr() as *mut SlotDescriptor
-    }
-
     #[inline(always)]
     pub fn descriptors(&self) -> &[SlotDescriptor] {
-        unsafe { core::slice::from_raw_parts(self.data_ptr(), self.descriptor_count()) }
+        self.descriptors.as_slice()
     }
 
     #[inline(always)]
     pub fn descriptor(&self, i: usize) -> &SlotDescriptor {
-        debug_assert!(i < self.descriptor_count());
-        unsafe { &*self.data_ptr().add(i) }
+        self.descriptors.at(i)
     }
 
     /// Whether the array `length` descriptor is writable.
@@ -270,7 +275,7 @@ impl<M: RefTypes> GcInit<M> for MapInit<'_, M> {
         Map::layout_for(self.descriptors.len())
     }
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut Map, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, Map>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {
@@ -284,12 +289,14 @@ impl<M: RefTypes> GcInit<M> for MapInit<'_, M> {
             .iter()
             .filter(|(_, flags, _)| !flags.is_accessor())
             .count();
-        dst.descriptor_count =
-            u16::try_from(self.descriptors.len()).expect("descriptor_count fits u16");
-        dst.internal_slot_count =
-            u16::try_from(self.internal_slots).expect("internal_slot_count fits u16");
-        dst.value_slot_count =
-            u16::try_from(self.internal_slots + data_slots).expect("value_slot_count fits u16");
+        let counts = MapCounts {
+            descriptor_count: u16::try_from(self.descriptors.len())
+                .expect("descriptor_count fits u16"),
+            internal_slot_count: u16::try_from(self.internal_slots)
+                .expect("internal_slot_count fits u16"),
+            value_slot_count: u16::try_from(self.internal_slots + data_slots)
+                .expect("value_slot_count fits u16"),
+        };
         let prototype = M::get(self.prototype, heap);
         debug_assert_eq!(
             prototype.get_as::<FixedArray>(heap).is_some(),
@@ -311,10 +318,19 @@ impl<M: RefTypes> GcInit<M> for MapInit<'_, M> {
         dst.prototype_validity_cell
             .write_init::<YOUNG>(heap, &*dst, validity_cell);
         dst.prototype_info.clear(heap);
-        for (i, (name, flags, value)) in self.descriptors.iter().enumerate() {
+        dst.init_inline_with(|o| &mut o.descriptors, counts, |i| {
+            // Safety: `SlotDescriptor` lives inside `Map`, and `name`/`value` are initialized below.
+            unsafe {
+                SlotDescriptor {
+                    name: GcSlot::uninit(),
+                    flags: GcSlot::new_smi(Smi::new(self.descriptors[i].1.bits() as i64)),
+                    value: GcSlot::uninit(),
+                }
+            }
+        });
+        for (i, (name, _, value)) in self.descriptors.iter().enumerate() {
             let d = dst.descriptor(i);
             d.name.write_init::<YOUNG>(heap, &*dst, M::get(*name, heap));
-            d.flags.set_smi(Smi::new(flags.bits() as i64));
             d.value
                 .write_init::<YOUNG>(heap, &*dst, M::get(*value, heap));
         }
@@ -336,24 +352,21 @@ impl EdgeVisitable for Map {
     }
 }
 
-/// The storage kind of an object's indexed elements: what the `elements`
-/// slot points at and how element accesses dispatch. Meaningful on every
-/// receiver map; ordinary objects leave it at `Packed` until they gain
-/// elements.
+/// Indexed elements storage kind.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum ElementsKind {
-    /// Dense `FixedArray` backing, no holes
+    /// Dense `FixedArray`, no holes.
     Packed = 0,
-    /// `FixedArray` backing with `the_hole` gaps.
+    /// `FixedArray` with `the_hole` gaps.
     Holey = 1,
-    /// TODO: unboxed double backing.
+    // TODO: unboxed double backing.
     PackedDouble = 2,
-    /// TODO: unboxed double backing with hole gaps.
+    // TODO: unboxed double backing with holes.
     HoleyDouble = 3,
-    /// Dictionary backing (`NumberDictionary`) for sparse arrays.
+    /// Sparse `NumberDictionary` backing.
     Dictionary = 4,
-    /// No indexed properties at all; `elements` is never read.
+    /// No indexed properties.
     None = 5,
 }
 
@@ -606,10 +619,7 @@ impl MapKind {
 }
 
 bitflags! {
-    /// Descriptor flags. Data values live in the object's slots (the descriptor
-    /// holds a Smi offset); accessors embed an `AccessorPair` or an `AccessorInfo`
-    /// in the descriptor. Writability is the WRITABLE attribute bit — there is no
-    /// separate const kind.
+    /// Descriptor flags: data slots store a Smi offset, accessors store an `AccessorPair`/`AccessorInfo`.
     #[derive(Debug, Copy, Clone, PartialEq, Eq)]
     pub struct SlotFlags: u64 {
         const ACCESSOR = 1 << 0;
@@ -741,7 +751,7 @@ pub struct AccessorPairInit<M: RefTypes> {
 impl<M: RefTypes> GcInit<M> for AccessorPairInit<M> {
     type Target = AccessorPair;
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut AccessorPair, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, AccessorPair>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {
@@ -808,7 +818,7 @@ impl AccessorInfo {
 impl<M: RefTypes> GcInit<M> for AccessorInfoInit<M> {
     type Target = AccessorInfo;
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut AccessorInfo, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, AccessorInfo>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {

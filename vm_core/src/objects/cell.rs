@@ -1,4 +1,6 @@
-use crate::{GcInit, GcSlot, Header, Heap, MaybeWeak, MaybeWeakVal, RefMode, Smi, gc_object};
+use crate::{
+    Alloc, GcInit, GcSlot, Header, Heap, MaybeWeak, MaybeWeakVal, RefMode, Smi, gc_object,
+};
 
 #[gc_object]
 pub struct Cell {
@@ -30,7 +32,7 @@ impl<M> GcInit<M> for CellInit {
     type Target = Cell;
 
     #[inline]
-    fn init<'h, const YOUNG: bool>(self, dst: &mut Cell, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, Cell>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {

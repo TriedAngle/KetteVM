@@ -469,7 +469,7 @@ fn array_pop_fast<'s>(
     }
     let len = obj.as_ref().length();
     if len == 0 {
-        return Some(unsafe { heap.known().undefined.root_handle().erase() });
+        return Some(heap.known().undefined.get_handle(heap, scope).erase());
     }
     let last = len - 1;
     let elements = obj.as_ref().elements_array(heap)?;

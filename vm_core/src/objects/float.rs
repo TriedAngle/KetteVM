@@ -1,4 +1,4 @@
-use crate::{GcInit, GcSlot, Header, Heap, Map, RefMode, Smi, Value, gc_object};
+use crate::{Alloc, GcInit, GcSlot, Header, Heap, Map, RefMode, Smi, Value, gc_object};
 
 #[gc_object]
 pub struct Float {
@@ -14,7 +14,7 @@ impl<M> GcInit<M> for FastFloatInit<'_> {
     type Target = Float;
 
     #[inline(always)]
-    fn init<'h, const YOUNG: bool>(self, dst: &mut Float, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, Float>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {
@@ -50,7 +50,7 @@ impl<M> GcInit<M> for FloatInit {
     type Target = Float;
 
     #[inline(always)]
-    fn init<'h, const YOUNG: bool>(self, dst: &mut Float, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, Float>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {

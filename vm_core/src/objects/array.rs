@@ -1,9 +1,9 @@
 use crate::{
-    AccessorPair, AccessorPairInit, Convert, Dynamic, EdgeVisitable, ElementsKind, GcInit, GcSlot,
-    GcType, GetRequest, Handle, HandleScope, HandleSlice, Header, Heap, HeapObject, HeapRef,
-    MapKind, MaybeWeak, MaybeWeakVal, NumberDictionary, NumberDictionaryInit, Object, ObjectInit,
-    PropertyDescriptor, Prototype, ProxyObject, RefMode, RefTypes, Result, SlotFlags, Smi,
-    StringRef, StrongPayload, ThreadState, VM, Value, Visitor, VmError, bail, gc_object,
+    AccessorPair, AccessorPairInit, Alloc, Convert, Dynamic, ElementsKind, GcInit, GcObject,
+    GcSlot, GcType, GetRequest, Handle, HandleScope, HandleSlice, Header, Heap, HeapObject,
+    HeapRef, InlineArray, MapKind, MaybeWeak, MaybeWeakVal, NumberDictionary, NumberDictionaryInit,
+    Object, ObjectInit, PropertyDescriptor, Prototype, ProxyObject, RefMode, RefTypes, Result,
+    SlotFlags, Smi, StringRef, StrongPayload, ThreadState, VM, Value, VmError, bail, gc_object,
 };
 use core::{alloc::Layout, marker::PhantomData};
 
@@ -25,51 +25,41 @@ impl Array {
     }
 }
 
-#[gc_object(
-    custom_visit,
-    vtable_type = FixedArray<Dynamic>,
-    vtable_name = "FixedArray",
-    layout = Self::layout_for(self.len()),
-)]
+#[gc_object(layout = Self::layout_for(self.len()))]
 pub struct FixedArray<T: GcType = Dynamic> {
     pub header: Header,
-    pub size: Smi,
-    pub values: [GcSlot<T>; 0],
+    pub values: InlineArray<GcSlot<T>>,
 }
 
 impl<T: GcType> FixedArray<T> {
+    #[inline(always)]
     pub fn layout_for(len: usize) -> Layout {
-        let values_layout = Layout::array::<GcSlot<T>>(len).expect("values layout");
-        Layout::new::<Self>()
-            .extend(values_layout)
-            .expect("array layout")
-            .0
+        InlineArray::<GcSlot<T>>::layout_for::<Self>(len)
     }
 
     #[inline(always)]
     pub fn len(&self) -> usize {
-        self.size.value() as usize
+        self.values.len()
     }
 
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.values.is_empty()
     }
 
     #[inline(always)]
     pub fn data_ptr(&self) -> *mut GcSlot<T> {
-        self.values.as_ptr() as *mut GcSlot<T>
+        self.values.as_mut_ptr()
     }
 
     #[inline(always)]
     pub fn as_slice(&self) -> &[GcSlot<T>] {
-        unsafe { core::slice::from_raw_parts(self.data_ptr(), self.len()) }
+        self.values.as_slice()
     }
 
     #[inline(always)]
     pub fn element_slot(&self, i: usize) -> &GcSlot<T> {
-        debug_assert!(i < self.len());
-        unsafe { &*self.values.as_ptr().add(i) }
+        self.values.at(i)
     }
 
     #[inline(always)]
@@ -83,53 +73,69 @@ impl<T: GcType> FixedArray<T> {
     }
 }
 
-pub struct FixedArrayInit<M: RefTypes, T: GcType = Dynamic> {
+pub struct FixedArrayInit<M: RefTypes> {
     pub values: M::Slice,
-    _marker: PhantomData<fn() -> T>,
 }
 
-impl<M: RefTypes> FixedArrayInit<M, Dynamic> {
+impl<M: RefTypes> FixedArrayInit<M> {
     #[inline(always)]
     pub fn new(values: M::Slice) -> Self {
-        Self {
-            values,
-            _marker: PhantomData,
-        }
+        Self { values }
     }
 }
 
-impl<M: RefTypes, T: GcType> FixedArrayInit<M, T> {
-    #[inline(always)]
-    pub fn typed(values: M::Slice) -> Self {
-        Self {
-            values,
-            _marker: PhantomData,
-        }
-    }
-}
-
-impl<M: RefTypes, T: GcType> GcInit<M> for FixedArrayInit<M, T> {
-    type Target = FixedArray<T>;
+impl<M: RefTypes> GcInit<M> for FixedArrayInit<M> {
+    type Target = FixedArray<Dynamic>;
 
     #[inline(always)]
     fn layout(&self) -> Layout {
-        FixedArray::<T>::layout_for(M::slice_len(self.values))
+        FixedArray::<Dynamic>::layout_for(M::slice_len(self.values))
     }
 
     #[inline(always)]
-    fn init<'h, const YOUNG: bool>(self, dst: &mut FixedArray<T>, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, FixedArray<Dynamic>>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {
         dst.header.map.init_value(heap.known().array_map.get(heap));
         let len = M::slice_len(self.values);
-        dst.size = Smi::new(len as i64);
-        for i in 0..len {
-            let v = M::slice_at(self.values, heap, i);
-            let decoded = unsafe { T::decode(v.raw(), heap) };
-            dst.element_slot(i)
-                .write_init::<YOUNG>(heap, &*dst, decoded);
-        }
+        dst.init_inline_slots::<YOUNG, _, _>(heap, |o| &mut o.values, Smi::new(len as i64), |i| {
+            M::slice_at(self.values, heap, i)
+        });
+    }
+}
+
+pub struct TypedArrayInit<'a, M: RefTypes, T: GcObject> {
+    pub values: &'a [M::Ref<T>],
+}
+
+impl<'a, M: RefTypes, T: GcObject> TypedArrayInit<'a, M, T> {
+    #[inline(always)]
+    pub fn new(values: &'a [M::Ref<T>]) -> Self {
+        Self { values }
+    }
+}
+
+impl<M: RefTypes, T: GcObject> GcInit<M> for TypedArrayInit<'_, M, T> {
+    type Target = FixedArray<T>;
+
+    #[inline(always)]
+    fn layout(&self) -> Layout {
+        FixedArray::<T>::layout_for(self.values.len())
+    }
+
+    #[inline(always)]
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, FixedArray<T>>, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.header.map.init_value(heap.known().array_map.get(heap));
+        dst.init_inline_slots::<YOUNG, _, _>(
+            heap,
+            |o| &mut o.values,
+            Smi::new(self.values.len() as i64),
+            |i| M::get(self.values[i], heap),
+        );
     }
 }
 
@@ -146,78 +152,55 @@ impl<M> GcInit<M> for HoleArrayInit {
     }
 
     #[inline(always)]
-    fn init<'h, const YOUNG: bool>(self, dst: &mut FixedArray<Dynamic>, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, FixedArray<Dynamic>>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {
         dst.header.map.init_value(heap.known().array_map.get(heap));
-        dst.size = Smi::new(self.len as i64);
         let fill = heap.known().the_hole.get(heap).erase();
-        for i in 0..self.len {
-            dst.element_slot(i).init_value(fill);
-        }
+        dst.init_inline_fill::<YOUNG, _>(heap, |o| &mut o.values, self.len, fill);
     }
 }
 
-impl<T: GcType> EdgeVisitable for FixedArray<T> {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
-        let size = self.len();
-        for i in 0..size {
-            visitor.visit(self.element_slot(i).as_raw());
-        }
-    }
-}
-
-#[gc_object(
-    custom_visit,
-    vtable_type = WeakFixedArray<Dynamic>,
-    vtable_name = "WeakFixedArray",
-    layout = Self::layout_for(self.len()),
-)]
+#[gc_object(layout = Self::layout_for(self.len()))]
 pub struct WeakFixedArray<T: StrongPayload = Dynamic> {
     pub header: Header,
-    pub size: Smi,
-    pub values: [GcSlot<MaybeWeak<T>>; 0],
+    pub values: InlineArray<GcSlot<MaybeWeak<T>>>,
 }
 
-// Safety: `size` is immutable after init and every element slot is atomic.
+// Safety: length is immutable after init and every element slot is atomic.
 unsafe impl<T: StrongPayload> Send for WeakFixedArray<T> {}
 unsafe impl<T: StrongPayload> Sync for WeakFixedArray<T> {}
 
 impl<T: StrongPayload> WeakFixedArray<T> {
+    #[inline(always)]
     pub fn layout_for(len: usize) -> Layout {
-        let values_layout = Layout::array::<GcSlot<MaybeWeak<T>>>(len).expect("values layout");
-        Layout::new::<Self>()
-            .extend(values_layout)
-            .expect("weak array layout")
-            .0
+        InlineArray::<GcSlot<MaybeWeak<T>>>::layout_for::<Self>(len)
     }
 
     #[inline(always)]
     pub fn len(&self) -> usize {
-        self.size.value() as usize
+        self.values.len()
     }
 
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.values.is_empty()
     }
 
     #[inline(always)]
     pub fn data_ptr(&self) -> *mut GcSlot<MaybeWeak<T>> {
-        self.values.as_ptr() as *mut GcSlot<MaybeWeak<T>>
+        self.values.as_mut_ptr()
     }
 
     #[inline(always)]
     pub fn as_slice(&self) -> &[GcSlot<MaybeWeak<T>>] {
-        unsafe { core::slice::from_raw_parts(self.data_ptr(), self.len()) }
+        self.values.as_slice()
     }
 
     #[inline(always)]
     pub fn element_slot(&self, i: usize) -> &GcSlot<MaybeWeak<T>> {
-        debug_assert!(i < self.len());
-        unsafe { &*self.values.as_ptr().add(i) }
+        self.values.at(i)
     }
 
     #[inline(always)]
@@ -242,18 +225,18 @@ impl<M> GcInit<M> for HoleWeakArrayInit {
         WeakFixedArray::<Dynamic>::layout_for(self.len)
     }
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut WeakFixedArray<Dynamic>, heap: &'h Heap)
-    where
+    fn init<'h, const YOUNG: bool>(
+        self,
+        dst: &mut Alloc<'_, WeakFixedArray<Dynamic>>,
+        heap: &'h Heap,
+    ) where
         M: RefMode<'h>,
     {
         dst.header
             .map
             .init_value(heap.known().weak_array_map.get(heap));
-        dst.size = Smi::new(self.len as i64);
         let fill = heap.known().the_hole.get(heap).erase().as_maybe_weak();
-        for i in 0..self.len {
-            dst.element_slot(i).write_init::<YOUNG>(heap, &*dst, fill);
-        }
+        dst.init_inline_fill::<YOUNG, _>(heap, |o| &mut o.values, self.len, fill);
     }
 }
 
@@ -279,28 +262,14 @@ impl<M, T: StrongPayload> GcInit<M> for ClearedWeakArrayInit<T> {
         WeakFixedArray::<T>::layout_for(self.len)
     }
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut WeakFixedArray<T>, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, WeakFixedArray<T>>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {
         dst.header
             .map
             .init_value(heap.known().weak_array_map.get(heap));
-        dst.size = Smi::new(self.len as i64);
-        for i in 0..self.len {
-            dst.element_slot(i)
-                .write_init::<YOUNG>(heap, &*dst, MaybeWeakVal::CLEARED);
-        }
-    }
-}
-
-impl<T: StrongPayload> EdgeVisitable for WeakFixedArray<T> {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
-        let size = self.len();
-        for i in 0..size {
-            visitor.visit(self.element_slot(i).as_raw());
-        }
+        dst.init_inline_fill::<YOUNG, _>(heap, |o| &mut o.values, self.len, MaybeWeakVal::CLEARED);
     }
 }
 

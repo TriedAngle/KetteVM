@@ -1,5 +1,5 @@
 use crate::{
-    Dynamic, GcInit, GcSlot, Header, Heap, RefMode, RefTypes, Value, WriteHost, gc_object,
+    Alloc, Dynamic, GcInit, GcSlot, Header, Heap, RefMode, RefTypes, Value, WriteHost, gc_object,
 };
 use core::sync::atomic::{AtomicI64, Ordering};
 
@@ -24,7 +24,7 @@ impl<M> GcInit<M> for AtomicI64ObjectInit {
     type Target = AtomicI64Object;
 
     #[inline]
-    fn init<'h, const YOUNG: bool>(self, dst: &mut AtomicI64Object, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, AtomicI64Object>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {
@@ -75,7 +75,7 @@ impl<M: RefTypes> GcInit<M> for AtomicRefObjectInit<M> {
     type Target = AtomicRefObject;
 
     #[inline]
-    fn init<'h, const YOUNG: bool>(self, dst: &mut AtomicRefObject, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, AtomicRefObject>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {

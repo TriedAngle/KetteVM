@@ -1,4 +1,6 @@
-use crate::{Dynamic, GcInit, GcSlot, Header, Heap, Map, RefMode, RefTypes, Smi, Value, gc_object};
+use crate::{
+    Alloc, Dynamic, GcInit, GcSlot, Header, Heap, Map, RefMode, RefTypes, Smi, Value, gc_object,
+};
 
 #[gc_object(hash)]
 pub struct ProxyObject {
@@ -30,7 +32,7 @@ impl<M: RefTypes> GcInit<M> for ProxyInit<M> {
     type Target = ProxyObject;
 
     #[inline]
-    fn init<'h, const YOUNG: bool>(self, dst: &mut ProxyObject, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, ProxyObject>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {

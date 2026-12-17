@@ -7,7 +7,7 @@ use crate::{CallableInfoObject, GcSlot, Heap, HeapRef, MaybeWeak, Visitor};
 use core::ptr::NonNull;
 use core::time::Duration;
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, Ordering};
 
 pub const JIT_CALL_THRESHOLD: u32 = 10_000;
@@ -100,7 +100,8 @@ impl JitEntry {
             code: AtomicPtr::new(core::ptr::null_mut()),
             calls: AtomicU32::new(0),
             loop_hits: AtomicU32::new(0),
-            info: unsafe { GcSlot::uninit() },
+            // Safety: `JitEntry` is visited by `JitState::visit_roots`.
+            info: unsafe { GcSlot::new_cleared() },
         }
     }
 
@@ -172,7 +173,7 @@ impl JitEntry {
     }
 
     /// Publish a fully initialized native code object.
-    pub unsafe fn publish(&self, code: NonNull<JitCode>) {
+    fn publish(&self, code: NonNull<JitCode>) {
         self.code.store(code.as_ptr(), Ordering::Release);
         self.state
             .store(JitEntryState::Compiled as u8, Ordering::Release);
@@ -194,17 +195,13 @@ pub enum JitRequestReason {
 
 struct JitRequest {
     token: u32,
-    entry: NonNull<JitEntry>,
+    entry: Arc<JitEntry>,
     info: GcSlot<Option<CallableInfoObject>>,
     reason: JitRequestReason,
 }
 
-// Safety: entries live until VM teardown and the info slot is atomic.
+// Safety: `info` is an atomic root slot visited only during STW GC.
 unsafe impl Send for JitRequest {}
-
-fn retire_requests(compiling: &mut Vec<Box<JitRequest>>, tokens: &[u32]) {
-    compiling.retain(|request| !tokens.contains(&request.token));
-}
 
 #[derive(Clone, Copy, Debug)]
 pub struct JitBatchItem {
@@ -241,9 +238,9 @@ pub struct JitStats {
 pub struct JitState {
     enabled: AtomicBool,
     registered: AtomicBool,
-    entries: Mutex<Vec<Box<JitEntry>>>,
-    requests: Mutex<VecDeque<Box<JitRequest>>>,
-    compiling: Mutex<Vec<Box<JitRequest>>>,
+    entries: Mutex<Vec<Arc<JitEntry>>>,
+    requests: Mutex<VecDeque<JitRequest>>,
+    compiling: Mutex<Vec<JitRequest>>,
     wakeup: std::sync::Condvar,
     failures: Mutex<Vec<(u32, String)>>,
     code: Mutex<CodeHeap>,
@@ -300,10 +297,21 @@ impl JitState {
         }
         let mut entries = self.entries.lock().unwrap();
         let token = entries.len() as u32;
-        let entry = Box::new(JitEntry::new(token));
+        let entry = Arc::new(JitEntry::new(token));
         let pointer = NonNull::from(&*entry);
         entries.push(entry);
         Some(pointer)
+    }
+
+    #[inline(always)]
+    fn entry_ref(&self, entry: NonNull<JitEntry>) -> &JitEntry {
+        // Safety: entries are owned by `self.entries` and live until VM teardown.
+        unsafe { entry.as_ref() }
+    }
+
+    #[inline(always)]
+    pub fn compiled_code(&self, entry: NonNull<JitEntry>) -> Option<NonNull<JitCode>> {
+        self.entry_ref(entry).code()
     }
 
     /// Fast call-path check: returns `true` if execution may continue in the
@@ -314,8 +322,7 @@ impl JitState {
         if !self.enabled.load(Ordering::Relaxed) || !self.registered.load(Ordering::Relaxed) {
             return true;
         }
-        // Safety: entries are owned by this state and live until VM teardown.
-        let entry = unsafe { entry.as_ref() };
+        let entry = self.entry_ref(entry);
         if entry.code().is_some() {
             return false;
         }
@@ -331,8 +338,7 @@ impl JitState {
         if !self.enabled.load(Ordering::Relaxed) || !self.registered.load(Ordering::Relaxed) {
             return;
         }
-        // Safety: entries are owned by this state and live until VM teardown.
-        let entry = unsafe { entry.as_ref() };
+        let entry = self.entry_ref(entry);
         if entry.state.load(Ordering::Relaxed) != JitEntryState::Cold as u8 {
             return;
         }
@@ -350,8 +356,7 @@ impl JitState {
         if !self.enabled.load(Ordering::Relaxed) || !self.registered.load(Ordering::Relaxed) {
             return;
         }
-        // Safety: entries are owned by this state and live until VM teardown.
-        let entry = unsafe { entry.as_ref() };
+        let entry = self.entry_ref(entry);
         if entry.state.load(Ordering::Relaxed) != JitEntryState::Cold as u8 {
             return;
         }
@@ -381,16 +386,19 @@ impl JitState {
         if !entry.request() {
             return;
         }
-        let request = Box::new(JitRequest {
-            token: entry.token(),
-            entry: NonNull::from(entry),
-            info: unsafe { GcSlot::uninit() },
+        let token = entry.token();
+        let entry = {
+            let entries = self.entries.lock().unwrap();
+            Arc::clone(&entries[token as usize])
+        };
+        // Safety: `request.info` is visited by `JitState::visit_roots`.
+        let info_slot = unsafe { GcSlot::new_some(info) };
+        let request = JitRequest {
+            token,
+            entry,
+            info: info_slot,
             reason,
-        });
-        request
-            .info
-            .as_raw()
-            .store_atomic(info.raw().to_bits(), Ordering::Release);
+        };
         self.requests.lock().unwrap().push_back(request);
         self.wakeup.notify_all();
     }
@@ -404,8 +412,7 @@ impl JitState {
             let Some(request) = requests.pop_front() else {
                 break;
             };
-            let entry = unsafe { request.entry.as_ref() };
-            if !entry.begin_compile() {
+            if !request.entry.begin_compile() {
                 continue;
             }
             batch.push(JitBatchItem {
@@ -468,9 +475,8 @@ impl JitState {
                 });
                 continue;
             };
-            let entry = unsafe { request.entry.as_ref() };
-            if entry.state() != JitEntryState::Compiling {
-                entry.mark_failed();
+            if request.entry.state() != JitEntryState::Compiling {
+                request.entry.mark_failed();
                 results.push(JitInstallResult {
                     token: install.token,
                     ok: false,
@@ -479,7 +485,7 @@ impl JitState {
                 continue;
             }
             if install.code.is_empty() || install.entry_offset >= install.code.len() {
-                entry.mark_failed();
+                request.entry.mark_failed();
                 results.push(JitInstallResult {
                     token: install.token,
                     ok: false,
@@ -487,12 +493,11 @@ impl JitState {
                 });
                 continue;
             }
-            pending.push((request.entry, install));
+            pending.push((Arc::clone(&request.entry), install));
         }
 
         if pending.is_empty() {
-            let done: Vec<u32> = results.iter().map(|result| result.token).collect();
-            retire_requests(&mut compiling, &done);
+            compiling.retain(|r| !results.iter().any(|res| res.token == r.token));
             return results;
         }
 
@@ -564,8 +569,7 @@ impl JitState {
             ));
             let pointer = NonNull::from(&*jit_code);
             codes.push(jit_code);
-            // Safety: the page is sealed and the code object is initialized.
-            unsafe { entry.as_ref().publish(pointer) };
+            entry.publish(pointer);
             results.push(JitInstallResult {
                 token: install.token,
                 ok: true,
@@ -575,32 +579,26 @@ impl JitState {
         drop(codes);
         drop(code);
 
-        let done: Vec<u32> = results.iter().map(|result| result.token).collect();
-        retire_requests(&mut compiling, &done);
+        compiling.retain(|r| !results.iter().any(|res| res.token == r.token));
         results
     }
 
     fn fail_pending(
         &self,
-        compiling: &mut Vec<Box<JitRequest>>,
+        compiling: &mut Vec<JitRequest>,
         results: &mut Vec<JitInstallResult>,
-        pending: Vec<(NonNull<JitEntry>, JitInstall)>,
+        pending: Vec<(Arc<JitEntry>, JitInstall)>,
         message: &str,
     ) -> Vec<JitInstallResult> {
         for (entry, install) in pending {
-            unsafe { entry.as_ref() }.mark_failed();
+            entry.mark_failed();
             results.push(JitInstallResult {
                 token: install.token,
                 ok: false,
                 message: Some(message.to_string()),
             });
         }
-        let failed: Vec<u32> = results
-            .iter()
-            .filter(|result| !result.ok)
-            .map(|result| result.token)
-            .collect();
-        retire_requests(compiling, &failed);
+        compiling.retain(|r| !results.iter().any(|res| !res.ok && res.token == r.token));
         core::mem::take(results)
     }
 
@@ -609,8 +607,7 @@ impl JitState {
         let Some(index) = compiling.iter().position(|request| request.token == token) else {
             return false;
         };
-        let request = &compiling[index];
-        unsafe { request.entry.as_ref() }.mark_failed();
+        compiling[index].entry.mark_failed();
         self.failures
             .lock()
             .unwrap()
@@ -620,10 +617,13 @@ impl JitState {
     }
 
     pub fn retry(&self, token: u32) -> bool {
-        let Some(entry) = self.entry(token) else {
+        let entry = {
+            let entries = self.entries.lock().unwrap();
+            entries.get(token as usize).cloned()
+        };
+        let Some(entry) = entry else {
             return false;
         };
-        let entry = unsafe { entry.as_ref() };
         if !entry.reset() {
             return false;
         }

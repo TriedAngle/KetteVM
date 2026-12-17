@@ -1,8 +1,8 @@
 use crate::{
-    Atom, CallableInfoInit, CallableInfoObject, Code, ContextObject, Convert, DenseString, Dynamic,
-    ExternalString, FixedArray, FixedArrayInit, Float, FunctionDataVal, FunctionKind, GcAlloc,
-    GcInit, GcSlot, Handle, HandleScope, HandleSlice, Header, Heap, HeapObject, HeapRef, Hint,
-    HoleArrayInit, HostCtx, Key, LanguageMode, Map, MapInit, MapKind, Name, NameDictionary,
+    Alloc, Atom, CallableInfoInit, CallableInfoObject, Code, ContextObject, Convert, DenseString,
+    Dynamic, ExternalString, FixedArray, FixedArrayInit, Float, FunctionDataVal, FunctionKind,
+    GcAlloc, GcInit, GcSlot, Handle, HandleScope, HandleSlice, Header, Heap, HeapObject, HeapRef,
+    Hint, HoleArrayInit, HostCtx, Key, LanguageMode, Map, MapInit, MapKind, Name, NameDictionary,
     NativeIndex, NumberDictionary, PropertyDescriptor, RefMode, RefTypes, Result, SlotFlags,
     SlotName, Smi, Symbol, ThreadState, Utf8String, VM, Value, VmError, WrapperKind, bail,
     errors::Errors, gc_object,
@@ -374,7 +374,7 @@ impl<M: RefTypes> GcInit<M> for ObjectInit<M> {
     type Target = Object;
 
     #[inline(always)]
-    fn init<'h, const YOUNG: bool>(self, dst: &mut Object, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, Object>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {

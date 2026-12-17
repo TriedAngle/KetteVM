@@ -17,12 +17,8 @@ macro_rules! bail {
     };
 }
 
-// -- native calling convention --
-
 pub struct HostCtx<'a> {
     pub vm: &'a VM,
-    /// The runtime whose code is executing: the frame's runtime, or
-    /// `VmCore` when the call did not come from a front end's frame.
     pub runtime: &'a dyn ErasedRuntimeState,
     pub heap: &'a mut Heap,
     pub state: &'a ThreadState,
@@ -43,38 +39,28 @@ impl<'a> HostCtx<'a> {
         }
     }
 
-    /// The state runtime `R` stored during `VM::add`.
-    ///
-    /// A VM stores exactly one state per runtime, so the installed state is
-    /// authoritative regardless of which frame happened to call the native
-    /// (shared built-ins are reached from more than one language).
     #[inline(always)]
     pub fn runtime<R: Runtime>(&self) -> &'a R {
         self.vm.runtime::<R>()
     }
 
-    /// The executing realm, when the current runtime owns one.
     #[inline(always)]
     pub fn realm(&self) -> Option<&'a Realm> {
         self.runtime.realm()
     }
 
-    /// Materialize `err` as the pending exception on this thread.
     #[cold]
     #[inline(never)]
     pub fn throw(&mut self, err: VmError) -> Thrown {
         Errors::throw(self.heap, self.state, err)
     }
 
-    /// Materialize `err` with one `%` argument as the pending exception.
     #[cold]
     #[inline(never)]
     pub fn throw_with(&mut self, err: VmError, arg: &str) -> Thrown {
         Errors::throw_with(self.heap, self.state, err, arg)
     }
 
-    /// Root a handle scope and hand the closure the context parts at their
-    /// real (heap) lifetime, so values produced inside are `Tagged<'a>`.
     #[inline(always)]
     pub fn handle_scope<R>(
         self,
@@ -86,11 +72,7 @@ impl<'a> HostCtx<'a> {
         state.handle_scope(|scope| f(vm, heap, state, scope))
     }
 
-    /// Invoke `callable` ([[Call]]) when `new_target` is `None`, or
-    /// [[Construct]] with `new.target` = that handle when `Some`
-    /// (ES 9.2.2). The callable is a rooted handle; the result is anchored to
-    /// the `heap` borrow and `heap` stays usable. `args` is a call window:
-    /// element 0 is the receiver, the rest are the arguments.
+    /// Invoke `callable` ([[Call]] if `new_target` is `None`, else [[Construct]]).
     pub fn enter<'h, 'r>(
         vm: &'h VM,
         runtime: &'h dyn ErasedRuntimeState,
@@ -100,36 +82,37 @@ impl<'a> HostCtx<'a> {
         args: HandleSlice<'r>,
         new_target: Option<Handle<'_, Dynamic>>,
     ) -> Result<Value<'h>> {
-        let scope = state.scope();
-        let Some(callable) = scope.cast::<Object>(heap, callable.get(heap)) else {
-            bail!(heap, state, VmError::NotCallable);
-        };
-        let new_target = match new_target {
-            None => None,
-            Some(nt) => {
-                let nt = nt.get(heap);
-                if !nt.is_strong_ptr() {
-                    bail!(heap, state, VmError::NewTargetNotObject);
+        state.handle_scope(|scope| {
+            let Some(callable) = scope.cast::<Object>(heap, callable.get(heap)) else {
+                bail!(heap, state, VmError::NotCallable);
+            };
+            let new_target = match new_target {
+                None => None,
+                Some(nt) => {
+                    let nt = nt.get(heap);
+                    if !nt.is_strong_ptr() {
+                        bail!(heap, state, VmError::NewTargetNotObject);
+                    }
+                    Some(scope.handle(nt))
                 }
-                Some(scope.handle(nt))
+            };
+            let is_bound = callable.get(heap).map(heap).kind().is_bound();
+            if is_bound {
+                let forwarded: Vec<Handle<'_, Dynamic>> = (1..args.len())
+                    .filter_map(|index| args.get(index))
+                    .collect();
+                return Self::enter_bound(
+                    vm,
+                    runtime,
+                    heap,
+                    state,
+                    callable.erase(),
+                    &forwarded,
+                    new_target,
+                );
             }
-        };
-        let is_bound = callable.get(heap).map(heap).kind().is_bound();
-        if is_bound {
-            let forwarded: Vec<Handle<'_, Dynamic>> = (1..args.len())
-                .filter_map(|index| args.get(index))
-                .collect();
-            return Self::enter_bound(
-                vm,
-                runtime,
-                heap,
-                state,
-                callable.erase(),
-                &forwarded,
-                new_target,
-            );
-        }
-        vm.execute(runtime, heap, state, callable, args, new_target)
+            vm.execute(runtime, heap, state, callable, args, new_target)
+        })
     }
 
     pub fn enter_bound<'h>(

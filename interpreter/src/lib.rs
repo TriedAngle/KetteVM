@@ -311,7 +311,7 @@ where
 #[inline(always)]
 fn start_frame<'h, F>(
     vm: &'h VM,
-    runtime: &dyn ErasedRuntimeState,
+    runtime: &'h dyn ErasedRuntimeState,
     heap: &'h mut Heap,
     state: &'h ThreadState,
     callable: Handle<'_, Object>,
@@ -352,14 +352,13 @@ where
                 None => vm.known().undefined.get(heap).erase(),
             };
             #[cfg(feature = "jit")]
-            let jit_entry = info.jit_entry();
-            // Safety: JIT entries are VM-owned and outlive every callable reference.
-            #[cfg(feature = "jit")]
-            let jit = jit_entry.and_then(|entry| unsafe { entry.as_ref() }.code());
-            #[cfg(feature = "jit")]
-            if let Some(entry) = jit_entry {
-                vm.jit().note_call(heap, entry);
-            }
+            let jit = info.jit_entry().and_then(|entry| {
+                let code = vm.jit().compiled_code(entry);
+                if code.is_none() {
+                    vm.jit().note_call(heap, entry);
+                }
+                code
+            });
             let needs_bind_this = new_target.is_none() && info.needs_bind_this();
             let Some(frame) = stack.push_frame_values(
                 heap,

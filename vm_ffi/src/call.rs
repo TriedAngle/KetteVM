@@ -10,55 +10,44 @@ use vm_core::{
     Value,
 };
 
-/// 16-byte aligned scratch buffer for one C scalar or result.
-pub struct CallSlot {
-    inline: [u128; 1],
-    heap: Vec<u128>,
-    len: usize,
+/// Scratch buffer for one C scalar or result.
+pub enum CallSlot {
+    Inline { buf: [u8; 16], len: u8 },
+    Heap(Box<[u8]>),
 }
 
 impl CallSlot {
+    #[inline]
     pub fn new(len: usize) -> Self {
-        const INLINE: usize = 16;
-        Self {
-            inline: [0; 1],
-            heap: if len <= INLINE {
-                Vec::new()
-            } else {
-                vec![0; len.div_ceil(16)]
-            },
-            len,
-        }
-    }
-
-    fn as_ptr(&self) -> *const u8 {
-        if self.heap.is_empty() {
-            self.inline.as_ptr().cast()
+        if len <= 16 {
+            Self::Inline {
+                buf: [0; 16],
+                len: len as u8,
+            }
         } else {
-            self.heap.as_ptr().cast()
+            Self::Heap(vec![0; len].into_boxed_slice())
         }
     }
 
-    fn as_mut_ptr(&mut self) -> *mut u8 {
-        if self.heap.is_empty() {
-            self.inline.as_mut_ptr().cast()
-        } else {
-            self.heap.as_mut_ptr().cast()
-        }
-    }
-
+    #[inline(always)]
     pub fn bytes(&self) -> &[u8] {
-        // Safety: the storage holds at least `len` initialized bytes.
-        unsafe { core::slice::from_raw_parts(self.as_ptr(), self.len) }
+        match self {
+            Self::Inline { buf, len } => &buf[..(*len as usize).min(16)],
+            Self::Heap(buf) => buf,
+        }
     }
 
+    #[inline(always)]
     pub fn bytes_mut(&mut self) -> &mut [u8] {
-        // Safety: same as `bytes`.
-        unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr(), self.len) }
+        match self {
+            Self::Inline { buf, len } => &mut buf[..(*len as usize).min(16)],
+            Self::Heap(buf) => buf,
+        }
     }
 
+    #[inline]
     fn put(&mut self, bytes: &[u8]) {
-        self.bytes_mut()[..bytes.len()].copy_from_slice(bytes);
+        self.bytes_mut().copy_from_slice(bytes);
     }
 }
 
@@ -122,12 +111,15 @@ impl FfiState {
         let count = plan.params.len();
         let mut inline = [0u128; INLINE_BYTES / 16];
         let mut heap_buffer;
-        let base: *mut u8 = if plan.buffer_len <= INLINE_BYTES {
-            inline.as_mut_ptr().cast()
+        let (buf_ptr, buf_cap) = if plan.buffer_len <= INLINE_BYTES {
+            (inline.as_mut_ptr(), INLINE_BYTES)
         } else {
-            heap_buffer = vec![0u128; plan.buffer_len.div_ceil(16)];
-            heap_buffer.as_mut_ptr().cast()
+            let words = plan.buffer_len.div_ceil(16);
+            heap_buffer = vec![0u128; words];
+            (heap_buffer.as_mut_ptr(), words * 16)
         };
+        // Safety: `u128` backing holds `buf_cap` contiguous initialized bytes, 16-byte aligned.
+        let buffer = unsafe { core::slice::from_raw_parts_mut(buf_ptr.cast::<u8>(), buf_cap) };
 
         let mut scratch = CallScratch::default();
         let mut encode = |index: usize, param: &ParamPlan| -> FfiResult<Arg<'static>> {
@@ -146,31 +138,26 @@ impl FfiState {
                     }
                     value.base(heap)? as *const u8
                 }
-                ParamKind::Enum(type_id) => {
-                    let ty = self
-                        .types
-                        .get(heap, type_id)
-                        .ok_or(FfiError::UnsupportedType(type_id))?;
-                    let raw = enum_to_int(heap, ty, value)?;
-                    let base_ty = ty.element(heap).ok_or(FfiError::UnsupportedType(type_id))?;
-                    let slot = unsafe { base.add(param.offset) };
-                    // Safety: every scalar slot is 8 bytes inside the buffer.
-                    let bytes = unsafe { core::slice::from_raw_parts_mut(slot, 8) };
-                    encode_scalar(
-                        ParamKind::Scalar(base_ty.kind()),
-                        Smi::new(raw).into_value(),
-                        heap,
-                        bytes,
-                        Some(&mut scratch),
-                    )?;
-                    slot as *const u8
-                }
                 kind => {
-                    let slot = unsafe { base.add(param.offset) };
-                    // Safety: every scalar slot is 8 bytes inside the buffer.
-                    let bytes = unsafe { core::slice::from_raw_parts_mut(slot, 8) };
-                    encode_scalar(kind, value, heap, bytes, Some(&mut scratch))?;
-                    slot as *const u8
+                    let (scalar_kind, scalar_value) = match kind {
+                        ParamKind::Enum(type_id) => {
+                            let ty = self
+                                .types
+                                .get(heap, type_id)
+                                .ok_or(FfiError::UnsupportedType(type_id))?;
+                            let raw = enum_to_int(heap, ty, value)?;
+                            let base_ty =
+                                ty.element(heap).ok_or(FfiError::UnsupportedType(type_id))?;
+                            (
+                                ParamKind::Scalar(base_ty.kind()),
+                                Smi::new(raw).into_value(),
+                            )
+                        }
+                        other => (other, value),
+                    };
+                    let bytes = &mut buffer[param.offset..param.offset + 8];
+                    encode_scalar(scalar_kind, scalar_value, heap, bytes, Some(&mut scratch))?;
+                    bytes.as_ptr()
                 }
             };
             // Safety: `pointer` stays live across the call (aggregate owner or scalar buffer).
@@ -203,7 +190,7 @@ impl FfiState {
             if plan.result_void {
                 plan.cif.call_return_into(code, call_args, Ret::void());
             } else {
-                let result = &mut *base.add(plan.result_offset);
+                let result = &mut buffer[plan.result_offset];
                 plan.cif.call_return_into(code, call_args, Ret::new(result));
             }
         }
@@ -225,10 +212,7 @@ impl FfiState {
         };
         let mut slot = CallSlot::new(result_size);
         if result_size > 0 {
-            // Safety: `result_size` bytes were written at the result offset.
-            let bytes =
-                unsafe { core::slice::from_raw_parts(base.add(plan.result_offset), result_size) };
-            slot.put(bytes);
+            slot.put(&buffer[plan.result_offset..plan.result_offset + result_size]);
         }
         Ok(RawValue {
             slot,

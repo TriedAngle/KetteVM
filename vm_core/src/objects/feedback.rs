@@ -1,7 +1,7 @@
 use crate::{
-    CallableInfoObject, Code, ContextObject, Dynamic, EdgeVisitable, FunctionDataVal, GcInit,
-    GcSlot, Header, Heap, HeapRef, Map, MaybeWeak, MaybeWeakVal, NativeIndex, Object, RefMode,
-    RuntimeId, Smi, Value, Visitor, WeakFixedArray, gc_object,
+    Alloc, CallableInfoObject, Code, ContextObject, Dynamic, FunctionDataVal, GcInit, GcSlot,
+    Header, Heap, HeapRef, InlineArray, Map, MaybeWeak, MaybeWeakVal, NativeIndex, Object, RefMode,
+    RuntimeId, Smi, Value, WeakFixedArray, gc_object,
 };
 use core::alloc::Layout;
 use structures::seqlock::SeqLock;
@@ -27,12 +27,11 @@ pub enum CallRecord<'h> {
 /// Shared feedback storage. Each site is a `[state, handler]` pair:
 /// hole (unset), weak map + handler (mono), strong `WeakFixedArray`
 /// (poly), or strong megamorphic sentinel.
-#[gc_object(custom_visit, layout = Self::layout_for(self.len()))]
+#[gc_object(layout = Self::layout_for(self.len()))]
 pub struct FeedbackVector {
     pub header: Header,
-    pub length: Smi,
     seq: SeqLock,
-    pub slots: [GcSlot<MaybeWeak<Dynamic>>; 0],
+    pub slots: InlineArray<GcSlot<MaybeWeak<Dynamic>>>,
 }
 
 pub struct FeedbackVectorInit {
@@ -46,25 +45,20 @@ pub struct SiteRead<'a> {
 }
 
 impl FeedbackVector {
+    #[inline(always)]
     pub fn layout_for(len: usize) -> Layout {
-        let slots_layout =
-            Layout::array::<GcSlot<MaybeWeak<Dynamic>>>(len).expect("feedback slots layout");
-        Layout::new::<Self>()
-            .extend(slots_layout)
-            .expect("feedback vector layout")
-            .0
+        InlineArray::<GcSlot<MaybeWeak<Dynamic>>>::layout_for::<Self>(len)
     }
 
     #[allow(clippy::len_without_is_empty)]
     #[inline(always)]
     pub fn len(&self) -> usize {
-        self.length.value() as usize
+        self.slots.len()
     }
 
     #[inline(always)]
     fn slot(&self, i: usize) -> &GcSlot<MaybeWeak<Dynamic>> {
-        debug_assert!(i < self.len());
-        unsafe { &*self.slots.as_ptr().add(i) }
+        self.slots.at(i)
     }
 
     #[inline(always)]
@@ -333,7 +327,7 @@ impl<M> GcInit<M> for FeedbackVectorInit {
         FeedbackVector::layout_for(self.length)
     }
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut FeedbackVector, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, FeedbackVector>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {
@@ -341,19 +335,7 @@ impl<M> GcInit<M> for FeedbackVectorInit {
         dst.header
             .map
             .init_value(heap.known().feedback_vector_map.get(heap));
-        dst.length = Smi::new(self.length as i64);
         let fill = heap.known().the_hole.get(heap).erase().as_maybe_weak();
-        for i in 0..self.length {
-            dst.slot(i).write_init::<YOUNG>(heap, &*dst, fill);
-        }
-    }
-}
-
-impl EdgeVisitable for FeedbackVector {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
-        for i in 0..self.len() {
-            visitor.visit(self.slot(i).as_raw());
-        }
+        dst.init_inline_fill::<YOUNG, _>(heap, |o| &mut o.slots, self.length, fill);
     }
 }

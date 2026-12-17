@@ -1,8 +1,8 @@
 use crate::{
-    BindingMode, ContextInit, ContextObject, DenseString, EdgeVisitable, FeedbackVector, GcInit,
-    GcSlot, Handle, HandleScope, HandleSlice, Header, Heap, HeapRef, INFO_GLOBAL, MaybeWeakVal,
-    RefMode, RefTypes, Result, ScopeFlags, ScopeInfoInit, Smi, VM, Value, Visitor, VmError,
-    WriteHost, gc_object,
+    Alloc, BindingMode, ContextInit, ContextObject, DenseString, EdgeVisitable, FeedbackVector,
+    GcInit, GcSlot, Handle, HandleScope, HandleSlice, Header, Heap, HeapRef, INFO_GLOBAL,
+    InlineArray, MaybeWeakVal, RefMode, RefTypes, Result, ScopeFlags, ScopeInfoInit, Smi, VM,
+    Value, Visitor, VmError, WriteHost, gc_object,
 };
 use core::alloc::Layout;
 
@@ -14,12 +14,18 @@ pub struct NameIndexEntry {
     pub index: GcSlot<Smi>,
 }
 
-#[gc_object(custom_visit, layout = Self::layout_for(self.capacity()))]
+impl EdgeVisitable for NameIndexEntry {
+    #[inline(always)]
+    fn visit_edges(&self, visitor: &mut dyn Visitor) {
+        visitor.visit(self.name.as_raw());
+    }
+}
+
+#[gc_object(layout = Self::layout_for(self.capacity()))]
 pub struct NameToIndexHashTable {
     pub header: Header,
-    pub capacity: Smi,
     pub count: GcSlot<Smi>,
-    pub entries: [NameIndexEntry; 0],
+    pub entries: InlineArray<NameIndexEntry>,
 }
 
 pub struct NameToIndexHashTableInit {
@@ -27,16 +33,13 @@ pub struct NameToIndexHashTableInit {
 }
 
 impl NameToIndexHashTable {
+    #[inline(always)]
     pub fn layout_for(capacity: usize) -> Layout {
-        let entries = Layout::array::<NameIndexEntry>(capacity).expect("name index entries");
-        Layout::new::<Self>()
-            .extend(entries)
-            .expect("name index layout")
-            .0
+        InlineArray::<NameIndexEntry>::layout_for::<Self>(capacity)
     }
 
     pub fn capacity(&self) -> usize {
-        self.capacity.value() as usize
+        self.entries.len()
     }
 
     pub fn count(&self) -> usize {
@@ -45,8 +48,7 @@ impl NameToIndexHashTable {
 
     #[inline]
     pub fn entry(&self, index: usize) -> &NameIndexEntry {
-        debug_assert!(index < self.capacity());
-        unsafe { &*self.entries.as_ptr().add(index) }
+        self.entries.at(index)
     }
 
     fn slot(&self, heap: &Heap, name: HeapRef<'_, DenseString>) -> Option<usize> {
@@ -110,39 +112,35 @@ impl<M> GcInit<M> for NameToIndexHashTableInit {
         NameToIndexHashTable::layout_for(self.capacity)
     }
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut NameToIndexHashTable, heap: &'h Heap)
-    where
+    fn init<'h, const YOUNG: bool>(
+        self,
+        dst: &mut Alloc<'_, NameToIndexHashTable>,
+        heap: &'h Heap,
+    ) where
         M: RefMode<'h>,
     {
         dst.header
             .map
             .init_value(heap.known().name_index_table_map.get(heap));
-        dst.capacity = Smi::new(self.capacity as i64);
         dst.count.set_smi(Smi::new(0));
-        for i in 0..self.capacity {
-            let entry = dst.entry(i);
-            entry.name.clear(heap);
-            entry.index.set_smi(Smi::new(-1));
-        }
+        dst.init_inline_with(
+            |o| &mut o.entries,
+            Smi::new(self.capacity as i64),
+            |_| NameIndexEntry {
+                // Safety: `NameIndexEntry` lives inside `NameToIndexHashTable`.
+                name: unsafe { GcSlot::new_none() },
+                index: GcSlot::new_smi(Smi::new(-1)),
+            },
+        );
     }
 }
 
-impl EdgeVisitable for NameToIndexHashTable {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
-        for i in 0..self.capacity() {
-            visitor.visit(self.entry(i).name.as_raw());
-        }
-    }
-}
-
-#[gc_object(custom_visit, layout = Self::layout_for(self.capacity()))]
+#[gc_object(layout = Self::layout_for(self.capacity()))]
 pub struct ScriptContextTable {
     pub header: Header,
-    pub capacity: Smi,
     pub length: GcSlot<Smi>,
     pub names: GcSlot<NameToIndexHashTable>,
-    pub contexts: [GcSlot<Option<ContextObject>>; 0],
+    pub contexts: InlineArray<GcSlot<Option<ContextObject>>>,
 }
 
 pub struct ScriptContextTableInit<M: RefTypes> {
@@ -165,17 +163,13 @@ pub struct ScriptContextLookup {
 }
 
 impl ScriptContextTable {
+    #[inline(always)]
     pub fn layout_for(capacity: usize) -> Layout {
-        let contexts =
-            Layout::array::<GcSlot<Option<ContextObject>>>(capacity).expect("script contexts");
-        Layout::new::<Self>()
-            .extend(contexts)
-            .expect("script context table layout")
-            .0
+        InlineArray::<GcSlot<Option<ContextObject>>>::layout_for::<Self>(capacity)
     }
 
     pub fn capacity(&self) -> usize {
-        self.capacity.value() as usize
+        self.contexts.len()
     }
 
     pub fn length(&self) -> usize {
@@ -183,8 +177,7 @@ impl ScriptContextTable {
     }
 
     fn context_slot(&self, index: usize) -> &GcSlot<Option<ContextObject>> {
-        debug_assert!(index < self.capacity());
-        unsafe { &*self.contexts.as_ptr().add(index) }
+        self.contexts.at(index)
     }
 
     pub fn context<'h>(&self, heap: &'h Heap, index: usize) -> HeapRef<'h, ContextObject> {
@@ -292,30 +285,20 @@ impl<M: RefTypes> GcInit<M> for ScriptContextTableInit<M> {
         ScriptContextTable::layout_for(self.capacity)
     }
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut ScriptContextTable, heap: &'h Heap)
-    where
+    fn init<'h, const YOUNG: bool>(
+        self,
+        dst: &mut Alloc<'_, ScriptContextTable>,
+        heap: &'h Heap,
+    ) where
         M: RefMode<'h>,
     {
         dst.header
             .map
             .init_value(heap.known().script_context_table_map.get(heap));
-        dst.capacity = Smi::new(self.capacity as i64);
         dst.length.set_smi(Smi::new(0));
         dst.names
             .write_init::<YOUNG>(heap, &*dst, M::get(self.names, heap));
-        for i in 0..self.capacity {
-            dst.context_slot(i).clear(heap);
-        }
-    }
-}
-
-impl EdgeVisitable for ScriptContextTable {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
-        visitor.visit(self.names.as_raw());
-        for i in 0..self.capacity() {
-            visitor.visit(self.context_slot(i).as_raw());
-        }
+        dst.init_inline_fill::<YOUNG, _>(heap, |o| &mut o.contexts, self.capacity, None);
     }
 }
 

@@ -1,5 +1,7 @@
 use core::ptr::NonNull;
 
+pub mod poller;
+
 #[cfg(not(any(unix, windows)))]
 mod fallback;
 #[cfg(unix)]
@@ -117,7 +119,7 @@ impl Mapping {
     /// A pointer to `offset` inside the mapping.
     pub fn pointer_at(&self, offset: usize) -> NonNull<u8> {
         assert!(offset <= self.len, "mapping offset out of range");
-        unsafe { NonNull::new_unchecked(self.start.as_ptr().add(offset)) }
+        unsafe { self.start.add(offset) }
     }
 
     /// Change protection for the page-rounded range starting at `offset`.
@@ -128,29 +130,19 @@ impl Mapping {
         protection: Protection,
     ) -> Result<(), MapError> {
         let (start, len) = self.range(offset, len)?;
-        imp::protect(
-            unsafe { NonNull::new_unchecked(self.start.as_ptr().add(start)) },
-            len,
-            protection,
-        )
+        imp::protect(self.pointer_at(start), len, protection)
     }
 
     /// Drop physical pages while keeping the address range usable.
     pub fn decommit(&self, offset: usize, len: usize) -> Result<(), MapError> {
         let (start, len) = self.range(offset, len)?;
-        imp::decommit(
-            unsafe { NonNull::new_unchecked(self.start.as_ptr().add(start)) },
-            len,
-        )
+        imp::decommit(self.pointer_at(start), len)
     }
 
     /// Recommit a previously decommitted range. A no-op on Unix.
     pub fn commit(&self, offset: usize, len: usize) -> Result<(), MapError> {
         let (start, len) = self.range(offset, len)?;
-        imp::commit(
-            unsafe { NonNull::new_unchecked(self.start.as_ptr().add(start)) },
-            len,
-        )
+        imp::commit(self.pointer_at(start), len)
     }
 
     /// Flush the instruction cache for the range after writing code.
@@ -162,10 +154,7 @@ impl Mapping {
             offset.checked_add(len).is_some_and(|end| end <= self.len),
             "instruction cache range out of bounds"
         );
-        imp::flush_instruction_cache(
-            unsafe { NonNull::new_unchecked(self.start.as_ptr().add(offset)) },
-            len,
-        );
+        imp::flush_instruction_cache(self.pointer_at(offset), len);
     }
 
     fn range(&self, offset: usize, len: usize) -> Result<(usize, usize), MapError> {

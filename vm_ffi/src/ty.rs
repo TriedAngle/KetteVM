@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use vm_core::{
     Atom, EdgeVisitable, FixedArrayInit, GcSlot, Handle, HandleScope, Heap, HeapRef, Map,
-    MaybeWeak, Smi, VM, Value, Visitor,
+    MaybeWeak, Smi, TypedArrayInit, VM, Value, Visitor,
 };
 
 /// Append-only type registry id (`0..BUILTIN_COUNT` are built-ins).
@@ -388,8 +388,7 @@ impl TypeRegistry {
         }
         let plan = CallPlan::new(heap, params, result, variadic)?;
         let id = self.reserve_id();
-        let staged = scope.stage_handles(params);
-        let params_array = heap.alloc_handle(scope, FixedArrayInit::<_, TypeInfo>::typed(staged));
+        let params_array = heap.alloc_handle(scope, TypedArrayInit::new(params));
         let raw = Box::into_raw(Box::new(plan));
         let map = scope.handle(self.c_type_map(heap));
         let ty = heap.alloc_handle(

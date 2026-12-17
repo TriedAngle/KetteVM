@@ -2,9 +2,8 @@ use core::{
     cell::{Cell as StdCell, UnsafeCell},
     marker::PhantomData,
     ops::Deref,
-    ptr::NonNull,
 };
-use handle::RootRegistry;
+use handle::{HandleData, RootRegistry};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::time::{Duration, Instant};
@@ -62,7 +61,7 @@ pub use bootstrap::{WellKnown, WellKnownStrings};
 pub use compare::Compare;
 pub use convert::{Convert, Hint, WrapperKind};
 pub use errors::{ErrorKind, Errors, VmError};
-pub use handle::{AtomicHandle, Handle, HandleData, HandleScope, HandleSlice, WeakHandle};
+pub use handle::{AtomicHandle, Handle, HandleScope, HandleSlice, WeakHandle};
 
 /// Marker indicating a pending guest exception on the current thread.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -89,7 +88,7 @@ pub use lookup::{
 };
 pub use native::{CallInfo, HostCtx, NativeFn, NativeIndex, NativeRegistry};
 pub use objects::{
-    AccessorInfo, AccessorInfoInit, AccessorPair, AccessorPairInit, ArgumentsCreate, Array, Atom,
+    AccessorInfo, AccessorInfoInit, AccessorPair, AccessorPairInit, Alloc, ArgumentsCreate, Array, Atom,
     AtomInit, AtomicI64Object, AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit,
     BindingMode, CallHit, CallProbe, CallRecord, CallTarget, CallableInfoInit, CallableInfoObject,
     Cell, CellInit, ClearedWeakArrayInit, Code, CodeInit, ContextInit, ContextObject,
@@ -98,14 +97,14 @@ pub use objects::{
     FixedArray, FixedArrayInit, FixedByteArray, FixedByteArrayInit, FixedLayout, Float, FloatInit,
     FunctionData, FunctionDataVal, FunctionKind, GcAlloc, GcInit, GlobalLexicalBinding,
     HandlerEntry, HandlerEntryInit, HandlerTable, HandlerTableInit, Hash, Header, HoleArrayInit,
-    HoleWeakArrayInit, INFO_GLOBAL, INFO_MODE_MASK, IdentityHash, Key, Map, MapInit, MapKind,
-    NameDictionary, NameDictionaryInit, NameToIndexHashTable, NameToIndexHashTableInit,
+    HoleWeakArrayInit, INFO_GLOBAL, INFO_MODE_MASK, IdentityHash, InlineArray, InlineLen, Key, Map,
+    MapInit, MapKind, NameDictionary, NameDictionaryInit, NameToIndexHashTable, NameToIndexHashTableInit,
     NumberDictionary, NumberDictionaryInit, Object, ObjectInit, ObjectVtable, PrototypeInfo,
     PrototypeInfoInit, ProxyInit, ProxyObject, RefMode, RefTypes, Rooted, ScopeFlags, ScopeInfo,
     ScopeInfoInit, ScriptContextTable, ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags,
     StringData, StringOwn, StringRef, Symbol, SymbolInit, ThreadKind, ThreadObject,
-    ThreadObjectInit, ThreadStatus, TransitionArray, Utf8String, Utf8StringInit, WeakFixedArray,
-    gc_object,
+    ThreadObjectInit, ThreadStatus, TransitionArray, TypedArrayInit, Utf8String, Utf8StringInit,
+    WeakFixedArray, gc_object,
 };
 pub use prototype::{ChainGuard, Prototype};
 pub use proxy::Proxy;
@@ -297,6 +296,16 @@ impl ThreadRegistry {
         let slot = TaskSlot::new(heap, id);
         self.states.lock().unwrap().insert(id, Arc::clone(&slot));
         slot
+    }
+
+    fn mount_bootstrap(&self) -> MountedTask {
+        let zero = Smi::new(0).into_value();
+        let slot = TaskSlot::with_fill(zero, zero, u64::MAX);
+        self.states
+            .lock()
+            .unwrap()
+            .insert(u64::MAX, Arc::clone(&slot));
+        slot.try_mount().expect("fresh bootstrap slot is unmounted")
     }
 
     fn mount_attached(&self, heap: &Heap) -> MountedTask {
@@ -573,9 +582,15 @@ unsafe impl Sync for TaskSlot {}
 
 impl TaskSlot {
     fn new(heap: &Heap, id: u64) -> Arc<Self> {
+        let the_hole = heap.known().the_hole.get(heap).erase();
+        let undefined = heap.known().undefined.get(heap).erase();
+        Self::with_fill(the_hole, undefined, id)
+    }
+
+    fn with_fill(fill: Value<'_>, undefined: Value<'_>, id: u64) -> Arc<Self> {
         let sync = Arc::new(SyncState::new(id));
         Arc::new(Self {
-            state: UnsafeCell::new(ThreadState::new(heap, Arc::clone(&sync))),
+            state: UnsafeCell::new(ThreadState::with_fill(fill, undefined, Arc::clone(&sync))),
             sync,
             mounted: AtomicBool::new(false),
         })
@@ -670,28 +685,30 @@ pub struct ThreadState {
 }
 
 impl ThreadState {
-    fn new(heap: &Heap, sync: Arc<SyncState>) -> Self {
-        let the_hole = heap.known().the_hole.get(heap).erase();
-        let undefined = heap.known().undefined.get(heap).erase();
-        Self {
-            sync,
-            handles: HandleData::new(the_hole),
-            stack: Stack::new(undefined),
-            park_request: StdCell::new(None),
-            frame_base: StdCell::new(0),
-            frame_active: StdCell::new(false),
-            acc: unsafe { Register::from_value(undefined) },
-            pending_exception: unsafe { Register::from_value(the_hole) },
-            has_pending_exception: StdCell::new(false),
-            callback_threw: StdCell::new(false),
-            termination: StdCell::new(None),
-            rust_stack_base: StdCell::new(0),
-            resume_pc: StdCell::new(0),
-            park_pending: StdCell::new(false),
-            execute_depth: StdCell::new(0),
-            task_base: StdCell::new(0),
-            construct_cache: unsafe { Register::new_none() },
-            thread_object: unsafe { Register::new_none() },
+    fn with_fill(fill: Value<'_>, undefined: Value<'_>, sync: Arc<SyncState>) -> Self {
+        // Safety: every `ThreadState` lives inside a `TaskSlot` registered in
+        // `ThreadRegistry`, which visits it on every STW GC.
+        unsafe {
+            Self {
+                sync,
+                handles: HandleData::new(fill),
+                stack: Stack::new(undefined),
+                park_request: StdCell::new(None),
+                frame_base: StdCell::new(0),
+                frame_active: StdCell::new(false),
+                acc: Register::from_value(undefined),
+                pending_exception: Register::from_value(fill),
+                has_pending_exception: StdCell::new(false),
+                callback_threw: StdCell::new(false),
+                termination: StdCell::new(None),
+                rust_stack_base: StdCell::new(0),
+                resume_pc: StdCell::new(0),
+                park_pending: StdCell::new(false),
+                execute_depth: StdCell::new(0),
+                task_base: StdCell::new(0),
+                construct_cache: Register::new_none(),
+                thread_object: Register::new_none(),
+            }
         }
     }
 
@@ -1058,16 +1075,9 @@ impl ThreadState {
         Some(self.stack.context(heap, self.frame_base()).erase())
     }
 
-    #[inline]
-    fn scope(&self) -> HandleScope<'_> {
-        // Safety: `ThreadState` is only accessible while mounted in a registered `TaskSlot`.
-        unsafe { HandleScope::from_raw(NonNull::from(&self.handles)) }
-    }
-
     #[inline(always)]
     pub fn handle_scope<R>(&self, f: impl for<'s> FnOnce(&'s HandleScope<'_>) -> R) -> R {
-        let scope = self.scope();
-        f(&scope)
+        self.handles.scope(f)
     }
 }
 
@@ -1196,8 +1206,8 @@ impl Thread {
         &mut self,
         f: impl for<'s> FnOnce(&VM, &mut Heap, &ThreadState, &'s HandleScope<'_>) -> R,
     ) -> R {
-        let scope = self.task.scope();
-        f(&self.vm, &mut self.heap, &self.task, &scope)
+        self.task
+            .handle_scope(|scope| f(&self.vm, &mut self.heap, &self.task, scope))
     }
 
     fn execute_target(&mut self, runtime: RuntimeId) -> Result<(), Thrown> {
@@ -1435,7 +1445,8 @@ impl Clone for VM {
 impl VM {
     pub fn new<B: HeapBackend, I: Interpreter>(config: B::Config) -> Result<Self, AllocError> {
         let heap = GlobalHeap::from_backend::<B>(config)?;
-        let interner = StringInterner::new();
+        // Safety: `interner` lives on `SharedVM` and is visited in `SharedVM::visit_roots`.
+        let interner = unsafe { StringInterner::new() };
         let shared = Arc::new(SharedVM {
             heap,
             known: WellKnown::default(),
@@ -1461,9 +1472,13 @@ impl VM {
         });
         shared.heap.set_host(shared.gc_host());
         let mut local = shared.heap.new_local(&shared.known);
-        WellKnown::bootstrap_basics(&mut local);
-        WellKnown::intern_strings(&mut local, &shared.interner);
-        WellKnown::bootstrap(&mut local);
+        let bootstrap = shared.threads.mount_bootstrap();
+        bootstrap.handle_scope(|scope| WellKnown::bootstrap_basics(&mut local, scope));
+        bootstrap.handle_scope(|scope| {
+            WellKnown::intern_strings(&mut local, &shared.interner, scope);
+        });
+        bootstrap.handle_scope(|scope| WellKnown::bootstrap(&mut local, scope));
+        shared.threads.remove_mounted(bootstrap);
         // Promote bootstrap objects to old generation.
         local.collect_minor();
         Ok(Self { shared })
@@ -1471,23 +1486,6 @@ impl VM {
 
     pub fn heap(&self) -> &GlobalHeap {
         &self.shared.heap
-    }
-
-    #[cfg(feature = "jit")]
-    pub fn disable_jit(&self) {
-        self.shared.jit.disable();
-    }
-
-    #[cfg(feature = "jit")]
-    #[inline(always)]
-    pub fn jit(&self) -> &JitState {
-        &self.shared.jit
-    }
-
-    /// Registers a JIT backend to enable queuing hotness requests.
-    #[cfg(feature = "jit")]
-    pub fn register_jit(&self) -> bool {
-        self.shared.jit.register()
     }
 
     pub fn is_shutdown(&self) -> bool {
@@ -1780,5 +1778,22 @@ impl VM {
             let mut thread = vm.attach();
             f(&mut thread)
         })
+    }
+}
+
+#[cfg(feature = "jit")]
+impl VM {
+    pub fn disable_jit(&self) {
+        self.shared.jit.disable();
+    }
+
+    #[inline(always)]
+    pub fn jit(&self) -> &JitState {
+        &self.shared.jit
+    }
+
+    /// Registers a JIT backend to enable queuing hotness requests.
+    pub fn register_jit(&self) -> bool {
+        self.shared.jit.register()
     }
 }

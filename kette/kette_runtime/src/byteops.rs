@@ -146,17 +146,27 @@ pub fn copy_from<'a>(
     ) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
-    if target_offset + len > target.as_ref().len() || source_offset + len > source.as_ref().len() {
+    let (Some(target_end), Some(source_end)) =
+        (target_offset.checked_add(len), source_offset.checked_add(len))
+    else {
+        bail!(heap, state, VmError::InvalidOperandType)
+    };
+    if target_end > target.as_ref().len() || source_end > source.as_ref().len() {
         bail!(heap, state, VmError::InvalidOperandType)
     }
-    let source_bytes = source.as_ref().as_ptr();
-    let target_bytes = target.as_ref().as_ptr() as *mut u8;
-    unsafe {
-        core::ptr::copy(
-            source_bytes.add(source_offset),
-            target_bytes.add(target_offset),
-            len,
-        );
+    let dst = target.as_ref().as_cells();
+    let src = source.as_ref().as_cells();
+    if core::ptr::eq(target.as_ref(), source.as_ref()) && target_offset > source_offset {
+        for i in (0..len).rev() {
+            dst[target_offset + i].set(src[source_offset + i].get());
+        }
+    } else {
+        for (d, s) in dst[target_offset..target_end]
+            .iter()
+            .zip(&src[source_offset..source_end])
+        {
+            d.set(s.get());
+        }
     }
     Ok(Smi::new(len as i64).into_value())
 }
@@ -177,12 +187,23 @@ pub fn copy_within<'a>(
     ) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
-    if target_offset + len > bytes.as_ref().len() || source_offset + len > bytes.as_ref().len() {
+    let (Some(target_end), Some(source_end)) =
+        (target_offset.checked_add(len), source_offset.checked_add(len))
+    else {
+        bail!(heap, state, VmError::InvalidOperandType)
+    };
+    let cells = bytes.as_ref().as_cells();
+    if target_end > cells.len() || source_end > cells.len() {
         bail!(heap, state, VmError::InvalidOperandType)
     }
-    let ptr = bytes.as_ref().as_ptr() as *mut u8;
-    unsafe {
-        core::ptr::copy(ptr.add(source_offset), ptr.add(target_offset), len);
+    if target_offset > source_offset {
+        for i in (0..len).rev() {
+            cells[target_offset + i].set(cells[source_offset + i].get());
+        }
+    } else {
+        for i in 0..len {
+            cells[target_offset + i].set(cells[source_offset + i].get());
+        }
     }
     Ok(Smi::new(len as i64).into_value())
 }
@@ -202,12 +223,15 @@ pub fn write_text<'a>(
     let Some(text) = string_bytes(heap, args.get(heap, 1)) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
-    if offset + text.len() > target.as_ref().len() {
+    let Some(end) = offset.checked_add(text.len()) else {
+        bail!(heap, state, VmError::InvalidOperandType)
+    };
+    let cells = target.as_ref().as_cells();
+    if end > cells.len() {
         bail!(heap, state, VmError::InvalidOperandType)
     }
-    let ptr = target.as_ref().as_ptr() as *mut u8;
-    unsafe {
-        core::ptr::copy_nonoverlapping(text.as_ptr(), ptr.add(offset), text.len());
+    for (dst, &byte) in cells[offset..end].iter().zip(&text) {
+        dst.set(byte);
     }
     Ok(Smi::new(text.len() as i64).into_value())
 }

@@ -1,9 +1,9 @@
 use crate::stub_cache::StubCache;
 use crate::{
-    AllocError, AllocSpace, Direct, Dynamic, FixedLayout, GcHost, GcInit, GcObject, GcType, Handle,
-    HandleScope, HeapBackend, HeapRef, IntoRoot, LocalHeap, MaybeWeak, RawCell, RawValue, RefMode,
-    Rootable, Rooted, SharedHeap, Smi, StrongPayload, Tlab, TlabKind, Value, Visitor, WEAK_PTR,
-    Word, WriteBarrier, WriteHost, bootstrap::WellKnown,
+    Alloc, AllocError, AllocSpace, Direct, Dynamic, FixedLayout, GcHost, GcInit, GcObject, GcType,
+    Handle, HandleScope, HeapBackend, HeapRef, IntoRoot, LocalHeap, MaybeWeak, RawCell, RawValue,
+    RefMode, Rootable, Rooted, SharedHeap, Smi, StrongPayload, Tlab, TlabKind, Value, Visitor,
+    WEAK_PTR, Word, WriteBarrier, WriteHost, bootstrap::WellKnown,
 };
 use core::{
     alloc::Layout, cell::Cell, marker::PhantomData, ops::FnOnce, ptr::NonNull,
@@ -35,11 +35,6 @@ impl<T: GcType> GcSlot<T> {
     /// # Safety
     /// `Smi(0)` must be valid for `T`, and the slot must be GC-visited.
     pub unsafe fn uninit() -> Self {
-        unsafe { Self::from_raw(Smi::new(0).encode()) }
-    }
-
-    #[inline(always)]
-    pub fn smi_zero() -> Self {
         unsafe { Self::from_raw(Smi::new(0).encode()) }
     }
 
@@ -222,6 +217,15 @@ impl<T: GcObject> GcSlot<Option<T>> {
 }
 
 impl GcSlot<Smi> {
+    #[inline(always)]
+    pub fn new_smi(value: Smi) -> Self {
+        Self {
+            // Safety: `Smi` is pointer-free and never requires GC visiting.
+            cell: unsafe { RawCell::from_word(value.encode().to_bits()) },
+            _phantom: PhantomData,
+        }
+    }
+
     #[inline]
     pub fn to_smi(&self) -> Smi {
         Smi::decode(RawValue::from_bits(
@@ -279,6 +283,16 @@ impl GcSlot<Smi> {
 }
 
 impl<T: StrongPayload> GcSlot<Option<T>> {
+    /// # Safety
+    /// The slot must live in a GC-visited container.
+    #[inline(always)]
+    pub unsafe fn new_some(value: HeapRef<'_, T>) -> Self
+    where
+        T: GcObject,
+    {
+        unsafe { Self::from_raw(value.raw()) }
+    }
+
     #[inline(always)]
     pub fn clear(&self, heap: &Heap) {
         self.cell.store_atomic(
@@ -308,6 +322,13 @@ impl<T: StrongPayload> GcSlot<Option<T>> {
 }
 
 impl<T: StrongPayload> GcSlot<MaybeWeak<T>> {
+    /// # Safety
+    /// The slot must live in a GC-visited container.
+    #[inline(always)]
+    pub unsafe fn new_cleared() -> Self {
+        unsafe { Self::from_raw(RawValue::CLEARED) }
+    }
+
     #[inline(always)]
     pub fn is_cleared(&self) -> bool {
         RawValue::from_bits(self.cell.load_atomic(Ordering::Relaxed)).is_cleared()
@@ -390,10 +411,8 @@ impl<T: GcType> Register<T> {
 }
 
 impl Register<Smi> {
-    /// # Safety
-    /// The register must live in a GC-visited root container.
     #[inline(always)]
-    pub unsafe fn new_smi(value: Smi) -> Self {
+    pub fn new_smi(value: Smi) -> Self {
         Self {
             cell: Cell::new(value.encode().to_bits()),
             _phantom: PhantomData,
@@ -444,14 +463,21 @@ impl<T: GcObject> Register<Option<T>> {
 
 impl Register<Dynamic> {
     /// # Safety
+    /// The register must live in a GC-visited root container and `raw` must not be weak.
+    #[inline(always)]
+    pub unsafe fn from_raw(raw: RawValue) -> Self {
+        debug_assert!(!raw.is_weak_ptr(), "weak value stored into a register");
+        Self {
+            cell: Cell::new(raw.to_bits()),
+            _phantom: PhantomData,
+        }
+    }
+
+    /// # Safety
     /// The register must live in a GC-visited root container.
     #[inline(always)]
     pub unsafe fn from_value(v: Value<'_>) -> Self {
-        debug_assert!(!v.raw().is_weak_ptr(), "weak value stored into a register");
-        Self {
-            cell: Cell::new(v.raw().to_bits()),
-            _phantom: PhantomData,
-        }
+        unsafe { Self::from_raw(v.raw()) }
     }
 
     #[inline(always)]
@@ -465,6 +491,19 @@ impl Register<Dynamic> {
         debug_assert!(!v.raw().is_weak_ptr(), "weak value stored into a register");
         self.cell.set(v.raw().to_bits());
     }
+
+    /// # Safety
+    /// `raw` must be a live strong value.
+    #[inline(always)]
+    pub unsafe fn store_raw(&self, raw: RawValue) {
+        debug_assert!(!raw.is_weak_ptr(), "weak value stored into a register");
+        self.cell.set(raw.to_bits());
+    }
+
+    #[inline(always)]
+    pub fn copy_from(&self, other: &Register<Dynamic>) {
+        self.cell.set(other.cell.get());
+    }
 }
 
 pub trait EdgeVisitable {
@@ -472,6 +511,17 @@ pub trait EdgeVisitable {
 }
 
 impl EdgeVisitable for () {
+    #[inline(always)]
+    fn visit_edges(&self, _visitor: &mut dyn Visitor) {}
+}
+
+impl EdgeVisitable for u8 {
+    #[inline(always)]
+    fn visit_edges(&self, _visitor: &mut dyn Visitor) {}
+}
+
+impl EdgeVisitable for Cell<u8> {
+    #[inline(always)]
     fn visit_edges(&self, _visitor: &mut dyn Visitor) {}
 }
 
@@ -589,10 +639,12 @@ impl Heap {
     fn init_at<'h, M: RefMode<'h>, I: GcInit<M>, const YOUNG: bool>(
         &'h self,
         ptr: NonNull<u8>,
+        bytes: usize,
         init: I,
     ) -> HeapRef<'h, I::Target> {
         let mut typed = ptr.cast::<I::Target>();
-        init.init::<YOUNG>(unsafe { typed.as_mut() }, self);
+        let mut alloc = unsafe { Alloc::new(typed.as_mut(), bytes) };
+        init.init::<YOUNG>(&mut alloc, self);
         let object = unsafe { HeapRef::from_non_null(typed) };
         if !YOUNG {
             let header = object.header();
@@ -628,7 +680,7 @@ impl Heap {
                 self.collect_minor();
             }
             if let Some(ptr) = self.tlab.try_alloc(size) {
-                return self.init_at::<Rooted<'s>, I, true>(ptr.as_non_null(), init);
+                return self.init_at::<Rooted<'s>, I, true>(ptr.as_non_null(), size, init);
             }
             return self.alloc_slow_young(size, init);
         }
@@ -673,9 +725,9 @@ impl Heap {
             .as_non_null();
         if kind == TlabKind::Young {
             self.tlab = tlab;
-            self.init_at::<Rooted<'s>, I, true>(ptr, init)
+            self.init_at::<Rooted<'s>, I, true>(ptr, size, init)
         } else {
-            self.init_at::<Rooted<'s>, I, false>(ptr, init)
+            self.init_at::<Rooted<'s>, I, false>(ptr, size, init)
         }
     }
 
@@ -699,7 +751,7 @@ impl Heap {
             .try_alloc(size)
             .expect("collector must supply an old block of at least min_size")
             .as_non_null();
-        self.init_at::<Rooted<'s>, I, false>(ptr, init)
+        self.init_at::<Rooted<'s>, I, false>(ptr, size, init)
     }
 
     /// GC-free young TLAB allocation.
@@ -720,7 +772,7 @@ impl Heap {
         );
         let size = layout.size().next_multiple_of(Tlab::ALIGN);
         let ptr = self.tlab.try_alloc(size)?.as_non_null();
-        Some(self.init_at::<Direct<'h>, I, true>(ptr, init))
+        Some(self.init_at::<Direct<'h>, I, true>(ptr, size, init))
     }
 
     #[inline(always)]
@@ -760,11 +812,12 @@ impl Heap {
         B::Target: FixedLayout,
     {
         let (ptr, a_size) = self.reserve_pair::<B::Target>(first.layout())?;
-        let first_ref = self.init_at::<Direct<'h>, A, true>(ptr, first);
+        let first_ref = self.init_at::<Direct<'h>, A, true>(ptr, a_size, first);
         let b_init = second(first_ref);
+        let b_size = Layout::new::<B::Target>().size().next_multiple_of(Tlab::ALIGN);
         debug_assert_eq!(b_init.layout(), Layout::new::<B::Target>());
         let b_ptr = unsafe { NonNull::new_unchecked(ptr.as_ptr().add(a_size)) };
-        Some(self.init_at::<Direct<'h>, B, true>(b_ptr, b_init))
+        Some(self.init_at::<Direct<'h>, B, true>(b_ptr, b_size, b_init))
     }
 
     /// Like `try_alloc_then`, calling `fallback` on TLAB miss.
@@ -784,11 +837,12 @@ impl Heap {
             return fallback(self);
         };
         let heap: &'h Heap = self;
-        let first_ref = heap.init_at::<Direct<'h>, A, true>(ptr, first);
+        let first_ref = heap.init_at::<Direct<'h>, A, true>(ptr, a_size, first);
         let b_init = second(heap, first_ref);
+        let b_size = Layout::new::<B::Target>().size().next_multiple_of(Tlab::ALIGN);
         debug_assert_eq!(b_init.layout(), Layout::new::<B::Target>());
         let b_ptr = unsafe { NonNull::new_unchecked(ptr.as_ptr().add(a_size)) };
-        heap.init_at::<Direct<'h>, B, true>(b_ptr, b_init)
+        heap.init_at::<Direct<'h>, B, true>(b_ptr, b_size, b_init)
     }
 }
 

@@ -1,5 +1,5 @@
 use crate::{
-    DenseString, FixedArray, GcInit, GcSlot, Handle, HandleScope, Header, Heap, HeapRef,
+    Alloc, DenseString, FixedArray, GcInit, GcSlot, Handle, HandleScope, Header, Heap, HeapRef,
     HoleArrayInit, RefMode, RefTypes, Smi, gc_object,
 };
 
@@ -67,7 +67,7 @@ impl<M: RefTypes> GcInit<M> for AtomInit<M> {
     type Target = Atom;
 
     #[inline]
-    fn init<'h, const YOUNG: bool>(self, dst: &mut Atom, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, Atom>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {

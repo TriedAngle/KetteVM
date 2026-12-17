@@ -20,8 +20,7 @@ pub fn reserve(size: usize) -> Result<NonNull<u8>, MapError> {
     if pointer == libc::MAP_FAILED {
         return Err(MapError::OutOfMemory { size });
     }
-    // Safety: mmap returned a live mapping of `size` bytes.
-    Ok(unsafe { NonNull::new_unchecked(pointer.cast::<u8>()) })
+    NonNull::new(pointer.cast::<u8>()).ok_or(MapError::OutOfMemory { size })
 }
 
 pub fn reserve_aligned(size: usize, align: usize) -> Result<NonNull<u8>, MapError> {
@@ -38,14 +37,10 @@ pub fn reserve_aligned(size: usize, align: usize) -> Result<NonNull<u8>, MapErro
         unmap(raw, leading);
     }
     if trailing > 0 {
-        // Safety: trailing range lies inside the mapping just created.
-        unmap(
-            unsafe { NonNull::new_unchecked((aligned_addr + size) as *mut u8) },
-            trailing,
-        );
+        let end = NonNull::new((aligned_addr + size) as *mut u8).ok_or(MapError::InvalidSize)?;
+        unmap(end, trailing);
     }
-    // Safety: aligned_addr..aligned_addr+size remains mapped.
-    Ok(unsafe { NonNull::new_unchecked(aligned_addr as *mut u8) })
+    NonNull::new(aligned_addr as *mut u8).ok_or(MapError::OutOfMemory { size })
 }
 
 pub fn unmap(start: NonNull<u8>, len: usize) {

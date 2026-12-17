@@ -1,5 +1,6 @@
 use crate::{
-    DenseString, Dynamic, GcInit, GcSlot, Header, Heap, RefMode, RefTypes, Smi, Value, gc_object,
+    Alloc, DenseString, Dynamic, GcInit, GcSlot, Header, Heap, RefMode, RefTypes, Smi, Value,
+    gc_object,
 };
 
 #[gc_object(hash)]
@@ -24,7 +25,7 @@ impl<M: RefTypes> GcInit<M> for SymbolInit<M> {
     type Target = Symbol;
 
     #[inline]
-    fn init<'h, const YOUNG: bool>(self, dst: &mut Symbol, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, Symbol>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {

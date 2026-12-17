@@ -1,7 +1,7 @@
 use mark_sweep::{MarkSweep, MarkSweepConfig};
 use vm::vm_ffi::{
-    CValueFlags, CValueInit, FfiState, ForeignLibraryInit, TypeFlags, TypeId, TypeInfo,
-    TypeInfoInit, TypeKind,
+    CValueFlags, CValueInit, FfiState, ForeignLibraryInit, TypeFlags, TypeId, TypeInfoInit,
+    TypeKind,
 };
 use vm::{
     AccessorInfoInit, AccessorPairInit, AtomicI64ObjectInit, CallableInfoInit, CellInit,
@@ -11,7 +11,7 @@ use vm::{
     MapInit, MapKind, MaybeWeakVal, NameToIndexHashTableInit, NativeIndex, NumberDictionaryInit,
     ObjectInit, PrototypeInfoInit, ProxyInit, RawCell, RuntimeId, ScopeInfoInit,
     ScriptContextTableInit, Smi, SymbolInit, ThreadKind, ThreadObjectInit, ThreadStatus,
-    Utf8String, VM, Visitor, VmCore,
+    TypedArrayInit, Utf8String, VM, Visitor, VmCore,
 };
 
 struct Visited(Vec<usize>);
@@ -215,8 +215,11 @@ fn every_object_kind_visits_its_entire_layout() {
         let feedback = heap.alloc_handle(&scope, FeedbackVectorInit { length: 2 });
         {
             let raw = feedback.get(heap).as_ref();
-            let slot = |i| unsafe { &*raw.slots.as_ptr().add(i) };
-            assert_edges!("FeedbackVector", raw, [raw.header.map, slot(0), slot(1),]);
+            assert_edges!(
+                "FeedbackVector",
+                raw,
+                [raw.header.map, raw.slots.at(0), raw.slots.at(1),]
+            );
         }
 
         let handlers = heap.alloc_handle(
@@ -283,8 +286,8 @@ fn every_object_kind_visits_its_entire_layout() {
                 [
                     raw.header.map,
                     raw.validity_cell,
-                    unsafe { &*raw.data.as_ptr().add(0) },
-                    unsafe { &*raw.data.as_ptr().add(1) },
+                    raw.data_slot(0),
+                    raw.data_slot(1),
                 ]
             );
         }
@@ -300,10 +303,10 @@ fn every_object_kind_visits_its_entire_layout() {
             object.visit_edges(&mut visitor);
             let mut actual = visitor.0;
             actual.sort_unstable();
-            for i in 0..raw.capacity() * 3 {
-                expected.push(
-                    unsafe { &*raw.entries.as_ptr().add(i) }.as_raw() as *const RawCell as usize,
-                );
+            for entry in raw.entries.as_slice() {
+                expected.push(entry.key.as_raw() as *const RawCell as usize);
+                expected.push(entry.value.as_raw() as *const RawCell as usize);
+                expected.push(entry.details.as_raw() as *const RawCell as usize);
             }
             expected.sort_unstable();
             assert_eq!(actual, expected, "edge set: NumberDictionary");
@@ -333,10 +336,8 @@ fn every_object_kind_visits_its_entire_layout() {
                 raw,
                 [
                     raw.header.map,
-                    unsafe { &*raw.data.as_ptr().add(0) },
-                    unsafe { &*raw.data.as_ptr().add(1) },
-                    unsafe { &*raw.data.as_ptr().add(2) },
-                    unsafe { &*raw.data.as_ptr().add(3) },
+                    raw.bindings.at(0).name,
+                    raw.bindings.at(1).name,
                 ]
             );
         }
@@ -408,10 +409,8 @@ fn every_object_kind_visits_its_entire_layout() {
                 raw.header.map.as_raw() as *const RawCell as usize,
                 raw.names.as_raw() as *const RawCell as usize,
             ];
-            for i in 0..raw.capacity() {
-                expected.push(
-                    unsafe { &*raw.contexts.as_ptr().add(i) }.as_raw() as *const RawCell as usize,
-                );
+            for slot in raw.contexts.as_slice() {
+                expected.push(slot.as_raw() as *const RawCell as usize);
             }
             expected.sort_unstable();
             assert_eq!(actual, expected, "edge set: ScriptContextTable");
@@ -496,10 +495,7 @@ fn every_object_kind_visits_its_entire_layout() {
             &scope,
             FixedArrayInit::new(scope.stage(&[undefined.get(heap), u8_handle.get(heap).erase()])),
         );
-        let params = heap.alloc_handle(
-            &scope,
-            FixedArrayInit::<_, TypeInfo>::typed(scope.stage_handles(&[u8_handle])),
-        );
+        let params = heap.alloc_handle(&scope, TypedArrayInit::new(&[u8_handle]));
         let type_info = heap.alloc_handle(
             &scope,
             TypeInfoInit {

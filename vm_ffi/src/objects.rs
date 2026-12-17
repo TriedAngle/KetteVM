@@ -2,7 +2,7 @@ use crate::{CallPlan, FfiError, FfiMemory, FfiResult, TypeId, TypeKind};
 use bitflags::bitflags;
 use core::alloc::Layout;
 use vm_core::{
-    CallTarget, CallableInfoObject, CustomCallable, DenseString, FixedArray, FixedByteArray,
+    Alloc, CallTarget, CallableInfoObject, CustomCallable, DenseString, FixedArray, FixedByteArray,
     GcInit, GcSlot, Header, Heap, HeapRef, Map, Object, RefMode, RefTypes, Smi, StringData,
     gc_object,
 };
@@ -133,7 +133,7 @@ impl CustomCallable for CValue {
 impl<M: RefTypes> GcInit<M> for CValueInit<M> {
     type Target = CValue;
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut CValue, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, CValue>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {
@@ -183,7 +183,7 @@ impl ForeignLibrary {
 impl<M: RefTypes> GcInit<M> for ForeignLibraryInit<M> {
     type Target = ForeignLibrary;
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut ForeignLibrary, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, ForeignLibrary>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {
@@ -396,7 +396,7 @@ fn name_matches(name: &DenseString, heap: &Heap, target: &str) -> bool {
 impl<M: RefTypes> GcInit<M> for TypeInfoInit<M> {
     type Target = TypeInfo;
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut TypeInfo, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, TypeInfo>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {

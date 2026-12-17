@@ -1,6 +1,6 @@
 use crate::{
-    Dynamic, GcInit, GcSlot, Handle, HandleScope, Header, Heap, HeapRef, Key, Map, MapKind, Name,
-    RawCell, RawValue, RefMode, RefTypes, SlotName, Smi, Value, gc_object,
+    Alloc, Dynamic, GcInit, GcSlot, Handle, HandleScope, Header, Heap, HeapRef, InlineArray, Key,
+    Map, MapKind, Name, RawCell, RawValue, RefMode, RefTypes, SlotName, Smi, Value, gc_object,
 };
 use core::{alloc::Layout, cmp::Ordering};
 
@@ -232,7 +232,7 @@ fn string_hash_units(units: impl IntoIterator<Item = u16>) -> i64 {
     if masked == 0 { 1 } else { masked }
 }
 
-#[gc_object(leaf, layout = self.compute_layout())]
+#[gc_object(layout = self.compute_layout())]
 pub struct DenseString {
     pub header: Header,
     /// Lazy content hash over code units; Smi 0 = not yet computed.
@@ -645,7 +645,7 @@ impl<M> GcInit<M> for DenseStringInit<'_> {
             .0
     }
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut DenseString, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, DenseString>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {
@@ -661,31 +661,25 @@ impl<M> GcInit<M> for DenseStringInit<'_> {
         dst.header.map.init_value(map);
         dst.hash.set_smi(Smi::new(self.hash));
         dst.length = Smi::new(self.data.len() as i64);
-        let ptr = dst.data.as_mut_ptr();
         match self.data {
-            StringData::Latin1(b) => unsafe {
-                core::ptr::copy_nonoverlapping(b.as_ptr(), ptr, b.len());
-                *ptr.add(b.len()) = 0;
-            },
-            StringData::Utf16(u) => unsafe {
-                core::ptr::copy_nonoverlapping(
-                    u.as_ptr().cast::<u8>(),
-                    ptr,
-                    core::mem::size_of_val(u),
-                );
-                *ptr.cast::<u16>().add(u.len()) = 0;
-            },
+            StringData::Latin1(b) => dst.init_tail_bytes(|o| &mut o.data, b, 1),
+            StringData::Utf16(u) => {
+                // Safety: `u16` has no padding bytes and `u` is a valid initialized slice.
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(u.as_ptr().cast::<u8>(), core::mem::size_of_val(u))
+                };
+                dst.init_tail_bytes(|o| &mut o.data, bytes, 2);
+            }
         }
     }
 }
 
-#[gc_object(leaf, layout = Self::layout_for(self.byte_len()))]
+#[gc_object(layout = Self::layout_for(self.byte_len()))]
 pub struct Utf8String {
     pub header: Header,
     pub hash: GcSlot<Smi>,
     pub unit_len: Smi,
-    pub byte_len: Smi,
-    pub data: [u8; 0],
+    pub data: InlineArray<u8>,
 }
 
 impl Utf8String {
@@ -694,15 +688,11 @@ impl Utf8String {
     }
 
     pub fn byte_len(&self) -> usize {
-        self.byte_len.value() as usize
+        self.data.len()
     }
 
     pub fn bytes<'s>(&'s self, _heap: &Heap) -> &'s [u8] {
-        let len = self.byte_len();
-        if len == 0 {
-            return &[];
-        }
-        unsafe { core::slice::from_raw_parts(self.data.as_ptr(), len) }
+        self.data.as_slice()
     }
 
     pub fn code_unit(&self, heap: &Heap, i: usize) -> u16 {
@@ -746,11 +736,7 @@ impl Utf8String {
     }
 
     pub fn layout_for(byte_len: usize) -> Layout {
-        let values = Layout::array::<u8>(byte_len + 1).expect("string layout");
-        Layout::new::<Self>()
-            .extend(values)
-            .expect("string layout")
-            .0
+        InlineArray::<u8>::layout_for::<Self>(byte_len + 1)
     }
 
     pub fn from_str<'s>(
@@ -789,7 +775,7 @@ impl<M> GcInit<M> for Utf8StringInit<'_> {
         Utf8String::layout_for(self.bytes.len())
     }
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut Utf8String, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, Utf8String>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {
@@ -799,12 +785,7 @@ impl<M> GcInit<M> for Utf8StringInit<'_> {
             .init_value(heap.known().utf8_string_map.get(heap));
         dst.hash.set_smi(Smi::new(self.hash));
         dst.unit_len = Smi::new(text.encode_utf16().count() as i64);
-        dst.byte_len = Smi::new(self.bytes.len() as i64);
-        let ptr = dst.data.as_mut_ptr();
-        unsafe {
-            core::ptr::copy_nonoverlapping(self.bytes.as_ptr(), ptr, self.bytes.len());
-            *ptr.add(self.bytes.len()) = 0;
-        }
+        dst.init_inline_copy_nul(|o| &mut o.data, self.bytes);
     }
 }
 
@@ -943,7 +924,7 @@ impl ExternalString {
 impl<M: RefTypes> GcInit<M> for ExternalStringInit<M> {
     type Target = ExternalString;
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut ExternalString, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, ExternalString>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {

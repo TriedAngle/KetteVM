@@ -37,7 +37,9 @@ pub struct StringInterner {
 }
 
 impl StringInterner {
-    pub fn new() -> Self {
+    /// # Safety
+    /// Caller must ensure `visit_edges` runs on every GC while this interner is live.
+    pub unsafe fn new() -> Self {
         Self {
             table: Mutex::new(HashMap::new()),
             utf8_names: Mutex::new(HashMap::new()),
@@ -219,10 +221,4 @@ fn utf8_name_hash(bytes: &[u8]) -> i64 {
     }
     let masked = (h & ((1 << 62) - 1)) as i64;
     if masked == 0 { 1 } else { masked }
-}
-
-impl Default for StringInterner {
-    fn default() -> Self {
-        Self::new()
-    }
 }

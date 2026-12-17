@@ -2,14 +2,13 @@ use crate::{
     AccessorInfo, AccessorInfoInit, AccessorPair, Atom, AtomicI64Object, AtomicRefObject,
     CallableInfoObject, Cell, CellInit, Code, ContextInit, ContextObject, DataHandler, DenseString,
     Dynamic, Edit, ElementsKind, ExternalString, FeedbackVector, FixedArray, FixedArrayInit,
-    FixedByteArray, Float, GcAlloc, Handle, HandleData, HandleScope, HandleSlice, HandlerTable,
+    FixedByteArray, Float, GcAlloc, Handle, HandleScope, HandleSlice, HandlerTable,
     Heap, Map, MapInit, MapKind, MaybeWeakVal, NameDictionary, NameToIndexHashTable,
     NameToIndexHashTableInit, NumberDictionary, Object, ObjectInit, PropertyDescriptor,
     PrototypeInfo, ProxyObject, ScopeInfo, ScopeInfoInit, ScriptContextTable,
     ScriptContextTableInit, SlotFlags, SlotName, Smi, StringInterner, Symbol, SymbolInit,
     ThreadObject, Transition, Utf8String, WeakFixedArray,
 };
-use core::ptr::NonNull;
 
 /// Define a GC-rooted table of `GcSlot<T>` fields (plus optional nested
 /// `EdgeVisitable + Default` sub-tables). Generates the struct, `Default`,
@@ -47,9 +46,12 @@ macro_rules! define_roots {
 
         impl Default for $name {
             fn default() -> Self {
-                Self {
-                    $($field: $crate::GcSlot::<$ty>::smi_zero(),)*
-                    $($($nested: Default::default(),)*)?
+                // Safety: root tables are embedded in GC-visited VM/runtime state and initialized before reads.
+                unsafe {
+                    Self {
+                        $($field: $crate::GcSlot::<$ty>::uninit(),)*
+                        $($($nested: Default::default(),)*)?
+                    }
                 }
             }
         }
@@ -91,8 +93,11 @@ macro_rules! define_well_known_strings {
 
         impl Default for $name {
             fn default() -> Self {
-                Self {
-                    $($field: $crate::GcSlot::<$crate::SlotName>::smi_zero(),)*
+                // Safety: string root tables are embedded in GC-visited VM/runtime state and interned before reads.
+                unsafe {
+                    Self {
+                        $($field: $crate::GcSlot::<$crate::SlotName>::uninit(),)*
+                    }
                 }
             }
         }
@@ -134,8 +139,7 @@ define_roots! {
         // vm internal machinery: sentinels, canonical empties, builtin maps
         pub map_map: Map,
         pub the_hole: Object,
-        /// Shared empty backing for objects without data slots (never written in
-        /// place; the first property store swaps in a fresh array).
+        /// Shared immutable empty backing for objects without slots.
         pub empty_fixed_array: FixedArray,
         /// TODO: Placeholder for now
         pub empty_context: ContextObject,
@@ -161,22 +165,16 @@ define_roots! {
         pub scope_info_map: Map,
         pub script_context_table_map: Map,
         pub name_index_table_map: Map,
-        /// Guest `Thread` objects.
         pub thread_object_map: Map,
-        /// 64-bit atomic cells.
         pub atomic_i64_map: Map,
-        /// Atomic reference cells.
         pub atomic_ref_map: Map,
         pub feedback_vector_map: Map,
-        /// Maps of the prototype-validity machinery: `Cell` and `PrototypeInfo`.
         pub cell_map: Map,
         pub prototype_info_map: Map,
         pub data_handler_map: Map,
         pub invalid_prototype_validity_cell: Cell,
-        /// Shared immutable scope description for contexts without named slots
-        /// (block/catch contexts, the empty context)
         pub empty_scope_info: ScopeInfo,
-        // js userspace primitives and object base maps
+        // js primitives and object maps
         pub undefined: Object,
         pub undefined_map: Map,
         pub null: Object,
@@ -184,28 +182,21 @@ define_roots! {
         pub false_object: Object,
         pub true_object: Object,
         pub boolean_map: Map,
-        /// Base map for ECMAScript array objects (elements + length, prototype
-        /// %Array.prototype%).
         pub js_array_map: Map,
-        /// Sibling of `js_array_map` with `ElementsKind::Holey`.
         pub holey_array_map: Map,
-        /// Base map for ECMAScript error objects
         pub error_map: Map,
-        /// Per-class error maps (prototype chain carries `.constructor`);
-        /// installed by the builtins bootstrap.
         pub type_error_map: Map,
         pub reference_error_map: Map,
         pub range_error_map: Map,
         pub syntax_error_map: Map,
         pub eval_error_map: Map,
         pub uri_error_map: Map,
-        /// Wrapper maps for boxed primitives (slots[0] = the primitive value);
+        /// Boxed primitive wrapper maps (`slots[0]` = primitive value).
         pub number_wrapper_map: Map,
         pub boolean_wrapper_map: Map,
         pub string_wrapper_map: Map,
         pub symbol_wrapper_map: Map,
-        /// Bound-function maps (slots `[target, boundThis, boundArgs]`); the
-        /// bound prototype is the target's, applied per instance.
+        /// Bound-function maps (`slots` = `[target, boundThis, boundArgs]`).
         pub bound_function_map: Map,
         pub bound_constructor_map: Map,
         pub number_prototype: Object,
@@ -213,52 +204,33 @@ define_roots! {
         pub string_prototype: Object,
         pub symbol_prototype: Object,
         // prototypes
-        /// `%Object.prototype%`: root of the ordinary-object prototype hierarchy.
         pub object_prototype: Object,
-        /// `%Array.prototype%`: an array object, parent of all array instance maps.
         pub array_prototype: Object,
-        /// `%Function.prototype%` (ES 19.2.3): the canonical empty function — a
-        /// callable, non-constructable function whose `[[Prototype]]` is
-        /// `%Object.prototype%`; the `[[Prototype]]` of ordinary function objects.
+        /// `%Function.prototype%` (ES 19.2.3).
         pub function_prototype: Object,
-        /// `%ThrowTypeError%` (ES 10.2.3): the frozen function that throws a
-        /// TypeError when called.
+        /// `%ThrowTypeError%` (ES 10.2.3).
         pub throw_type_error: Object,
-        /// The realm global object: global variables are properties on it
-        /// (top-level `var`/assignments; lexical script-context globals later).
         pub global_object: Object,
-        /// Loaded script contexts and their name index.
         pub script_context_table: ScriptContextTable,
-        /// Agent-record `[[GlobalSymbolRegistry]]`: a `FixedArray` of
-        /// `[key, symbol]` pairs in registration order.
-        /// TODO: this can be done better probably
+        /// `[[GlobalSymbolRegistry]]`: `[key, symbol]` pairs.
+        // TODO: use a dictionary/map
         pub global_symbol_registry: FixedArray,
-        /// Agent-record-style registry of interned atoms: `[name, atom]` pairs.
+        /// Interned atoms: `[name, atom]` pairs.
         pub atom_registry: FixedArray,
-        /// Initial map of `%Object.prototype%`: every fresh `{}` gets it
-        /// (extendable, parent = object_prototype). Shared with `global_object`.
         pub object_initial_map: Map,
-        /// Function object map
-        /// slots[0] = shared CallableInfoObject, slots[1] = closure context.
+        /// Function map (`slots` = `[callable_info, closure_context]`).
         pub function_map: Map,
-        /// Callable function objects without [[Construct]] (arrows, methods,
-        /// getters and setters).
         pub non_constructor_function_map: Map,
-        /// Constructible class functions whose ordinary [[Call]] path throws.
         pub class_constructor_map: Map,
-        /// The `@@toPrimitive` well-known symbol
         pub to_primitive_symbol: Symbol,
-        /// Inline-cache state sentinel (never user-visible): a feedback slot
-        /// holding it permanently takes the slow path
+        /// IC megamorphic sentinel (never user-visible).
         pub megamorphic_symbol: Symbol,
         pub number_dictionary_map: Map,
         pub name_dictionary_map: Map,
-        /// Proxy maps (kind PROXY + capability bits copied from the target;
-        /// 0 descriptors, null prototype — a proxy owns nothing directly).
         pub proxy_map: Map,
         pub proxy_callable_map: Map,
         pub proxy_constructor_map: Map,
-        /// Pre-allocated single-code-unit Latin-1 strings `[0..256]` for fast string indexing.
+        /// Pre-allocated single-char Latin-1 strings `[0..256]`.
         pub latin1_chars: FixedArray,
     } nested {
         pub strings: WellKnownStrings,
@@ -357,9 +329,7 @@ fn alloc_symbol<'s>(
 }
 
 impl WellKnown {
-    pub fn bootstrap_basics(heap: &mut Heap) {
-        let data = HandleData::new(Smi::new(0).into_value());
-        let scope = unsafe { HandleScope::from_raw(NonNull::from(&data)) };
+    pub fn bootstrap_basics(heap: &mut Heap, scope: &HandleScope<'_>) {
         let known = heap.known();
 
         let map_map = heap.alloc_handle(
@@ -590,21 +560,16 @@ impl WellKnown {
             .init_value(class_constructor_map.get(heap));
     }
 
-    pub fn intern_strings(heap: &mut Heap, interner: &StringInterner) {
-        let data = HandleData::new(heap.known().the_hole.get(heap).erase());
-        let scope = unsafe { HandleScope::from_raw(NonNull::from(&data)) };
-        heap.known().strings.intern_all(heap, interner, &scope);
+    pub fn intern_strings(heap: &mut Heap, interner: &StringInterner, scope: &HandleScope<'_>) {
+        heap.known().strings.intern_all(heap, interner, scope);
     }
 
-    pub fn bootstrap(heap: &mut Heap) {
+    pub fn bootstrap(heap: &mut Heap, scope: &HandleScope<'_>) {
         let known = heap.known();
         debug_assert!(
             known.the_hole.try_smi().is_none(),
             "bootstrap_basics must run before bootstrap_well_known"
         );
-
-        let data = HandleData::new(known.the_hole.get(heap).erase());
-        let scope = unsafe { HandleScope::from_raw(NonNull::from(&data)) };
 
         let object_prototype_map = alloc_map::<Object>(
             heap,

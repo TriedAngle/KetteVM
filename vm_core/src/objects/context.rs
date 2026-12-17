@@ -1,6 +1,6 @@
 use crate::{
-    DenseString, Dynamic, EdgeVisitable, FixedArray, GcInit, GcSlot, Header, Heap, HeapRef, Object,
-    RefMode, RefTypes, Smi, Value, Visitor, gc_object,
+    Alloc, DenseString, EdgeVisitable, FixedArray, GcInit, GcSlot, Header, Heap, HeapRef,
+    InlineArray, Object, RefMode, RefTypes, Smi, Value, Visitor, gc_object,
 };
 use bitflags::bitflags;
 use core::alloc::Layout;
@@ -52,13 +52,24 @@ pub const INFO_MODE_MASK: i64 = 0xf;
 /// local belongs to the global declarative record
 pub const INFO_GLOBAL: i64 = 1 << 4;
 
-#[gc_object(custom_visit, layout = Self::layout_for(self.local_count()))]
+#[repr(C)]
+pub struct ScopeBinding {
+    pub name: GcSlot<DenseString>,
+    pub info: Smi,
+}
+
+impl EdgeVisitable for ScopeBinding {
+    #[inline(always)]
+    fn visit_edges(&self, visitor: &mut dyn Visitor) {
+        visitor.visit(self.name.as_raw());
+    }
+}
+
+#[gc_object(layout = Self::layout_for(self.local_count()))]
 pub struct ScopeInfo {
     pub header: Header,
     pub flags: Smi,
-    pub local_count: Smi,
-    // names[local_count], infos[local_count]
-    pub data: [GcSlot<Dynamic>; 0],
+    pub bindings: InlineArray<ScopeBinding>,
 }
 
 pub struct ScopeInfoInit<'a, M: RefTypes> {
@@ -68,29 +79,9 @@ pub struct ScopeInfoInit<'a, M: RefTypes> {
 }
 
 impl ScopeInfo {
+    #[inline(always)]
     pub fn layout_for(local_count: usize) -> Layout {
-        let data = Layout::array::<GcSlot<Dynamic>>(local_count * 2).expect("scope info data");
-        Layout::new::<Self>()
-            .extend(data)
-            .expect("scope info layout")
-            .0
-    }
-
-    #[inline]
-    fn name_slot(&self, index: usize) -> &GcSlot<DenseString> {
-        debug_assert!(index < self.local_count());
-        unsafe { &*self.data.as_ptr().cast::<GcSlot<DenseString>>().add(index) }
-    }
-
-    #[inline]
-    fn info_slot(&self, index: usize, count: usize) -> &GcSlot<Smi> {
-        debug_assert!(index < count);
-        unsafe { &*self.data.as_ptr().cast::<GcSlot<Smi>>().add(count + index) }
-    }
-
-    fn data_slots(&self) -> &[GcSlot] {
-        let len = self.local_count() * 2;
-        unsafe { core::slice::from_raw_parts(self.data.as_ptr(), len) }
+        InlineArray::<ScopeBinding>::layout_for::<Self>(local_count)
     }
 
     pub fn flags(&self) -> ScopeFlags {
@@ -110,16 +101,15 @@ impl ScopeInfo {
     }
 
     pub fn local_count(&self) -> usize {
-        self.local_count.value() as usize
+        self.bindings.len()
     }
 
     pub fn name<'a>(&self, heap: &'a Heap, index: usize) -> HeapRef<'a, DenseString> {
-        self.name_slot(index).get(heap)
+        self.bindings.at(index).name.get(heap)
     }
 
     pub fn info(&self, index: usize) -> i64 {
-        let count = self.local_count();
-        self.info_slot(index, count).to_smi_unchecked().value()
+        self.bindings.at(index).info.value()
     }
 
     pub fn context_slot_index(&self, heap: &Heap, name: Value<'_>) -> Option<(usize, i64)> {
@@ -149,7 +139,7 @@ impl<M: RefTypes> GcInit<M> for ScopeInfoInit<'_, M> {
         ScopeInfo::layout_for(M::slice_len(self.names))
     }
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut ScopeInfo, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, ScopeInfo>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {
@@ -159,22 +149,23 @@ impl<M: RefTypes> GcInit<M> for ScopeInfoInit<'_, M> {
             .map
             .init_value(heap.known().scope_info_map.get(heap));
         dst.flags = Smi::new(self.flags);
-        dst.local_count = Smi::new(count as i64);
-        for (i, &info) in self.infos.iter().enumerate() {
+        dst.init_inline_with(
+            |o| &mut o.bindings,
+            Smi::new(count as i64),
+            |i| ScopeBinding {
+                // Safety: `ScopeBinding` lives inside `ScopeInfo`, which visits `name`.
+                name: unsafe { GcSlot::uninit() },
+                info: Smi::new(self.infos[i]),
+            },
+        );
+        for i in 0..count {
             let name = M::slice_at(self.names, heap, i)
                 .get_as::<DenseString>(heap)
                 .unwrap();
-            dst.name_slot(i).write_init::<YOUNG>(heap, &*dst, name);
-            dst.info_slot(i, count).set_smi(Smi::new(info));
-        }
-    }
-}
-
-impl EdgeVisitable for ScopeInfo {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit(self.header.map.as_raw());
-        for slot in self.data_slots() {
-            visitor.visit(slot.as_raw());
+            dst.bindings
+                .at(i)
+                .name
+                .write_init::<YOUNG>(heap, &*dst, name);
         }
     }
 }
@@ -198,7 +189,7 @@ pub struct ContextInit<M: RefTypes> {
 impl<M: RefTypes> GcInit<M> for ContextInit<M> {
     type Target = ContextObject;
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut ContextObject, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, ContextObject>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {
@@ -223,6 +214,11 @@ pub struct HandlerEntry {
     pub handler_pc: Smi,
 }
 
+impl EdgeVisitable for HandlerEntry {
+    #[inline(always)]
+    fn visit_edges(&self, _visitor: &mut dyn Visitor) {}
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct HandlerEntryInit {
     pub try_start: usize,
@@ -240,11 +236,10 @@ impl HandlerEntryInit {
     }
 }
 
-#[gc_object(leaf, layout = Self::layout_for(self.len()))]
+#[gc_object(layout = Self::layout_for(self.len()))]
 pub struct HandlerTable {
     pub header: Header,
-    pub size: Smi,
-    pub entries: [HandlerEntry; 0],
+    pub entries: InlineArray<HandlerEntry>,
 }
 
 pub struct HandlerTableInit<'a> {
@@ -252,30 +247,21 @@ pub struct HandlerTableInit<'a> {
 }
 
 impl HandlerTable {
+    #[inline(always)]
     pub fn layout_for(entry_count: usize) -> Layout {
-        let entries_layout =
-            Layout::array::<HandlerEntry>(entry_count).expect("handler table layout");
-        Layout::new::<Self>()
-            .extend(entries_layout)
-            .expect("handler table layout")
-            .0
+        InlineArray::<HandlerEntry>::layout_for::<Self>(entry_count)
     }
 
     pub fn len(&self) -> usize {
-        self.size.value() as usize
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    fn entry_ptr(&self) -> *mut HandlerEntry {
-        self.entries.as_ptr() as *mut HandlerEntry
+        self.entries.is_empty()
     }
 
     pub fn entry(&self, i: usize) -> HandlerEntryInit {
-        debug_assert!(i < self.len());
-        let e = unsafe { &*self.entry_ptr().add(i) };
+        let e = self.entries.at(i);
         HandlerEntryInit {
             try_start: e.try_start.value() as usize,
             try_end: e.try_end.value() as usize,
@@ -305,22 +291,24 @@ impl<M> GcInit<M> for HandlerTableInit<'_> {
         HandlerTable::layout_for(self.entries.len())
     }
 
-    fn init<'h, const YOUNG: bool>(self, dst: &mut HandlerTable, heap: &'h Heap)
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, HandlerTable>, heap: &'h Heap)
     where
         M: RefMode<'h>,
     {
         dst.header
             .map
             .init_value(heap.known().handler_table_map.get(heap));
-        dst.size = Smi::new(self.entries.len() as i64);
-        for (i, e) in self.entries.iter().enumerate() {
-            unsafe {
-                dst.entry_ptr().add(i).write(HandlerEntry {
+        dst.init_inline_with(
+            |o| &mut o.entries,
+            Smi::new(self.entries.len() as i64),
+            |i| {
+                let e = &self.entries[i];
+                HandlerEntry {
                     try_start: Smi::new(e.try_start as i64),
                     try_end: Smi::new(e.try_end as i64),
                     handler_pc: Smi::new(e.handler_pc as i64),
-                });
-            }
-        }
+                }
+            },
+        );
     }
 }
