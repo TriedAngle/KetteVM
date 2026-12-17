@@ -1,204 +1,205 @@
-use crate::ffi::{FfiError, FfiResult, TypeId, TypeKind, ValueRead, callback, memory};
+use crate::ffi::{FfiError, FfiMemory, FfiResult, FfiState, TypeId, TypeKind, ValueRead};
 use crate::{
     AccessorInfo, Args, Atom, CValue, CallInfo, Errors, FixedArray, FixedByteArray, ForeignLibrary,
-    Handle, HandleScope, HandleSlice, Heap, HeapRef, HostCtx, Map, MapInit, MapKind, Name,
-    NativeFn, Object, PropertyDescriptor, Result as VmResult, SetupError, SlotFlags, Smi,
-    StringRef, ThreadState, Thrown, TypeInfo, Utf8String, VM, Value, VmError, tools::KetteTools,
+    Handle, HandleScope, Heap, HeapRef, HostCtx, MapInit, MapKind, Name, NativeFn, Object,
+    ObjectInit, PropertyDescriptor, Result as VmResult, SetupError, SlotFlags, Smi, StringRef,
+    ThreadState, Thrown, TypeInfo, Utf8String, VM, Value, VmError, tools::KetteTools,
 };
 
-/// Install the FFI namespace under `KetteTools.primitives` and register the
-/// FFI natives.
-pub fn install(vm: &mut VM) -> Result<(), SetupError> {
-    let ffi_call = vm.register_native(ffi_trampoline);
-    let ffi_call_leaf = vm.register_leaf_native(ffi_trampoline);
-    let field_get = vm.register_native(c_value_field_get);
-    let field_set = vm.register_native(c_value_field_set);
-    let enum_value = vm.register_native(ffi_enum_value);
-    let enum_from_value = vm.register_native(ffi_enum_from_value);
-    let buffer_get = vm.register_native(c_value_get);
-    let buffer_set = vm.register_native(c_value_set);
+impl FfiState {
+    /// Install FFI primitives and natives.
+    pub fn install_bindings(vm: &mut VM) -> Result<(), SetupError> {
+        let ffi_call = vm.register_native(ffi_trampoline);
+        let ffi_call_leaf = vm.register_leaf_native(ffi_trampoline);
+        let field_get = vm.register_native(c_value_field_get);
+        let field_set = vm.register_native(c_value_field_set);
+        let enum_value = vm.register_native(ffi_enum_value);
+        let enum_from_value = vm.register_native(ffi_enum_from_value);
+        let buffer_get = vm.register_native(c_value_get);
+        let buffer_set = vm.register_native(c_value_set);
 
-    let library_methods = vm.register_methods([
-        ("fn", library_fn, 3),
-        ("symbol", library_symbol, 2),
-        ("close", library_close, 0),
-        ("path", library_path, 0),
-    ]);
-    let type_methods = vm.register_methods([
-        ("new", c_type_new, 0),
-        ("size", c_type_size, 0),
-        ("align", c_type_align, 0),
-        ("wrap", c_type_wrap, 1),
-        ("callback", type_callback, 1),
-    ]);
-    let buffer_methods = vm.register_methods([
-        ("copy", c_value_copy, 0),
-        ("add", c_value_add, 1),
-        ("cast", c_value_cast, 1),
-        ("free", c_value_free, 0),
-        ("dispose", c_value_dispose, 0),
-        ("size", c_value_size, 0),
-        ("read_bytes", c_read_bytes, 2),
-        ("write_bytes", c_write_bytes, 1),
-    ]);
-    let namespace_methods = vm.register_methods([
-        ("library", ffi_library, 1),
-        ("cstring", ffi_cstring, 1),
-        ("wstring", ffi_wstring, 1),
-        ("string_at", ffi_string_at, 1),
-        ("isNull", ffi_is_null, 1),
-        ("string", ffi_string, 2),
-        ("wstring_at", ffi_wstring_at, 1),
-        ("pointer", ffi_pointer, 1),
-        ("fn", ffi_fn, 2),
-        ("callback", ffi_callback, 3),
-        ("struct", ffi_struct, 1),
-        ("enum", ffi_enum, 2),
-        ("array", ffi_array, 2),
-        ("buffer", ffi_buffer, 1),
-    ]);
-    let scalars: Vec<(&'static str, _, _)> = SCALAR_METHODS
-        .iter()
-        .map(|&(name, read, write)| (name, vm.register_native(read), vm.register_native(write)))
-        .collect();
+        let library_methods = vm.register_methods([
+            ("fn", library_fn, 3),
+            ("symbol", library_symbol, 2),
+            ("close", library_close, 0),
+            ("path", library_path, 0),
+        ]);
+        let type_methods = vm.register_methods([
+            ("new", c_type_new, 0),
+            ("size", c_type_size, 0),
+            ("align", c_type_align, 0),
+            ("wrap", c_type_wrap, 1),
+            ("callback", type_callback, 1),
+        ]);
+        let buffer_methods = vm.register_methods([
+            ("copy", c_value_copy, 0),
+            ("add", c_value_add, 1),
+            ("cast", c_value_cast, 1),
+            ("free", c_value_free, 0),
+            ("dispose", c_value_dispose, 0),
+            ("size", c_value_size, 0),
+            ("read_bytes", c_read_bytes, 2),
+            ("write_bytes", c_write_bytes, 1),
+        ]);
+        let namespace_methods = vm.register_methods([
+            ("library", ffi_library, 1),
+            ("cstring", ffi_cstring, 1),
+            ("wstring", ffi_wstring, 1),
+            ("string_at", ffi_string_at, 1),
+            ("isNull", ffi_is_null, 1),
+            ("string", ffi_string, 2),
+            ("wstring_at", ffi_wstring_at, 1),
+            ("pointer", ffi_pointer, 1),
+            ("fn", ffi_fn, 2),
+            ("callback", ffi_callback, 3),
+            ("struct", ffi_struct, 1),
+            ("enum", ffi_enum, 2),
+            ("array", ffi_array, 2),
+            ("buffer", ffi_buffer, 1),
+        ]);
+        let scalars: Vec<(&'static str, _, _)> = SCALAR_METHODS
+            .iter()
+            .map(|&(name, read, write)| (name, vm.register_native(read), vm.register_native(write)))
+            .collect();
 
-    vm.ffi_mut()
-        .set_natives(ffi_call, ffi_call_leaf, field_get, field_set);
-    vm.ffi_mut().set_enum_natives(enum_value, enum_from_value);
-    let ffi = vm.ffi();
-    let mut thread = vm.attach();
-    thread.handle_scope(|thread_vm, heap, _, scope| {
-        ffi.install(heap, &scope);
+        vm.ffi_mut()
+            .set_natives(ffi_call, ffi_call_leaf, field_get, field_set);
+        vm.ffi_mut().set_enum_natives(enum_value, enum_from_value);
+        let ffi = vm.ffi();
+        let mut thread = vm.attach();
+        thread.handle_scope(|thread_vm, heap, _, scope| {
+            ffi.install(heap, &scope);
 
-        let object_prototype = heap
-            .known()
-            .object_prototype
-            .get_handle(heap, &scope)
-            .erase();
-        let make_object = |heap: &mut Heap| {
-            let map = heap.allocate_handle::<Map>(
-                MapInit::object(
-                    MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                    &[],
-                    object_prototype,
-                ),
-                &scope,
-            );
-            scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY))
-        };
+            let object_prototype = heap
+                .known()
+                .object_prototype
+                .get_handle(heap, &scope)
+                .erase();
+            let make_object = |heap: &mut Heap| {
+                let map = heap.alloc_handle(
+                    &scope,
+                    MapInit::object(
+                        MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                        &[],
+                        object_prototype,
+                    ),
+                );
+                heap.alloc_handle(&scope, ObjectInit::new(map))
+            };
 
-        let library_prototype = make_object(heap);
-        Object::install_methods(thread_vm, heap, &scope, library_prototype, &library_methods);
-        let map = heap.known().foreign_library_map.get(heap);
-        map.prototype
-            .set(heap, map, library_prototype.get(heap).erase());
+            let library_prototype = make_object(heap);
+            Object::install_methods(thread_vm, heap, &scope, library_prototype, &library_methods);
+            let map = heap.known().foreign_library_map.get(heap);
+            map.prototype
+                .set(heap, map, library_prototype.get(heap).erase());
 
-        let type_prototype = make_object(heap);
-        Object::install_methods(thread_vm, heap, &scope, type_prototype, &type_methods);
-        let map = heap.known().c_type_map.get(heap);
-        map.prototype
-            .set(heap, map, type_prototype.get(heap).erase());
+            let type_prototype = make_object(heap);
+            Object::install_methods(thread_vm, heap, &scope, type_prototype, &type_methods);
+            let map = heap.known().c_type_map.get(heap);
+            map.prototype
+                .set(heap, map, type_prototype.get(heap).erase());
 
-        let buffer_prototype = make_object(heap);
-        Object::install_methods(thread_vm, heap, &scope, buffer_prototype, &buffer_methods);
-        Object::install_methods(
-            thread_vm,
-            heap,
-            &scope,
-            buffer_prototype,
-            &[
-                ("get", buffer_get, 1),
-                ("[]", buffer_get, 1),
-                ("set", buffer_set, 2),
-                ("[]=", buffer_set, 2),
-            ],
-        );
-        let map = heap.known().c_value_map.get(heap);
-        map.prototype
-            .set(heap, map, buffer_prototype.get(heap).erase());
-
-        for &(name, read, write) in &scalars {
+            let buffer_prototype = make_object(heap);
+            Object::install_methods(thread_vm, heap, &scope, buffer_prototype, &buffer_methods);
             Object::install_methods(
                 thread_vm,
                 heap,
                 &scope,
                 buffer_prototype,
                 &[
-                    (&format!("read_{name}"), read, 1),
-                    (&format!("write_{name}"), write, 2),
+                    ("get", buffer_get, 1),
+                    ("[]", buffer_get, 1),
+                    ("set", buffer_set, 2),
+                    ("[]=", buffer_set, 2),
                 ],
             );
-        }
+            let map = heap.known().c_value_map.get(heap);
+            map.prototype
+                .set(heap, map, buffer_prototype.get(heap).erase());
 
-        let namespace = make_object(heap);
-        Object::install_methods(thread_vm, heap, &scope, namespace, &namespace_methods);
+            for &(name, read, write) in &scalars {
+                Object::install_methods(
+                    thread_vm,
+                    heap,
+                    &scope,
+                    buffer_prototype,
+                    &[
+                        (&format!("read_{name}"), read, 1),
+                        (&format!("write_{name}"), write, 2),
+                    ],
+                );
+            }
 
-        for (name, id) in [
-            ("void", TypeId::VOID),
-            ("bool", TypeId::BOOL),
-            ("char", TypeId::CHAR),
-            ("char16", TypeId::CHAR16),
-            ("wchar", TypeId::WCHAR),
-            ("i8", TypeId::I8),
-            ("u8", TypeId::U8),
-            ("i16", TypeId::I16),
-            ("u16", TypeId::U16),
-            ("i32", TypeId::I32),
-            ("u32", TypeId::U32),
-            ("i64", TypeId::I64),
-            ("u64", TypeId::U64),
-            ("f32", TypeId::F32),
-            ("f64", TypeId::F64),
-        ] {
-            let value = {
-                let ty = heap
-                    .known()
-                    .ffi_types
-                    .get(heap, id)
-                    .expect("C FFI builtins are installed during VM setup");
-                scope.handle(ty).erase()
-            };
+            let namespace = make_object(heap);
+            Object::install_methods(thread_vm, heap, &scope, namespace, &namespace_methods);
+
+            for (name, id) in [
+                ("void", TypeId::VOID),
+                ("bool", TypeId::BOOL),
+                ("char", TypeId::CHAR),
+                ("char16", TypeId::CHAR16),
+                ("wchar", TypeId::WCHAR),
+                ("i8", TypeId::I8),
+                ("u8", TypeId::U8),
+                ("i16", TypeId::I16),
+                ("u16", TypeId::U16),
+                ("i32", TypeId::I32),
+                ("u32", TypeId::U32),
+                ("i64", TypeId::I64),
+                ("u64", TypeId::U64),
+                ("f32", TypeId::F32),
+                ("f64", TypeId::F64),
+            ] {
+                let value = {
+                    let ty = heap
+                        .known()
+                        .ffi_types
+                        .get(heap, id)
+                        .expect("C FFI builtins are installed during VM setup");
+                    scope.handle(ty).erase()
+                };
+                Object::install_data(
+                    thread_vm,
+                    heap,
+                    &scope,
+                    namespace,
+                    name,
+                    value,
+                    SlotFlags::DATA,
+                );
+            }
+
+            let char_type = heap
+                .known()
+                .ffi_types
+                .get(heap, TypeId::CHAR)
+                .expect("C FFI builtins are installed during VM setup");
+            let char_type = scope.handle(char_type);
+            let c_string = ffi.types().pointer_to(heap, &scope, &char_type);
             Object::install_data(
                 thread_vm,
                 heap,
                 &scope,
                 namespace,
-                name,
-                value,
+                "CString",
+                c_string.erase(),
                 SlotFlags::DATA,
             );
-        }
 
-        let char_type = heap
-            .known()
-            .ffi_types
-            .get(heap, TypeId::CHAR)
-            .expect("C FFI builtins are installed during VM setup");
-        let char_type = scope.handle(char_type);
-        let c_string = ffi.types().pointer_to(heap, &scope, &char_type);
-        Object::install_data(
-            thread_vm,
-            heap,
-            &scope,
-            namespace,
-            "CString",
-            c_string.erase(),
-            SlotFlags::DATA,
-        );
-
-        let primitives = KetteTools::primitives(heap, thread_vm.interner(), &scope)
-            .expect("KetteTools primitives are installed before the FFI bindings");
-        Object::install_data(
-            thread_vm,
-            heap,
-            &scope,
-            primitives,
-            "ffi",
-            namespace.erase(),
-            SlotFlags::DATA,
-        );
-    });
-    Ok(())
+            let primitives = KetteTools::primitives(heap, thread_vm.interner(), &scope)
+                .expect("KetteTools primitives are installed before the FFI bindings");
+            Object::install_data(
+                thread_vm,
+                heap,
+                &scope,
+                primitives,
+                "ffi",
+                namespace.erase(),
+                SlotFlags::DATA,
+            );
+        });
+        Ok(())
+    }
 }
 
 fn raise_ffi<'h>(
@@ -485,7 +486,7 @@ fn ffi_callback<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResu
             Ok(signature) => signature,
             Err(error) => return raise_ffi(vm, heap, state, error),
         };
-        match callback(ffi, vm, heap, &scope, &signature, &guest) {
+        match ffi.callback(vm, heap, &scope, &signature, &guest) {
             Ok(callback) => Ok(callback.get(heap).erase()),
             Err(error) => raise_ffi(vm, heap, state, error),
         }
@@ -874,15 +875,15 @@ fn ffi_enum<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<V
 
         // `type` lives on a per-enum prototype so a variant may be named `type`.
         let object_prototype = scope.handle(heap.known().object_prototype.get(heap));
-        let wrapper_map = heap.allocate_handle::<Map>(
+        let wrapper_map = heap.alloc_handle(
+            &scope,
             MapInit::object(
                 MapKind::OBJECT.union(MapKind::EXTENDABLE),
                 &[],
                 scope.handle(object_prototype.get(heap).erase()),
             ),
-            &scope,
         );
-        let wrapper = scope.handle(heap.new_object(&scope, wrapper_map, HandleSlice::EMPTY));
+        let wrapper = heap.alloc_handle(&scope, ObjectInit::new(wrapper_map));
         let type_name = {
             let name = vm.interner().intern_str(heap, &scope, "type");
             scope.handle(name.get(heap).erase().as_name())
@@ -923,15 +924,15 @@ fn ffi_enum<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<V
             1,
         );
 
-        let target_map = heap.allocate_handle::<Map>(
+        let target_map = heap.alloc_handle(
+            &scope,
             MapInit::object(
                 MapKind::OBJECT.union(MapKind::EXTENDABLE),
                 &[],
                 scope.handle(wrapper.get(heap).erase()),
             ),
-            &scope,
         );
-        let target = scope.handle(heap.new_object(&scope, target_map, HandleSlice::EMPTY));
+        let target = heap.alloc_handle(&scope, ObjectInit::new(target_map));
         for ((name, value), (atom, _)) in constants.iter().zip(&atom_variants) {
             let atom_value = scope.handle(atom.get(heap).erase());
             let string_key = {
@@ -988,7 +989,7 @@ fn type_callback<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResu
         }
         let ty = scope.handle(ty);
         let guest = args.get_handle(heap, 0);
-        match callback(ffi, vm, heap, &scope, &ty, &guest) {
+        match ffi.callback(vm, heap, &scope, &ty, &guest) {
             Ok(callback) => Ok(callback.get(heap).erase()),
             Err(error) => raise_ffi(vm, heap, state, error),
         }
@@ -1561,7 +1562,7 @@ fn scalar_read<'h>(
             Err(error) => return raise_ffi(vm, heap, state, error),
         };
         let mut bytes = [0u8; 8];
-        memory::copy_out(at, &mut bytes[..size]);
+        FfiMemory::copy_out(at, &mut bytes[..size]);
         Ok(ffi.read_value(heap, &scope, &ty, &bytes[..size], None))
     })
 }
@@ -1601,7 +1602,7 @@ fn scalar_write<'h>(
         if let Err(error) = ffi.write_typed(heap, ty, guest, &mut bytes[..size]) {
             return raise_ffi(vm, heap, state, error);
         }
-        memory::copy_in(at, &bytes[..size]);
+        FfiMemory::copy_in(at, &bytes[..size]);
         Ok(heap.known().undefined.get(heap).erase())
     })
 }
@@ -1708,7 +1709,7 @@ fn c_read_bytes<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResul
             Ok(base) => base,
             Err(error) => return raise_ffi(vm, heap, state, error),
         };
-        memory::copy_bytes(at, to, len);
+        FfiMemory::copy_bytes(at, to, len);
         Ok(value.get(heap).erase())
     })
 }
@@ -1744,7 +1745,7 @@ fn c_write_bytes<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResu
             Ok(at) => at,
             Err(error) => return raise_ffi(vm, heap, state, error),
         };
-        memory::copy_bytes(from, at, len);
+        FfiMemory::copy_bytes(from, at, len);
         Ok(heap.known().undefined.get(heap).erase())
     })
 }

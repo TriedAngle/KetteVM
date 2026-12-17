@@ -15,7 +15,7 @@
 //! through [`time_clip`].
 use crate::JSRuntime;
 use vm_core::{
-    Args, CallInfo, DenseString, Dynamic, Handle, HandleScope, Heap, Hint, HostCtx, MapKind,
+    Args, CallInfo, DenseString, Dynamic, Float, Handle, HandleScope, Heap, Hint, HostCtx, MapKind,
     Object, Result, ThreadState, VM, Value, VmError, bail,
 };
 
@@ -463,7 +463,7 @@ fn date_parse<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core:
     // Fast path: a primitive string needs no ToString coercion.
     if let Some(text) = arg.get(heap).get_as::<DenseString>(heap) {
         let text = text.to_rust_string(heap);
-        return Ok(heap.new_number(parse_text(&text)));
+        return Ok(Float::from_f64(heap, parse_text(&text)));
     }
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let s = scope.handle(Object::to_string(vm, heap, state, arg)?);
@@ -472,7 +472,7 @@ fn date_parse<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core:
             .get_as::<DenseString>(heap)
             .map(|d| d.to_rust_string(heap))
             .unwrap_or_default();
-        Ok(heap.new_number(parse_text(&text)))
+        Ok(Float::from_f64(heap, parse_text(&text)))
     })
 }
 
@@ -619,7 +619,7 @@ fn date_constructor<'a>(
     };
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let map = known.date_instance_map.get_handle(heap, &scope);
-        let time = scope.handle(heap.new_number(time));
+        let time = scope.handle(Float::from_f64(heap, time));
         let slots = scope.stage(&[time.get(heap)]);
         let object =
             Object::create_from_constructor(vm, heap, state, &scope, new_target, map, slots)?;
@@ -631,7 +631,7 @@ fn date_constructor<'a>(
 /// [ES 21.4.3.1](https://tc39.es/ecma262/#sec-date.now)
 /// Returns the current time value in epoch milliseconds.
 fn date_now<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, _args: Args) -> vm_core::Result<Value<'a>> {
-    Ok(ctx.heap.new_number(time_clip(now_millis())))
+    Ok(Float::from_f64(ctx.heap, time_clip(now_millis())))
 }
 
 /// The [[DateValue]] of a receiver, or `None` when it is not a Date.
@@ -653,7 +653,7 @@ fn date_get_time<'a>(
     let Some(millis) = date_value(heap, call.receiver.get(heap)) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
-    Ok(heap.new_number(millis))
+    Ok(Float::from_f64(heap, millis))
 }
 
 /// `Date.prototype.valueOf` (ES 21.4.4.40): the same [[DateValue]] access
@@ -707,8 +707,8 @@ fn get_field<'a>(
         bail!(heap, state, VmError::InvalidOperandType);
     };
     match break_down(time) {
-        Some(broken) => Ok(heap.new_number(field.read(&broken))),
-        None => Ok(heap.new_number(f64::NAN)),
+        Some(broken) => Ok(Float::from_f64(heap, field.read(&broken))),
+        None => Ok(Float::from_f64(heap, f64::NAN)),
     }
 }
 
@@ -759,7 +759,7 @@ fn store_time<'a>(
     receiver: Handle<'_, Dynamic>,
     time: f64,
 ) -> vm_core::Result<Value<'a>> {
-    let number = scope.handle(heap.new_number(time));
+    let number = scope.handle(Float::from_f64(heap, time));
     let object = receiver
         .get(heap)
         .as_object(heap)
@@ -795,7 +795,7 @@ fn set_fields<'a>(
     }
     let current = if current.is_nan() {
         if !invalid_fills_zero {
-            return Ok(heap.new_number(f64::NAN));
+            return Ok(Float::from_f64(heap, f64::NAN));
         }
         0.0
     } else {
@@ -851,7 +851,10 @@ fn date_get_timezone_offset<'a>(
         bail!(heap, state, VmError::InvalidOperandType);
     };
     // `(tv - LocalTime(tv)) / msPerMinute` with `LocalTime` the identity.
-    Ok(heap.new_number(if time.is_nan() { f64::NAN } else { 0.0 }))
+    Ok(Float::from_f64(
+        heap,
+        if time.is_nan() { f64::NAN } else { 0.0 },
+    ))
 }
 
 /// `Date.prototype.getYear ( )`
@@ -867,8 +870,8 @@ fn date_get_year<'a>(
         bail!(heap, state, VmError::InvalidOperandType);
     };
     match break_down(time) {
-        Some(broken) => Ok(heap.new_number(broken.year as f64 - 1900.0)),
-        None => Ok(heap.new_number(f64::NAN)),
+        Some(broken) => Ok(Float::from_f64(heap, broken.year as f64 - 1900.0)),
+        None => Ok(Float::from_f64(heap, f64::NAN)),
     }
 }
 

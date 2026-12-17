@@ -7,9 +7,9 @@ use vm_core::JitCode;
 use vm_core::{
     Acc, Args, CallHit, CallInfo, CallProbe, CallRecord, CallTarget, Callee, Convert, Dynamic,
     ErasedRuntimeState, Errors, FeedbackVector, FunctionKind, GetRequest, Handle, HandleScope,
-    HandleSlice, Heap, HeapRef, HostCtx, InlineCache, LoadFeedback, LoadProbe, LoadRecord,
-    MissMode, NativeIndex, Object, Proxy, ProxyObject, Result as VmResult, RuntimeId, Site,
-    ThreadState, Thrown, VM, Value, VmError, WellKnown, bail,
+    HandleSlice, Heap, HeapRef, HoleArrayInit, HostCtx, InlineCache, LoadFeedback, LoadProbe,
+    LoadRecord, Map, MissMode, NativeIndex, Object, ObjectInit, Proxy, ProxyObject,
+    Result as VmResult, RuntimeId, Site, ThreadState, Thrown, VM, Value, VmError, WellKnown, bail,
 };
 
 /// Invoke a native function object from `execute`: `args` is the call
@@ -908,6 +908,37 @@ pub enum ConstructStart {
     Slow,
 }
 
+#[inline(always)]
+pub fn try_alloc_with_slots<'h>(
+    heap: &'h Heap,
+    map: HeapRef<'h, Map>,
+    capacity: usize,
+) -> Option<HeapRef<'h, Object>> {
+    if capacity == 0 {
+        return heap.try_alloc(ObjectInit::new(map));
+    }
+    heap.try_alloc_then(HoleArrayInit { len: capacity }, |slots| {
+        ObjectInit::new(map).with_slots(slots)
+    })
+}
+
+#[inline(always)]
+fn try_new_construct_receiver<'h>(
+    heap: &'h Heap,
+    state: &ThreadState,
+    callee: Value<'h>,
+) -> Option<HeapRef<'h, Object>> {
+    let callee_obj = callee.get_as::<Object>(heap)?;
+    let capacity = callee_obj
+        .callable_info(heap)
+        .map_or(0, |info| info.expected_slots());
+    let map = state.construct_initial_map(heap, callee_obj)?;
+    if map.value_slot_count() > capacity {
+        return None;
+    }
+    try_alloc_with_slots(heap, map, capacity)
+}
+
 /// Synthesize the `this` (or stage the hole for a derived constructor)
 /// and stage the `[receiver, args...]` parameter window at the stack top.
 fn construct_receiver_args(
@@ -928,8 +959,8 @@ fn construct_receiver_args(
         };
         // Read the callee after the reservation: a grow may have moved the
         // stack, so the caller's `regs` view is no longer valid.
-        let callee = state.stack().reg_handle(base, callee_reg);
-        if let Some(receiver) = heap.try_new_construct_receiver(state, callee) {
+        let callee = state.stack().reg(heap, base, callee_reg);
+        if let Some(receiver) = try_new_construct_receiver(heap, state, callee) {
             state
                 .stack()
                 .copy_construct_args(staged, base, args_base, count);
@@ -958,8 +989,13 @@ fn construct_receiver_args(
                     .as_ref()
                     .callable_info(heap)
                     .map_or(0, |info| info.as_ref().expected_slots());
-                let capacity = expected;
-                scope.handle(heap.new_object_prealloc(&scope, map, capacity).erase())
+                let capacity = expected.max(map.get(heap).value_slot_count());
+                let mut init = ObjectInit::new(map);
+                if capacity > 0 {
+                    init =
+                        init.with_slots(heap.alloc_handle(&scope, HoleArrayInit { len: capacity }));
+                }
+                heap.alloc_handle(&scope, init).erase()
             } else {
                 let obj = match Object::create_construct_receiver_value(
                     vm,

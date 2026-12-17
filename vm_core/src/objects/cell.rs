@@ -1,17 +1,15 @@
 use crate::{
-    AtomicGcSlot, EdgeVisitable, GcAlloc, GcObject, Header, Heap, Map, MaybeWeak, MaybeWeakVal,
-    ObjectVtable, RawValue, Smi, Visitor,
+    GcInit, GcSlot, Header, Heap, MaybeWeak, MaybeWeakVal, RefMode, Smi, gc_object,
 };
-use core::{alloc::Layout, sync::atomic::Ordering};
 
-#[repr(C)]
+#[gc_object]
 pub struct Cell {
     pub header: Header,
-    pub maybe_value: AtomicGcSlot<MaybeWeak<Smi>>,
+    pub maybe_value: GcSlot<MaybeWeak<Smi>>,
 }
 
-pub struct CellInit<'a> {
-    pub value: MaybeWeakVal<'a, Smi>,
+pub struct CellInit {
+    pub value: MaybeWeakVal<'static, Smi>,
 }
 
 impl Cell {
@@ -26,47 +24,21 @@ impl Cell {
     }
 
     pub fn clear(&self) {
-        unsafe {
-            self.maybe_value
-                .store_word(RawValue::CLEARED.to_bits(), Ordering::Relaxed);
-        }
+        self.maybe_value.clear_weak();
     }
 }
 
-static CELL_VTABLE: ObjectVtable = ObjectVtable::new::<Cell>("Cell", Some(Layout::new::<Cell>()));
+impl<M> GcInit<M> for CellInit {
+    type Target = Cell;
 
-unsafe impl GcObject for Cell {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &CELL_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for Cell {
-    type Init<'a> = CellInit<'a>;
-    const VTABLE: &'static ObjectVtable = &CELL_VTABLE;
-
-    fn layout_for(_config: &Self::Init<'_>) -> Layout {
-        Layout::new::<Self>()
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header.map.init_value(heap.known().cell_map.get(heap));
-        self.maybe_value.set_relaxed(heap, &*self, config.value);
-    }
-
-    fn layout(&self) -> Layout {
-        Layout::new::<Self>()
-    }
-}
-
-impl EdgeVisitable for Cell {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
-        visitor.visit_atomic(self.maybe_value.as_raw());
+    #[inline]
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Cell, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.header
+            .map
+            .write_init::<YOUNG>(heap, &*dst, heap.known().cell_map.get(heap));
+        dst.maybe_value.set(heap, &*dst, self.value);
     }
 }

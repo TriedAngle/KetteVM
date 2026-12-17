@@ -11,11 +11,11 @@
 use crate::SourceUnit;
 
 use crate::{
-    Atom, CallableInfoInit, CallableInfoObject, Code, CodeInit, ContextObject, DenseString,
-    Dynamic, FeedbackVector, FeedbackVectorInit, FixedArray, FixedByteArray, FunctionKind, Handle,
-    HandleScope, HandleSlice, HandlerEntryInit, HandlerTable, HandlerTableInit, Heap, LanguageMode,
-    Object, RuntimeId, ScopeInfo, ScopeInfoInit, Smi, StringData, ThreadState, Utf8String, VM,
-    decode_wtf8,
+    Atom, CallableInfoInit, CallableInfoObject, CodeInit, ContextObject, DenseString, Dynamic,
+    FeedbackVectorInit, FixedArray, FixedArrayInit, FixedByteArrayInit, Float, FunctionKind,
+    Handle, HandleScope, HandleSlice, HandlerEntryInit, HandlerTableInit, Heap, HoleArrayInit,
+    LanguageMode, Object, ObjectInit, RuntimeId, ScopeInfoInit, Smi, StringData, ThreadState,
+    Utf8String, VM,
 };
 use bytecode::{AtomSwitchTable, CallableKind, Constant, FunctionId, Program};
 
@@ -48,7 +48,7 @@ impl Materialize {
             unit_id,
         );
         let callables = if unit.is_some() {
-            let callables = heap.allocate_hole_array(program.len()).as_handle(scope);
+            let callables = heap.alloc_handle(scope, HoleArrayInit { len: program.len() });
             for (fid, info) in infos.iter().enumerate() {
                 if let Some(info) = info {
                     callables.get(heap).set(heap, fid, info.get(heap).erase());
@@ -60,8 +60,11 @@ impl Materialize {
         };
 
         let map = heap.known().function_map.get_handle(heap, scope);
-        let slots = scope.stage(&[info.get(heap).erase(), context.get(heap).erase()]);
-        let object = heap.new_object(scope, map, slots).as_handle(scope);
+        let slots = heap.alloc_handle(
+            scope,
+            FixedArrayInit::new(scope.stage(&[info.get(heap).erase(), context.get(heap).erase()])),
+        );
+        let object = heap.alloc_handle(scope, ObjectInit::new(map).with_slots(slots));
         (object, callables)
     }
 }
@@ -94,14 +97,14 @@ fn materialize_function<'s>(
                 None => intern(heap, state, scope, vm, bytes).erase(),
             },
             Constant::Bytes(bytes) => heap
-                .allocate_handle::<FixedByteArray>(bytes.as_ref(), scope)
+                .alloc_handle(scope, FixedByteArrayInit(bytes.as_ref()))
                 .erase(),
             Constant::Atom(bytes) => {
                 let name = intern(heap, state, scope, vm, bytes);
                 Atom::intern(heap, scope, name).erase()
             }
             Constant::Smi(v) => scope.handle(Smi::new(*v).into_value()),
-            Constant::Float(f) => scope.handle(heap.new_number(*f)),
+            Constant::Float(f) => scope.handle(Float::from_f64(heap, *f)),
             Constant::Callable(child) => {
                 let info = materialize_function(
                     vm, heap, state, scope, program, runtime, infos, *child, unit_id,
@@ -116,13 +119,13 @@ fn materialize_function<'s>(
                     .collect();
                 let names: HandleSlice<'s> = scope.stage_handles(&names);
                 let infos: Vec<i64> = layout.locals.iter().map(|l| l.info as i64).collect();
-                heap.allocate_handle::<ScopeInfo>(
+                heap.alloc_handle(
+                    scope,
                     ScopeInfoInit {
                         names,
                         infos: &infos,
                         flags: layout.flags,
                     },
-                    scope,
                 )
                 .erase()
             }
@@ -150,7 +153,7 @@ fn materialize_function<'s>(
                     );
                     values.push(info.erase());
                 }
-                heap.allocate_handle::<FixedArray>(scope.stage_handles(&values), scope)
+                heap.alloc_handle(scope, FixedArrayInit::new(scope.stage_handles(&values)))
                     .erase()
             }
             Constant::ObjectPrototype => heap
@@ -171,7 +174,7 @@ fn materialize_function<'s>(
                 for &target in table.targets.iter() {
                     values.push(scope.handle(Smi::new(target as i64).into_value()));
                 }
-                heap.allocate_handle::<FixedArray>(scope.stage_handles(&values), scope)
+                heap.alloc_handle(scope, FixedArrayInit::new(scope.stage_handles(&values)))
                     .erase()
             }
             Constant::AtomSwitchTable(table) => {
@@ -181,14 +184,17 @@ fn materialize_function<'s>(
         materialized.push(value);
     }
 
-    let code = heap.allocate_handle::<Code>(
+    let code = heap.alloc_handle(
+        scope,
         CodeInit {
             runtime,
             bytes: program.code(function),
         },
-        scope,
     );
-    let constants = heap.allocate_handle::<FixedArray>(scope.stage_handles(&materialized), scope);
+    let constants = heap.alloc_handle(
+        scope,
+        FixedArrayInit::new(scope.stage_handles(&materialized)),
+    );
     let handlers = if program.handlers(function).is_empty() {
         None
     } else {
@@ -197,10 +203,11 @@ fn materialize_function<'s>(
             .iter()
             .map(|h| HandlerEntryInit::new(h.try_start, h.try_end, h.handler_pc))
             .collect();
-        Some(heap.allocate_handle::<HandlerTable>(HandlerTableInit { entries: &entries }, scope))
+        Some(heap.alloc_handle(scope, HandlerTableInit { entries: &entries }))
     };
 
-    let info = heap.allocate_handle::<CallableInfoObject>(
+    let info = heap.alloc_handle(
+        scope,
         CallableInfoInit::Bytecode {
             code,
             constants,
@@ -213,7 +220,6 @@ fn materialize_function<'s>(
             source_unit: unit_id,
             source_span: function.span,
         },
-        scope,
     );
     #[cfg(feature = "jit")]
     if let Some(entry) = vm.jit().new_entry() {
@@ -221,11 +227,11 @@ fn materialize_function<'s>(
         unsafe { entry.as_ref() }.attach_info(info.get(heap));
     }
     if function.feedback_count > 0 {
-        let feedback = heap.allocate_handle::<FeedbackVector>(
+        let feedback = heap.alloc_handle(
+            scope,
             FeedbackVectorInit {
                 length: function.feedback_count as usize,
             },
-            scope,
         );
         info.get(heap).set_feedback(heap, feedback);
     }
@@ -302,7 +308,7 @@ fn materialize_atom_switch<'s>(
             values.push(scope.handle(Smi::new(target as i64).into_value()));
         }
     }
-    heap.allocate_handle::<FixedArray>(scope.stage_handles(&values), scope)
+    heap.alloc_handle(scope, FixedArrayInit::new(scope.stage_handles(&values)))
 }
 
 fn intern<'s>(
@@ -312,6 +318,7 @@ fn intern<'s>(
     vm: &VM,
     s: &[u8],
 ) -> Handle<'s, DenseString> {
-    let units = decode_wtf8(s).expect("frontends produce valid WTF-8 string constants");
+    let units =
+        DenseString::decode_wtf8(s).expect("frontends produce valid WTF-8 string constants");
     vm.interner().intern(heap, scope, StringData::Utf16(&units))
 }

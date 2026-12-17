@@ -684,7 +684,7 @@ impl MatchRewriter {
                 Ok(quote!(
                     return unsafe {
                         ip.add(
-                            vm_core::interpreter::base::<STRIDE>()
+                            vm_core::Ops::<STRIDE>::base()
                                 + STRIDE * const { bytecode::Opcode::#op.operands().len() },
                         )
                     };
@@ -728,7 +728,7 @@ impl MatchRewriter {
                 [pc] if !pc.is_empty() => Ok(quote!(
                     return {
                         let __next_pc = #pc
-                            + vm_core::interpreter::base::<STRIDE>()
+                            + vm_core::Ops::<STRIDE>::base()
                             + STRIDE * const { bytecode::Opcode::#op.operands().len() };
                         let __threw = acc.is_exception();
                         ctx.reload_code();
@@ -745,7 +745,7 @@ impl MatchRewriter {
                         Ok(__v) => {
                             *acc = vm_core::Acc::set(__v);
                             let __next_pc = #pc
-                                + vm_core::interpreter::base::<STRIDE>()
+                                + vm_core::Ops::<STRIDE>::base()
                                 + STRIDE * const { bytecode::Opcode::#op.operands().len() };
                             ctx.reload_code();
                             loop_match::reenter_offset(ctx, regs, __next_pc)

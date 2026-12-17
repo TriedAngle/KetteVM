@@ -1,10 +1,9 @@
 use crate::stub_cache::StubCache;
 use crate::{
-    AllocError, Dynamic, FeedbackVector, FixedArray, Float, GcAlloc, GcAllocRaw, GcHost, GcObject,
-    GcType, Handle, HandleScope, HandleSlice, HeapBackend, HeapRef, HoleArrayInit, IntoRoot,
-    LocalHeap, Map, MaybeWeak, Object, ObjectInit, ObjectRawInit, ObjectSlotsInit, RawCell,
-    RawValue, Realm, Rootable, SharedHeap, Smi, StrongPayload, ThreadState, Tlab, TlabKind, Value,
-    Visitor, WEAK_PTR, WeakFixedArray, Word, WriteBarrier, WriteHost, bootstrap::WellKnown,
+    AllocError, AllocSpace, Direct, Dynamic, FixedLayout, GcHost, GcInit, GcObject, GcType, Handle,
+    HandleScope, HeapBackend, HeapRef, IntoRoot, LocalHeap, MaybeWeak, RawCell, RawValue, RefMode,
+    Rootable, Rooted, SharedHeap, Smi, StrongPayload, Tlab, TlabKind, Value, Visitor, WEAK_PTR,
+    Word, WriteBarrier, WriteHost, bootstrap::WellKnown,
 };
 use core::{
     alloc::Layout, cell::Cell, marker::PhantomData, ops::FnOnce, ptr::NonNull,
@@ -12,313 +11,20 @@ use core::{
 };
 use std::sync::{Arc, Mutex};
 
-pub struct AllocToken<'heap> {
-    heap: &'heap mut Heap,
-    next: Cell<*mut u8>,
-    end: *mut u8,
-    kind: TlabKind,
-}
-
-impl<'heap> AllocToken<'heap> {
-    /// # Safety
-    /// `raw` must point to at least `total.size()` bytes reserved from
-    /// `heap` for the token's whole lifetime, aligned to `total.align()`.
-    pub unsafe fn new(
-        heap: &'heap mut Heap,
-        raw: NonNull<u8>,
-        total: Layout,
-        kind: TlabKind,
-    ) -> Self {
-        debug_assert_ne!(
-            kind,
-            TlabKind::Large,
-            "allocation token must not be backed by a large page"
-        );
-        Self {
-            heap,
-            next: Cell::new(raw.as_ptr()),
-            end: unsafe { raw.as_ptr().add(total.size()) },
-            kind,
-        }
-    }
-
-    #[inline(always)]
-    pub fn total_for(parts: &[Layout]) -> Layout {
-        let mut end = 0usize;
-        for part in parts {
-            end = end.next_multiple_of(part.align().max(16)) + part.size();
-        }
-        Layout::from_size_align(end, 16).expect("token layout")
-    }
-
-    pub fn allocate<T: GcAlloc>(&self, config: T::Init<'_>) -> HeapRef<'heap, T> {
-        self.allocate_typed(T::layout_for(&config), |object: &mut T, heap: &Heap| {
-            object.init(heap, &config)
-        })
-    }
-
-    #[inline]
-    pub fn allocate_handle<'s, T: GcAlloc>(
-        &self,
-        config: T::Init<'_>,
-        handles: &'s HandleScope<'_>,
-    ) -> Handle<'s, T> {
-        self.allocate::<T>(config).as_handle(handles)
-    }
-
-    #[inline(always)]
-    pub fn remaining(&self) -> usize {
-        self.end as usize - self.next.get() as usize
-    }
-
-    #[inline(always)]
-    pub fn allocate_raw<T: GcAllocRaw>(&self, config: T::RawInit<'_>) -> HeapRef<'heap, T> {
-        self.allocate_typed(T::layout_for_raw(&config), |object: &mut T, heap: &Heap| {
-            object.init_raw_fields(heap, &config)
-        })
-    }
-
-    #[inline(always)]
-    fn allocate_typed<T: GcAlloc>(
-        &self,
-        layout: Layout,
-        init: impl FnOnce(&mut T, &Heap),
-    ) -> HeapRef<'heap, T> {
-        let mut ptr = self.bump(layout).cast::<T>();
-        init(unsafe { ptr.as_mut() }, self.heap());
-        let object = unsafe { HeapRef::from_non_null(ptr) };
-        self.heap.init_object_metadata(object, self.kind);
-        object
-    }
-
-    pub fn discard_remaining(&self) {
-        self.next.set(self.end);
-    }
-
-    pub fn heap(&self) -> &Heap {
-        self.heap
-    }
-
-    #[inline(always)]
-    fn bump(&self, layout: Layout) -> NonNull<u8> {
-        let aligned = (self.next.get() as usize).next_multiple_of(layout.align().max(16));
-        let end = aligned + layout.size();
-        assert!(end <= self.end as usize, "allocation token exhausted");
-        self.next.set(end as *mut u8);
-        unsafe { NonNull::new_unchecked(aligned as *mut u8) }
-    }
-}
-
-#[cfg(debug_assertions)]
-impl Drop for AllocToken<'_> {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            let remaining = self.remaining();
-            assert_eq!(
-                remaining, 0,
-                "allocation token dropped with {remaining} bytes unused"
-            );
-        }
-    }
-}
-
-/// Non-atomic GC-traced slot. Covers strong values (`GcSlot`), typed objects
-/// (`GcSlot<Map>`), Smis (`GcSlot<Smi>`), optional hole-encoded slots
-/// (`GcSlot<Option<T>>`), and maybe-weak slots (`GcSlot<MaybeWeak<T>>`).
-///
-/// Always `!Send + !Sync`.
+/// GC-traced slot (default `Relaxed`; use `*_acquire`/`*_release` to sync).
 #[repr(transparent)]
 pub struct GcSlot<T: GcType = Dynamic> {
-    cell: RawCell,
-    _phantom: PhantomData<(*mut (), T)>,
-}
-
-impl<T: GcType> GcSlot<T> {
-    /// # Safety
-    /// `v` must be a valid word for slot type `T`.
-    pub unsafe fn from_raw(v: RawValue) -> Self {
-        Self {
-            cell: unsafe { RawCell::from_word(v.to_bits()) },
-            _phantom: PhantomData,
-        }
-    }
-
-    #[inline(always)]
-    pub fn get<'h>(&self, heap: &'h Heap) -> T::Anchored<'h> {
-        unsafe { T::decode(self.raw(), heap) }
-    }
-
-    #[inline(always)]
-    pub fn raw(&self) -> RawValue {
-        RawValue::from_bits(self.cell.load())
-    }
-
-    #[inline(always)]
-    pub fn try_smi(&self) -> Option<i64> {
-        self.raw().to_i64()
-    }
-
-    #[inline(always)]
-    pub fn set(&self, heap: &Heap, host: impl WriteHost, value: T::Anchored<'_>) {
-        let raw = T::encode(value, heap);
-        if let Some(word) = T::barrier_word(raw) {
-            heap.write_barrier_raw(host.host_word(), &self.cell, word);
-        }
-        self.cell.store_raw(raw.to_bits());
-    }
-
-    /// Initialize without a generational barrier (fresh young host or old value).
-    #[inline(always)]
-    pub fn init(&self, heap: &Heap, value: T::Anchored<'_>) {
-        self.cell.store_raw(T::encode(value, heap).to_bits());
-    }
-
-    /// # Safety
-    /// `raw` must be a valid word for `T`, and this slot must not need a write barrier.
-    #[inline(always)]
-    pub unsafe fn init_raw(&self, raw: RawValue) {
-        self.cell.store_raw(raw.to_bits());
-    }
-
-    #[inline(always)]
-    pub fn as_raw(&self) -> &RawCell {
-        &self.cell
-    }
-}
-
-impl<T: Rootable> GcSlot<T> {
-    /// # Safety
-    /// The returned slot must live inside a GC-visited container (no write barrier).
-    #[inline(always)]
-    pub unsafe fn new(value: impl IntoRoot<Marker = T>) -> Self {
-        let raw = value.into_raw_root();
-        debug_assert!(!raw.is_weak_ptr(), "weak value stored into a strong slot");
-        unsafe { Self::from_raw(raw) }
-    }
-
-    /// Read the slot directly as an erased `Value<'h>` without untagging/re-tagging.
-    #[inline(always)]
-    pub fn get_value<'h>(&self, _heap: &'h Heap) -> Value<'h> {
-        unsafe { Value::from_raw_unchecked(self.raw()) }
-    }
-
-    #[inline]
-    pub fn get_handle<'s>(&self, _heap: &Heap, scope: &'s HandleScope<'_>) -> Handle<'s, T> {
-        scope.handle_slot(self)
-    }
-
-    /// # Safety
-    /// `self` must be a VM-owned root slot visited by GC for `'static`.
-    #[inline]
-    pub unsafe fn root_handle(&'static self) -> Handle<'static, T> {
-        unsafe { Handle::from_location_stamped(NonNull::from(self).cast(), None) }
-    }
-
-    /// Heap-free initialization without a write barrier.
-    #[inline(always)]
-    pub fn init_value(&self, value: impl IntoRoot<Marker = T>) {
-        let raw = value.into_raw_root();
-        debug_assert!(!raw.is_weak_ptr(), "weak value stored into a strong slot");
-        self.cell.store_raw(raw.to_bits());
-    }
-}
-
-impl<T: GcObject> GcSlot<Option<T>> {
-    /// # Safety
-    /// The returned slot must live inside a GC-visited container.
-    #[inline(always)]
-    pub unsafe fn new_none() -> Self {
-        unsafe { Self::from_raw(RawValue::from_bits(0)) }
-    }
-
-    #[inline(always)]
-    pub fn init_some(&self, value: HeapRef<'_, T>) {
-        self.cell.store_raw(value.raw().to_bits());
-    }
-}
-
-impl GcSlot<Smi> {
-    #[inline]
-    pub fn to_smi(&self) -> Smi {
-        Smi::decode(self.raw()).expect("GcSlot<Smi> invariant violated")
-    }
-
-    #[inline(always)]
-    pub fn to_smi_unchecked(&self) -> Smi {
-        let raw = self.raw();
-        debug_assert!(raw.is_smi(), "GcSlot<Smi> invariant violated");
-        Smi::new((raw.to_bits() as i64) >> 1)
-    }
-
-    #[inline(always)]
-    pub fn set_smi(&self, value: Smi) {
-        self.cell.store_raw(value.encode().to_bits());
-    }
-}
-
-impl<T: StrongPayload> GcSlot<Option<T>> {
-    #[inline(always)]
-    pub fn clear(&self, heap: &Heap) {
-        self.cell
-            .store_raw(<Option<T> as GcType>::encode(None, heap).to_bits());
-    }
-}
-
-impl<T: GcObject> GcSlot<MaybeWeak<T>> {
-    /// # Safety
-    /// The returned slot must live inside a GC-visited container.
-    pub unsafe fn new_weak(value: HeapRef<'_, T>) -> Self {
-        let weak = RawValue::from_bits(value.raw().to_bits() | WEAK_PTR);
-        unsafe { Self::from_raw(weak) }
-    }
-
-    /// # Safety
-    /// The returned slot must live inside a GC-visited container.
-    pub unsafe fn new_strong(value: HeapRef<'_, T>) -> Self {
-        unsafe { Self::from_raw(value.raw()) }
-    }
-
-    #[inline(always)]
-    pub fn get_strong<'h>(&self, heap: &'h Heap) -> Option<HeapRef<'h, T>> {
-        self.get(heap).as_strong()
-    }
-
-    #[inline(always)]
-    pub fn is_cleared(&self) -> bool {
-        self.raw().is_cleared()
-    }
-}
-
-impl GcSlot<MaybeWeak<Dynamic>> {
-    #[inline(always)]
-    pub fn get_strong<'h>(&self, heap: &'h Heap) -> Option<Value<'h>> {
-        self.get(heap).as_strong()
-    }
-
-    #[inline(always)]
-    pub fn is_cleared(&self) -> bool {
-        self.raw().is_cleared()
-    }
-}
-
-/// Atomic GC-traced slot. Covers strong, optional (`Option<T>`), and maybe-weak
-/// (`MaybeWeak<T>`) atomic storage in a single type.
-///
-/// `Send + Sync` strictly requires `T: Sync`.
-#[repr(transparent)]
-pub struct AtomicGcSlot<T: GcType = Dynamic> {
     cell: RawCell,
     _phantom: PhantomData<T>,
 }
 
-// Safety: all accesses are atomic, and `T: Sync` ensures shared `&T` references
-// read across threads cannot cause data races.
-unsafe impl<T: GcType + Sync> Send for AtomicGcSlot<T> {}
-unsafe impl<T: GcType + Sync> Sync for AtomicGcSlot<T> {}
+// Safety: all accesses are atomic; `T: Sync` guards cross-thread reads.
+unsafe impl<T: GcType + Sync> Send for GcSlot<T> {}
+unsafe impl<T: GcType + Sync> Sync for GcSlot<T> {}
 
-impl<T: GcType> AtomicGcSlot<T> {
+impl<T: GcType> GcSlot<T> {
     /// # Safety
-    /// `v` must be a valid word for slot type `T`.
+    /// `v` must be a valid word for `T`.
     pub unsafe fn from_raw(v: RawValue) -> Self {
         Self {
             cell: unsafe { RawCell::from_word(v.to_bits()) },
@@ -327,57 +33,44 @@ impl<T: GcType> AtomicGcSlot<T> {
     }
 
     /// # Safety
-    /// `Smi(0)` must be a valid word for `T` (e.g. `Option<T: GcObject>` or `MaybeWeak<T>`),
-    /// and the slot must live inside a GC-visited container.
+    /// `Smi(0)` must be valid for `T`, and the slot must be GC-visited.
     pub unsafe fn uninit() -> Self {
         unsafe { Self::from_raw(Smi::new(0).encode()) }
     }
 
     #[inline(always)]
-    pub fn load_word(&self, order: Ordering) -> Word {
-        self.cell.load_atomic(order)
-    }
-
-    /// # Safety
-    /// `word` must be a valid encoded value for `T`, and any needed write barrier must run.
-    #[inline(always)]
-    pub unsafe fn store_word(&self, word: Word, order: Ordering) {
-        self.cell.store_atomic(word, order);
+    pub fn smi_zero() -> Self {
+        unsafe { Self::from_raw(Smi::new(0).encode()) }
     }
 
     #[inline(always)]
-    pub fn raw(&self) -> RawValue {
-        RawValue::from_bits(self.load_word(Ordering::Acquire))
-    }
-
-    #[inline(always)]
-    pub fn raw_relaxed(&self) -> RawValue {
-        RawValue::from_bits(self.load_word(Ordering::Relaxed))
+    pub fn try_smi(&self) -> Option<i64> {
+        RawValue::from_bits(self.cell.load_atomic(Ordering::Relaxed)).to_i64()
     }
 
     #[inline(always)]
     pub fn get<'h>(&self, heap: &'h Heap) -> T::Anchored<'h> {
-        self.load(heap, Ordering::Acquire)
-    }
-
-    #[inline(always)]
-    pub fn get_relaxed<'h>(&self, heap: &'h Heap) -> T::Anchored<'h> {
         self.load(heap, Ordering::Relaxed)
     }
 
     #[inline(always)]
+    pub fn get_acquire<'h>(&self, heap: &'h Heap) -> T::Anchored<'h> {
+        self.load(heap, Ordering::Acquire)
+    }
+
+    #[inline(always)]
     pub fn load<'h>(&self, heap: &'h Heap, order: Ordering) -> T::Anchored<'h> {
-        unsafe { T::decode(RawValue::from_bits(self.load_word(order)), heap) }
+        unsafe { T::decode(RawValue::from_bits(self.cell.load_atomic(order)), heap) }
     }
 
     #[inline(always)]
     pub fn set(&self, heap: &Heap, host: impl WriteHost, value: T::Anchored<'_>) {
-        self.store(heap, host, value, Ordering::Release);
+        self.store(heap, host, value, Ordering::Relaxed);
     }
 
     #[inline(always)]
-    pub fn set_relaxed(&self, heap: &Heap, host: impl WriteHost, value: T::Anchored<'_>) {
-        self.store(heap, host, value, Ordering::Relaxed);
+    pub fn set_release(&self, heap: &Heap, host: impl WriteHost, value: T::Anchored<'_>) {
+        self.store(heap, host, value, Ordering::Release);
     }
 
     #[inline(always)]
@@ -392,42 +85,51 @@ impl<T: GcType> AtomicGcSlot<T> {
         if let Some(word) = T::barrier_word(raw) {
             heap.write_barrier_raw(host.host_word(), &self.cell, word);
         }
-        unsafe { self.store_word(raw.to_bits(), order) };
+        self.cell.store_atomic(raw.to_bits(), order);
+    }
+
+    #[inline(always)]
+    pub fn write_init<const YOUNG: bool>(
+        &self,
+        heap: &Heap,
+        host: impl WriteHost,
+        value: T::Anchored<'_>,
+    ) {
+        if YOUNG {
+            let raw = T::encode(value, heap);
+            self.cell.store_atomic(raw.to_bits(), Ordering::Relaxed);
+        } else {
+            self.set(heap, host, value);
+        }
     }
 
     /// # Safety
-    /// `raw` must be a valid word for `T`, and this slot must not need a write barrier.
+    /// `raw` must be valid for `T` and need no write barrier.
     #[inline(always)]
     pub unsafe fn init_raw(&self, raw: RawValue) {
-        unsafe { self.store_word(raw.to_bits(), Ordering::Relaxed) };
+        self.cell.store_atomic(raw.to_bits(), Ordering::Relaxed);
     }
 
-    /// # Safety
-    /// `new` must be a valid encoded value for `T`, and any needed write barrier must run.
-    #[inline]
-    pub unsafe fn compare_exchange_word(&self, current: Word, new: Word) -> Result<Word, Word> {
-        self.cell
-            .compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire)
-    }
-
-    pub fn swap(&self, heap: &Heap, host: impl WriteHost, value: T::Anchored<'_>) -> Word {
+    pub fn swap<'h>(&self, heap: &'h Heap, host: impl WriteHost, value: T::Anchored<'_>) -> T::Anchored<'h> {
         let raw = T::encode(value, heap);
         if let Some(word) = T::barrier_word(raw) {
             heap.write_barrier_raw(host.host_word(), &self.cell, word);
         }
-        self.cell.swap_atomic(raw.to_bits(), Ordering::AcqRel)
+        let old = self.cell.swap_atomic(raw.to_bits(), Ordering::AcqRel);
+        unsafe { T::decode(RawValue::from_bits(old), heap) }
     }
 
-    pub fn compare_exchange(
+    pub fn compare_exchange<'h>(
         &self,
-        heap: &Heap,
+        heap: &'h Heap,
         host: impl WriteHost,
-        expected: Word,
+        expected: T::Anchored<'_>,
         value: T::Anchored<'_>,
-    ) -> Result<Word, Word> {
+    ) -> Result<T::Anchored<'h>, T::Anchored<'h>> {
+        let expected_word = T::encode(expected, heap).to_bits();
         let raw = T::encode(value, heap);
         match self.cell.compare_exchange(
-            expected,
+            expected_word,
             raw.to_bits(),
             Ordering::AcqRel,
             Ordering::Acquire,
@@ -436,9 +138,9 @@ impl<T: GcType> AtomicGcSlot<T> {
                 if let Some(word) = T::barrier_word(raw) {
                     heap.write_barrier_raw(host.host_word(), &self.cell, word);
                 }
-                Ok(old)
+                Ok(unsafe { T::decode(RawValue::from_bits(old), heap) })
             }
-            Err(old) => Err(old),
+            Err(old) => Err(unsafe { T::decode(RawValue::from_bits(old), heap) }),
         }
     }
 
@@ -448,116 +150,184 @@ impl<T: GcType> AtomicGcSlot<T> {
     }
 }
 
-impl<T: Rootable> AtomicGcSlot<T> {
+impl<T: Rootable> GcSlot<T> {
+    /// # Safety
+    /// The slot must live in a GC-visited container.
+    #[inline(always)]
+    pub unsafe fn new(value: impl IntoRoot<Marker = T>) -> Self {
+        let raw = value.into_raw_root();
+        debug_assert!(!raw.is_weak_ptr(), "weak value stored into a strong slot");
+        unsafe { Self::from_raw(raw) }
+    }
+
+    #[inline(always)]
+    pub fn get_value<'h>(&self, _heap: &'h Heap) -> Value<'h> {
+        unsafe {
+            Value::from_raw_unchecked(RawValue::from_bits(self.cell.load_atomic(Ordering::Relaxed)))
+        }
+    }
+
+    #[inline]
+    pub fn get_handle<'s>(&self, _heap: &Heap, scope: &'s HandleScope<'_>) -> Handle<'s, T> {
+        scope.handle_slot(self)
+    }
+
+    /// # Safety
+    /// `self` must be a `'static` GC-visited root slot.
+    #[inline]
+    pub unsafe fn root_handle(&'static self) -> Handle<'static, T> {
+        unsafe { Handle::from_location_stamped(NonNull::from(self).cast(), None) }
+    }
+
     #[inline(always)]
     pub fn init_value(&self, value: impl IntoRoot<Marker = T>) {
         let raw = value.into_raw_root();
         debug_assert!(!raw.is_weak_ptr(), "weak value stored into a strong slot");
-        unsafe { self.store_word(raw.to_bits(), Ordering::Relaxed) };
+        self.cell.store_atomic(raw.to_bits(), Ordering::Relaxed);
     }
 }
 
-impl AtomicGcSlot<Smi> {
+impl<T: GcObject> GcSlot<Option<T>> {
+    /// # Safety
+    /// The slot must live in a GC-visited container.
     #[inline(always)]
-    pub fn load_smi_relaxed(&self) -> Smi {
-        let raw = self.load_word(Ordering::Relaxed);
+    pub unsafe fn new_none() -> Self {
+        unsafe { Self::from_raw(RawValue::from_bits(0)) }
+    }
+
+    #[inline(always)]
+    pub fn is_some(&self) -> bool {
+        RawValue::from_bits(self.cell.load_atomic(Ordering::Relaxed)).is_ptr()
+    }
+
+    #[inline(always)]
+    pub fn init_some(&self, value: HeapRef<'_, T>) {
+        self.cell
+            .store_atomic(value.raw().to_bits(), Ordering::Relaxed);
+    }
+}
+
+impl GcSlot<Smi> {
+    #[inline]
+    pub fn to_smi(&self) -> Smi {
+        Smi::decode(RawValue::from_bits(self.cell.load_atomic(Ordering::Relaxed)))
+            .expect("GcSlot<Smi> invariant violated")
+    }
+
+    #[inline(always)]
+    pub fn to_smi_unchecked(&self) -> Smi {
+        let raw = self.cell.load_atomic(Ordering::Relaxed);
         debug_assert!(
             RawValue::from_bits(raw).is_smi(),
-            "AtomicGcSlot<Smi> invariant violated"
+            "GcSlot<Smi> invariant violated"
         );
         Smi::new((raw as i64) >> 1)
     }
 
     #[inline(always)]
     pub fn load_smi_acquire(&self) -> Smi {
-        let raw = self.load_word(Ordering::Acquire);
+        let raw = self.cell.load_atomic(Ordering::Acquire);
         debug_assert!(
             RawValue::from_bits(raw).is_smi(),
-            "AtomicGcSlot<Smi> invariant violated"
+            "GcSlot<Smi> invariant violated"
         );
         Smi::new((raw as i64) >> 1)
     }
 
     #[inline(always)]
-    pub fn store_smi(&self, value: Smi) {
-        unsafe { self.store_word(value.encode().to_bits(), Ordering::Release) };
+    pub fn set_smi(&self, value: Smi) {
+        self.cell
+            .store_atomic(value.encode().to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn set_smi_release(&self, value: Smi) {
+        self.cell
+            .store_atomic(value.encode().to_bits(), Ordering::Release);
     }
 
     pub fn compare_exchange_smi(&self, current: Smi, new: Smi) -> Result<Smi, Smi> {
         let decode = |word: Word| {
-            Smi::decode(RawValue::from_bits(word)).expect("AtomicGcSlot<Smi> invariant violated")
+            Smi::decode(RawValue::from_bits(word)).expect("GcSlot<Smi> invariant violated")
         };
-        unsafe { self.compare_exchange_word(current.encode().to_bits(), new.encode().to_bits()) }
+        self.cell
+            .compare_exchange(
+                current.encode().to_bits(),
+                new.encode().to_bits(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .map(decode)
             .map_err(decode)
     }
 }
 
-impl<T: StrongPayload> AtomicGcSlot<Option<T>> {
+impl<T: StrongPayload> GcSlot<Option<T>> {
     #[inline(always)]
     pub fn clear(&self, heap: &Heap) {
-        unsafe {
-            self.store_word(
-                <Option<T> as GcType>::encode(None, heap).to_bits(),
-                Ordering::Release,
-            );
-        }
+        self.cell.store_atomic(
+            <Option<T> as GcType>::encode(None, heap).to_bits(),
+            Ordering::Relaxed,
+        );
     }
 
-    pub fn publish(
+    #[inline(always)]
+    pub fn clear_release(&self, heap: &Heap) {
+        self.cell.store_atomic(
+            <Option<T> as GcType>::encode(None, heap).to_bits(),
+            Ordering::Release,
+        );
+    }
+
+    pub fn publish<'h>(
         &self,
-        heap: &Heap,
+        heap: &'h Heap,
         host: impl WriteHost,
         expected: Option<T::Anchored<'_>>,
         value: T::Anchored<'_>,
-    ) -> Result<(), Word> {
-        let expected_word = <Option<T> as GcType>::encode(expected, heap).to_bits();
-        self.compare_exchange(heap, host, expected_word, Some(value))
+    ) -> Result<(), Option<T::Anchored<'h>>> {
+        self.compare_exchange(heap, host, expected, Some(value))
             .map(|_| ())
     }
 }
 
-impl<T: GcObject> AtomicGcSlot<MaybeWeak<T>> {
+impl<T: StrongPayload> GcSlot<MaybeWeak<T>> {
+    #[inline(always)]
+    pub fn is_cleared(&self) -> bool {
+        RawValue::from_bits(self.cell.load_atomic(Ordering::Relaxed)).is_cleared()
+    }
+
+    #[inline(always)]
+    pub fn clear_weak(&self) {
+        self.cell
+            .store_atomic(RawValue::CLEARED.to_bits(), Ordering::Relaxed);
+    }
+}
+
+impl<T: GcObject> GcSlot<MaybeWeak<T>> {
     /// # Safety
-    /// The returned slot must live inside a GC-visited container.
+    /// The slot must live in a GC-visited container.
     pub unsafe fn new_weak(value: HeapRef<'_, T>) -> Self {
         let weak = RawValue::from_bits(value.raw().to_bits() | WEAK_PTR);
         unsafe { Self::from_raw(weak) }
     }
 
     /// # Safety
-    /// The returned slot must live inside a GC-visited container.
+    /// The slot must live in a GC-visited container.
     pub unsafe fn new_strong(value: HeapRef<'_, T>) -> Self {
         unsafe { Self::from_raw(value.raw()) }
     }
 
     #[inline(always)]
     pub fn get_strong<'h>(&self, heap: &'h Heap) -> Option<HeapRef<'h, T>> {
-        self.get_relaxed(heap).as_strong()
-    }
-
-    #[inline(always)]
-    pub fn is_cleared(&self) -> bool {
-        self.raw_relaxed().is_cleared()
+        self.get(heap).as_strong()
     }
 }
 
-impl AtomicGcSlot<MaybeWeak<Dynamic>> {
+impl GcSlot<MaybeWeak<Dynamic>> {
     #[inline(always)]
     pub fn get_strong<'h>(&self, heap: &'h Heap) -> Option<Value<'h>> {
-        self.get_relaxed(heap).as_strong()
-    }
-
-    #[inline(always)]
-    pub fn is_cleared(&self) -> bool {
-        self.raw_relaxed().is_cleared()
-    }
-}
-
-impl AtomicGcSlot<MaybeWeak<Smi>> {
-    #[inline(always)]
-    pub fn is_cleared(&self) -> bool {
-        self.raw_relaxed().is_cleared()
+        self.get(heap).as_strong()
     }
 }
 
@@ -569,8 +339,7 @@ pub struct Register<T: GcType = Dynamic> {
 
 impl<T: GcType> Register<T> {
     /// # Safety
-    /// The returned register must live inside a GC-visited root container
-    /// (such as `Stack`, `FrameHeader`, `ThreadState`, or `HandleData`).
+    /// The register must live in a GC-visited root container.
     #[inline(always)]
     pub unsafe fn new(heap: &Heap, value: T::Anchored<'_>) -> Self {
         let raw = T::encode(value, heap);
@@ -606,7 +375,7 @@ impl<T: GcType> Register<T> {
 
 impl Register<Smi> {
     /// # Safety
-    /// The returned register must live inside a GC-visited root container.
+    /// The register must live in a GC-visited root container.
     #[inline(always)]
     pub unsafe fn new_smi(value: Smi) -> Self {
         Self {
@@ -625,7 +394,7 @@ impl Register<Smi> {
 
 impl<T: GcObject> Register<T> {
     /// # Safety
-    /// The returned register must live inside a GC-visited root container.
+    /// The register must live in a GC-visited root container.
     #[inline(always)]
     pub unsafe fn new_object(value: HeapRef<'_, T>) -> Self {
         Self {
@@ -642,7 +411,7 @@ impl<T: GcObject> Register<T> {
 
 impl<T: GcObject> Register<Option<T>> {
     /// # Safety
-    /// The returned register must live inside a GC-visited root container.
+    /// The register must live in a GC-visited root container.
     #[inline(always)]
     pub unsafe fn new_none() -> Self {
         Self {
@@ -659,7 +428,7 @@ impl<T: GcObject> Register<Option<T>> {
 
 impl Register<Dynamic> {
     /// # Safety
-    /// The returned register must live inside a GC-visited root container.
+    /// The register must live in a GC-visited root container.
     #[inline(always)]
     pub unsafe fn from_value(v: Value<'_>) -> Self {
         debug_assert!(!v.raw().is_weak_ptr(), "weak value stored into a register");
@@ -704,47 +473,9 @@ pub struct Heap {
 unsafe impl Send for Heap {}
 
 impl Heap {
-    pub fn can_bump_array(&self, capacity: usize) -> bool {
-        #[cfg(feature = "stress-minor-gc")]
-        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
-            return false;
-        }
-        let elements = FixedArray::<Dynamic>::layout_for(capacity)
-            .size()
-            .next_multiple_of(Tlab::ALIGN);
-        let object = Object::layout_for().size().next_multiple_of(Tlab::ALIGN);
-        self.tlab.kind() == TlabKind::Young && self.tlab.remaining() >= elements + object
-    }
-
     #[inline(always)]
     fn local(&self) -> &dyn LocalHeap {
         self.local.as_deref().expect("heap used while detached")
-    }
-
-    #[inline]
-    pub fn allocate_raw(&mut self, layout: Layout) -> Result<NonNull<u8>, AllocError> {
-        debug_assert!(
-            layout.align() <= Tlab::ALIGN,
-            "unsupported allocation alignment {}",
-            layout.align()
-        );
-        let size = layout.size().next_multiple_of(Tlab::ALIGN);
-        if let Some(ptr) = self.tlab.try_alloc(size) {
-            return Ok(ptr.as_non_null());
-        }
-        self.allocate_slow(size)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn allocate_slow(&mut self, size: usize) -> Result<NonNull<u8>, AllocError> {
-        self.tlab.invalidate();
-        let mut tlab = self.local().allocate_slow(size)?;
-        let ptr = tlab
-            .try_alloc(size)
-            .expect("collector must supply a TLAB of at least min_size");
-        self.tlab = tlab;
-        Ok(ptr.as_non_null())
     }
 
     pub fn known(&self) -> &'static WellKnown {
@@ -839,526 +570,209 @@ impl Heap {
     }
 
     #[inline(always)]
-    fn init_object_metadata<T: GcAlloc>(&self, object: HeapRef<'_, T>, kind: TlabKind) {
+    fn init_at<'h, M: RefMode<'h>, I: GcInit<M>, const YOUNG: bool>(
+        &'h self,
+        ptr: NonNull<u8>,
+        init: I,
+    ) -> HeapRef<'h, I::Target> {
+        let mut typed = ptr.cast::<I::Target>();
+        init.init::<YOUNG>(unsafe { typed.as_mut() }, self);
+        let object = unsafe { HeapRef::from_non_null(typed) };
+        if !YOUNG {
+            let header = object.header();
+            let raw = RawValue::from_bits(header.map.as_raw().load_atomic(Ordering::Relaxed));
+            if raw.is_strong_ptr() {
+                self.write_barrier_raw(object.host_word(), header.map.as_raw(), raw.to_bits());
+            }
+        }
+        object
+    }
+
+    #[inline]
+    pub fn alloc<'h, 's, I: GcInit<Rooted<'s>>>(&'h mut self, init: I) -> HeapRef<'h, I::Target> {
+        self.alloc_in(AllocSpace::Young, init)
+    }
+
+    #[inline]
+    pub fn alloc_in<'h, 's, I: GcInit<Rooted<'s>>>(
+        &'h mut self,
+        space: AllocSpace,
+        init: I,
+    ) -> HeapRef<'h, I::Target> {
+        let layout = init.layout();
+        debug_assert!(
+            layout.align() <= Tlab::ALIGN,
+            "unsupported allocation alignment {}",
+            layout.align()
+        );
+        let size = layout.size().next_multiple_of(Tlab::ALIGN);
+        if space == AllocSpace::Young {
+            #[cfg(feature = "stress-minor-gc")]
+            if self.stress_armed.load(Ordering::Acquire) {
+                self.collect_minor();
+            }
+            if let Some(ptr) = self.tlab.try_alloc(size) {
+                return self.init_at::<Rooted<'s>, I, true>(ptr.as_non_null(), init);
+            }
+            return self.alloc_slow_young(size, init);
+        }
+        self.alloc_slow_old(size, init)
+    }
+
+    #[inline]
+    pub fn alloc_handle<'s, 'a, I: GcInit<Rooted<'a>>>(
+        &mut self,
+        scope: &'s HandleScope<'_>,
+        init: I,
+    ) -> Handle<'s, I::Target> {
+        self.alloc(init).as_handle(scope)
+    }
+
+    #[inline]
+    pub fn alloc_handle_in<'s, 'a, I: GcInit<Rooted<'a>>>(
+        &mut self,
+        space: AllocSpace,
+        scope: &'s HandleScope<'_>,
+        init: I,
+    ) -> Handle<'s, I::Target> {
+        self.alloc_in(space, init).as_handle(scope)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_slow_young<'h, 's, I: GcInit<Rooted<'s>>>(
+        &'h mut self,
+        size: usize,
+        init: I,
+    ) -> HeapRef<'h, I::Target> {
+        self.tlab.invalidate();
+        let tlab = self
+            .local()
+            .allocate_slow(size)
+            .expect("heap allocation failed (out of memory)");
+        let kind = tlab.kind();
+        let ptr = tlab
+            .try_alloc(size)
+            .expect("collector must supply a TLAB of at least min_size")
+            .as_non_null();
         if kind == TlabKind::Young {
-            return;
+            self.tlab = tlab;
+            self.init_at::<Rooted<'s>, I, true>(ptr, init)
+        } else {
+            self.init_at::<Rooted<'s>, I, false>(ptr, init)
         }
-        let header = object.header();
-        let map = header.map(self);
-        self.write_barrier(object, header.map.as_raw(), map.erase());
     }
 
-    #[inline(always)]
-    pub fn allocation_is_young(&self) -> bool {
-        self.tlab.kind() == TlabKind::Young
-    }
-
-    #[inline]
-    pub fn allocate<'h, T: GcAlloc>(&'h mut self, config: T::Init<'_>) -> HeapRef<'h, T> {
+    #[cold]
+    #[inline(never)]
+    fn alloc_slow_old<'h, 's, I: GcInit<Rooted<'s>>>(
+        &'h mut self,
+        size: usize,
+        init: I,
+    ) -> HeapRef<'h, I::Target> {
         #[cfg(feature = "stress-minor-gc")]
-        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
+        if self.stress_armed.load(Ordering::Acquire) {
             self.collect_minor();
         }
-        let raw = self
-            .allocate_raw(T::layout_for(&config))
+        self.tlab.invalidate();
+        let tlab = self
+            .local()
+            .allocate_old(size)
             .expect("heap allocation failed (out of memory)");
-        let mut ptr = raw.cast::<T>();
-        unsafe { ptr.as_mut() }.init(self, &config);
-        let object = unsafe { HeapRef::from_non_null(ptr) };
-        self.init_object_metadata(object, self.tlab.kind());
-        object
+        let ptr = tlab
+            .try_alloc(size)
+            .expect("collector must supply an old block of at least min_size")
+            .as_non_null();
+        self.init_at::<Rooted<'s>, I, false>(ptr, init)
     }
 
-    #[inline]
-    pub fn allocate_handle<'s, T: GcAlloc>(
-        &mut self,
-        config: T::Init<'_>,
-        handles: &'s HandleScope<'_>,
-    ) -> Handle<'s, T> {
-        self.allocate::<T>(config).as_handle(handles)
-    }
-
-    pub fn allocate_hole_array(&mut self, len: usize) -> HeapRef<'_, FixedArray> {
+    /// GC-free young TLAB allocation.
+    #[inline(always)]
+    pub fn try_alloc<'h, I: GcInit<Direct<'h>>>(
+        &'h self,
+        init: I,
+    ) -> Option<HeapRef<'h, I::Target>> {
         #[cfg(feature = "stress-minor-gc")]
-        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
-            self.collect_minor();
+        if self.stress_armed.load(Ordering::Acquire) {
+            return None;
         }
-        let raw = self
-            .allocate_raw(FixedArray::<Dynamic>::layout_for(len))
-            .expect("heap allocation failed (out of memory)");
-        self.init_hole_array_raw(raw, len)
-    }
-
-    fn init_hole_array_raw<'h>(&'h self, raw: NonNull<u8>, len: usize) -> HeapRef<'h, FixedArray> {
-        let fill = self.known().the_hole.get(self).erase();
-        let mut ptr = raw.cast::<FixedArray>();
-        let obj = unsafe { ptr.as_mut() };
-        obj.header.map.init_value(self.known().array_map.get(self));
-        obj.size = Smi::new(len as i64);
-        for i in 0..len {
-            obj.element_slot(i).init_value(fill);
-        }
-        let object = unsafe { HeapRef::from_non_null(ptr) };
-        self.init_object_metadata(object, self.tlab.kind());
-        object
-    }
-
-    pub fn allocate_hole_weak_array(&mut self, len: usize) -> HeapRef<'_, WeakFixedArray> {
-        #[cfg(feature = "stress-minor-gc")]
-        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
-            self.collect_minor();
-        }
-        let raw = self
-            .allocate_raw(WeakFixedArray::<Dynamic>::layout_for(len))
-            .expect("heap allocation failed (out of memory)");
-        let fill = self.known().the_hole.get(self).erase().as_maybe_weak();
-        let mut ptr = raw.cast::<WeakFixedArray>();
-        let obj = unsafe { ptr.as_mut() };
-        obj.header
-            .map
-            .init_value(self.known().weak_array_map.get(self));
-        obj.size = Smi::new(len as i64);
-        for i in 0..len {
-            obj.element_slot(i).set_relaxed(self, &*obj, fill);
-        }
-        let object = unsafe { HeapRef::from_non_null(ptr) };
-        self.init_object_metadata(object, self.tlab.kind());
-        object
-    }
-
-    #[inline]
-    pub fn allocate_object<'a>(
-        &mut self,
-        handles: &'a HandleScope<'_>,
-        config: ObjectSlotsInit<'a, '_>,
-    ) -> HeapRef<'_, Object> {
-        let slots: Handle<'a, FixedArray> = if config.values.is_empty() {
-            handles.handle(self.known().empty_fixed_array.get(self))
-        } else {
-            self.allocate_handle::<FixedArray>(config.values, handles)
-        };
-        self.allocate::<Object>(ObjectInit {
-            map: config.map,
-            slots,
-            elements: config.elements,
-            length: config.length,
-        })
-    }
-
-    #[inline]
-    pub fn new_object<'a>(
-        &mut self,
-        handles: &'a HandleScope<'_>,
-        map: Handle<'a, Map>,
-        values: HandleSlice<'a>,
-    ) -> HeapRef<'_, Object> {
-        let elements = handles.handle(self.known().empty_fixed_array.get(self));
-        self.allocate_object(
-            handles,
-            ObjectSlotsInit {
-                map,
-                values,
-                elements,
-                length: 0,
-            },
-        )
-    }
-
-    #[inline]
-    pub fn new_object_prealloc<'a>(
-        &mut self,
-        handles: &'a HandleScope<'_>,
-        map: Handle<'a, Map>,
-        capacity: usize,
-    ) -> HeapRef<'_, Object> {
-        let capacity = capacity.max(map.get(self).value_slot_count());
-        let slots: Handle<'a, FixedArray> = if capacity == 0 {
-            handles.handle(self.known().empty_fixed_array.get(self))
-        } else {
-            self.allocate_hole_array(capacity).as_handle(handles)
-        };
-        let elements = handles.handle(self.known().empty_fixed_array.get(self));
-        self.allocate::<Object>(ObjectInit {
-            map,
-            slots,
-            elements,
-            length: 0,
-        })
+        let layout = init.layout();
+        debug_assert!(
+            layout.align() <= Tlab::ALIGN,
+            "unsupported allocation alignment {}",
+            layout.align()
+        );
+        let size = layout.size().next_multiple_of(Tlab::ALIGN);
+        let ptr = self.tlab.try_alloc(size)?.as_non_null();
+        Some(self.init_at::<Direct<'h>, I, true>(ptr, init))
     }
 
     #[inline(always)]
-    pub fn try_new_construct_receiver<'h>(
+    fn reserve_pair<B: FixedLayout>(&self, a_layout: Layout) -> Option<(NonNull<u8>, usize)> {
+        #[cfg(feature = "stress-minor-gc")]
+        if self.stress_armed.load(Ordering::Acquire) {
+            return None;
+        }
+        let b_layout = Layout::new::<B>();
+        debug_assert!(
+            a_layout.align() <= Tlab::ALIGN,
+            "unsupported allocation alignment {}",
+            a_layout.align()
+        );
+        debug_assert!(
+            b_layout.align() <= Tlab::ALIGN,
+            "unsupported allocation alignment {}",
+            b_layout.align()
+        );
+        let a_size = a_layout.size().next_multiple_of(Tlab::ALIGN);
+        let b_size = b_layout.size().next_multiple_of(Tlab::ALIGN);
+        let total = a_size.checked_add(b_size)?;
+        let ptr = self.tlab.try_alloc(total)?.as_non_null();
+        Some((ptr, a_size))
+    }
+
+    /// GC-free young allocation of two dependent objects in one TLAB bump.
+    #[inline(always)]
+    pub fn try_alloc_then<'h, A, B>(
+        &'h self,
+        first: A,
+        second: impl FnOnce(HeapRef<'h, A::Target>) -> B,
+    ) -> Option<HeapRef<'h, B::Target>>
+    where
+        A: GcInit<Direct<'h>>,
+        B: GcInit<Direct<'h>>,
+        B::Target: FixedLayout,
+    {
+        let (ptr, a_size) = self.reserve_pair::<B::Target>(first.layout())?;
+        let first_ref = self.init_at::<Direct<'h>, A, true>(ptr, first);
+        let b_init = second(first_ref);
+        debug_assert_eq!(b_init.layout(), Layout::new::<B::Target>());
+        let b_ptr = unsafe { NonNull::new_unchecked(ptr.as_ptr().add(a_size)) };
+        Some(self.init_at::<Direct<'h>, B, true>(b_ptr, b_init))
+    }
+
+    /// Like `try_alloc_then`, calling `fallback` on TLAB miss.
+    #[inline(always)]
+    pub fn try_alloc_then_or<'h, A, B>(
         &'h mut self,
-        state: &ThreadState,
-        callee: Handle<'_, Dynamic>,
-    ) -> Option<HeapRef<'h, Object>> {
-        if self.tlab.kind() != TlabKind::Young {
-            return None;
-        }
-        #[cfg(feature = "stress-minor-gc")]
-        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
-        }
-        let callee_obj = callee.get(self).get_as::<Object>(self)?;
-        let capacity = callee_obj
-            .callable_info(self)
-            .map_or(0, |info| info.expected_slots());
-        if state
-            .construct_initial_map(self, callee_obj)?
-            .value_slot_count()
-            > capacity
-        {
-            return None;
-        }
-        let total = if capacity == 0 {
-            AllocToken::total_for(&[Object::layout_for()])
-        } else {
-            AllocToken::total_for(&[
-                FixedArray::<Dynamic>::layout_for(capacity),
-                Object::layout_for(),
-            ])
+        first: A,
+        second: impl FnOnce(&'h Heap, HeapRef<'h, A::Target>) -> B,
+        fallback: impl FnOnce(&'h mut Heap) -> HeapRef<'h, B::Target>,
+    ) -> HeapRef<'h, B::Target>
+    where
+        A: GcInit<Direct<'h>>,
+        B: GcInit<Direct<'h>>,
+        B::Target: FixedLayout,
+    {
+        let Some((ptr, a_size)) = self.reserve_pair::<B::Target>(first.layout()) else {
+            return fallback(self);
         };
-        let token = self.try_allocate_token(total)?;
-        let heap = token.heap();
-        let callee_obj = callee.get(heap).get_as::<Object>(heap)?;
-        let map = state.construct_initial_map(heap, callee_obj)?;
-        let empty = heap.known().empty_fixed_array.get(heap);
-        let slots = if capacity == 0 {
-            empty
-        } else {
-            token.allocate_raw::<FixedArray>(HoleArrayInit { len: capacity })
-        };
-        Some(token.allocate_raw::<Object>(ObjectRawInit {
-            map,
-            slots,
-            elements: empty,
-            length: 0,
-        }))
-    }
-
-    #[inline(always)]
-    pub fn try_new_float_in<'h>(&'h mut self, roots: &WellKnown, f: f64) -> Option<Value<'h>> {
-        self.try_allocate_raw::<Float>((Some(roots), f))
-            .map(|value| value.erase())
-    }
-
-    #[inline(always)]
-    pub fn try_new_float<'h>(&'h mut self, f: f64) -> Option<Value<'h>> {
-        self.try_allocate_raw::<Float>((None, f))
-            .map(|value| value.erase())
-    }
-
-    #[inline(always)]
-    pub fn try_new_array_literal_with_realm<'h>(
-        &'h mut self,
-        realm: Option<&Realm>,
-    ) -> Option<HeapRef<'h, Object>> {
-        if self.tlab.kind() != TlabKind::Young {
-            return None;
-        }
-        #[cfg(feature = "stress-minor-gc")]
-        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
-        }
-        let size = Object::layout_for().size().next_multiple_of(Tlab::ALIGN);
-        let raw = self.tlab.try_alloc(size)?.as_non_null();
-        let map = match realm {
-            Some(realm) => realm.array_map.get(self),
-            None => self.known().js_array_map.get(self),
-        };
-        let empty = self.known().empty_fixed_array.get(self);
-        let mut ptr = raw.cast::<Object>();
-        unsafe { ptr.as_mut() }.init_fields(self, map, empty, empty, 0);
-        let object = unsafe { HeapRef::from_non_null(ptr) };
-        self.init_object_metadata(object, TlabKind::Young);
-        Some(object)
-    }
-
-    #[inline(always)]
-    pub fn try_new_object_from_literal<'h>(
-        &'h mut self,
-        vector: Handle<'_, FeedbackVector>,
-        slot: usize,
-    ) -> Option<HeapRef<'h, Object>> {
-        if self.tlab.kind() != TlabKind::Young {
-            return None;
-        }
-        #[cfg(feature = "stress-minor-gc")]
-        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
-        }
-        let capacity = vector.get(self).read_map(self, slot)?.value_slot_count();
-        let total = if capacity == 0 {
-            AllocToken::total_for(&[Object::layout_for()])
-        } else {
-            AllocToken::total_for(&[
-                FixedArray::<Dynamic>::layout_for(capacity),
-                Object::layout_for(),
-            ])
-        };
-        let token = self.try_allocate_token(total)?;
-        let heap = token.heap();
-        let map = vector.get(heap).read_map(heap, slot)?;
-        let empty = heap.known().empty_fixed_array.get(heap);
-        let slots = if capacity == 0 {
-            empty
-        } else {
-            token.allocate_raw::<FixedArray>(HoleArrayInit { len: capacity })
-        };
-        Some(token.allocate_raw::<Object>(ObjectRawInit {
-            map,
-            slots,
-            elements: empty,
-            length: 0,
-        }))
-    }
-
-    #[inline(always)]
-    pub fn try_new_empty_object_with_realm<'h>(
-        &'h mut self,
-        realm: Option<&Realm>,
-    ) -> Option<HeapRef<'h, Object>> {
-        if self.tlab.kind() != TlabKind::Young {
-            return None;
-        }
-        #[cfg(feature = "stress-minor-gc")]
-        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
-        }
-        let size = Object::layout_for().size().next_multiple_of(Tlab::ALIGN);
-        let raw = self.tlab.try_alloc(size)?.as_non_null();
-        let map = match realm {
-            Some(realm) => realm.object_initial_map.get(self),
-            None => self.known().object_initial_map.get(self),
-        };
-        let empty = self.known().empty_fixed_array.get(self);
-        let mut ptr = raw.cast::<Object>();
-        unsafe { ptr.as_mut() }.init_fields(self, map, empty, empty, 0);
-        let object = unsafe { HeapRef::from_non_null(ptr) };
-        self.init_object_metadata(object, TlabKind::Young);
-        Some(object)
-    }
-
-    #[inline]
-    pub fn new_number<'h>(&'h mut self, f: f64) -> Value<'h> {
-        if let Some(s) = Smi::from_f64(f) {
-            return s.into_value();
-        }
-        self.allocate::<Float>(f).erase()
-    }
-
-    pub fn new_array(
-        &mut self,
-        scope: &HandleScope<'_>,
-        values: HandleSlice<'_>,
-    ) -> HeapRef<'_, Object> {
-        let map = scope.handle(self.known().js_array_map.get(self));
-        self.new_array_with_map(scope, values, map)
-    }
-
-    pub fn new_array_with_map(
-        &mut self,
-        scope: &HandleScope<'_>,
-        values: HandleSlice<'_>,
-        map: Handle<'_, Map>,
-    ) -> HeapRef<'_, Object> {
-        let elements = if values.is_empty() {
-            self.known().empty_fixed_array.get_handle(self, scope)
-        } else {
-            self.allocate_handle::<FixedArray>(values, scope)
-        };
-        self.allocate_object(
-            scope,
-            ObjectSlotsInit {
-                map,
-                values: HandleSlice::EMPTY,
-                elements,
-                length: values.len(),
-            },
-        )
-    }
-
-    pub fn new_array_with_capacity(
-        &mut self,
-        scope: &HandleScope<'_>,
-        capacity: usize,
-    ) -> HeapRef<'_, Object> {
-        let map = scope.handle(self.known().js_array_map.get(self));
-        self.new_array_with_capacity_and_map(scope, capacity, map)
-    }
-
-    pub fn new_array_with_capacity_and_map(
-        &mut self,
-        scope: &HandleScope<'_>,
-        capacity: usize,
-        map: Handle<'_, Map>,
-    ) -> HeapRef<'_, Object> {
-        let elements = self.allocate_hole_array(capacity).as_handle(scope);
-        self.allocate_object(
-            scope,
-            ObjectSlotsInit {
-                map,
-                values: HandleSlice::EMPTY,
-                elements,
-                length: 0,
-            },
-        )
-    }
-
-    #[inline(always)]
-    pub fn try_new_array_with_capacity_with_realm<'h>(
-        &'h mut self,
-        capacity: usize,
-        realm: Option<&Realm>,
-    ) -> Option<HeapRef<'h, Object>> {
-        self.try_new_array_with_capacity_and_length_with_realm(capacity, 0, realm)
-    }
-
-    #[inline(always)]
-    pub fn try_new_array_with_capacity_and_length_with_realm<'h>(
-        &'h mut self,
-        capacity: usize,
-        length: usize,
-        realm: Option<&Realm>,
-    ) -> Option<HeapRef<'h, Object>> {
-        if self.tlab.kind() != TlabKind::Young {
-            return None;
-        }
-        #[cfg(feature = "stress-minor-gc")]
-        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
-        }
-        let total = if capacity == 0 {
-            AllocToken::total_for(&[Object::layout_for()])
-        } else {
-            AllocToken::total_for(&[
-                FixedArray::<Dynamic>::layout_for(capacity),
-                Object::layout_for(),
-            ])
-        };
-        let token = self.try_allocate_token(total)?;
-        let heap = token.heap();
-        let empty = heap.known().empty_fixed_array.get(heap);
-        let map = match realm {
-            Some(realm) if length == 0 => realm.array_map.get(heap),
-            Some(realm) => realm.holey_array_map.get(heap),
-            None if length == 0 => heap.known().js_array_map.get(heap),
-            None => heap.known().holey_array_map.get(heap),
-        };
-        let elements = if capacity == 0 {
-            empty
-        } else {
-            token.allocate_raw::<FixedArray>(HoleArrayInit { len: capacity })
-        };
-        Some(token.allocate_raw::<Object>(ObjectRawInit {
-            map,
-            slots: empty,
-            elements,
-            length,
-        }))
-    }
-
-    pub fn new_array_with_realm(
-        &mut self,
-        scope: &HandleScope<'_>,
-        values: HandleSlice<'_>,
-        realm: Option<&Realm>,
-    ) -> HeapRef<'_, Object> {
-        let elements = if values.is_empty() {
-            self.known().empty_fixed_array.get_handle(self, scope)
-        } else {
-            self.allocate_handle::<FixedArray>(values, scope)
-        };
-        let map = match realm {
-            Some(realm) => realm.array_map.get_handle(self, scope),
-            None => self.known().js_array_map.get_handle(self, scope),
-        };
-        self.allocate_object(
-            scope,
-            ObjectSlotsInit {
-                map,
-                values: HandleSlice::EMPTY,
-                elements,
-                length: values.len(),
-            },
-        )
-    }
-
-    pub fn new_array_with_capacity_with_realm(
-        &mut self,
-        scope: &HandleScope<'_>,
-        capacity: usize,
-        realm: Option<&Realm>,
-    ) -> HeapRef<'_, Object> {
-        let elements = self.allocate_hole_array(capacity).as_handle(scope);
-        let map = match realm {
-            Some(realm) => realm.array_map.get_handle(self, scope),
-            None => self.known().js_array_map.get_handle(self, scope),
-        };
-        self.allocate_object(
-            scope,
-            ObjectSlotsInit {
-                map,
-                values: HandleSlice::EMPTY,
-                elements,
-                length: 0,
-            },
-        )
-    }
-
-    #[inline(always)]
-    pub fn try_allocate_token(&mut self, total: Layout) -> Option<AllocToken<'_>> {
-        if self.tlab.kind() != TlabKind::Young {
-            return None;
-        }
-        #[cfg(feature = "stress-minor-gc")]
-        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
-        }
-        let size = total.size().next_multiple_of(Tlab::ALIGN);
-        let raw = self.tlab.try_alloc(size)?.as_non_null();
-        Some(unsafe { AllocToken::new(self, raw, total, TlabKind::Young) })
-    }
-
-    pub fn try_allocate_raw<'h, T: GcAllocRaw>(
-        &'h mut self,
-        config: T::RawInit<'_>,
-    ) -> Option<HeapRef<'h, T>> {
-        if self.tlab.kind() != TlabKind::Young {
-            return None;
-        }
-        #[cfg(feature = "stress-minor-gc")]
-        if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
-        }
-        let size = T::layout_for_raw(&config)
-            .size()
-            .next_multiple_of(Tlab::ALIGN);
-        let raw = self.tlab.try_alloc(size)?.as_non_null();
-        let mut ptr = raw.cast::<T>();
-        unsafe { ptr.as_mut() }.init_raw_fields(self, &config);
-        let object = unsafe { HeapRef::from_non_null(ptr) };
-        self.init_object_metadata(object, self.tlab.kind());
-        Some(object)
-    }
-
-    pub fn allocate_token(&mut self, total: Layout) -> AllocToken<'_> {
-        let layout =
-            Layout::from_size_align(total.size(), total.align().max(16)).expect("token layout");
-        let raw = self
-            .allocate_raw(layout)
-            .expect("heap allocation failed (out of memory)");
-        let kind = self.tlab.kind();
-        unsafe { AllocToken::new(self, raw, total, kind) }
-    }
-
-    pub fn allocate_token_enter_heap<R>(
-        &mut self,
-        total: Layout,
-        f: impl for<'h> FnOnce(&AllocToken<'_>, &'h Heap) -> R,
-    ) -> R {
-        let token = self.allocate_token(total);
-        f(&token, token.heap())
+        let heap: &'h Heap = self;
+        let first_ref = heap.init_at::<Direct<'h>, A, true>(ptr, first);
+        let b_init = second(heap, first_ref);
+        debug_assert_eq!(b_init.layout(), Layout::new::<B::Target>());
+        let b_ptr = unsafe { NonNull::new_unchecked(ptr.as_ptr().add(a_size)) };
+        heap.init_at::<Direct<'h>, B, true>(b_ptr, b_init)
     }
 }
 

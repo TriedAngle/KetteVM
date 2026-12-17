@@ -1,5 +1,6 @@
 use vm_core::{
-    Args, CallInfo, FixedByteArray, HostCtx, Smi, StringRef, Utf8String, Value, VmError, bail,
+    Args, CallInfo, FixedByteArray, FixedByteArrayInit, HostCtx, Smi, StringRef, Utf8String, Value,
+    VmError, bail,
 };
 
 fn byte_arg(heap: &vm_core::Heap, args: Args, index: usize) -> Option<u8> {
@@ -28,7 +29,7 @@ pub fn new<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Re
     };
     let bytes = vec![0u8; size];
     Ok(state.handle_scope(|scope| {
-        heap.allocate_handle::<FixedByteArray>(bytes.as_slice(), &scope)
+        heap.alloc_handle(&scope, FixedByteArrayInit(bytes.as_slice()))
             .get(heap)
             .erase()
     }))
@@ -44,7 +45,7 @@ pub fn from_text<'a>(
         bail!(heap, state, VmError::InvalidOperandType)
     };
     Ok(state.handle_scope(|scope| {
-        heap.allocate_handle::<FixedByteArray>(bytes.as_slice(), &scope)
+        heap.alloc_handle(&scope, FixedByteArrayInit(bytes.as_slice()))
             .get(heap)
             .erase()
     }))
@@ -100,7 +101,7 @@ pub fn slice<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::R
     }
     let copy = bytes.as_ref().as_slice()[start..end].to_vec();
     Ok(state.handle_scope(|scope| {
-        heap.allocate_handle::<FixedByteArray>(copy.as_slice(), &scope)
+        heap.alloc_handle(&scope, FixedByteArrayInit(copy.as_slice()))
             .get(heap)
             .erase()
     }))

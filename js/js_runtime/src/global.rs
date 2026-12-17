@@ -1,9 +1,9 @@
 //! ES 19: function properties of the global object (eval, isNaN).
 use crate::JSRuntime;
 use vm_core::{
-    Args, CallInfo, Convert, DenseString, Dynamic, Handle, HandleSlice, Heap, HostCtx, Object,
-    Result, Runtime, Smi, StringRef, ThreadState, VM, Value, VmError, WellKnown, bail,
-    eval_global_context, materialize::Materialize,
+    Args, CallInfo, Convert, DenseString, Dynamic, Float, Handle, HandleSlice, Heap, HostCtx,
+    Object, Result, Runtime, ScriptContextTable, Smi, StringRef, ThreadState, VM, Value, VmError,
+    WellKnown, bail, materialize::Materialize,
 };
 
 use crate::register_natives;
@@ -40,7 +40,7 @@ fn eval_runtime<'a>(
                 bail!(heap, state, VmError::InvalidDeclaration);
             }
         };
-        let context = eval_global_context(vm, heap, &scope);
+        let context = ScriptContextTable::eval_global_context(vm, heap, &scope);
         let closure = Materialize::closure_vm(
             vm,
             heap,
@@ -118,14 +118,14 @@ fn parse_float<'a>(
         let start = text.trim_start_index();
         // Longest leading StrDecimalLiteral; the rest is ignored.
         let Some(end) = text.decimal_prefix_end(start) else {
-            return Ok(heap.new_number(f64::NAN));
+            return Ok(Float::from_f64(heap, f64::NAN));
         };
         let bytes: Vec<u8> = (start..end).map(|i| text.code_unit(i) as u8).collect();
         let value = core::str::from_utf8(&bytes)
             .ok()
             .and_then(|prefix| prefix.parse::<f64>().ok())
             .unwrap_or(f64::NAN);
-        Ok(heap.new_number(value))
+        Ok(Float::from_f64(heap, value))
     })
 }
 
@@ -166,7 +166,7 @@ fn parse_int<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::
         } else if (2..=36).contains(&radix) {
             (radix, radix == 16)
         } else {
-            return Ok(heap.new_number(f64::NAN));
+            return Ok(Float::from_f64(heap, f64::NAN));
         };
         if strip_prefix
             && lo + 1 < text.len()
@@ -192,9 +192,9 @@ fn parse_int<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::
             lo += 1;
         }
         if lo == digits_start {
-            return Ok(heap.new_number(f64::NAN));
+            return Ok(Float::from_f64(heap, f64::NAN));
         }
-        Ok(heap.new_number(if negative { -value } else { value }))
+        Ok(Float::from_f64(heap, if negative { -value } else { value }))
     })
 }
 
@@ -304,5 +304,5 @@ fn performance_now<'a>(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64() * 1000.0)
         .unwrap_or(0.0);
-    Ok(ctx.heap.new_number(ms))
+    Ok(Float::from_f64(ctx.heap, ms))
 }

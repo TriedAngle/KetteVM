@@ -122,7 +122,7 @@ impl<'s> LoadFeedback<'s> {
                 slot,
             },
             Hit::Miss => {
-                let proto = identity.prototype.get(heap);
+                let proto = identity.prototype.get_acquire(heap);
                 let known = heap.known();
                 let own_only = !proto.is_strong_ptr()
                     || proto == known.null.get(heap)
@@ -306,7 +306,15 @@ fn next_prototype<'h>(
             .or_else(|| holder.primitive_prototype(heap)),
         None => holder.primitive_prototype(heap),
     };
-    primitive.or_else(|| Some(holder.as_heap_object()?.map(heap).prototype.get(heap)))
+    primitive.or_else(|| {
+        Some(
+            holder
+                .as_heap_object()?
+                .map(heap)
+                .prototype
+                .get_acquire(heap),
+        )
+    })
 }
 
 #[inline]

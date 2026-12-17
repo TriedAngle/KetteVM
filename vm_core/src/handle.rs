@@ -273,7 +273,8 @@ impl<'d> HandleScope<'d> {
     /// Root the current value of `slot`.
     #[inline(always)]
     pub fn handle_slot<T: Rootable>(&self, slot: &GcSlot<T>) -> Handle<'_, T> {
-        unsafe { self.allocate_raw::<T>(slot.raw()) }
+        let raw = RawValue::from_bits(slot.as_raw().load_atomic(Ordering::Relaxed));
+        unsafe { self.allocate_raw::<T>(raw) }
     }
 
     /// # Safety
@@ -507,7 +508,7 @@ impl RootRegistry {
         let mut cells = self.cells.lock().unwrap();
         cells.retain(|cell| Arc::strong_count(cell) > 1);
         for cell in cells.iter() {
-            visitor.visit_atomic(&cell.0);
+            visitor.visit(&cell.0);
         }
     }
 }

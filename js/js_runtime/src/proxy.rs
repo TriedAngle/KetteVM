@@ -2,8 +2,8 @@
 
 use crate::JSRuntime;
 use vm_core::{
-    Args, CallInfo, HandleSlice, HostCtx, Object, PropertyDescriptor, Smi, Value, VmError, bail,
-    proxy::Proxy,
+    Args, Array, CallInfo, FixedArrayInit, HostCtx, Object, ObjectInit, PropertyDescriptor, Smi,
+    Value, VmError, bail, proxy::Proxy,
 };
 
 use crate::register_natives;
@@ -69,15 +69,21 @@ fn proxy_revocable<'a>(
             .non_constructor_function_map
             .get_handle(heap, &scope);
         let target = Object::native_function(vm, heap, &scope, idx.proxy_revoke, 0, None, fn_map);
-        let bound_args =
-            scope.handle(heap.new_array(&scope, scope.stage(&[proxy.get(heap).erase()])));
+        let bound_args = scope.handle(Array::from_values(
+            heap,
+            &scope,
+            scope.stage(&[proxy.get(heap).erase()]),
+        ));
         let map = vm.known().bound_function_map.get_handle(heap, &scope);
-        let slots = scope.stage(&[
-            target.get(heap).erase(),
-            vm.known().undefined.get(heap).erase(),
-            bound_args.get(heap).erase(),
-        ]);
-        let bound = scope.handle(heap.new_object(&scope, map, slots));
+        let slots = heap.alloc_handle(
+            &scope,
+            FixedArrayInit::new(scope.stage(&[
+                target.get(heap).erase(),
+                vm.known().undefined.get(heap).erase(),
+                bound_args.get(heap).erase(),
+            ])),
+        );
+        let bound = heap.alloc_handle(&scope, ObjectInit::new(map).with_slots(slots));
         let prototype = vm
             .known()
             .function_prototype
@@ -108,9 +114,7 @@ fn proxy_revocable<'a>(
         let revoke = bound.get(heap).erase();
         let revoke = scope.handle(revoke);
         let map = vm.known().object_initial_map.get_handle(heap, &scope);
-        let obj = heap
-            .new_object(&scope, map, HandleSlice::EMPTY)
-            .as_handle(&scope);
+        let obj = heap.alloc_handle(&scope, ObjectInit::new(map));
         let proxy_name = known.strings.proxy.get_handle(heap, &scope);
         let _ = Object::define_own_property_ordinary(
             heap,

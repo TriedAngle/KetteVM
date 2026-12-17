@@ -149,7 +149,7 @@ impl<const STRIDE: usize> Ops<STRIDE> {
             "operand {I} of {:?} is not a signed operand",
             self.op
         );
-        let off = base::<STRIDE>() + I * STRIDE;
+        let off = Self::base() + I * STRIDE;
         unsafe {
             if STRIDE == 1 {
                 *self.ip.add(off) as i8 as i32
@@ -167,7 +167,7 @@ impl<const STRIDE: usize> Ops<STRIDE> {
             "operand {I} of {:?} is not an unsigned operand",
             self.op
         );
-        let off = base::<STRIDE>() + I * STRIDE;
+        let off = Self::base() + I * STRIDE;
         unsafe {
             if STRIDE == 1 {
                 *self.ip.add(off) as usize
@@ -176,11 +176,11 @@ impl<const STRIDE: usize> Ops<STRIDE> {
             }
         }
     }
-}
 
-#[inline(always)]
-pub const fn base<const STRIDE: usize>() -> usize {
-    if STRIDE == 2 { 2 } else { 1 }
+    #[inline(always)]
+    pub const fn base() -> usize {
+        if STRIDE == 2 { 2 } else { 1 }
+    }
 }
 
 /// The interpreter accumulator carried through dispatch.
@@ -573,13 +573,10 @@ impl<'s> Ctx<'s> {
         force_staged: bool,
         root: Args,
     ) -> Result<Value<'_>> {
-        if self.state.execute_depth() > 1 {
-            return self.call_native_nested(rt, callee, receiver, args, force_staged, root);
-        }
         let (vm, state) = (self.vm, self.state);
         let (f, leaf) = vm.native_entry(rt);
         let leaf = leaf && !force_staged;
-        if leaf {
+        let acc = if leaf {
             let stack = state.stack();
             let saved = stack.top();
             let bump = stack.rooting_top(root);
@@ -592,7 +589,7 @@ impl<'s> Ctx<'s> {
             if bump.is_some() {
                 stack.set_top(saved);
             }
-            v
+            Acc::from_result(v)
         } else {
             let scope = state.scope();
             let heap = self.heap_mut();
@@ -600,52 +597,31 @@ impl<'s> Ctx<'s> {
             let callee = callee.map(|callee| scope.handle(callee.get(heap)));
             let args = scope.stage_args(args);
             let nctx = HostCtx::new(vm, state.runtime(vm, heap), heap, state);
-            f(nctx, CallInfo::new(callee, receiver, None), args)
+            Acc::from_result(f(nctx, CallInfo::new(callee, receiver, None), args))
+        };
+        if state.execute_depth() > 1 && state.park_requested() {
+            return self.park_after_native(acc);
+        }
+        if acc.is_exception() {
+            Err(Thrown)
+        } else {
+            Ok(acc.get(self.heap))
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn call_native_nested(
-        &mut self,
-        rt: NativeIndex,
-        callee: Option<Handle<'_, Dynamic>>,
-        receiver: Handle<'_, Dynamic>,
-        args: Args,
-        force_staged: bool,
-        root: Args,
-    ) -> Result<Value<'_>> {
-        let (vm, state) = (self.vm, self.state);
-        let (f, leaf) = vm.native_entry(rt);
-        let leaf = leaf && !force_staged;
+    fn park_after_native(&mut self, acc: Acc) -> Result<Value<'_>> {
+        let state = self.state;
         let scope = state.scope();
-        let heap = &mut *self.heap;
-        let v = if leaf {
-            let stack = state.stack();
-            let saved = stack.top();
-            let bump = stack.rooting_top(root);
-            if let Some(top) = bump {
-                stack.set_top(top);
-            }
-            let runtime = state.runtime(vm, heap);
-            let nctx = HostCtx::new(vm, runtime, heap, state);
-            let v =
-                f(nctx, CallInfo::new(callee, receiver, None), args).map(|val| scope.handle(val));
-            if bump.is_some() {
-                stack.set_top(saved);
-            }
-            v
-        } else {
-            let receiver = scope.handle(receiver.get(heap));
-            let callee = callee.map(|callee| scope.handle(callee.get(heap)));
-            let args = scope.stage_args(args);
-            let nctx = HostCtx::new(vm, state.runtime(vm, heap), heap, state);
-            f(nctx, CallInfo::new(callee, receiver, None), args).map(|val| scope.handle(val))
-        };
+        let rooted = (!acc.is_exception()).then(|| scope.handle(acc.get(self.heap)));
         if let Some(request) = state.take_park_request() {
-            state.pin_park(heap, request);
+            state.pin_park(self.heap, request);
         }
-        v.map(|rooted| rooted.get(heap))
+        match rooted {
+            Some(r) => Ok(r.get(self.heap)),
+            None => Err(Thrown),
+        }
     }
 
     #[inline(always)]
@@ -660,35 +636,37 @@ pub enum Unwind<'h> {
     Escaped,
 }
 
-#[cold]
-#[inline(never)]
-pub fn unwind<'h>(ctx: &'h Ctx<'_>, fault_pc: usize) -> Unwind<'h> {
-    let heap = ctx.heap();
-    let mut pc = fault_pc;
-    loop {
-        let base = ctx.frame_base();
-        let handled = if ctx.state().termination().is_some() {
-            None
-        } else {
-            ctx.stack()
-                .frame_header(base)
-                .callable(heap)
-                .callable_info(heap)
-                .and_then(|info| info.handlers.get(heap))
-                .and_then(|handlers| handlers.lookup(pc))
-        };
-        if let Some(handler_pc) = handled {
-            let ex = ctx
-                .state()
-                .take_pending_exception_value(heap)
-                .expect("pending exception must be set while unwinding");
-            return Unwind::Caught { pc: handler_pc, ex };
+impl<'h> Unwind<'h> {
+    #[cold]
+    #[inline(never)]
+    pub fn from_fault(ctx: &'h Ctx<'_>, fault_pc: usize) -> Self {
+        let heap = ctx.heap();
+        let mut pc = fault_pc;
+        loop {
+            let base = ctx.frame_base();
+            let handled = if ctx.state().termination().is_some() {
+                None
+            } else {
+                ctx.stack()
+                    .frame_header(base)
+                    .callable(heap)
+                    .callable_info(heap)
+                    .and_then(|info| info.handlers.get(heap))
+                    .and_then(|handlers| handlers.lookup(pc))
+            };
+            if let Some(handler_pc) = handled {
+                let ex = ctx
+                    .state()
+                    .take_pending_exception_value(heap)
+                    .expect("pending exception must be set while unwinding");
+                return Unwind::Caught { pc: handler_pc, ex };
+            }
+            if base == ctx.base_anchor() {
+                return Unwind::Escaped;
+            }
+            let (caller, _crossed) = ctx.stack().pop_frame(base);
+            ctx.set_frame_base(caller.base);
+            pc = caller.handler_pc();
         }
-        if base == ctx.base_anchor() {
-            return Unwind::Escaped;
-        }
-        let (caller, _crossed) = ctx.stack().pop_frame(base);
-        ctx.set_frame_base(caller.base);
-        pc = caller.handler_pc();
     }
 }

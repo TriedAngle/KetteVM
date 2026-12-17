@@ -1,12 +1,11 @@
 use crate::ffi::callback::CallbackCtx;
-use crate::ffi::memory;
 use crate::ffi::{
-    FfiError, FfiResult, FfiState, ParamKind, ParamPlan, TypeId, TypeKind, param_kind,
+    CallPlan, FfiError, FfiMemory, FfiResult, FfiState, ParamKind, ParamPlan, TypeId, TypeKind,
 };
 use crate::{
     Args, Atom, CValue, CValueFlags, CValueInit, Convert, DenseString, Dynamic, ErasedRuntimeState,
-    FixedByteArray, Float, ForeignLibrary, Handle, HandleScope, Heap, HeapRef, Smi, StringRef,
-    ThreadState, TypeInfo, Utf8String, VM, Value,
+    FixedByteArray, Float, FloatInit, ForeignLibrary, Handle, HandleScope, Heap, HeapRef, Smi,
+    StringRef, ThreadState, TypeInfo, Utf8String, VM, Value,
 };
 use libffi::middle::{Arg, CodePtr, Ret};
 
@@ -307,7 +306,7 @@ impl FfiState {
                 if Smi::in_range(value) {
                     Smi::new(value).into_value()
                 } else {
-                    heap.allocate_handle::<Float>(value as f64, scope)
+                    heap.alloc_handle(scope, FloatInit(value as f64))
                         .get(heap)
                         .erase()
                 }
@@ -319,22 +318,18 @@ impl FfiState {
                 if value <= Smi::MAX as u64 {
                     Smi::new(value as i64).into_value()
                 } else {
-                    heap.allocate_handle::<Float>(value as f64, scope)
+                    heap.alloc_handle(scope, FloatInit(value as f64))
                         .get(heap)
                         .erase()
                 }
             }
             TypeKind::F32 => {
                 let value = f32::from_ne_bytes(bytes[..4].try_into().unwrap()) as f64;
-                heap.allocate_handle::<Float>(value, scope)
-                    .get(heap)
-                    .erase()
+                heap.alloc_handle(scope, FloatInit(value)).get(heap).erase()
             }
             TypeKind::F64 => {
                 let value = f64::from_ne_bytes(bytes[..8].try_into().unwrap());
-                heap.allocate_handle::<Float>(value, scope)
-                    .get(heap)
-                    .erase()
+                heap.alloc_handle(scope, FloatInit(value)).get(heap).erase()
             }
             TypeKind::Pointer => {
                 let width = core::mem::size_of::<usize>();
@@ -350,7 +345,8 @@ impl FfiState {
                 } else {
                     let map = pointee.value_map(heap).map(|map| scope.handle(map));
                     let pointee = scope.handle(pointee);
-                    let value = heap.allocate_handle::<CValue>(
+                    let value = heap.alloc_handle(
+                        scope,
                         CValueInit {
                             ty: pointee,
                             map,
@@ -360,7 +356,6 @@ impl FfiState {
                             library: None,
                             callable: None,
                         },
-                        scope,
                     );
                     if let Some(library) = library {
                         value.get(heap).set_library(heap, library.get(heap));
@@ -373,7 +368,7 @@ impl FfiState {
                     .value(heap, scope, ty)
                     .expect("C FFI aggregate result allocation");
                 let base = value.get(heap).base(heap).expect("C value backing");
-                memory::copy_in(base, &bytes[..size]);
+                FfiMemory::copy_in(base, &bytes[..size]);
                 value.get(heap).erase()
             }
             TypeKind::Function => heap.known().undefined.get(heap).erase(),
@@ -465,7 +460,7 @@ impl FfiState {
         }
         let base = value.get(heap).base(heap)?;
         let mut slot = CallSlot::new(size.max(8));
-        memory::copy_out_at(base, offset, &mut slot.bytes_mut()[..size]);
+        FfiMemory::copy_out_at(base, offset, &mut slot.bytes_mut()[..size]);
         Ok(ValueRead::Raw(RawValue { slot, ty }))
     }
 
@@ -498,7 +493,7 @@ impl FfiState {
                 None,
             );
         }
-        encode_value(heap, ty, guest, out)
+        CallPlan::encode_value(heap, ty, guest, out)
     }
 
     pub fn value_write(
@@ -513,7 +508,7 @@ impl FfiState {
         let size = ty.size();
         let mut slot = CallSlot::new(size.max(8));
         self.encode_value(heap, ty, guest, slot.bytes_mut())?;
-        memory::copy_in_at(base, offset, &slot.bytes()[..size]);
+        FfiMemory::copy_in_at(base, offset, &slot.bytes()[..size]);
         Ok(())
     }
 }
@@ -538,7 +533,7 @@ impl FfiState {
             )
             .ok_or(FfiError::AddressOverflow)? as *const u8;
         let mut slot = CallSlot::new(size.max(8));
-        memory::copy_out_at(address, 0, &mut slot.bytes_mut()[..size]);
+        FfiMemory::copy_out_at(address, 0, &mut slot.bytes_mut()[..size]);
         Ok(RawValue {
             slot,
             ty: scope.handle(element),
@@ -565,7 +560,7 @@ impl FfiState {
             .ok_or(FfiError::AddressOverflow)? as *mut u8;
         let mut slot = CallSlot::new(size.max(8));
         self.encode_value(heap, element, guest, slot.bytes_mut())?;
-        memory::copy_in_at(address, 0, &slot.bytes()[..size]);
+        FfiMemory::copy_in_at(address, 0, &slot.bytes()[..size]);
         Ok(())
     }
 }
@@ -604,9 +599,9 @@ fn decode_utf8<'h>(heap: &'h mut Heap, scope: &HandleScope<'_>, address: *const 
     if address.is_null() {
         return heap.known().null.get(heap).erase();
     }
-    let len = memory::c_str_len(address);
+    let len = FfiMemory::c_str_len(address);
     let mut bytes = vec![0u8; len];
-    memory::copy_out(address, &mut bytes);
+    FfiMemory::copy_out(address, &mut bytes);
     match Utf8String::from_bytes(heap, scope, &bytes) {
         Some(value) => value.get(heap).erase(),
         None => {
@@ -620,11 +615,11 @@ fn decode_utf16<'h>(heap: &'h mut Heap, scope: &HandleScope<'_>, address: *const
     if address.is_null() {
         return heap.known().null.get(heap).erase();
     }
-    let len = memory::c_wstr_len(address);
+    let len = FfiMemory::c_wstr_len(address);
     let mut units = vec![0u16; len];
     for (index, unit) in units.iter_mut().enumerate() {
         let mut bytes = [0u8; 2];
-        memory::copy_out_at(address, index * 2, &mut bytes);
+        FfiMemory::copy_out_at(address, index * 2, &mut bytes);
         *unit = u16::from_ne_bytes(bytes);
     }
     DenseString::from_units(heap, scope, &units)
@@ -799,33 +794,35 @@ fn utf16_argument(
     Ok(scratch.push_utf16(units) as *mut u8)
 }
 
-/// Encode `guest` as `ty` into `out` (the write path: no call buffer).
-pub fn encode_value(
-    heap: &Heap,
-    ty: HeapRef<'_, TypeInfo>,
-    guest: Value<'_>,
-    out: &mut [u8],
-) -> FfiResult<()> {
-    match param_kind(heap, ty)? {
-        ParamKind::Aggregate { .. } => {
-            let buffer = guest
-                .get_as::<CValue>(heap)
-                .ok_or(FfiError::InvalidArgument("expected a C buffer"))?;
-            let found = buffer.c_type(heap);
-            if !found.ptr_eq(ty) {
-                return Err(FfiError::MismatchedType {
-                    expected: ty.id(),
-                    found: found.id(),
-                });
+impl CallPlan {
+    /// Encode `guest` as `ty` into `out` (the write path: no call buffer).
+    pub fn encode_value(
+        heap: &Heap,
+        ty: HeapRef<'_, TypeInfo>,
+        guest: Value<'_>,
+        out: &mut [u8],
+    ) -> FfiResult<()> {
+        match Self::param_kind(heap, ty)? {
+            ParamKind::Aggregate { .. } => {
+                let buffer = guest
+                    .get_as::<CValue>(heap)
+                    .ok_or(FfiError::InvalidArgument("expected a C buffer"))?;
+                let found = buffer.c_type(heap);
+                if !found.ptr_eq(ty) {
+                    return Err(FfiError::MismatchedType {
+                        expected: ty.id(),
+                        found: found.id(),
+                    });
+                }
+                let base = buffer.base(heap)?;
+                let size = ty.size();
+                // Safety: `out` is at least `size` bytes and `base` is live.
+                unsafe { core::ptr::copy_nonoverlapping(base, out.as_mut_ptr(), size) };
             }
-            let base = buffer.base(heap)?;
-            let size = ty.size();
-            // Safety: `out` is at least `size` bytes and `base` is live.
-            unsafe { core::ptr::copy_nonoverlapping(base, out.as_mut_ptr(), size) };
+            kind => encode_scalar(kind, guest, heap, out, None)?,
         }
-        kind => encode_scalar(kind, guest, heap, out, None)?,
+        Ok(())
     }
-    Ok(())
 }
 
 fn enum_to_int(heap: &Heap, ty: HeapRef<'_, TypeInfo>, value: Value<'_>) -> FfiResult<i64> {

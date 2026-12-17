@@ -2,11 +2,11 @@
 use crate::JSRuntime;
 use js_compiler::native::NativeIds;
 use vm_core::{
-    Args, ArgumentsCreate, CallInfo, ContextObject, Convert, DenseString, Dynamic, Errors,
-    FixedArray, Handle, HandleScope, HandleSlice, Heap, HeapRef, Hit, HostCtx, Key, LanguageMode,
-    Lookup, LookupMode, Name, Object, PartialDescriptor, PropertyDescriptor, Result, Runtime,
-    SlotName, Smi, StoreSemantics, StringData, StringOwn, Symbol, ThreadState, VM, Value, VmError,
-    bail, extend_lifetime, frame_context_value, info_is_immutable, info_is_lexical, intrinsics,
+    Args, ArgumentsCreate, BindingMode, CallInfo, ContextObject, Convert, DenseString, Dynamic,
+    Errors, FixedArray, FixedArrayInit, Handle, HandleScope, Heap, HeapRef, Hit, HostCtx, Key,
+    LanguageMode, Lookup, LookupMode, Name, Object, ObjectInit, PartialDescriptor,
+    PropertyDescriptor, Result, Runtime, SlotName, Smi, StoreSemantics, StringData, StringOwn,
+    Symbol, SymbolInit, ThreadState, VM, Value, VmCore, VmError, bail, extend_lifetime,
     materialize::Materialize,
 };
 
@@ -44,7 +44,7 @@ register_natives! {
     resolve_direct_eval,
     store_repl_global_init,
     validate_eval_declarations,
-    declare_globals -> intrinsics::declare_globals,
+    declare_globals -> VmCore::declare_globals,
     throw_const_assign -> throw_const_assign_error,
     create_arguments,
     super_get_property,
@@ -279,7 +279,7 @@ fn create_private_name<'a>(
     Ok(state.handle_scope(|scope| {
         let description = args.get(heap, 1);
         let description = scope.cast::<DenseString>(heap, description);
-        Symbol::new(heap, &scope, description).get(heap).erase()
+        heap.alloc(SymbolInit { description }).erase()
     }))
 }
 
@@ -450,7 +450,7 @@ fn dynamic_lookup_frame<'s>(
     scope: &'s HandleScope<'_>,
     name: Handle<'_, Dynamic>,
 ) -> Result<Option<DynamicBinding<'s>>> {
-    let Some(context) = frame_context_value(state, heap) else {
+    let Some(context) = state.current_context(heap) else {
         unreachable!("no active frame");
     };
     let Some(mut context) = context.get_as::<ContextObject>(heap) else {
@@ -1030,7 +1030,7 @@ fn store_dynamic_name<'a>(
             .expect("a bytecode frame's callable must have callable info");
         let mode = info.mode();
 
-        let Some(context) = frame_context_value(state, heap) else {
+        let Some(context) = state.current_context(heap) else {
             unreachable!("no active frame");
         };
         let Some(mut context) = context.get_as::<ContextObject>(heap) else {
@@ -1048,7 +1048,7 @@ fn store_dynamic_name<'a>(
                 if slot.get(heap) == heap.known().the_hole.get(heap).erase() {
                     bail!(heap, state, VmError::UninitializedVariable);
                 }
-                if info_is_immutable(info) {
+                if BindingMode::from_info(info).is_immutable() {
                     bail!(heap, state, VmError::ConstAssign);
                 }
                 ctx.slots.get(heap).set(heap, i, value.get(heap));
@@ -1079,7 +1079,7 @@ fn store_dynamic_name<'a>(
             if slot.get(heap) == heap.known().the_hole.get(heap).erase() {
                 bail!(heap, state, VmError::UninitializedVariable);
             }
-            if info_is_immutable(found.info) {
+            if BindingMode::from_info(found.info).is_immutable() {
                 bail!(heap, state, VmError::ConstAssign);
             }
             ctx.slots
@@ -1172,7 +1172,7 @@ fn resolve_direct_eval<'a>(
         }
     };
     state.handle_scope(|scope| {
-        let Some(context) = frame_context_value(state, heap) else {
+        let Some(context) = state.current_context(heap) else {
             unreachable!("no active frame");
         };
         let Some(context) = scope.cast::<ContextObject>(heap, context) else {
@@ -1202,7 +1202,7 @@ fn validate_eval_binding<'s>(
     name: Handle<'_, Dynamic>,
     is_function: bool,
 ) -> Result<Handle<'s, ContextObject>> {
-    let Some(context) = frame_context_value(state, heap) else {
+    let Some(context) = state.current_context(heap) else {
         unreachable!("no active frame");
     };
     let Some(mut context) = context.get_as::<ContextObject>(heap) else {
@@ -1211,7 +1211,7 @@ fn validate_eval_binding<'s>(
     loop {
         let scope_info = context.scope_info.get(heap);
         if let Some((_, info)) = scope_info.context_slot_index(heap, name.get(heap))
-            && info_is_lexical(info)
+            && BindingMode::from_info(info).is_lexical()
         {
             bail!(heap, state, VmError::InvalidDeclaration);
         }
@@ -1232,7 +1232,7 @@ fn validate_eval_binding<'s>(
         .get(heap)
         .context_slot_index(heap, name.get(heap))
     {
-        if info_is_lexical(info) {
+        if BindingMode::from_info(info).is_lexical() {
             bail!(heap, state, VmError::InvalidDeclaration);
         }
         return Ok(context);
@@ -1253,10 +1253,10 @@ fn validate_eval_binding<'s>(
             bail!(heap, state, VmError::InvalidDeclaration);
         }
         if is_function {
-            if !intrinsics::can_declare_global_function(heap, scope, name) {
+            if !VmCore::can_declare_global_function(heap, scope, name) {
                 bail!(heap, state, VmError::InvalidGlobalDeclaration);
             }
-        } else if !intrinsics::can_declare_global_var(heap, scope, name) {
+        } else if !VmCore::can_declare_global_var(heap, scope, name) {
             bail!(heap, state, VmError::InvalidGlobalDeclaration);
         }
     }
@@ -1279,7 +1279,7 @@ fn declare_eval_binding<'a>(
             .get(heap)
             .context_slot_index(heap, name.get(heap))
         {
-            if info_is_lexical(info) {
+            if BindingMode::from_info(info).is_lexical() {
                 bail!(heap, state, VmError::InvalidDeclaration);
             }
             if let Some(value) = value {
@@ -1312,9 +1312,9 @@ fn declare_eval_binding<'a>(
 
         if ctx.scope_info.get(heap).is_script_context() {
             let defined = if let Some(value) = value {
-                intrinsics::create_global_function_binding(heap, &scope, name, value, true)
+                VmCore::create_global_function_binding(heap, &scope, name, value, true)
             } else {
-                intrinsics::create_global_var_binding(heap, &scope, name, true)
+                VmCore::create_global_var_binding(heap, &scope, name, true)
             };
             if !defined {
                 bail!(heap, state, VmError::InvalidGlobalDeclaration);
@@ -1326,9 +1326,7 @@ fn declare_eval_binding<'a>(
             Some(extension) => extension.as_handle(&scope),
             None => {
                 let map = vm.known().object_initial_map.get_handle(heap, &scope);
-                let extension = heap
-                    .new_object(&scope, map, HandleSlice::EMPTY)
-                    .as_handle(&scope);
+                let extension = heap.alloc_handle(&scope, ObjectInit::new(map));
                 let ctx = context.get(heap);
                 ctx.extension.set(heap, ctx, Some(extension.get(heap)));
                 extension
@@ -1369,8 +1367,7 @@ fn validate_eval_declarations<'a>(
         let Some(meta) = scope.cast::<FixedArray>(heap, declarations.get(heap)) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
-        let Some((vars, funcs, _)) =
-            intrinsics::read_global_declarations(heap, &scope, meta.get(heap))
+        let Some((vars, funcs, _)) = VmCore::read_global_declarations(heap, &scope, meta.get(heap))
         else {
             bail!(heap, state, VmError::InvalidGlobalDeclarations);
         };
@@ -1453,7 +1450,7 @@ fn create_arguments<'a>(
                 }
                 i += 2;
             }
-            Some(heap.allocate_handle::<FixedArray>(scope.stage_handles(&entries), &scope))
+            Some(heap.alloc_handle(&scope, FixedArrayInit::new(scope.stage_handles(&entries))))
         } else {
             None
         };

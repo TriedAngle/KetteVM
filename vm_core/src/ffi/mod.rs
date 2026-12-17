@@ -9,13 +9,14 @@ mod ty;
 mod values;
 
 pub use call::{CallSlot, ValueRead};
-pub use callback::callback;
 pub use error::{FfiError, FfiResult};
+pub use memory::FfiMemory;
+pub use platform::FfiPlatform;
 pub use ty::{Abi, TypeError, TypeId, TypeKind, TypeRegistry};
 
 use crate::{
-    AccessorInfo, AccessorInfoInit, CValue, DenseString, EdgeVisitable, FixedArray, GcSlot, Handle,
-    HandleScope, Heap, HeapRef, Map, MapInit, MapKind, NativeIndex, Object, SharedVM, SlotFlags,
+    AccessorInfoInit, CValue, DenseString, EdgeVisitable, FixedArray, FixedArrayInit, GcSlot,
+    Handle, HandleScope, Heap, HeapRef, MapInit, MapKind, NativeIndex, Object, SharedVM, SlotFlags,
     Smi, TypeFlags, TypeInfo, TypeInfoInit, VM, Visitor,
 };
 use libffi::middle::{Cif, Type};
@@ -154,7 +155,8 @@ impl FfiState {
         for index in 0..TypeKind::BUILTIN_COUNT {
             let kind = TypeKind::from_u8(index as u8);
             let (size, align) = kind.builtin_layout();
-            let ty = heap.allocate_handle::<TypeInfo>(
+            let ty = heap.alloc_handle(
+                scope,
                 TypeInfoInit {
                     kind,
                     id: TypeId::from_i64(index as i64),
@@ -170,7 +172,6 @@ impl FfiState {
                     result: None,
                     cif: 0,
                 },
-                scope,
             );
             heap.known()
                 .ffi_types
@@ -237,15 +238,15 @@ impl FfiState {
                     field_ty.get(heap).erase(),
                 ];
                 let staged = scope.stage(&values);
-                heap.allocate_handle::<FixedArray>(staged, scope)
+                heap.alloc_handle(scope, FixedArrayInit::new(staged))
             };
-            let info = heap.allocate_handle::<AccessorInfo>(
+            let info = heap.alloc_handle(
+                scope,
                 AccessorInfoInit {
                     getter: Some(getter),
                     setter: Some(setter),
                     data: Some(data.erase()),
                 },
-                scope,
             );
             descriptors.push((
                 slot_name,
@@ -259,15 +260,15 @@ impl FfiState {
 
         let prototype = {
             let map = heap.known().c_value_map.get(heap);
-            scope.handle(map.prototype.get(heap))
+            scope.handle(map.prototype.get_acquire(heap))
         };
-        let map = heap.allocate_handle::<Map>(
+        let map = heap.alloc_handle(
+            scope,
             MapInit::for_type::<CValue>(
                 MapKind::OBJECT_SUBTYPE.union(MapKind::EXTENDABLE),
                 &descriptors,
                 prototype,
             ),
-            scope,
         );
         ty.get(heap).set_value_map(heap, map.get(heap));
     }
@@ -367,7 +368,7 @@ impl CallPlan {
         for param in params {
             let ty = param.get(heap);
             lowered.push(lower(heap, ty)?);
-            let kind = param_kind(heap, ty)?;
+            let kind = CallPlan::param_kind(heap, ty)?;
             let slot = match kind {
                 ParamKind::Aggregate(_) => 0,
                 _ => {
@@ -401,25 +402,58 @@ impl CallPlan {
     }
 }
 
-/// Build the cif of a function type, lowering its parameters and result.
-pub fn cif_for_signature(heap: &Heap, signature: HeapRef<'_, TypeInfo>) -> FfiResult<Cif> {
-    let params = signature
-        .params(heap)
-        .ok_or(FfiError::NotAFunction(signature.id()))?;
-    let mut lowered = Vec::with_capacity(params.len());
-    for index in 0..params.len() {
-        lowered.push(lower(heap, params.at(heap, index))?);
+impl CallPlan {
+    /// Build the cif of a function type, lowering its parameters and result.
+    pub fn cif_for_signature(heap: &Heap, signature: HeapRef<'_, TypeInfo>) -> FfiResult<Cif> {
+        let params = signature
+            .params(heap)
+            .ok_or(FfiError::NotAFunction(signature.id()))?;
+        let mut lowered = Vec::with_capacity(params.len());
+        for index in 0..params.len() {
+            lowered.push(lower(heap, params.at(heap, index))?);
+        }
+        let result = signature
+            .result(heap)
+            .ok_or(FfiError::NotAFunction(signature.id()))?;
+        let lowered_result = if result.kind() == TypeKind::Void {
+            Type::void()
+        } else {
+            lower(heap, result)?
+        };
+        let variadic = signature.is_variadic();
+        Ok(build_cif(lowered, params.len(), lowered_result, variadic))
     }
-    let result = signature
-        .result(heap)
-        .ok_or(FfiError::NotAFunction(signature.id()))?;
-    let lowered_result = if result.kind() == TypeKind::Void {
-        Type::void()
-    } else {
-        lower(heap, result)?
-    };
-    let variadic = signature.is_variadic();
-    Ok(build_cif(lowered, params.len(), lowered_result, variadic))
+
+    /// Whether a call to this function type can invoke guest code (a callback
+    /// passed directly or inside a pointer/aggregate). Variadic signatures are
+    /// conservatively reentrant.
+    pub fn signature_may_reenter(heap: &Heap, signature: HeapRef<'_, TypeInfo>) -> bool {
+        if signature.is_variadic() {
+            return true;
+        }
+        let Some(params) = signature.params(heap) else {
+            return true;
+        };
+        (0..params.len()).any(|index| type_has_function(heap, params.at(heap, index)))
+    }
+
+    pub fn param_kind(heap: &Heap, ty: HeapRef<'_, TypeInfo>) -> FfiResult<ParamKind> {
+        Ok(match ty.kind() {
+            TypeKind::Pointer => {
+                let pointee = ty.pointee(heap).ok_or(FfiError::UnsupportedType(ty.id()))?;
+                match pointee.kind() {
+                    TypeKind::Char => ParamKind::CharPointer,
+                    TypeKind::Char16 => ParamKind::Char16Pointer,
+                    TypeKind::Void => ParamKind::PointerAny,
+                    _ => ParamKind::PointerTo(pointee.id()),
+                }
+            }
+            TypeKind::Struct | TypeKind::Union | TypeKind::Array => ParamKind::Aggregate(ty.id()),
+            TypeKind::Enum => ParamKind::Enum(ty.id()),
+            TypeKind::Void | TypeKind::Function => return Err(FfiError::UnsupportedType(ty.id())),
+            kind => ParamKind::Scalar(kind),
+        })
+    }
 }
 
 /// Build the cif for a lowered signature.
@@ -429,19 +463,6 @@ fn build_cif(lowered: Vec<Type>, fixed: usize, result: Type, variadic: bool) -> 
     } else {
         Cif::new(lowered, result)
     }
-}
-
-/// Whether a call to this function type can invoke guest code (a callback
-/// passed directly or inside a pointer/aggregate). Variadic signatures are
-/// conservatively reentrant.
-pub fn signature_may_reenter(heap: &Heap, signature: HeapRef<'_, TypeInfo>) -> bool {
-    if signature.is_variadic() {
-        return true;
-    }
-    let Some(params) = signature.params(heap) else {
-        return true;
-    };
-    (0..params.len()).any(|index| type_has_function(heap, params.at(heap, index)))
 }
 
 fn type_has_function(heap: &Heap, ty: HeapRef<'_, TypeInfo>) -> bool {
@@ -458,24 +479,6 @@ fn type_has_function(heap: &Heap, ty: HeapRef<'_, TypeInfo>) -> bool {
             .any(|(_, field)| type_has_function(heap, field)),
         _ => false,
     }
-}
-
-pub fn param_kind(heap: &Heap, ty: HeapRef<'_, TypeInfo>) -> FfiResult<ParamKind> {
-    Ok(match ty.kind() {
-        TypeKind::Pointer => {
-            let pointee = ty.pointee(heap).ok_or(FfiError::UnsupportedType(ty.id()))?;
-            match pointee.kind() {
-                TypeKind::Char => ParamKind::CharPointer,
-                TypeKind::Char16 => ParamKind::Char16Pointer,
-                TypeKind::Void => ParamKind::PointerAny,
-                _ => ParamKind::PointerTo(pointee.id()),
-            }
-        }
-        TypeKind::Struct | TypeKind::Union | TypeKind::Array => ParamKind::Aggregate(ty.id()),
-        TypeKind::Enum => ParamKind::Enum(ty.id()),
-        TypeKind::Void | TypeKind::Function => return Err(FfiError::UnsupportedType(ty.id())),
-        kind => ParamKind::Scalar(kind),
-    })
 }
 
 fn lower(heap: &Heap, ty: HeapRef<'_, TypeInfo>) -> FfiResult<Type> {

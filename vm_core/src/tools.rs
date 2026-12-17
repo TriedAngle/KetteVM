@@ -4,10 +4,10 @@ use bytecode::{FunctionId, SourceMode, disassemble, disassemble_function};
 
 use crate::materialize::Materialize;
 use crate::{
-    Args, CallInfo, CallableInfoObject, Dynamic, Errors, FixedArray, Handle, HandleScope,
-    HandleSlice, Heap, HostCtx, Map, MapInit, MapKind, Object, RawCell, RawValue, Result,
-    SetupError, SlotFlags, Smi, SourceFunction, SourceUnit, StringInterner, StringRef, ThreadState,
-    Thrown, VM, Value, VmError, WeakFixedArray, eval_global_context, ic, ic::handler_kind_name,
+    Args, Array, CallInfo, CallableInfoObject, Dynamic, Errors, FixedArray, Handle, HandleScope,
+    HandleSlice, Heap, HostCtx, InlineCache, MapInit, MapKind, Object, ObjectInit, RawCell,
+    RawValue, Result, ScriptContextTable, SetupError, SlotFlags, Smi, SourceFunction, SourceUnit,
+    StringInterner, StringRef, ThreadState, Thrown, VM, Value, VmError, WeakFixedArray, ic,
 };
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -17,17 +17,15 @@ pub enum Termination {
 
 pub struct KetteTools;
 
-/// Stop the current execution: cancel live executions and mark the VM as
-/// shut down. `os.exit` layers its exit status on top of this.
-pub fn request_shutdown(vm: &VM, heap: &mut Heap, state: &ThreadState) -> Thrown {
-    heap.cancel_executions(&|| {});
-    vm.note_shutdown();
-    state.set_termination(Termination::Shutdown);
-    state.set_pending_exception(vm.known().undefined.get(heap));
-    Thrown
-}
-
 impl KetteTools {
+    /// Cancel live executions and mark the VM shut down.
+    pub fn request_shutdown(vm: &VM, heap: &mut Heap, state: &ThreadState) -> Thrown {
+        heap.cancel_executions(&|| {});
+        vm.note_shutdown();
+        state.set_termination(Termination::Shutdown);
+        state.set_pending_exception(vm.known().undefined.get(heap));
+        Thrown
+    }
     pub fn force_minor_gc<'h>(
         ctx: HostCtx<'h>,
         _call: CallInfo<'_>,
@@ -52,7 +50,7 @@ impl KetteTools {
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
-        Err(request_shutdown(vm, heap, state))
+        Err(Self::request_shutdown(vm, heap, state))
     }
 
     /// Indirect eval: compile `source` as `language` in a fresh lexical
@@ -343,10 +341,10 @@ impl KetteTools {
                         kind.get(heap).erase(),
                     ];
                     let staged = scope.stage(&values);
-                    targets.push(scope.handle(heap.new_array(&scope, staged)));
+                    targets.push(scope.handle(Array::from_values(heap, &scope, staged)));
                 }
                 let staged = scope.stage_handles(&targets);
-                let targets = scope.handle(heap.new_array(&scope, staged));
+                let targets = scope.handle(Array::from_values(heap, &scope, staged));
                 let values = [
                     state_text.get(heap).erase(),
                     unit_text.get(heap).erase(),
@@ -354,12 +352,13 @@ impl KetteTools {
                     targets.get(heap).erase(),
                 ];
                 let staged = scope.stage(&values);
-                heap.new_array(&scope, staged).erase()
+                Array::from_values(heap, &scope, staged).erase()
             }
             None => {
                 let state_text = vm.interner().intern_str(heap, &scope, "missing");
                 let empty = vm.interner().intern_str(heap, &scope, "");
-                let targets = scope.handle(heap.new_array(&scope, HandleSlice::EMPTY));
+                let array_map = heap.known().js_array_map.get_handle(heap, &scope);
+                let targets = heap.alloc_handle(&scope, ObjectInit::new(array_map));
                 let values = [
                     state_text.get(heap).erase(),
                     empty.get(heap).erase(),
@@ -367,7 +366,7 @@ impl KetteTools {
                     targets.get(heap).erase(),
                 ];
                 let staged = scope.stage(&values);
-                heap.new_array(&scope, staged).erase()
+                Array::from_values(heap, &scope, staged).erase()
             }
         }))
     }
@@ -448,7 +447,7 @@ impl KetteTools {
                 entries.push(scope.handle(text.get(heap).erase()));
             }
             let staged = scope.stage_handles(&entries);
-            heap.new_array(&scope, staged).erase()
+            Array::from_values(heap, &scope, staged).erase()
         }))
     }
 
@@ -496,7 +495,8 @@ impl KetteTools {
         info: Handle<'_, CallableInfoObject>,
     ) -> Handle<'s, Dynamic> {
         let Some(feedback) = info.get(heap).feedback(heap) else {
-            return scope.handle(heap.new_array(scope, HandleSlice::EMPTY).erase());
+            let map = heap.known().js_array_map.get_handle(heap, scope);
+            return heap.alloc_handle(scope, ObjectInit::new(map)).erase();
         };
         let vector = scope.handle(feedback);
         let sites = vector.get(heap).len() / 2;
@@ -511,7 +511,7 @@ impl KetteTools {
                 ("none", null)
             } else if let Some(word) = pair.handler.to_i64() {
                 (
-                    handler_kind_name(word & 0xff),
+                    InlineCache::handler_kind_name(word & 0xff),
                     scope.handle(Smi::new(word >> 8).into_value()),
                 )
             } else if let Some(strong) = handler {
@@ -551,7 +551,10 @@ impl KetteTools {
                         }
                         scope.stage(&values)
                     };
-                    ("poly", scope.handle(heap.new_array(scope, staged).erase()))
+                    (
+                        "poly",
+                        scope.handle(Array::from_values(heap, scope, staged).erase()),
+                    )
                 } else {
                     ("strong", scope.handle(identity(strong)))
                 }
@@ -567,10 +570,10 @@ impl KetteTools {
                 handler_handle.get(heap),
             ];
             let staged = scope.stage(&words);
-            entries.push(scope.handle(heap.new_array(scope, staged)));
+            entries.push(scope.handle(Array::from_values(heap, scope, staged)));
         }
         let staged = scope.stage_handles(&entries);
-        scope.handle(heap.new_array(scope, staged).erase())
+        scope.handle(Array::from_values(heap, scope, staged).erase())
     }
 
     pub fn read_feedback_vector<'h>(
@@ -630,16 +633,16 @@ impl KetteTools {
         thread.handle_scope(|vm, heap, _, scope| {
             let roots = vm.known();
             let global = roots.global_object.get_handle(heap, &scope);
-            let map = heap.allocate_handle::<Map>(
+            let map = heap.alloc_handle(
+                &scope,
                 MapInit::object(
                     MapKind::OBJECT.union(MapKind::EXTENDABLE),
                     &[],
                     roots.object_prototype.get_handle(heap, &scope).erase(),
                 ),
-                &scope,
             );
-            let tools = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
-            let primitives = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
+            let tools = heap.alloc_handle(&scope, ObjectInit::new(map));
+            let primitives = heap.alloc_handle(&scope, ObjectInit::new(map));
             Object::install_methods(vm, heap, &scope, tools, &methods);
             Object::install_data(
                 vm,
@@ -878,7 +881,7 @@ fn eval_source<'h>(
     let mut unit =
         SourceUnit::from_program(unit_id, name.to_string(), source, source_info, &program);
     let result = state.handle_scope(|scope| {
-        let context = eval_global_context(vm, heap, &scope);
+        let context = ScriptContextTable::eval_global_context(vm, heap, &scope);
         let (closure, callables) = Materialize::closure_vm(
             vm,
             heap,

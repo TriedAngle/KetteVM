@@ -1,6 +1,6 @@
 use crate::{
-    AtomicGcSlot, Dynamic, EdgeVisitable, GcAlloc, GcObject, GcSlot, Handle, HandleScope, Header,
-    Heap, HeapRef, Key, Map, MapKind, Name, ObjectVtable, RawCell, SlotName, Smi, Value, Visitor,
+    Dynamic, GcInit, GcSlot, Handle, HandleScope, Header, Heap, HeapRef, Key, Map, MapKind, Name,
+    RawCell, RawValue, RefMode, RefTypes, SlotName, Smi, Value, gc_object,
 };
 use core::{alloc::Layout, cmp::Ordering};
 
@@ -207,17 +207,19 @@ impl PartialOrd for StringData<'_> {
     }
 }
 
-// TODO: decide on a hash algorithm
-pub fn string_content_hash(data: StringData<'_>) -> i64 {
-    match data {
-        StringData::Latin1(bytes) => string_hash_units(bytes.iter().map(|&b| b as u16)),
-        StringData::Utf16(units) => string_hash_units(units.iter().copied()),
+impl StringData<'_> {
+    // TODO: decide on a hash algorithm
+    pub fn content_hash(self) -> i64 {
+        match self {
+            StringData::Latin1(bytes) => string_hash_units(bytes.iter().map(|&b| b as u16)),
+            StringData::Utf16(units) => string_hash_units(units.iter().copied()),
+        }
     }
-}
 
-/// Content hash for an already-decoded code-unit sequence.
-pub fn string_content_hash_units(units: &[u16]) -> i64 {
-    string_hash_units(units.iter().copied())
+    /// Content hash for an already-decoded code-unit sequence.
+    pub fn hash_units(units: &[u16]) -> i64 {
+        string_hash_units(units.iter().copied())
+    }
 }
 
 fn string_hash_units(units: impl IntoIterator<Item = u16>) -> i64 {
@@ -230,11 +232,11 @@ fn string_hash_units(units: impl IntoIterator<Item = u16>) -> i64 {
     if masked == 0 { 1 } else { masked }
 }
 
-#[repr(C)]
+#[gc_object(leaf, layout = self.compute_layout())]
 pub struct DenseString {
     pub header: Header,
     /// Lazy content hash over code units; Smi 0 = not yet computed.
-    pub hash: AtomicGcSlot<Smi>,
+    pub hash: GcSlot<Smi>,
     /// Length in UTF-16 code units.
     pub length: Smi,
     /// Inline payload: `length` Latin-1 bytes or UTF-16 code units (immutable after init).
@@ -417,25 +419,62 @@ impl<'a> StringRef<'a> {
     }
 }
 
-pub fn flatten<'s>(
-    heap: &mut Heap,
-    scope: &'s HandleScope<'_>,
-    value: Handle<'_, Dynamic>,
-) -> Option<Handle<'s, DenseString>> {
-    let units = {
-        let heap: &Heap = heap;
-        StringRef::try_from(heap, value.get(heap))?.to_units(heap)
-    };
-    Some(DenseString::from_units(heap, scope, &units))
-}
-
 impl DenseString {
+    pub fn flatten<'s>(
+        heap: &mut Heap,
+        scope: &'s HandleScope<'_>,
+        value: Handle<'_, Dynamic>,
+    ) -> Option<Handle<'s, DenseString>> {
+        let units = {
+            let heap: &Heap = heap;
+            StringRef::try_from(heap, value.get(heap))?.to_units(heap)
+        };
+        Some(DenseString::from_units(heap, scope, &units))
+    }
+
+    /// Decode WTF-8 (UTF-8 plus the 3-byte lone-surrogate pattern) into code units.
+    pub fn decode_wtf8(bytes: &[u8]) -> Option<Vec<u16>> {
+        let mut units = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            let (width, mut cp): (usize, u32) = match b {
+                0x00..=0x7F => (1, b as u32),
+                0xC0..=0xDF => (2, (b & 0x1F) as u32),
+                0xE0..=0xEF => (3, (b & 0x0F) as u32),
+                0xF0..=0xF7 => (4, (b & 0x07) as u32),
+                _ => return None,
+            };
+            if i + width > bytes.len() {
+                return None;
+            }
+            for &cont in &bytes[i + 1..i + width] {
+                if cont & 0xC0 != 0x80 {
+                    return None;
+                }
+                cp = (cp << 6) | (cont & 0x3F) as u32;
+            }
+            i += width;
+            match width {
+                // BMP scalar or a lone surrogate half: one code unit as-is
+                1..=3 => units.push(cp as u16),
+                // supplementary scalar: split into its surrogate pair
+                _ => {
+                    let v = cp.checked_sub(0x1_0000)?;
+                    units.push((0xD800 + (v >> 10)) as u16);
+                    units.push((0xDC00 + (v & 0x3FF)) as u16);
+                }
+            }
+        }
+        Some(units)
+    }
+
     fn data_ptr(&self) -> *const u8 {
         self.data.as_ptr()
     }
 
     pub fn encoding(&self, heap: &Heap) -> Encoding {
-        if self.header.map.get(heap).kind().contains(MapKind::LATIN1) {
+        if self.header.map(heap).kind().contains(MapKind::LATIN1) {
             Encoding::Latin1
         } else {
             Encoding::Utf16
@@ -468,15 +507,15 @@ impl DenseString {
         match self.cached_hash() {
             Some(h) => h,
             None => {
-                let h = string_content_hash(self.data(heap));
-                self.hash.store_smi(Smi::new(h));
+                let h = self.data(heap).content_hash();
+                self.hash.set_smi_release(Smi::new(h));
                 h
             }
         }
     }
 
     fn cached_hash(&self) -> Option<i64> {
-        let h = self.hash.load_smi_relaxed().value();
+        let h = self.hash.to_smi_unchecked().value();
         (h != 0).then_some(h)
     }
 
@@ -543,7 +582,26 @@ impl DenseString {
             data.is_compressed(),
             "heap strings are always in the compressed encoding"
         );
-        heap.allocate_handle::<DenseString>((data, 0), scope)
+        heap.alloc_handle(scope, DenseStringInit { data, hash: 0 })
+    }
+
+    fn compute_layout(&self) -> Layout {
+        let map_word = RawValue::from_bits(
+            self.header
+                .map
+                .as_raw()
+                .load_atomic(core::sync::atomic::Ordering::Acquire),
+        );
+        let map = unsafe { &*(map_word.raw_addr() as *const Map) };
+        let values = if map.kind().contains(MapKind::LATIN1) {
+            Layout::array::<u8>(self.len() + 1).expect("string layout")
+        } else {
+            Layout::array::<u16>(self.len() + 1).expect("string layout")
+        };
+        Layout::new::<Self>()
+            .extend(values)
+            .expect("string layout")
+            .0
     }
 
     pub fn concat<'s>(
@@ -568,49 +626,43 @@ impl DenseString {
     }
 }
 
-static DENSE_STRING_VTABLE: ObjectVtable = ObjectVtable::leaf::<DenseString>("DenseString", None);
-
-unsafe impl GcObject for DenseString {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &DENSE_STRING_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
+pub struct DenseStringInit<'a> {
+    pub data: StringData<'a>,
+    pub hash: i64,
 }
 
-impl GcAlloc for DenseString {
-    type Init<'a> = (StringData<'a>, i64);
-    const VTABLE: &'static ObjectVtable = &DENSE_STRING_VTABLE;
+impl<M> GcInit<M> for DenseStringInit<'_> {
+    type Target = DenseString;
 
-    fn layout_for(config: &Self::Init<'_>) -> Layout {
-        let values = match config.0 {
+    fn layout(&self) -> Layout {
+        let values = match self.data {
             StringData::Latin1(b) => Layout::array::<u8>(b.len() + 1).expect("string layout"),
             StringData::Utf16(u) => Layout::array::<u16>(u.len() + 1).expect("string layout"),
         };
-        Layout::new::<Self>()
+        Layout::new::<DenseString>()
             .extend(values)
             .expect("string layout")
             .0
     }
 
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
+    fn init<'h, const YOUNG: bool>(self, dst: &mut DenseString, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
         debug_assert!(
-            config.0.is_compressed(),
+            self.data.is_compressed(),
             "heap strings are always in the compressed encoding"
         );
-        let map = match config.0.encoding() {
+        let map = match self.data.encoding() {
             Encoding::Latin1 => heap.known().dense_latin1_string_map.get(heap),
             Encoding::Utf16 => heap.known().dense_utf16_string_map.get(heap),
             Encoding::Utf8 => unreachable!("dense strings never hold UTF-8"),
         };
-        self.header.map.set(heap, &*self, map);
-        self.hash.store_smi(Smi::new(config.1));
-        self.length = Smi::new(config.0.len() as i64);
-        let ptr = self.data.as_mut_ptr();
-        match config.0 {
+        dst.header.map.init_value(map);
+        dst.hash.set_smi(Smi::new(self.hash));
+        dst.length = Smi::new(self.data.len() as i64);
+        let ptr = dst.data.as_mut_ptr();
+        match self.data {
             StringData::Latin1(b) => unsafe {
                 core::ptr::copy_nonoverlapping(b.as_ptr(), ptr, b.len());
                 *ptr.add(b.len()) = 0;
@@ -625,31 +677,12 @@ impl GcAlloc for DenseString {
             },
         }
     }
-
-    fn layout(&self) -> Layout {
-        let map = unsafe { &*(self.header.map.raw().raw_addr() as *const Map) };
-        let values = if map.kind().contains(MapKind::LATIN1) {
-            Layout::array::<u8>(self.len() + 1).expect("string layout")
-        } else {
-            Layout::array::<u16>(self.len() + 1).expect("string layout")
-        };
-        Layout::new::<Self>()
-            .extend(values)
-            .expect("string layout")
-            .0
-    }
 }
 
-impl EdgeVisitable for DenseString {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
-    }
-}
-
-#[repr(C)]
+#[gc_object(leaf, layout = Self::layout_for(self.byte_len()))]
 pub struct Utf8String {
     pub header: Header,
-    pub hash: AtomicGcSlot<Smi>,
+    pub hash: GcSlot<Smi>,
     pub unit_len: Smi,
     pub byte_len: Smi,
     pub data: [u8; 0],
@@ -702,14 +735,22 @@ impl Utf8String {
     }
 
     pub fn hash(&self, heap: &Heap) -> i64 {
-        let cached = self.hash.load_smi_relaxed().value();
+        let cached = self.hash.to_smi_unchecked().value();
         if cached != 0 {
             return cached;
         }
         let text = core::str::from_utf8(self.bytes(heap)).expect("Utf8String holds valid UTF-8");
         let hash = string_hash_units(text.encode_utf16());
-        self.hash.store_smi(Smi::new(hash));
+        self.hash.set_smi_release(Smi::new(hash));
         hash
+    }
+
+    pub fn layout_for(byte_len: usize) -> Layout {
+        let values = Layout::array::<u8>(byte_len + 1).expect("string layout");
+        Layout::new::<Self>()
+            .extend(values)
+            .expect("string layout")
+            .0
     }
 
     pub fn from_str<'s>(
@@ -717,7 +758,13 @@ impl Utf8String {
         scope: &'s HandleScope<'_>,
         text: &str,
     ) -> Handle<'s, Utf8String> {
-        heap.allocate_handle::<Utf8String>((text.as_bytes(), 0), scope)
+        heap.alloc_handle(
+            scope,
+            Utf8StringInit {
+                bytes: text.as_bytes(),
+                hash: 0,
+            },
+        )
     }
 
     pub fn from_bytes<'s>(
@@ -726,77 +773,53 @@ impl Utf8String {
         bytes: &[u8],
     ) -> Option<Handle<'s, Utf8String>> {
         core::str::from_utf8(bytes).ok()?;
-        Some(heap.allocate_handle::<Utf8String>((bytes, 0), scope))
+        Some(heap.alloc_handle(scope, Utf8StringInit { bytes, hash: 0 }))
     }
 }
 
-static UTF8_STRING_VTABLE: ObjectVtable = ObjectVtable::leaf::<Utf8String>("Utf8String", None);
-
-unsafe impl GcObject for Utf8String {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &UTF8_STRING_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
+pub struct Utf8StringInit<'a> {
+    pub bytes: &'a [u8],
+    pub hash: i64,
 }
 
-impl GcAlloc for Utf8String {
-    type Init<'a> = (&'a [u8], i64);
-    const VTABLE: &'static ObjectVtable = &UTF8_STRING_VTABLE;
-
-    fn layout_for(config: &Self::Init<'_>) -> Layout {
-        let values = Layout::array::<u8>(config.0.len() + 1).expect("string layout");
-        Layout::new::<Self>()
-            .extend(values)
-            .expect("string layout")
-            .0
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        let text = core::str::from_utf8(config.0).expect("Utf8String init requires valid UTF-8");
-        self.header
-            .map
-            .set(heap, &*self, heap.known().utf8_string_map.get(heap));
-        self.hash.store_smi(Smi::new(config.1));
-        self.unit_len = Smi::new(text.encode_utf16().count() as i64);
-        self.byte_len = Smi::new(config.0.len() as i64);
-        let ptr = self.data.as_mut_ptr();
-        unsafe {
-            core::ptr::copy_nonoverlapping(config.0.as_ptr(), ptr, config.0.len());
-            *ptr.add(config.0.len()) = 0;
-        }
-    }
+impl<M> GcInit<M> for Utf8StringInit<'_> {
+    type Target = Utf8String;
 
     fn layout(&self) -> Layout {
-        let values = Layout::array::<u8>(self.byte_len() + 1).expect("string layout");
-        Layout::new::<Self>()
-            .extend(values)
-            .expect("string layout")
-            .0
+        Utf8String::layout_for(self.bytes.len())
+    }
+
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Utf8String, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        let text = core::str::from_utf8(self.bytes).expect("Utf8String init requires valid UTF-8");
+        dst.header
+            .map
+            .init_value(heap.known().utf8_string_map.get(heap));
+        dst.hash.set_smi(Smi::new(self.hash));
+        dst.unit_len = Smi::new(text.encode_utf16().count() as i64);
+        dst.byte_len = Smi::new(self.bytes.len() as i64);
+        let ptr = dst.data.as_mut_ptr();
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.bytes.as_ptr(), ptr, self.bytes.len());
+            *ptr.add(self.bytes.len()) = 0;
+        }
     }
 }
 
-impl EdgeVisitable for Utf8String {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
-    }
-}
-
-pub struct ExternalStringInit<'a> {
+pub struct ExternalStringInit<M: RefTypes> {
     pub address: usize,
     pub len: usize,
     pub unit_len: usize,
     pub encoding: Encoding,
-    pub owner: Option<Value<'a>>,
+    pub owner: Option<M::Ref<Dynamic>>,
 }
 
-#[repr(C)]
+#[gc_object]
 pub struct ExternalString {
     pub header: Header,
-    pub hash: AtomicGcSlot<Smi>,
+    pub hash: GcSlot<Smi>,
     pub unit_len: Smi,
     pub len: Smi,
     pub address: RawCell,
@@ -817,7 +840,7 @@ impl ExternalString {
     }
 
     pub fn encoding(&self, heap: &Heap) -> Encoding {
-        let kind = self.header.map.get(heap).kind();
+        let kind = self.header.map(heap).kind();
         if kind.contains(MapKind::LATIN1) {
             Encoding::Latin1
         } else if kind.contains(MapKind::UTF8) {
@@ -907,99 +930,34 @@ impl ExternalString {
     }
 
     pub fn hash(&self, heap: &Heap) -> i64 {
-        let cached = self.hash.load_smi_relaxed().value();
+        let cached = self.hash.to_smi_unchecked().value();
         if cached != 0 {
             return cached;
         }
-        let hash = string_content_hash_units(&self.to_units(heap));
-        self.hash.store_smi(Smi::new(hash));
+        let hash = StringData::hash_units(&self.to_units(heap));
+        self.hash.set_smi_release(Smi::new(hash));
         hash
     }
 }
 
-static EXTERNAL_STRING_VTABLE: ObjectVtable =
-    ObjectVtable::new::<ExternalString>("ExternalString", Some(Layout::new::<ExternalString>()));
+impl<M: RefTypes> GcInit<M> for ExternalStringInit<M> {
+    type Target = ExternalString;
 
-unsafe impl GcObject for ExternalString {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &EXTERNAL_STRING_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for ExternalString {
-    type Init<'a> = ExternalStringInit<'a>;
-    const VTABLE: &'static ObjectVtable = &EXTERNAL_STRING_VTABLE;
-
-    fn layout_for(_config: &Self::Init<'_>) -> Layout {
-        Layout::new::<Self>()
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        let map = match config.encoding {
+    fn init<'h, const YOUNG: bool>(self, dst: &mut ExternalString, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        let map = match self.encoding {
             Encoding::Latin1 => heap.known().external_latin1_string_map.get(heap),
             Encoding::Utf16 => heap.known().external_utf16_string_map.get(heap),
             Encoding::Utf8 => heap.known().external_utf8_string_map.get(heap),
         };
-        self.header.map.set(heap, &*self, map);
-        self.hash.store_smi(Smi::new(0));
-        self.unit_len = Smi::new(config.unit_len as i64);
-        self.len = Smi::new(config.len as i64);
-        self.address.store_raw(config.address as u64);
-        self.owner.set(heap, &*self, config.owner);
-    }
-
-    fn layout(&self) -> Layout {
-        Layout::new::<Self>()
+        dst.header.map.init_value(map);
+        dst.hash.set_smi(Smi::new(0));
+        dst.unit_len = Smi::new(self.unit_len as i64);
+        dst.len = Smi::new(self.len as i64);
+        dst.address.store_raw(self.address as u64);
+        dst.owner
+            .write_init::<YOUNG>(heap, &*dst, self.owner.map(|v| M::get(v, heap)));
     }
 }
-
-impl EdgeVisitable for ExternalString {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
-        visitor.visit(self.owner.as_raw());
-    }
-}
-
-/// Decode WTF-8 (UTF-8 plus the 3-byte lone-surrogate pattern) into code units.
-pub fn decode_wtf8(bytes: &[u8]) -> Option<Vec<u16>> {
-    let mut units = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        let (width, mut cp): (usize, u32) = match b {
-            0x00..=0x7F => (1, b as u32),
-            0xC0..=0xDF => (2, (b & 0x1F) as u32),
-            0xE0..=0xEF => (3, (b & 0x0F) as u32),
-            0xF0..=0xF7 => (4, (b & 0x07) as u32),
-            _ => return None,
-        };
-        if i + width > bytes.len() {
-            return None;
-        }
-        for &cont in &bytes[i + 1..i + width] {
-            if cont & 0xC0 != 0x80 {
-                return None;
-            }
-            cp = (cp << 6) | (cont & 0x3F) as u32;
-        }
-        i += width;
-        match width {
-            // BMP scalar or a lone surrogate half: one code unit as-is
-            1..=3 => units.push(cp as u16),
-            // supplementary scalar: split into its surrogate pair
-            _ => {
-                let v = cp.checked_sub(0x1_0000)?;
-                units.push((0xD800 + (v >> 10)) as u16);
-                units.push((0xDC00 + (v & 0x3FF)) as u16);
-            }
-        }
-    }
-    Some(units)
-}
-
-impl StringData<'_> {}

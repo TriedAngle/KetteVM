@@ -2,8 +2,8 @@ use crate::KetteRuntime;
 use crate::bit_array::{BitArray, BitArrayInit};
 use kette_compiler::bit_program::{self, SegmentFlags, SegmentKind, SizeForm};
 use vm_core::{
-    Args, CallInfo, Dynamic, FixedByteArray, Float, Handle, HeapRef, HostCtx, Smi, Utf8String, VM,
-    Value, VmError, bail,
+    Args, Array, CallInfo, Dynamic, FixedByteArray, FloatInit, Handle, HeapRef, HostCtx, Smi,
+    Utf8String, VM, Value, VmError, bail,
 };
 
 /// A bit source for construction: a `BitArray` or raw byte storage.
@@ -222,7 +222,7 @@ fn inline<'a>(
             .known
             .bit_array_map
             .get_handle(heap, &scope);
-        heap.allocate::<BitArray>(BitArrayInit::Inline {
+        heap.alloc(BitArrayInit::Inline {
             map,
             bytes,
             bit_len,
@@ -583,7 +583,7 @@ pub fn bit_match<'a>(
                         let Some(value) = float_from_bits(raw, bits) else {
                             return heap.known().null.get(heap).erase();
                         };
-                        let value = heap.allocate::<Float>(value);
+                        let value = heap.alloc(FloatInit(value));
                         captures.push(scope.handle(value.erase()));
                     }
                 }
@@ -639,7 +639,7 @@ pub fn bit_match<'a>(
                             .known
                             .bit_array_map
                             .get_handle(heap, &scope);
-                        let value = heap.allocate::<BitArray>(BitArrayInit::View {
+                        let value = heap.alloc(BitArrayInit::View {
                             map,
                             origin,
                             bit_offset: offset,
@@ -656,7 +656,7 @@ pub fn bit_match<'a>(
             return heap.known().null.get(heap).erase();
         }
         let staged = scope.stage_handles(&captures);
-        heap.new_array(&scope, staged).erase()
+        Array::from_values(heap, &scope, staged).erase()
     }))
 }
 
@@ -795,7 +795,7 @@ pub fn slice<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::R
             .bit_array_map
             .get_handle(heap, &scope);
         Ok(heap
-            .allocate::<BitArray>(BitArrayInit::View {
+            .alloc(BitArrayInit::View {
                 map,
                 origin,
                 bit_offset: offset,

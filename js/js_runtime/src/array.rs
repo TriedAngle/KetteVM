@@ -1,8 +1,9 @@
 use crate::JSRuntime;
 use vm_core::{
-    Args, CallInfo, Compare, Convert, DenseString, Dynamic, Float, Handle, HandleScope,
-    HandleSlice, Heap, HeapRef, HostCtx, LanguageMode, Object, Prototype, Result, SlotName, Smi,
-    StoreSemantics, ThreadState, Thrown, VM, Value, VmError, bail, extend_lifetime,
+    Args, Array, CallInfo, Compare, Convert, DenseString, Dynamic, FixedArrayInit, Float, Handle,
+    HandleScope, Heap, HeapRef, HoleArrayInit, HostCtx, LanguageMode, Object, ObjectInit,
+    Prototype, Result, SlotName, Smi, StoreSemantics, ThreadState, Thrown, VM, Value, VmError,
+    bail, extend_lifetime,
 };
 
 use crate::register_natives;
@@ -77,13 +78,6 @@ fn get_indexed_value<'s>(
     Ok(IndexedValue::Present(scope.handle(value)))
 }
 
-/// The intrinsic's instance map already carries `%Array.prototype%`, so
-/// a reserved young bump needs no prototype lookup or write.
-fn new_array_direct<'a>(heap: &'a mut Heap, capacity: usize, length: usize) -> HeapRef<'a, Object> {
-    heap.try_new_array_with_capacity_and_length_with_realm(capacity, length, None)
-        .expect("young array reservation")
-}
-
 /// The general `Array` path: resolves a subclass prototype and may collect,
 /// so it roots everything in a handle scope.
 fn array_constructor_slow<'a>(
@@ -118,30 +112,35 @@ fn array_constructor_slow<'a>(
 
         let array = match single_len {
             Some(n) => {
-                let array = if n <= ARRAY_MAX_PREALLOCATE {
-                    heap.new_array_with_capacity_with_realm(&scope, n, None)
-                        .as_handle(&scope)
+                let map = vm.known().js_array_map.get_handle(heap, &scope);
+                let array = if n > 0 && n <= ARRAY_MAX_PREALLOCATE {
+                    let elements = heap.alloc_handle(&scope, HoleArrayInit { len: n });
+                    heap.alloc_handle(&scope, ObjectInit::new(map).with_elements(elements, 0))
                 } else {
-                    heap.new_array_with_realm(&scope, HandleSlice::EMPTY, None)
-                        .as_handle(&scope)
+                    heap.alloc_handle(&scope, ObjectInit::new(map))
                 };
                 Object::set_array_length(heap, &scope, &array, n);
                 array
             }
             None => match args.len() {
-                0 => heap
-                    .new_array_with_capacity_with_realm(&scope, ARRAY_PREALLOCATE, None)
-                    .as_handle(&scope),
+                0 => {
+                    let map = vm.known().js_array_map.get_handle(heap, &scope);
+                    let elements = heap.alloc_handle(
+                        &scope,
+                        HoleArrayInit {
+                            len: ARRAY_PREALLOCATE,
+                        },
+                    );
+                    heap.alloc_handle(&scope, ObjectInit::new(map).with_elements(elements, 0))
+                }
                 1 => {
                     let one = [args.get(heap, 0)];
                     let staged = scope.stage(&one);
-                    heap.new_array_with_realm(&scope, staged, None)
-                        .as_handle(&scope)
+                    Array::from_values(heap, &scope, staged).as_handle(&scope)
                 }
                 _ => {
                     let staged = scope.stage_values(heap, args.len(), |i, h| args.get(h, i));
-                    heap.new_array_with_realm(&scope, staged, None)
-                        .as_handle(&scope)
+                    Array::from_values(heap, &scope, staged).as_handle(&scope)
                 }
             },
         };
@@ -151,6 +150,25 @@ fn array_constructor_slow<'a>(
             bail!(heap, state, err);
         }
         Ok(array.get(heap).erase())
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn alloc_plain_array_slow<'h>(
+    heap: &'h mut Heap,
+    state: &ThreadState,
+    capacity: usize,
+    length: usize,
+) -> HeapRef<'h, Object> {
+    state.handle_scope(|scope| {
+        let map = if length == 0 {
+            heap.known().js_array_map.get_handle(heap, &scope)
+        } else {
+            heap.known().holey_array_map.get_handle(heap, &scope)
+        };
+        let elements = heap.alloc_handle(&scope, HoleArrayInit { len: capacity });
+        heap.alloc(ObjectInit::new(map).with_elements(elements, length))
     })
 }
 
@@ -199,14 +217,24 @@ fn array_constructor<'a>(
 
     let direct = match (args.len(), single_len) {
         (0, _) => Some((ARRAY_PREALLOCATE, 0)),
-        (1, Some(len)) if len <= ARRAY_MAX_PREALLOCATE => Some((len, len)),
+        (1, Some(len)) if len > 0 && len <= ARRAY_MAX_PREALLOCATE => Some((len, len)),
         _ => None,
     };
-    if plain
-        && let Some((capacity, length)) = direct
-        && heap.can_bump_array(capacity)
-    {
-        return Ok(new_array_direct(heap, capacity, length).erase());
+    if plain && let Some((capacity, length)) = direct {
+        return Ok(heap
+            .try_alloc_then_or(
+                HoleArrayInit { len: capacity },
+                |heap, elements| {
+                    let map = if length == 0 {
+                        heap.known().js_array_map.get(heap)
+                    } else {
+                        heap.known().holey_array_map.get(heap)
+                    };
+                    ObjectInit::new(map).with_elements(elements, length)
+                },
+                |heap| alloc_plain_array_slow(heap, state, capacity, length),
+            )
+            .erase());
     }
     array_constructor_slow(vm, heap, state, call, args, single_len, plain)
 }
@@ -258,7 +286,7 @@ fn array_push<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::
             length += 1;
         }
 
-        let length_value = scope.handle(heap.new_number(length as f64));
+        let length_value = scope.handle(Float::from_f64(heap, length as f64));
         match Object::set_property(
             vm,
             heap,
@@ -478,17 +506,15 @@ fn array_values<'a>(
             Err(err) => return Err(err),
         };
         let map = known.array_iterator_map.get_handle(heap, &scope);
-        Ok(heap
-            .new_object(
-                &scope,
-                map,
-                scope.stage(&[
-                    obj.get(heap),
-                    Smi::new(0).into_value(),
-                    Smi::new(ARRAY_ITERATOR_KIND_VALUE).into_value(),
-                ]),
-            )
-            .erase())
+        let slots = heap.alloc_handle(
+            &scope,
+            FixedArrayInit::new(scope.stage(&[
+                obj.get(heap),
+                Smi::new(0).into_value(),
+                Smi::new(ARRAY_ITERATOR_KIND_VALUE).into_value(),
+            ])),
+        );
+        Ok(heap.alloc(ObjectInit::new(map).with_slots(slots)).erase())
     })
 }
 
@@ -573,9 +599,12 @@ fn array_iterator_next<'a>(
                         if kind == ARRAY_ITERATOR_KIND_VALUE {
                             value
                         } else {
-                            let pair = heap
-                                .new_array(&scope, scope.stage(&[index_number, value.get(heap)]))
-                                .as_handle(&scope);
+                            let pair = Array::from_values(
+                                heap,
+                                &scope,
+                                scope.stage(&[index_number, value.get(heap)]),
+                            )
+                            .as_handle(&scope);
                             scope.handle(pair.get(heap).erase())
                         }
                     }
@@ -590,13 +619,11 @@ fn array_iterator_next<'a>(
         } else {
             vm.known().false_object.get(heap).erase()
         });
-        Ok(heap
-            .new_object(
-                &scope,
-                map,
-                scope.stage(&[result.get(heap), done_value.get(heap)]),
-            )
-            .erase())
+        let slots = heap.alloc_handle(
+            &scope,
+            FixedArrayInit::new(scope.stage(&[result.get(heap), done_value.get(heap)])),
+        );
+        Ok(heap.alloc(ObjectInit::new(map).with_slots(slots)).erase())
     })
 }
 
@@ -653,7 +680,8 @@ fn array_map<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::R
         };
 
         // TODO: ArraySpeciesCreate (ES 23.1.3.34) once species is supported.
-        let result = heap.new_array(&scope, HandleSlice::EMPTY).as_handle(&scope);
+        let map = vm.known().js_array_map.get_handle(heap, &scope);
+        let result = heap.alloc_handle(&scope, ObjectInit::new(map));
         for k in 0..len {
             let value = match get_indexed_value(vm, heap, state, &scope, obj, k) {
                 Ok(IndexedValue::Absent) => continue,
@@ -1012,7 +1040,8 @@ fn array_slice<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core:
         }
 
         // TODO: ArraySpeciesCreate (ES 23.1.3.34) once species is supported.
-        let result = heap.new_array(&scope, HandleSlice::EMPTY).as_handle(&scope);
+        let map = vm.known().js_array_map.get_handle(heap, &scope);
+        let result = heap.alloc_handle(&scope, ObjectInit::new(map));
         for n in 0..count {
             let from = start + n;
             // TODO: handle the 2^53 max length/key.
@@ -1348,7 +1377,7 @@ fn array_index_of<'a>(
         };
         let len = Object::length_of_array_like(vm, heap, state, &scope, obj)?;
         if len == 0 {
-            return Ok(heap.new_number(-1.0));
+            return Ok(Float::from_f64(heap, -1.0));
         }
         let search = args.get_handle(heap, 0);
         let len_f = len as f64;
@@ -1359,14 +1388,14 @@ fn array_index_of<'a>(
                 Ok(IndexedValue::Absent) => {}
                 Ok(IndexedValue::Present(value)) => {
                     if Compare::strict_equal(heap, search.get(heap), value.get(heap)) {
-                        return Ok(heap.new_number(index as f64));
+                        return Ok(Float::from_f64(heap, index as f64));
                     }
                 }
                 Err(err) => return Err(err),
             }
             k += 1.0;
         }
-        Ok(heap.new_number(-1.0))
+        Ok(Float::from_f64(heap, -1.0))
     })
 }
 
@@ -1389,7 +1418,7 @@ fn array_last_index_of<'a>(
         };
         let len = Object::length_of_array_like(vm, heap, state, &scope, obj)?;
         if len == 0 {
-            return Ok(heap.new_number(-1.0));
+            return Ok(Float::from_f64(heap, -1.0));
         }
         let search = args.get_handle(heap, 0);
         let len_f = len as f64;
@@ -1406,14 +1435,14 @@ fn array_last_index_of<'a>(
                 Ok(IndexedValue::Absent) => {}
                 Ok(IndexedValue::Present(value)) => {
                     if Compare::strict_equal(heap, search.get(heap), value.get(heap)) {
-                        return Ok(heap.new_number(index as f64));
+                        return Ok(Float::from_f64(heap, index as f64));
                     }
                 }
                 Err(err) => return Err(err),
             }
             k -= 1.0;
         }
-        Ok(heap.new_number(-1.0))
+        Ok(Float::from_f64(heap, -1.0))
     })
 }
 
@@ -1626,7 +1655,7 @@ fn array_shift<'a>(
         let len = Object::length_of_array_like(vm, heap, state, &scope, obj)?;
         let length_key = vm.known().strings.length.get_handle(heap, &scope).erase();
         if len == 0 {
-            let zero = scope.handle(heap.new_number(0.0));
+            let zero = scope.handle(Float::from_f64(heap, 0.0));
             if let Err(_) = Object::set_property(
                 vm,
                 heap,
@@ -1701,7 +1730,7 @@ fn array_shift<'a>(
             Ok(false) => bail!(heap, state, VmError::InvalidOperandType),
             Err(err) => return Err(err),
         }
-        let new_len = scope.handle(heap.new_number((len - 1) as f64));
+        let new_len = scope.handle(Float::from_f64(heap, (len - 1) as f64));
         if let Err(_) = Object::set_property(
             vm,
             heap,
@@ -1818,7 +1847,7 @@ fn array_unshift<'a>(
         }
         let new_len = len + arg_count;
         let length_key = vm.known().strings.length.get_handle(heap, &scope).erase();
-        let length_value = scope.handle(heap.new_number(new_len as f64));
+        let length_value = scope.handle(Float::from_f64(heap, new_len as f64));
         if let Err(_) = Object::set_property(
             vm,
             heap,
@@ -1849,7 +1878,7 @@ fn array_of<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Re
     state.handle_scope(|scope| {
         let count = args.len() as u64;
         let this = call.receiver;
-        let length_value = scope.handle(heap.new_number(count as f64));
+        let length_value = scope.handle(Float::from_f64(heap, count as f64));
         let is_constructor = this
             .get(heap)
             .as_object(heap)
@@ -1864,9 +1893,8 @@ fn array_of<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Re
             if count > u32::MAX as u64 {
                 bail!(heap, state, VmError::IndexOutOfBounds);
             }
-            heap.new_array(&scope, HandleSlice::EMPTY)
-                .as_handle(&scope)
-                .erase()
+            let map = vm.known().js_array_map.get_handle(heap, &scope);
+            heap.alloc_handle(&scope, ObjectInit::new(map)).erase()
         };
         for j in 0..count {
             let key = index_key(vm, heap, state, &scope, j)?;

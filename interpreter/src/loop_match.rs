@@ -11,7 +11,7 @@ use vm_core::interpreter::SAFEPOINT_INTERVAL;
 use vm_core::{
     Acc, CallTarget, Callee, Ctx, Dynamic, EntryFn, ErasedRuntimeState, Errors, FrameMeta, Handle,
     HandleSlice, Heap, Interpreter, Object, Ops, Regs, Result, Termination, ThreadState, Thrown,
-    Unwind, VM, Value, VmError, bail, interpreter::base, interpreter::unwind,
+    Unwind, VM, Value, VmError, bail,
 };
 
 /// A dispatcher entry for the shared frame setup.
@@ -52,8 +52,9 @@ pub fn reenter_offset(ctx: &Ctx<'_>, regs: Regs, next_pc: usize) -> *const u8 {
 macro_rules! decode {
     ($op:ident, $ip:expr, $ops:ident, $next:ident) => {
         let $ops = unsafe { Ops::<STRIDE>::new($ip, Opcode::$op) };
-        let $next =
-            unsafe { $ip.add(base::<STRIDE>() + STRIDE * const { Opcode::$op.operands().len() }) };
+        let $next = unsafe {
+            $ip.add(Ops::<STRIDE>::base() + STRIDE * const { Opcode::$op.operands().len() })
+        };
     };
     ($op:ident, $ip:expr, $ctx:expr, $ops:ident, $next:ident, $pc:ident, $next_pc:ident) => {
         decode!($op, $ip, $ops, $next);
@@ -378,7 +379,7 @@ fn handle_special<'h>(
         *ip = offset(ctx, pc);
         return false;
     }
-    match unwind(ctx, ctx.throw_pc()) {
+    match Unwind::from_fault(ctx, ctx.throw_pc()) {
         Unwind::Caught { pc, ex } => {
             *acc = Acc::set(ex);
             *frame_base = ctx.frame_base();
@@ -677,7 +678,7 @@ pub fn op_call_no_feedback<'h, const STRIDE: usize>(
     let staged = ctx
         .stack()
         .window(ctx.frame_base(), ops.signed::<1>(), ops.unsigned::<2>());
-    let size = base::<STRIDE>() + STRIDE * const { Opcode::CallNoFeedback.operands().len() };
+    let size = Ops::<STRIDE>::base() + STRIDE * const { Opcode::CallNoFeedback.operands().len() };
     let result = utils::resolve_target(
         ctx,
         roots,
@@ -1025,7 +1026,7 @@ pub fn op_construct<'h, const STRIDE: usize>(
     let callee_reg = ops.signed::<0>();
     let args_base = ops.signed::<1>();
     let count = ops.unsigned::<2>();
-    let size = base::<STRIDE>() + STRIDE * const { Opcode::Construct.operands().len() };
+    let size = Ops::<STRIDE>::base() + STRIDE * const { Opcode::Construct.operands().len() };
 
     match utils::construct_start(ctx, pc, size, regs, callee_reg, args_base, count) {
         Ok(ConstructStart::Frame) => {

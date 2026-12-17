@@ -285,11 +285,3 @@ impl Default for NativeRegistry {
         Self::new()
     }
 }
-
-/// The current (calling) frame's context: `CallNative` runs in place, so
-/// the interpreter's cache still holds the frame executing the call.
-pub fn frame_context_value<'h>(state: &ThreadState, heap: &'h Heap) -> Option<Value<'h>> {
-    state
-        .is_frame_active()
-        .then(|| state.stack.context(heap, state.frame_base()).erase())
-}

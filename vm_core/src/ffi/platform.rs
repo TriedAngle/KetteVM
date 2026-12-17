@@ -44,100 +44,104 @@ fn c_name(text: &str) -> Result<std::ffi::CString, FfiError> {
         .map_err(|_| FfiError::LoadFailed("name contains an interior NUL".to_string()))
 }
 
-/// Load a shared library, or the current process when `path` is `None`.
-pub fn open(path: Option<&str>) -> Result<usize, FfiError> {
-    if path == Some("") {
-        return Err(FfiError::LoadFailed("empty library path".to_string()));
-    }
-    #[cfg(unix)]
-    {
-        let name = match path {
-            Some(path) => Some(c_name(path)?),
-            None => None,
-        };
-        let pointer = name.as_ref().map_or(ptr::null(), |name| name.as_ptr());
-        // Safety: `pointer` is null or a valid NUL-terminated path.
-        let handle = unsafe { libc::dlopen(pointer, OPEN_FLAGS) };
-        if handle.is_null() {
-            return Err(FfiError::LoadFailed(last_error()));
-        }
-        Ok(handle as usize)
-    }
+pub struct FfiPlatform;
 
-    #[cfg(windows)]
-    {
-        let handle = match path {
-            Some(path) => {
-                let name = c_name(path)?;
-                // Safety: `name` is NUL-terminated.
-                unsafe { LoadLibraryA(name.as_ptr()) }
+impl FfiPlatform {
+    /// Load a shared library, or the current process when `path` is `None`.
+    pub fn open(path: Option<&str>) -> Result<usize, FfiError> {
+        if path == Some("") {
+            return Err(FfiError::LoadFailed("empty library path".to_string()));
+        }
+        #[cfg(unix)]
+        {
+            let name = match path {
+                Some(path) => Some(c_name(path)?),
+                None => None,
+            };
+            let pointer = name.as_ref().map_or(ptr::null(), |name| name.as_ptr());
+            // Safety: `pointer` is null or a valid NUL-terminated path.
+            let handle = unsafe { libc::dlopen(pointer, OPEN_FLAGS) };
+            if handle.is_null() {
+                return Err(FfiError::LoadFailed(last_error()));
             }
-            // Safety: a null module name asks for the current process; the
-            // returned handle is not owned and must not be freed.
-            None => unsafe { GetModuleHandleA(ptr::null()) },
-        };
-        if handle.is_null() {
-            return Err(FfiError::LoadFailed(last_error()));
+            Ok(handle as usize)
         }
-        Ok(handle as usize)
-    }
-}
 
-/// Resolve `name` in `handle`.
-pub fn symbol(handle: usize, name: &str) -> Result<usize, FfiError> {
-    let c = c_name(name)?;
-
-    #[cfg(unix)]
-    {
-        // Clear any pending error so a null result can be attributed.
-        // Safety: `dlerror` takes no arguments.
-        unsafe { libc::dlerror() };
-        // Safety: `handle` comes from `open`; `c` is NUL-terminated.
-        let address = unsafe { libc::dlsym(handle as *mut c_void, c.as_ptr()) };
-        if address.is_null() {
-            let message = last_error();
-            return Err(FfiError::SymbolNotFound {
-                name: name.to_string(),
-                message,
-            });
+        #[cfg(windows)]
+        {
+            let handle = match path {
+                Some(path) => {
+                    let name = c_name(path)?;
+                    // Safety: `name` is NUL-terminated.
+                    unsafe { LoadLibraryA(name.as_ptr()) }
+                }
+                // Safety: a null module name asks for the current process; the
+                // returned handle is not owned and must not be freed.
+                None => unsafe { GetModuleHandleA(ptr::null()) },
+            };
+            if handle.is_null() {
+                return Err(FfiError::LoadFailed(last_error()));
+            }
+            Ok(handle as usize)
         }
-        Ok(address as usize)
     }
 
-    #[cfg(windows)]
-    {
-        // Safety: `handle` comes from `open`; `c` is NUL-terminated.
-        let address = unsafe { GetProcAddress(handle as *mut c_void, c.as_ptr()) };
-        if address.is_null() {
-            let message = last_error();
-            return Err(FfiError::SymbolNotFound {
-                name: name.to_string(),
-                message,
-            });
-        }
-        Ok(address as usize)
-    }
-}
+    /// Resolve `name` in `handle`.
+    pub fn symbol(handle: usize, name: &str) -> Result<usize, FfiError> {
+        let c = c_name(name)?;
 
-/// Release a handle from [`open`].
-pub fn close(handle: usize) -> Result<(), FfiError> {
-    #[cfg(unix)]
-    {
-        // Safety: `handle` comes from `dlopen` and is closed once.
-        let status = unsafe { libc::dlclose(handle as *mut c_void) };
-        if status != 0 {
-            return Err(FfiError::LoadFailed(last_error()));
+        #[cfg(unix)]
+        {
+            // Clear any pending error so a null result can be attributed.
+            // Safety: `dlerror` takes no arguments.
+            unsafe { libc::dlerror() };
+            // Safety: `handle` comes from `open`; `c` is NUL-terminated.
+            let address = unsafe { libc::dlsym(handle as *mut c_void, c.as_ptr()) };
+            if address.is_null() {
+                let message = last_error();
+                return Err(FfiError::SymbolNotFound {
+                    name: name.to_string(),
+                    message,
+                });
+            }
+            Ok(address as usize)
         }
-        Ok(())
+
+        #[cfg(windows)]
+        {
+            // Safety: `handle` comes from `open`; `c` is NUL-terminated.
+            let address = unsafe { GetProcAddress(handle as *mut c_void, c.as_ptr()) };
+            if address.is_null() {
+                let message = last_error();
+                return Err(FfiError::SymbolNotFound {
+                    name: name.to_string(),
+                    message,
+                });
+            }
+            Ok(address as usize)
+        }
     }
 
-    #[cfg(windows)]
-    {
-        // Safety: `handle` comes from `LoadLibraryA` and is freed once.
-        let status = unsafe { FreeLibrary(handle as *mut c_void) };
-        if status == 0 {
-            return Err(FfiError::LoadFailed(last_error()));
+    /// Release a handle from [`open`].
+    pub fn close(handle: usize) -> Result<(), FfiError> {
+        #[cfg(unix)]
+        {
+            // Safety: `handle` comes from `dlopen` and is closed once.
+            let status = unsafe { libc::dlclose(handle as *mut c_void) };
+            if status != 0 {
+                return Err(FfiError::LoadFailed(last_error()));
+            }
+            Ok(())
         }
-        Ok(())
+
+        #[cfg(windows)]
+        {
+            // Safety: `handle` comes from `LoadLibraryA` and is freed once.
+            let status = unsafe { FreeLibrary(handle as *mut c_void) };
+            if status == 0 {
+                return Err(FfiError::LoadFailed(last_error()));
+            }
+            Ok(())
+        }
     }
 }

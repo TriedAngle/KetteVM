@@ -1,10 +1,8 @@
-use crate::ffi::memory::{copy_in, copy_out};
-use crate::ffi::{CallPlan, FfiError, FfiResult, TypeId, TypeKind};
+use crate::ffi::{CallPlan, FfiError, FfiMemory, FfiResult, TypeId, TypeKind};
 use crate::objects::CustomCallable;
 use crate::{
-    AtomicGcSlot, CallTarget, CallableInfoObject, DenseString, EdgeVisitable, FixedArray,
-    FixedByteArray, GcAlloc, GcObject, GcSlot, Handle, Header, Heap, HeapRef, Map, Object,
-    ObjectVtable, Smi, StringData, Visitor,
+    CallTarget, CallableInfoObject, DenseString, FixedArray, FixedByteArray, GcInit, GcSlot,
+    Header, Heap, HeapRef, Map, Object, RefMode, RefTypes, Smi, StringData, gc_object,
 };
 use bitflags::bitflags;
 use core::alloc::Layout;
@@ -22,19 +20,19 @@ bitflags! {
     }
 }
 
-pub struct CValueInit<'a> {
+pub struct CValueInit<M: RefTypes> {
     /// The C type of the bytes this value points at.
-    pub ty: Handle<'a, TypeInfo>,
+    pub ty: M::Ref<TypeInfo>,
     /// Field accessor map; `None` uses the base `CValue` map.
-    pub map: Option<Handle<'a, Map>>,
+    pub map: Option<M::Ref<Map>>,
     pub address: *mut u8,
     pub flags: CValueFlags,
     /// Heap storage that owns the bytes (`FixedByteArray`), when it exists.
-    pub storage: Option<Handle<'a, FixedByteArray>>,
+    pub storage: Option<M::Ref<FixedByteArray>>,
     /// The library the address belongs to, when it came from one.
-    pub library: Option<Handle<'a, ForeignLibrary>>,
+    pub library: Option<M::Ref<ForeignLibrary>>,
     /// Callable metadata; only function values have it.
-    pub callable: Option<Handle<'a, CallableInfoObject>>,
+    pub callable: Option<M::Ref<CallableInfoObject>>,
 }
 
 /// A typed view over C memory.
@@ -42,7 +40,7 @@ pub struct CValueInit<'a> {
 /// `address` is the absolute address of this view, so `base` needs no
 /// offsetting. Bytes are either external (`malloc`'d by the VM or owned by the
 /// C side) or owned by the VM heap, in which case `storage` keeps them alive.
-#[repr(C)]
+#[gc_object(base = base, custom_callable)]
 pub struct CValue {
     pub base: Object,
 
@@ -146,68 +144,38 @@ impl CustomCallable for CValue {
     }
 }
 
-static C_VALUE_VTABLE: ObjectVtable =
-    ObjectVtable::new::<CValue>("CValue", Some(Layout::new::<CValue>()))
-        .with_custom_callable::<CValue>();
+impl<M: RefTypes> GcInit<M> for CValueInit<M> {
+    type Target = CValue;
 
-unsafe impl GcObject for CValue {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &C_VALUE_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.base.header
-    }
-}
-
-impl GcAlloc for CValue {
-    type Init<'a> = CValueInit<'a>;
-    const VTABLE: &'static ObjectVtable = &C_VALUE_VTABLE;
-
-    fn layout_for(_config: &Self::Init<'_>) -> Layout {
-        Layout::new::<Self>()
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        let map = match &config.map {
-            Some(map) => map.get(heap),
-            None => heap.known().c_value_map.get(heap),
-        };
+    fn init<'h, const YOUNG: bool>(self, dst: &mut CValue, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        let map = self
+            .map
+            .map(|m| M::get(m, heap))
+            .unwrap_or_else(|| heap.known().c_value_map.get(heap));
         let empty = heap.known().empty_fixed_array.get(heap);
-        self.base.init_fields(heap, map, empty, empty, 0);
-        self.ty.set(heap, &*self, config.ty.get(heap));
-        self.address = Smi::new(config.address as usize as i64);
-        self.flags.set_smi(Smi::new(config.flags.bits() as i64));
-        self.storage
-            .set(heap, &*self, config.storage.map(|s| s.get(heap)));
-        self.library
-            .set(heap, &*self, config.library.map(|l| l.get(heap)));
-        self.callable
-            .set(heap, &*self, config.callable.map(|c| c.get(heap)));
-    }
-
-    fn layout(&self) -> Layout {
-        Layout::new::<Self>()
+        dst.base.init_fields::<YOUNG>(heap, map, empty, empty, 0);
+        dst.ty
+            .write_init::<YOUNG>(heap, &*dst, M::get(self.ty, heap));
+        dst.address = Smi::new(self.address as usize as i64);
+        dst.flags.set_smi(Smi::new(self.flags.bits() as i64));
+        dst.storage
+            .write_init::<YOUNG>(heap, &*dst, self.storage.map(|s| M::get(s, heap)));
+        dst.library
+            .write_init::<YOUNG>(heap, &*dst, self.library.map(|l| M::get(l, heap)));
+        dst.callable
+            .write_init::<YOUNG>(heap, &*dst, self.callable.map(|c| M::get(c, heap)));
     }
 }
 
-impl EdgeVisitable for CValue {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        self.base.visit_edges(visitor);
-        visitor.visit(self.ty.as_raw());
-        visitor.visit(self.storage.as_raw());
-        visitor.visit(self.library.as_raw());
-        visitor.visit(self.callable.as_raw());
-    }
+pub struct ForeignLibraryInit<M: RefTypes> {
+    pub handle: M::Ref<CValue>,
+    pub path: M::Ref<DenseString>,
 }
 
-pub struct ForeignLibraryInit<'a> {
-    pub handle: Handle<'a, CValue>,
-    pub path: Handle<'a, DenseString>,
-}
-
-#[repr(C)]
+#[gc_object]
 pub struct ForeignLibrary {
     pub header: Header,
     pub handle: GcSlot<CValue>,
@@ -228,46 +196,20 @@ impl ForeignLibrary {
     }
 }
 
-static FOREIGN_LIBRARY_VTABLE: ObjectVtable =
-    ObjectVtable::new::<ForeignLibrary>("ForeignLibrary", Some(Layout::new::<ForeignLibrary>()));
+impl<M: RefTypes> GcInit<M> for ForeignLibraryInit<M> {
+    type Target = ForeignLibrary;
 
-unsafe impl GcObject for ForeignLibrary {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &FOREIGN_LIBRARY_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for ForeignLibrary {
-    type Init<'a> = ForeignLibraryInit<'a>;
-    const VTABLE: &'static ObjectVtable = &FOREIGN_LIBRARY_VTABLE;
-
-    fn layout_for(_config: &Self::Init<'_>) -> Layout {
-        Layout::new::<Self>()
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header
+    fn init<'h, const YOUNG: bool>(self, dst: &mut ForeignLibrary, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.header
             .map
-            .set(heap, &*self, heap.known().foreign_library_map.get(heap));
-        self.handle.set(heap, &*self, config.handle.get(heap));
-        self.path.set(heap, &*self, config.path.get(heap));
-    }
-
-    fn layout(&self) -> Layout {
-        Layout::new::<Self>()
-    }
-}
-
-impl EdgeVisitable for ForeignLibrary {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
-        visitor.visit(self.handle.as_raw());
-        visitor.visit(self.path.as_raw());
+            .init_value(heap.known().foreign_library_map.get(heap));
+        dst.handle
+            .write_init::<YOUNG>(heap, &*dst, M::get(self.handle, heap));
+        dst.path
+            .write_init::<YOUNG>(heap, &*dst, M::get(self.path, heap));
     }
 }
 
@@ -279,24 +221,24 @@ bitflags! {
     }
 }
 
-pub struct TypeInfoInit<'a> {
+pub struct TypeInfoInit<M: RefTypes> {
     pub kind: TypeKind,
     pub id: TypeId,
     pub size: usize,
     pub align: usize,
     pub flags: TypeFlags,
-    pub name: Option<Handle<'a, DenseString>>,
-    pub pointee: Option<Handle<'a, TypeInfo>>,
-    pub element: Option<Handle<'a, TypeInfo>>,
+    pub name: Option<M::Ref<DenseString>>,
+    pub pointee: Option<M::Ref<TypeInfo>>,
+    pub element: Option<M::Ref<TypeInfo>>,
     pub len: usize,
-    pub fields: Option<Handle<'a, FixedArray>>,
-    pub params: Option<Handle<'a, FixedArray<TypeInfo>>>,
-    pub result: Option<Handle<'a, TypeInfo>>,
+    pub fields: Option<M::Ref<FixedArray>>,
+    pub params: Option<M::Ref<FixedArray<TypeInfo>>>,
+    pub result: Option<M::Ref<TypeInfo>>,
     /// Leaked `*const CallPlan` for function types.
     pub cif: usize,
 }
 
-#[repr(C)]
+#[gc_object]
 pub struct TypeInfo {
     pub header: Header,
     pub kind: Smi,
@@ -314,7 +256,7 @@ pub struct TypeInfo {
     pub params: GcSlot<Option<FixedArray<TypeInfo>>>,
     pub result: GcSlot<Option<TypeInfo>>,
     /// Per-type map for struct/union CValue field accessors.
-    pub value_map: AtomicGcSlot<Option<Map>>,
+    pub value_map: GcSlot<Option<Map>>,
 }
 
 /// Iterator over `(name, type)` field pairs. Field storage is
@@ -420,11 +362,11 @@ impl TypeInfo {
     }
 
     pub fn value_map<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, Map>> {
-        self.value_map.get(heap)
+        self.value_map.get_acquire(heap)
     }
 
     pub fn set_value_map(&self, heap: &Heap, map: HeapRef<'_, Map>) {
-        self.value_map.set(heap, self, Some(map));
+        self.value_map.set_release(heap, self, Some(map));
     }
 
     pub fn plan(&self) -> &'static CallPlan {
@@ -470,70 +412,35 @@ fn name_matches(name: &DenseString, heap: &Heap, target: &str) -> bool {
     }
 }
 
-static TYPE_INFO_VTABLE: ObjectVtable =
-    ObjectVtable::new::<TypeInfo>("TypeInfo", Some(Layout::new::<TypeInfo>()));
+impl<M: RefTypes> GcInit<M> for TypeInfoInit<M> {
+    type Target = TypeInfo;
 
-unsafe impl GcObject for TypeInfo {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &TYPE_INFO_VTABLE)
-    }
+    fn init<'h, const YOUNG: bool>(self, dst: &mut TypeInfo, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.header.map.init_value(heap.known().c_type_map.get(heap));
+        dst.kind = Smi::new(self.kind as i64);
+        dst.id = Smi::new(self.id.as_i64());
+        dst.size = Smi::new(self.size as i64);
+        dst.align = Smi::new(self.align as i64);
+        dst.flags = Smi::new(self.flags.bits() as i64);
+        dst.cif = Smi::new(self.cif as i64);
+        dst.len = Smi::new(self.len as i64);
 
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for TypeInfo {
-    type Init<'a> = TypeInfoInit<'a>;
-    const VTABLE: &'static ObjectVtable = &TYPE_INFO_VTABLE;
-
-    fn layout_for(_config: &Self::Init<'_>) -> Layout {
-        Layout::new::<Self>()
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header
-            .map
-            .init_value(heap.known().c_type_map.get(heap));
-        self.kind = Smi::new(config.kind as i64);
-        self.id = Smi::new(config.id.as_i64());
-        self.size = Smi::new(config.size as i64);
-        self.align = Smi::new(config.align as i64);
-        self.flags = Smi::new(config.flags.bits() as i64);
-        self.cif = Smi::new(config.cif as i64);
-        self.len = Smi::new(config.len as i64);
-
-        self.name
-            .set(heap, &*self, config.name.map(|n| n.get(heap)));
-        self.pointee
-            .set(heap, &*self, config.pointee.map(|p| p.get(heap)));
-        self.element
-            .set(heap, &*self, config.element.map(|e| e.get(heap)));
-        self.fields
-            .set(heap, &*self, config.fields.map(|f| f.get(heap)));
-        self.params
-            .set(heap, &*self, config.params.map(|p| p.get(heap)));
-        self.result
-            .set(heap, &*self, config.result.map(|r| r.get(heap)));
-        self.value_map.clear(heap);
-    }
-
-    fn layout(&self) -> Layout {
-        Layout::new::<Self>()
-    }
-}
-
-impl EdgeVisitable for TypeInfo {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
-        visitor.visit(self.name.as_raw());
-        visitor.visit(self.pointee.as_raw());
-        visitor.visit(self.element.as_raw());
-        visitor.visit(self.fields.as_raw());
-        visitor.visit(self.params.as_raw());
-        visitor.visit(self.result.as_raw());
-        visitor.visit_atomic(self.value_map.as_raw());
+        dst.name
+            .write_init::<YOUNG>(heap, &*dst, self.name.map(|n| M::get(n, heap)));
+        dst.pointee
+            .write_init::<YOUNG>(heap, &*dst, self.pointee.map(|p| M::get(p, heap)));
+        dst.element
+            .write_init::<YOUNG>(heap, &*dst, self.element.map(|e| M::get(e, heap)));
+        dst.fields
+            .write_init::<YOUNG>(heap, &*dst, self.fields.map(|f| M::get(f, heap)));
+        dst.params
+            .write_init::<YOUNG>(heap, &*dst, self.params.map(|p| M::get(p, heap)));
+        dst.result
+            .write_init::<YOUNG>(heap, &*dst, self.result.map(|r| M::get(r, heap)));
+        dst.value_map.clear(heap);
     }
 }
 
@@ -563,13 +470,13 @@ macro_rules! scalar_accessors {
                 pub fn $read(&self, heap: &Heap) -> FfiResult<$ty> {
                     self.check_live(heap)?;
                     let mut bytes = [0u8; $size];
-                    copy_out(self.address(), &mut bytes);
+                    FfiMemory::copy_out(self.address(), &mut bytes);
                     Ok(<$ty>::from_ne_bytes(bytes))
                 }
 
                 pub fn $write(&self, heap: &Heap, value: $ty) -> FfiResult<()> {
                     self.check_live(heap)?;
-                    copy_in(self.address(), &value.to_ne_bytes());
+                    FfiMemory::copy_in(self.address(), &value.to_ne_bytes());
                     Ok(())
                 }
             )*

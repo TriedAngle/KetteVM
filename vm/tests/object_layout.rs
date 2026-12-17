@@ -1,18 +1,15 @@
 use mark_sweep::{MarkSweep, MarkSweepConfig};
 use vm::ffi::{TypeId, TypeKind};
 use vm::{
-    AccessorInfo, AccessorInfoInit, AccessorPair, AtomicI64Object, AtomicI64ObjectInit, CValue,
-    CValueInit, CallableInfoInit, CallableInfoObject, Cell, CellInit, Code, CodeInit, ContextInit,
-    ContextObject, DataHandler, DataHandlerInit, DefaultInterpreter, DenseString, Dynamic,
-    Encoding, ExternalString, ExternalStringInit, FeedbackVector, FeedbackVectorInit, FixedArray,
-    FixedByteArray, Float, ForeignLibrary, ForeignLibraryInit, Handle, HandleSlice,
-    HandlerEntryInit, HandlerTable, HandlerTableInit, HeapObject, HeapPtr, HeapRef, LanguageMode,
-    Map, MapInit, MapKind, MaybeWeakVal, NameToIndexHashTable, NameToIndexHashTableInit,
-    NativeIndex, NumberDictionary, NumberDictionaryInit, PrototypeInfo, ProxyInit, ProxyObject,
-    RawCell, RawValue, RuntimeId, ScopeInfo, ScopeInfoInit, ScriptContextTable,
-    ScriptContextTableInit, Smi, Symbol, ThreadKind, ThreadObject, ThreadObjectInit, ThreadStatus,
-    TypeFlags, TypeInfo, TypeInfoInit, Utf8String, VM, Value, Visitor, VmCore, WEAK_PTR,
-    WeakFixedArray, WeakFixedArrayInit,
+    AccessorInfoInit, AccessorPairInit, AtomicI64ObjectInit, CValueInit, CallableInfoInit,
+    CellInit, ClearedWeakArrayInit, CodeInit, ContextInit, DataHandlerInit, DefaultInterpreter,
+    DenseString, Dynamic, Encoding, ExternalStringInit, FeedbackVectorInit, FixedArrayInit,
+    FixedByteArrayInit, FloatInit, ForeignLibraryInit, HandlerEntryInit, HandlerTableInit,
+    HeapObject, HeapPtr, HeapRef, LanguageMode, MapInit, MapKind, MaybeWeakVal,
+    NameToIndexHashTableInit, NativeIndex, NumberDictionaryInit, ObjectInit, PrototypeInfoInit,
+    ProxyInit, RawCell, RuntimeId, ScopeInfoInit, ScriptContextTableInit, Smi, SymbolInit,
+    ThreadKind, ThreadObjectInit, ThreadStatus, TypeFlags, TypeInfo, TypeInfoInit, Utf8String, VM,
+    Visitor, VmCore,
 };
 
 struct Visited(Vec<usize>);
@@ -21,16 +18,6 @@ impl Visitor for Visited {
     fn visit(&mut self, cell: &RawCell) {
         self.0.push(cell as *const RawCell as usize);
     }
-}
-
-fn weak(value: Handle<'_, Dynamic>) -> MaybeWeakVal<'static, Dynamic> {
-    unsafe {
-        MaybeWeakVal::from_raw_unchecked(RawValue::from_bits(value.raw().to_bits() | WEAK_PTR))
-    }
-}
-
-fn strong(value: Handle<'_, Dynamic>) -> Value<'static> {
-    unsafe { Value::from_raw_unchecked(value.raw()) }
 }
 
 macro_rules! assert_edges {
@@ -72,15 +59,15 @@ fn every_object_kind_visits_its_entire_layout() {
         let object_map = heap.known().object_initial_map.get_handle(heap, &scope);
         let array_map = heap.known().js_array_map.get_handle(heap, &scope);
 
-        let atomic =
-            heap.allocate_handle::<AtomicI64Object>(AtomicI64ObjectInit { value: 7 }, &scope);
+        let atomic = heap.alloc_handle(&scope, AtomicI64ObjectInit { value: 7 });
         assert_edges!(
             "AtomicI64Object",
             atomic.get(heap).as_ref(),
             [atomic.get(heap).header.map,]
         );
 
-        let thread_object = heap.allocate_handle::<ThreadObject>(
+        let thread_object = heap.alloc_handle(
+            &scope,
             ThreadObjectInit {
                 kind: ThreadKind::Platform,
                 target: undefined,
@@ -88,7 +75,6 @@ fn every_object_kind_visits_its_entire_layout() {
                 state: ThreadStatus::New,
                 tid: 1,
             },
-            &scope,
         );
         {
             let raw = thread_object.get(heap).as_ref();
@@ -106,19 +92,19 @@ fn every_object_kind_visits_its_entire_layout() {
             );
         }
 
-        let object = scope.handle(heap.new_object(&scope, object_map, HandleSlice::EMPTY));
+        let object = heap.alloc_handle(&scope, ObjectInit::new(object_map));
         {
             let raw = object.get(heap).as_ref();
             assert_edges!("Object", raw, [raw.header.map, raw.slots, raw.elements]);
         }
-        let array = scope.handle(heap.new_object(&scope, array_map, HandleSlice::EMPTY));
+        let array = heap.alloc_handle(&scope, ObjectInit::new(array_map));
         {
             let raw = array.get(heap).as_ref();
             assert_edges!("Array", raw, [raw.header.map, raw.slots, raw.elements]);
         }
 
         let values = [Smi::new(1).into_value(), Smi::new(2).into_value()];
-        let fixed = heap.allocate_handle::<FixedArray>(scope.stage(&values), &scope);
+        let fixed = heap.alloc_handle(&scope, FixedArrayInit::new(scope.stage(&values)));
         {
             let raw = fixed.get(heap).as_ref();
             assert_edges!(
@@ -128,13 +114,13 @@ fn every_object_kind_visits_its_entire_layout() {
             );
         }
 
-        let weak_values = [weak(object.erase()), weak(array.erase())];
-        let weak_array = heap.allocate_handle::<WeakFixedArray>(
-            WeakFixedArrayInit {
-                values: &weak_values,
-            },
-            &scope,
-        );
+        let weak_array = heap.alloc_handle(&scope, ClearedWeakArrayInit::<Dynamic>::new(2));
+        weak_array
+            .get(heap)
+            .set(heap, 0, object.get(heap).erase().as_weak());
+        weak_array
+            .get(heap)
+            .set(heap, 1, array.get(heap).erase().as_weak());
         {
             let raw = weak_array.get(heap).as_ref();
             assert_edges!(
@@ -144,7 +130,7 @@ fn every_object_kind_visits_its_entire_layout() {
             );
         }
 
-        let bytes = heap.allocate_handle::<FixedByteArray>(b"bytes", &scope);
+        let bytes = heap.alloc_handle(&scope, FixedByteArrayInit(b"bytes"));
         assert_edges!(
             "FixedByteArray",
             bytes.get(heap).as_ref(),
@@ -166,70 +152,74 @@ fn every_object_kind_visits_its_entire_layout() {
         );
 
         static LATIN1: [u8; 3] = [b'h', b'i', 0];
-        let external = heap.allocate_handle::<ExternalString>(
+        let external = heap.alloc_handle(
+            &scope,
             ExternalStringInit {
                 address: LATIN1.as_ptr() as usize,
                 len: 2,
                 unit_len: 2,
                 encoding: Encoding::Latin1,
-                owner: Some(strong(dense.erase())),
+                owner: Some(dense.erase()),
             },
-            &scope,
         );
         {
             let raw = external.get(heap).as_ref();
             assert_edges!("ExternalString", raw, [raw.header.map, raw.owner]);
         }
 
-        let float = heap.allocate_handle::<Float>(1.5, &scope);
+        let float = heap.alloc_handle(&scope, FloatInit(1.5));
         assert_edges!(
             "Float",
             float.get(heap).as_ref(),
             [float.get(heap).header.map,]
         );
 
-        let symbol = Symbol::new(heap, &scope, Some(dense));
+        let symbol = heap.alloc_handle(
+            &scope,
+            SymbolInit {
+                description: Some(dense),
+            },
+        );
         {
             let raw = symbol.get(heap).as_ref();
             assert_edges!("Symbol", raw, [raw.header.map, raw.description]);
         }
 
-        let cell = heap.allocate_handle::<Cell>(
+        let cell = heap.alloc_handle(
+            &scope,
             CellInit {
                 value: MaybeWeakVal::from(Smi::new(0)),
             },
-            &scope,
         );
         {
             let raw = cell.get(heap).as_ref();
             assert_edges!("Cell", raw, [raw.header.map, raw.maybe_value]);
         }
 
-        let code = heap.allocate_handle::<Code>(
+        let code = heap.alloc_handle(
+            &scope,
             CodeInit {
                 runtime: RuntimeId(2),
                 bytes: &[0x90],
             },
-            &scope,
         );
         {
             let raw = code.get(heap).as_ref();
             assert_edges!("Code", raw, [raw.header.map]);
         }
 
-        let feedback =
-            heap.allocate_handle::<FeedbackVector>(FeedbackVectorInit { length: 2 }, &scope);
+        let feedback = heap.alloc_handle(&scope, FeedbackVectorInit { length: 2 });
         {
             let raw = feedback.get(heap).as_ref();
             let slot = |i| unsafe { &*raw.slots.as_ptr().add(i) };
             assert_edges!("FeedbackVector", raw, [raw.header.map, slot(0), slot(1),]);
         }
 
-        let handlers = heap.allocate_handle::<HandlerTable>(
+        let handlers = heap.alloc_handle(
+            &scope,
             HandlerTableInit {
                 entries: &[HandlerEntryInit::new(0, 1, 2)],
             },
-            &scope,
         );
         assert_edges!(
             "HandlerTable",
@@ -237,47 +227,50 @@ fn every_object_kind_visits_its_entire_layout() {
             [handlers.get(heap).header.map,]
         );
 
-        let pair = heap.allocate_handle::<AccessorPair>((undefined, undefined), &scope);
+        let pair = heap.alloc_handle(
+            &scope,
+            AccessorPairInit {
+                get: undefined,
+                set: undefined,
+            },
+        );
         {
             let raw = pair.get(heap).as_ref();
             assert_edges!("AccessorPair", raw, [raw.header.map, raw.get, raw.set]);
         }
 
-        let info = heap.allocate_handle::<AccessorInfo>(
+        let info = heap.alloc_handle(
+            &scope,
             AccessorInfoInit {
                 getter: Some(NativeIndex(0)),
                 setter: Some(NativeIndex(1)),
                 data: Some(object.erase()),
             },
-            &scope,
         );
         {
             let raw = info.get(heap).as_ref();
             assert_edges!("AccessorInfo", raw, [raw.header.map, raw.data]);
         }
 
-        let prototype_info = heap.allocate_handle::<PrototypeInfo>((), &scope);
+        let prototype_info = heap.alloc_handle(&scope, PrototypeInfoInit);
         {
             let raw = prototype_info.get(heap).as_ref();
             assert_edges!("PrototypeInfo", raw, [raw.header.map, raw.prototype_users]);
         }
 
-        let handler_data = [weak(undefined.clone()), weak(object.erase())];
+        let handler_data = [undefined, object.erase()];
         let validity_cell = heap
             .known()
             .invalid_prototype_validity_cell
             .get_handle(heap, &scope);
-        let data_handler =
-            heap.allocate_token_enter_heap(DataHandler::layout_for(2), |token, heap| {
-                token.allocate_handle::<DataHandler>(
-                    DataHandlerInit {
-                        smi_handler: Smi::new(1),
-                        validity_cell: Some(validity_cell.get(heap)),
-                        data: &handler_data,
-                    },
-                    &scope,
-                )
-            });
+        let data_handler = heap.alloc_handle(
+            &scope,
+            DataHandlerInit {
+                smi_handler: Smi::new(1),
+                validity_cell: Some(validity_cell),
+                data: &handler_data,
+            },
+        );
         {
             let raw = data_handler.get(heap).as_ref();
             assert_edges!(
@@ -292,8 +285,7 @@ fn every_object_kind_visits_its_entire_layout() {
             );
         }
 
-        let dictionary =
-            heap.allocate_handle::<NumberDictionary>(NumberDictionaryInit { capacity: 4 }, &scope);
+        let dictionary = heap.alloc_handle(&scope, NumberDictionaryInit { capacity: 4 });
         {
             let raw = dictionary.get(heap).as_ref();
             let mut expected = vec![raw.header.map.as_raw() as *const RawCell as usize];
@@ -322,13 +314,13 @@ fn every_object_kind_visits_its_entire_layout() {
             DenseString::from_utf8(heap, &scope, "a"),
             DenseString::from_utf8(heap, &scope, "b"),
         ];
-        let scope_info = heap.allocate_handle::<ScopeInfo>(
+        let scope_info = heap.alloc_handle(
+            &scope,
             ScopeInfoInit {
                 names: scope.stage_handles(&names),
                 infos: &[0, 0],
                 flags: 0,
             },
-            &scope,
         );
         {
             let raw = scope_info.get(heap).as_ref();
@@ -345,13 +337,13 @@ fn every_object_kind_visits_its_entire_layout() {
             );
         }
 
-        let context = heap.allocate_handle::<ContextObject>(
+        let context = heap.alloc_handle(
+            &scope,
             ContextInit {
                 outer: None,
                 slots: empty_array.clone(),
                 scope_info: scope_info.clone(),
             },
-            &scope,
         );
         {
             let raw = context.get(heap).as_ref();
@@ -368,10 +360,7 @@ fn every_object_kind_visits_its_entire_layout() {
             );
         }
 
-        let name_index = heap.allocate_handle::<NameToIndexHashTable>(
-            NameToIndexHashTableInit { capacity: 4 },
-            &scope,
-        );
+        let name_index = heap.alloc_handle(&scope, NameToIndexHashTableInit { capacity: 4 });
         {
             let raw = name_index.get(heap).as_ref();
             let object = name_index.get(heap).upcast();
@@ -395,12 +384,12 @@ fn every_object_kind_visits_its_entire_layout() {
             );
         }
 
-        let script_context = heap.allocate_handle::<ScriptContextTable>(
+        let script_context = heap.alloc_handle(
+            &scope,
             ScriptContextTableInit {
                 capacity: 2,
                 names: name_index.clone(),
             },
-            &scope,
         );
         {
             let raw = script_context.get(heap).as_ref();
@@ -429,13 +418,13 @@ fn every_object_kind_visits_its_entire_layout() {
             );
         }
 
-        let proxy = heap.allocate_handle::<ProxyObject>(
+        let proxy = heap.alloc_handle(
+            &scope,
             ProxyInit {
                 map: heap.known().proxy_map.get_handle(heap, &scope),
                 target: object.erase(),
                 handler: array.erase(),
             },
-            &scope,
         );
         {
             let raw = proxy.get(heap).as_ref();
@@ -446,9 +435,9 @@ fn every_object_kind_visits_its_entire_layout() {
             );
         }
 
-        let map = heap.allocate_handle::<Map>(
-            MapInit::object(MapKind::OBJECT.union(MapKind::EXTENDABLE), &[], null),
+        let map = heap.alloc_handle(
             &scope,
+            MapInit::object(MapKind::OBJECT.union(MapKind::EXTENDABLE), &[], null),
         );
         {
             let raw = map.get(heap).as_ref();
@@ -466,12 +455,12 @@ fn every_object_kind_visits_its_entire_layout() {
             );
         }
 
-        let callable_info = heap.allocate_handle::<CallableInfoObject>(
+        let callable_info = heap.alloc_handle(
+            &scope,
             CallableInfoInit::Native {
                 index: NativeIndex(0),
                 mode: LanguageMode::Sloppy,
             },
-            &scope,
         );
         {
             let raw = callable_info.get(heap).as_ref();
@@ -496,13 +485,16 @@ fn every_object_kind_visits_its_entire_layout() {
             .expect("u8");
         let u8_handle = scope.handle(u8_ty);
         let type_name = DenseString::from_utf8(heap, &scope, "T");
-        let fields = heap.allocate_handle::<FixedArray>(
-            scope.stage(&[undefined.get(heap), u8_handle.get(heap).erase()]),
+        let fields = heap.alloc_handle(
             &scope,
+            FixedArrayInit::new(scope.stage(&[undefined.get(heap), u8_handle.get(heap).erase()])),
         );
-        let params =
-            heap.allocate_handle::<FixedArray<TypeInfo>>(scope.stage_handles(&[u8_handle]), &scope);
-        let type_info = heap.allocate_handle::<TypeInfo>(
+        let params = heap.alloc_handle(
+            &scope,
+            FixedArrayInit::<_, TypeInfo>::typed(scope.stage_handles(&[u8_handle])),
+        );
+        let type_info = heap.alloc_handle(
+            &scope,
             TypeInfoInit {
                 kind: TypeKind::Struct,
                 id: TypeId::from_i64(999),
@@ -518,7 +510,6 @@ fn every_object_kind_visits_its_entire_layout() {
                 result: Some(u8_handle.clone()),
                 cif: 0,
             },
-            &scope,
         );
         type_info.get(heap).set_value_map(heap, map.get(heap));
         {
@@ -539,7 +530,8 @@ fn every_object_kind_visits_its_entire_layout() {
             );
         }
 
-        let cvalue = heap.allocate_handle::<CValue>(
+        let cvalue = heap.alloc_handle(
+            &scope,
             CValueInit {
                 ty: type_info.clone(),
                 map: None,
@@ -549,15 +541,14 @@ fn every_object_kind_visits_its_entire_layout() {
                 library: None,
                 callable: None,
             },
-            &scope,
         );
         let library_path = DenseString::from_utf8(heap, &scope, "");
-        let library = heap.allocate_handle::<ForeignLibrary>(
+        let library = heap.alloc_handle(
+            &scope,
             ForeignLibraryInit {
                 handle: cvalue.clone(),
                 path: library_path,
             },
-            &scope,
         );
         {
             let raw = library.get(heap).as_ref();

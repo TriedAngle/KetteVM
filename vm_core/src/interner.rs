@@ -1,6 +1,6 @@
 use crate::{
-    AtomicGcSlot, DenseString, EdgeVisitable, Handle, HandleScope, Heap, MaybeWeak, StringData,
-    Visitor, decode_wtf8, string_content_hash,
+    DenseString, DenseStringInit, EdgeVisitable, GcSlot, Handle, HandleScope, Heap, MaybeWeak,
+    StringData, Visitor,
 };
 use std::{collections::HashMap, sync::Mutex};
 
@@ -28,12 +28,12 @@ impl InternKey {
     }
 }
 
-type InternTable = HashMap<i64, Vec<(InternKey, AtomicGcSlot<MaybeWeak<DenseString>>)>>;
+type InternTable = HashMap<i64, Vec<(InternKey, GcSlot<MaybeWeak<DenseString>>)>>;
 
 pub struct StringInterner {
     table: Mutex<InternTable>,
     /// UTF-8 spellings of interned names, mapping to the canonical dense name.
-    utf8_names: Mutex<HashMap<i64, Vec<(Box<[u8]>, AtomicGcSlot<MaybeWeak<DenseString>>)>>>,
+    utf8_names: Mutex<HashMap<i64, Vec<(Box<[u8]>, GcSlot<MaybeWeak<DenseString>>)>>>,
 }
 
 impl StringInterner {
@@ -51,7 +51,7 @@ impl StringInterner {
         data: StringData<'_>,
     ) -> Handle<'s, DenseString> {
         let staged: Result<Handle<'s, DenseString>, (InternKey, i64)> = {
-            let hash = string_content_hash(data);
+            let hash = data.content_hash();
             let mut table = self.table.lock().unwrap();
             match probe_unlocked(heap, scope, &mut table, hash, data) {
                 Some(handle) => Ok(handle),
@@ -126,7 +126,7 @@ impl StringInterner {
                 }
             }
         }
-        let units: Vec<u16> = decode_wtf8(bytes)
+        let units: Vec<u16> = DenseString::decode_wtf8(bytes)
             .unwrap_or_else(|| String::from_utf8_lossy(bytes).encode_utf16().collect());
         let handle = self.intern(heap, scope, StringData::Utf16(&units));
         let mut table = self.utf8_names.lock().unwrap();
@@ -139,7 +139,7 @@ impl StringInterner {
             }
         }
         bucket.push((bytes.into(), unsafe {
-            AtomicGcSlot::new_strong(handle.get(heap))
+            GcSlot::new_strong(handle.get(heap))
         }));
         handle
     }
@@ -151,7 +151,13 @@ impl StringInterner {
         key: InternKey,
         hash: i64,
     ) -> Handle<'s, DenseString> {
-        let handle = heap.allocate_handle::<DenseString>((key.data(), hash), scope);
+        let handle = heap.alloc_handle(
+            scope,
+            DenseStringInit {
+                data: key.data(),
+                hash,
+            },
+        );
         let mut table = self.table.lock().unwrap();
         let raced = probe_unlocked(heap, scope, &mut table, hash, key.data());
         match raced {
@@ -160,7 +166,7 @@ impl StringInterner {
                 table
                     .entry(hash)
                     .or_default()
-                    .push((key, unsafe { AtomicGcSlot::new_strong(handle.get(heap)) }));
+                    .push((key, unsafe { GcSlot::new_strong(handle.get(heap)) }));
                 handle
             }
         }

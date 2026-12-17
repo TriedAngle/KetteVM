@@ -5,13 +5,13 @@ use handler_derive::handler_loop_match as handler;
 #[cfg(feature = "fast")]
 use handler_derive::handler_tail_call as handler;
 use vm_core::{
-    AccessorInfo, AccessorPair, Args, CallInfo, Compare, ContextInit, ContextObject, Convert,
-    DefineRequest, DenseString, Dynamic, Errors, FixedArray, GetRequest, Handle, HandleScope, Heap,
-    HeapRef, Hint, Hit, HostCtx, InlineCache, Key, LanguageMode, LoadProbe, LoadRecord, Lookup,
-    LookupMode, MissMode, Name, Object, ParentMode, PartialDescriptor, PropertyDescriptor,
-    Prototype, Proxy, ProxyObject, Realm, SetApplied, SetRequest, Site, SlotName, Smi, StoreKind,
-    StoreOp, StoreProbe, StoreSemantics, StringRef, ThreadState, Thrown, VM, Value, VmError, bail,
-    extend_lifetime, global_lexical_get, global_lexical_set, record_global_lexical,
+    AccessorInfo, AccessorPair, Args, Array, CallInfo, Compare, ContextInit, ContextObject,
+    Convert, DefineRequest, DenseString, Dynamic, Errors, Float, GetRequest, Handle, HandleScope,
+    Heap, HeapRef, Hint, Hit, HoleArrayInit, HostCtx, InlineCache, Key, LanguageMode, LoadProbe,
+    LoadRecord, Lookup, LookupMode, MissMode, Name, Object, ParentMode, PartialDescriptor,
+    PropertyDescriptor, Prototype, Proxy, ProxyObject, Realm, ScriptContextTable, SetApplied,
+    SetRequest, Site, SlotName, Smi, StoreKind, StoreOp, StoreProbe, StoreSemantics, StringRef,
+    ThreadState, Thrown, VM, Value, VmError, bail, extend_lifetime,
 };
 
 #[cfg(all(feature = "fast", feature = "star_fusion"))]
@@ -58,7 +58,7 @@ pub fn add_body<'a>(
         } else {
             r
         };
-        Ok(heap.new_number(r))
+        Ok(Float::from_f64(heap, r))
     }
 }
 
@@ -159,7 +159,7 @@ pub fn incdec_body<'a>(
 ) -> vm_core::Result<Value<'a>> {
     // the old value is rooted by the caller; a Smi never moves anyway
     if let Some(bits) = old.get(heap).smi_bits() {
-        let new = heap.new_number((bits >> 1) as f64 + delta);
+        let new = Float::from_f64(heap, (bits >> 1) as f64 + delta);
         Regs::on_stack(state.stack(), base).set(r, new);
         return Ok(old.get(heap));
     }
@@ -168,9 +168,9 @@ pub fn incdec_body<'a>(
         if n.fract() == 0.0 && Smi::in_range(n as i64) && !(n == 0.0 && n.is_sign_negative()) {
             scope.handle(Smi::new(n as i64).into_value())
         } else {
-            scope.handle(heap.new_number(n))
+            scope.handle(Float::from_f64(heap, n))
         };
-    let new = heap.new_number(n + delta);
+    let new = Float::from_f64(heap, n + delta);
     // `to_numeric` may have re-entered guest code and moved the stack.
     Regs::on_stack(state.stack(), base).set(r, new);
     Ok(old_num.get(heap))
@@ -268,7 +268,7 @@ macro_rules! box_number_slow {
         #[cold]
         pub fn $name(frame: Frame) {
             let pc = frame.pc();
-            frame.set_acc(frame.ctx().heap_mut().new_number(frame.float()));
+            frame.set_acc(Float::from_f64(frame.ctx().heap_mut(), frame.float()));
             reenter!(pc)
         }
     };
@@ -278,7 +278,7 @@ macro_rules! box_number_slow {
 #[cold]
 pub fn slow_box_number(frame: Frame) {
     let pc = frame.pc();
-    frame.set_acc(frame.ctx().heap_mut().new_number(frame.float()));
+    frame.set_acc(Float::from_f64(frame.ctx().heap_mut(), frame.float()));
     reenter!(pc)
 }
 box_number_slow!(Sub, slow_box_number_sub);
@@ -345,7 +345,7 @@ pub fn slow_negate(frame: Frame) {
         let arg = scope.handle(frame.acc());
         let heap = frame.ctx().heap_mut();
         let n = Object::to_numeric(vm, heap, state, arg)?;
-        Ok(heap.new_number(-n))
+        Ok(Float::from_f64(heap, -n))
     });
     reenter!(pc, val)
 }
@@ -389,7 +389,7 @@ macro_rules! box_loc_slow {
         pub fn $name(frame: Frame) {
             let pc = frame.pc();
             let dst = frame.signed::<0>();
-            let val = frame.ctx().heap_mut().new_number(frame.float());
+            let val = Float::from_f64(frame.ctx().heap_mut(), frame.float());
             frame.regs().set(dst, val);
             frame.set_acc(val);
             reenter!(pc)
@@ -664,10 +664,9 @@ pub fn slow_create_block_context(frame: Frame) {
         let slots = if count == 0 {
             roots.empty_fixed_array.get_handle(heap, &scope)
         } else {
-            let values = scope.stage(&vec![roots.the_hole.get(heap).erase(); count]);
-            heap.allocate_handle::<FixedArray>(values, &scope)
+            heap.alloc_handle(&scope, HoleArrayInit { len: count })
         };
-        heap.allocate::<ContextObject>(ContextInit {
+        heap.alloc(ContextInit {
             outer: Some(outer),
             slots,
             scope_info: roots.empty_scope_info.get_handle(heap, &scope),
@@ -968,7 +967,7 @@ fn array_slice<'a>(
     }
     // TODO: return a view instead of copying the elements.
     let staged = scope.stage_handles(&values);
-    Some(Ok(heap.new_array(scope, staged).erase()))
+    Some(Ok(Array::from_values(heap, scope, staged).erase()))
 }
 
 #[handler(LoadIndexed)]
@@ -1327,14 +1326,14 @@ pub fn global_load_body<'a>(
         let global_value = scope.handle(global_handle.get(heap).erase());
         let name_value = name.get(heap).erase();
         let realm_table = realm.map(|realm| realm.script_context_table.get(heap));
-        let lexical = match global_lexical_get(realm_table, heap, name_value) {
+        let lexical = match ScriptContextTable::lexical_get(realm_table, heap, name_value) {
             Ok(Some((value, binding))) => Some((scope.handle(value), binding)),
             Ok(None) => None,
             Err(err) => bail!(heap, state, err),
         };
         if let Some((value, binding)) = lexical {
             if let Some(vector) = state.stack().frame_header(base).feedback(heap) {
-                record_global_lexical(
+                ScriptContextTable::record_lexical(
                     heap,
                     vector,
                     fb_slot,
@@ -2104,10 +2103,10 @@ pub fn slow_store_global(frame: Frame) {
             .erase();
         let name_value = name.get(heap).erase();
         let realm_table = realm.map(|realm| realm.script_context_table.get(heap));
-        match global_lexical_set(realm_table, heap, name_value, value.get(heap)) {
+        match ScriptContextTable::lexical_set(realm_table, heap, name_value, value.get(heap)) {
             Ok(Some(binding)) => {
                 if let Some(vector) = state.stack().frame_header(base).feedback(heap) {
-                    record_global_lexical(
+                    ScriptContextTable::record_lexical(
                         heap,
                         vector,
                         fb_slot,

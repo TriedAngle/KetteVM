@@ -48,9 +48,9 @@ macro_rules! register_natives {
 
 use js_compiler::native::NativeIds;
 use vm_core::{
-    DenseString, Dynamic, EdgeVisitable, Float, Handle, HandleScope, HandleSlice, Heap, Map,
-    MapInit, MapKind, NativeIndex, Object, PropertyDescriptor, Runtime, RuntimeId, SetupError,
-    SlotFlags, SlotName, Smi, Symbol, VM, Visitor,
+    Dynamic, EdgeVisitable, FixedArrayInit, FloatInit, Handle, HandleScope, Heap, Map, MapInit,
+    MapKind, NativeIndex, Object, ObjectInit, PropertyDescriptor, Runtime, RuntimeId, SetupError,
+    SlotFlags, SlotName, Smi, SymbolInit, VM, Visitor,
 };
 
 mod control_flow;
@@ -115,7 +115,7 @@ fn install_primitive_map_prototypes(heap: &Heap) {
     let boolean = known.boolean_prototype.get(heap).erase();
     let string = known.string_prototype.get(heap).erase();
     for map in [known.smi_map.get(heap), known.float_map.get(heap)] {
-        map.prototype.set(heap, map, number);
+        map.prototype.set_release(heap, map, number);
     }
     for map in [
         known.dense_latin1_string_map.get(heap),
@@ -125,10 +125,10 @@ fn install_primitive_map_prototypes(heap: &Heap) {
         known.external_utf16_string_map.get(heap),
         known.external_utf8_string_map.get(heap),
     ] {
-        map.prototype.set(heap, map, string);
+        map.prototype.set_release(heap, map, string);
     }
     let map = known.boolean_map.get(heap);
-    map.prototype.set(heap, map, boolean);
+    map.prototype.set_release(heap, map, boolean);
 }
 
 pub fn register_builtin_natives(vm: &mut VM) -> BuiltinIndices {
@@ -328,15 +328,17 @@ fn install_constructor<'s>(
             .union(MapKind::PRIMITIVE_WRAPPER),
         None => MapKind::OBJECT.union(MapKind::EXTENDABLE),
     };
-    let map = heap.allocate_handle::<Map>(
+    let map = heap.alloc_handle(
+        scope,
         MapInit::object(kind, &[], proto_parent.erase())
             .with_internal_slots(usize::from(wrapper.is_some())),
-        scope,
     );
-    let proto = scope.handle(match wrapper {
-        Some(v) => heap.new_object(scope, map, scope.stage(&[v.get(heap)])),
-        None => heap.new_object(scope, map, HandleSlice::EMPTY),
-    });
+    let mut init = ObjectInit::new(map);
+    if let Some(v) = wrapper {
+        let slots = heap.alloc_handle(scope, FixedArrayInit::new(scope.stage(&[v.get(heap)])));
+        init = init.with_slots(slots);
+    }
+    let proto = heap.alloc_handle(scope, init);
 
     let constructor_name = heap.known().strings.constructor.get_handle(heap, scope);
     Object::define_own_property_ordinary(
@@ -401,7 +403,8 @@ fn install_error_class<'s>(
         message_key,
         PropertyDescriptor::from_flags(empty, SlotFlags::METHOD),
     );
-    let map = heap.allocate_handle::<Map>(
+    let map = heap.alloc_handle(
+        scope,
         MapInit::object(
             MapKind::OBJECT
                 .union(MapKind::EXTENDABLE)
@@ -409,7 +412,6 @@ fn install_error_class<'s>(
             &[],
             prototype.erase(),
         ),
-        scope,
     );
     (constructor, prototype, map)
 }
@@ -566,7 +568,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         ("MAX_SAFE_INTEGER", 9_007_199_254_740_991.0),
         ("MIN_SAFE_INTEGER", -9_007_199_254_740_991.0),
     ] {
-        let v = heap.allocate_handle::<Float>(value, scope);
+        let v = heap.alloc_handle(scope, FloatInit(value));
         Object::install_data(
             vm,
             heap,
@@ -578,7 +580,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         );
     }
     known.number_prototype.init_value(number_proto.get(heap));
-    let number_wrapper_map = heap.allocate::<Map>(
+    let number_wrapper_map = heap.alloc(
         MapInit::object(
             MapKind::OBJECT
                 .union(MapKind::EXTENDABLE)
@@ -622,7 +624,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         0,
     );
     known.boolean_prototype.init_value(boolean_proto.get(heap));
-    let boolean_wrapper_map = heap.allocate::<Map>(
+    let boolean_wrapper_map = heap.alloc(
         MapInit::object(
             MapKind::OBJECT
                 .union(MapKind::EXTENDABLE)
@@ -664,7 +666,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         0,
     );
     known.string_prototype.init_value(string_proto.get(heap));
-    let string_wrapper_map = heap.allocate::<Map>(
+    let string_wrapper_map = heap.alloc(
         MapInit::object(
             MapKind::OBJECT
                 .union(MapKind::EXTENDABLE)
@@ -772,11 +774,10 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         .union(MapKind::EXTENDABLE)
         .union(MapKind::CALLABLE)
         .union(MapKind::BOUND);
-    let bound_map = heap.allocate::<Map>(
-        MapInit::object(bound_kind, &[], function_prototype.erase()).with_internal_slots(3),
-    );
+    let bound_map = heap
+        .alloc(MapInit::object(bound_kind, &[], function_prototype.erase()).with_internal_slots(3));
     known.bound_function_map.init_value(bound_map);
-    let bound_constructor_map = heap.allocate::<Map>(
+    let bound_constructor_map = heap.alloc(
         MapInit::object(
             bound_kind.union(MapKind::CONSTRUCTOR),
             &[],
@@ -1535,16 +1536,15 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
 
     // ---- Array iteration (the iterator protocol minimum) ---------------------
     // %IteratorPrototype%: @@iterator (returns the receiver)
-    let iterator_proto_map = heap.allocate_handle::<Map>(
+    let iterator_proto_map = heap.alloc_handle(
+        scope,
         MapInit::object(
             MapKind::OBJECT.union(MapKind::EXTENDABLE),
             &[],
             object_prototype.erase(),
         ),
-        scope,
     );
-    let iterator_prototype =
-        scope.handle(heap.new_object(scope, iterator_proto_map, HandleSlice::EMPTY));
+    let iterator_prototype = heap.alloc_handle(scope, ObjectInit::new(iterator_proto_map));
     let sym_iterator_iter = Object::native_function(
         vm,
         heap,
@@ -1568,15 +1568,15 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
     );
 
     // %ArrayIteratorPrototype%: next
-    let map = heap.allocate_handle::<Map>(
+    let map = heap.alloc_handle(
+        &scope,
         MapInit::object(
             MapKind::OBJECT.union(MapKind::EXTENDABLE),
             &[],
             iterator_prototype.erase(),
         ),
-        &scope,
     );
-    let array_iterator_prototype = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
+    let array_iterator_prototype = heap.alloc_handle(&scope, ObjectInit::new(map));
     Object::install_method(
         vm,
         heap,
@@ -1610,15 +1610,14 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
 
     // array-iterator map: slots [iterated array, next index, kind],
     // prototype %ArrayIteratorPrototype%
-    let array_iterator_map = scope.handle(
-        heap.allocate::<Map>(
-            MapInit::object(
-                MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                &[],
-                array_iterator_prototype.erase(),
-            )
-            .with_internal_slots(3),
-        ),
+    let array_iterator_map = heap.alloc_handle(
+        scope,
+        MapInit::object(
+            MapKind::OBJECT.union(MapKind::EXTENDABLE),
+            &[],
+            array_iterator_prototype.erase(),
+        )
+        .with_internal_slots(3),
     );
 
     // iterator-result map: { value, done } both {w+, e+, c+}
@@ -1628,30 +1627,30 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         .union(SlotFlags::CONFIGURABLE)
         .union(SlotFlags::ENUMERABLE);
     let proto = object_prototype.erase();
-    let iterator_result_map = heap.allocate_token_enter_heap(Map::layout_for(2), |token, _heap| {
-        let descriptors: [(Handle<'_, SlotName>, SlotFlags, Handle<'_, Dynamic>); 2] = [
-            (value_name, flags, scope.handle(Smi::new(0).into_value())),
-            (done_name, flags, scope.handle(Smi::new(1).into_value())),
-        ];
-        scope.handle(token.allocate::<Map>(MapInit::object(
+    let descriptors: [(Handle<'_, SlotName>, SlotFlags, Handle<'_, Dynamic>); 2] = [
+        (value_name, flags, scope.handle(Smi::new(0).into_value())),
+        (done_name, flags, scope.handle(Smi::new(1).into_value())),
+    ];
+    let iterator_result_map = heap.alloc_handle(
+        scope,
+        MapInit::object(
             MapKind::OBJECT.union(MapKind::EXTENDABLE),
             &descriptors,
             proto,
-        )))
-    });
+        ),
+    );
 
     // for-in enumerator map: slots [level, keys, index, visited],
     // prototype Object.prototype (it must survive `x in Object.prototype`
     // style probes without special cases; the object is never exposed)
-    let for_in_enumerator_map = scope.handle(
-        heap.allocate::<Map>(
-            MapInit::object(
-                MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                &[],
-                object_prototype.erase(),
-            )
-            .with_internal_slots(4),
-        ),
+    let for_in_enumerator_map = heap.alloc_handle(
+        scope,
+        MapInit::object(
+            MapKind::OBJECT.union(MapKind::EXTENDABLE),
+            &[],
+            object_prototype.erase(),
+        )
+        .with_internal_slots(4),
     );
     state
         .known
@@ -1671,15 +1670,15 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         .init_value(for_in_enumerator_map.get(heap));
 
     // ---- Math (namespace object; not callable, not a constructor) --------
-    let map = heap.allocate_handle::<Map>(
+    let map = heap.alloc_handle(
+        &scope,
         MapInit::object(
             MapKind::OBJECT.union(MapKind::EXTENDABLE),
             &[],
             object_prototype.erase(),
         ),
-        &scope,
     );
-    let math_object = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
+    let math_object = heap.alloc_handle(&scope, ObjectInit::new(map));
     Object::install_method(vm, heap, &scope, math_object, "sqrt", idx.math_sqrt, 1);
     Object::install_method(vm, heap, &scope, math_object, "sin", idx.math_sin, 1);
     Object::install_method(vm, heap, &scope, math_object, "cos", idx.math_cos, 1);
@@ -1708,7 +1707,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         ("SQRT1_2", std::f64::consts::FRAC_1_SQRT_2),
         ("SQRT2", std::f64::consts::SQRT_2),
     ] {
-        let v = heap.allocate_handle::<Float>(value, scope);
+        let v = heap.alloc_handle(scope, FloatInit(value));
         Object::install_data(
             vm,
             heap,
@@ -1730,15 +1729,15 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
     );
 
     // ---- console (namespace object; shell convenience, not ES) -----------
-    let map = heap.allocate_handle::<Map>(
+    let map = heap.alloc_handle(
+        scope,
         MapInit::object(
             MapKind::OBJECT.union(MapKind::EXTENDABLE),
             &[],
             object_prototype.erase(),
         ),
-        scope,
     );
-    let console_object = scope.handle(heap.new_object(scope, map, HandleSlice::EMPTY));
+    let console_object = heap.alloc_handle(scope, ObjectInit::new(map));
     Object::install_method(vm, heap, scope, console_object, "log", idx.console_log, 0);
     Object::install_data(
         vm,
@@ -1774,15 +1773,15 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
     // ---- print / performance (shell conveniences; not ES) --------------------
     Object::install_method(vm, heap, scope, global, "print", idx.print, 0);
 
-    let map = heap.allocate_handle::<Map>(
+    let map = heap.alloc_handle(
+        scope,
         MapInit::object(
             MapKind::OBJECT.union(MapKind::EXTENDABLE),
             &[],
             object_prototype.erase(),
         ),
-        scope,
     );
-    let performance_object = scope.handle(heap.new_object(scope, map, HandleSlice::EMPTY));
+    let performance_object = heap.alloc_handle(scope, ObjectInit::new(map));
     Object::install_method(
         vm,
         heap,
@@ -1819,17 +1818,17 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
 
     // %Symbol.prototype% is ordinary; Symbol instances use the wrapper
     // map below with [[SymbolData]] in slot 0.
-    let symbol_prototype_map = heap.allocate_handle::<Map>(
+    let symbol_prototype_map = heap.alloc_handle(
+        &scope,
         MapInit::object(
             MapKind::OBJECT.union(MapKind::EXTENDABLE),
             &[],
             object_prototype.erase(),
         ),
-        &scope,
     );
-    let symbol_prototype =
-        scope.handle(heap.new_object(&scope, symbol_prototype_map, HandleSlice::EMPTY));
-    let symbol_wrapper_map = heap.allocate_handle::<Map>(
+    let symbol_prototype = heap.alloc_handle(&scope, ObjectInit::new(symbol_prototype_map));
+    let symbol_wrapper_map = heap.alloc_handle(
+        &scope,
         MapInit::object(
             MapKind::OBJECT
                 .union(MapKind::EXTENDABLE)
@@ -1838,7 +1837,6 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
             symbol_prototype.erase(),
         )
         .with_internal_slots(1),
-        &scope,
     );
     known
         .symbol_prototype
@@ -1954,10 +1952,13 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
             "toStringTag" => scope.handle(state.known.to_string_tag_symbol.get(heap).erase()),
             _ => {
                 let description = vm.interner().intern_str(heap, &scope, description);
-                // Safety: fresh interned word, rooted below before the
-                // symbol allocation.
-                let description: Handle<'_, DenseString> = scope.handle(description.get(heap));
-                Symbol::new(heap, &scope, Some(description)).erase()
+                heap.alloc_handle(
+                    &scope,
+                    SymbolInit {
+                        description: Some(description),
+                    },
+                )
+                .erase()
             }
         };
         Object::install_data(vm, heap, scope, symbol_fn, name, value, SlotFlags::VALUE);
@@ -2045,8 +2046,8 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
     );
 
     // ---- value properties of the global object -----------------------------
-    let infinity = heap.allocate_handle::<Float>(f64::INFINITY, scope);
-    let nan = heap.allocate_handle::<Float>(f64::NAN, scope);
+    let infinity = heap.alloc_handle(scope, FloatInit(f64::INFINITY));
+    let nan = heap.alloc_handle(scope, FloatInit(f64::NAN));
     let undefined = known.undefined.get_handle(heap, scope);
     // spec attributes are {writable: false, enumerable: false,
     // configurable: false} (ES 19.1.1); non-configurability is what

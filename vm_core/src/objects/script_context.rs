@@ -1,8 +1,8 @@
 use crate::{
-    ContextInit, ContextObject, DenseString, EdgeVisitable, FeedbackVector, GcAlloc, GcObject,
-    GcSlot, Handle, HandleScope, HandleSlice, Header, Heap, HeapRef, INFO_GLOBAL, Map,
-    MaybeWeakVal, ObjectVtable, Result, ScopeFlags, ScopeInfo, ScopeInfoInit, Smi, VM, Value,
-    Visitor, VmError, WriteHost, info_is_immutable, info_is_lexical,
+    BindingMode, ContextInit, ContextObject, DenseString, EdgeVisitable, FeedbackVector, GcInit,
+    GcSlot, Handle, HandleScope, HandleSlice, Header, Heap, HeapRef, INFO_GLOBAL, MaybeWeakVal,
+    RefMode, RefTypes, Result, ScopeFlags, ScopeInfoInit, Smi, VM, Value, Visitor, VmError,
+    WriteHost, gc_object,
 };
 use core::alloc::Layout;
 
@@ -14,7 +14,7 @@ pub struct NameIndexEntry {
     pub index: GcSlot<Smi>,
 }
 
-#[repr(C)]
+#[gc_object(custom_visit, layout = Self::layout_for(self.capacity()))]
 pub struct NameToIndexHashTable {
     pub header: Header,
     pub capacity: Smi,
@@ -103,56 +103,40 @@ impl NameToIndexHashTable {
     }
 }
 
-static NAME_TO_INDEX_VTABLE: ObjectVtable =
-    ObjectVtable::new::<NameToIndexHashTable>("NameToIndexHashTable", None);
+impl<M> GcInit<M> for NameToIndexHashTableInit {
+    type Target = NameToIndexHashTable;
 
-unsafe impl GcObject for NameToIndexHashTable {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &NAME_TO_INDEX_VTABLE)
+    fn layout(&self) -> Layout {
+        NameToIndexHashTable::layout_for(self.capacity)
     }
 
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for NameToIndexHashTable {
-    type Init<'a> = NameToIndexHashTableInit;
-    const VTABLE: &'static ObjectVtable = &NAME_TO_INDEX_VTABLE;
-
-    fn layout_for(config: &Self::Init<'_>) -> Layout {
-        Self::layout_for(config.capacity)
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header
+    fn init<'h, const YOUNG: bool>(self, dst: &mut NameToIndexHashTable, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.header
             .map
             .init_value(heap.known().name_index_table_map.get(heap));
-        self.capacity = Smi::new(config.capacity as i64);
-        self.count.set_smi(Smi::new(0));
-        for i in 0..config.capacity {
-            let entry = self.entry(i);
+        dst.capacity = Smi::new(self.capacity as i64);
+        dst.count.set_smi(Smi::new(0));
+        for i in 0..self.capacity {
+            let entry = dst.entry(i);
             entry.name.clear(heap);
             entry.index.set_smi(Smi::new(-1));
         }
-    }
-
-    fn layout(&self) -> Layout {
-        Self::layout_for(self.capacity())
     }
 }
 
 impl EdgeVisitable for NameToIndexHashTable {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
+        visitor.visit(self.header.map.as_raw());
         for i in 0..self.capacity() {
             visitor.visit(self.entry(i).name.as_raw());
         }
     }
 }
 
-#[repr(C)]
+#[gc_object(custom_visit, layout = Self::layout_for(self.capacity()))]
 pub struct ScriptContextTable {
     pub header: Header,
     pub capacity: Smi,
@@ -161,9 +145,9 @@ pub struct ScriptContextTable {
     pub contexts: [GcSlot<Option<ContextObject>>; 0],
 }
 
-pub struct ScriptContextTableInit<'a> {
+pub struct ScriptContextTableInit<M: RefTypes> {
     pub capacity: usize,
-    pub names: Handle<'a, NameToIndexHashTable>,
+    pub names: M::Ref<NameToIndexHashTable>,
 }
 
 #[derive(Clone, Copy)]
@@ -236,7 +220,7 @@ impl ScriptContextTable {
             (0..scope_info.local_count())
                 .filter(|&i| {
                     let info = scope_info.info(i);
-                    info_is_lexical(info) && info & INFO_GLOBAL != 0
+                    BindingMode::from_info(info).is_lexical() && info & INFO_GLOBAL != 0
                 })
                 .collect()
         };
@@ -249,11 +233,11 @@ impl ScriptContextTable {
         while hash_capacity < total * 2 {
             hash_capacity *= 2;
         }
-        let names = heap.allocate_handle::<NameToIndexHashTable>(
+        let names = heap.alloc_handle(
+            scope,
             NameToIndexHashTableInit {
                 capacity: hash_capacity,
             },
-            scope,
         );
         {
             let names_ref = names.get(heap);
@@ -283,10 +267,7 @@ impl ScriptContextTable {
         } else {
             old_capacity
         };
-        let table = heap.allocate_handle::<ScriptContextTable>(
-            ScriptContextTableInit { capacity, names },
-            scope,
-        );
+        let table = heap.alloc_handle(scope, ScriptContextTableInit { capacity, names });
         let table_ref = table.get(heap);
         {
             let old_ref = old.get(heap);
@@ -304,133 +285,38 @@ impl ScriptContextTable {
     }
 }
 
-static SCRIPT_CONTEXT_TABLE_VTABLE: ObjectVtable =
-    ObjectVtable::new::<ScriptContextTable>("ScriptContextTable", None);
-
-unsafe impl GcObject for ScriptContextTable {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &SCRIPT_CONTEXT_TABLE_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for ScriptContextTable {
-    type Init<'a> = ScriptContextTableInit<'a>;
-    const VTABLE: &'static ObjectVtable = &SCRIPT_CONTEXT_TABLE_VTABLE;
-
-    fn layout_for(config: &Self::Init<'_>) -> Layout {
-        Self::layout_for(config.capacity)
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header
-            .map
-            .init_value(heap.known().script_context_table_map.get(heap));
-        self.capacity = Smi::new(config.capacity as i64);
-        self.length.set_smi(Smi::new(0));
-        self.names.set(heap, &*self, config.names.get(heap));
-        for i in 0..config.capacity {
-            self.context_slot(i).clear(heap);
-        }
-    }
+impl<M: RefTypes> GcInit<M> for ScriptContextTableInit<M> {
+    type Target = ScriptContextTable;
 
     fn layout(&self) -> Layout {
-        Self::layout_for(self.capacity())
+        ScriptContextTable::layout_for(self.capacity)
+    }
+
+    fn init<'h, const YOUNG: bool>(self, dst: &mut ScriptContextTable, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.header
+            .map
+            .init_value(heap.known().script_context_table_map.get(heap));
+        dst.capacity = Smi::new(self.capacity as i64);
+        dst.length.set_smi(Smi::new(0));
+        dst.names
+            .write_init::<YOUNG>(heap, &*dst, M::get(self.names, heap));
+        for i in 0..self.capacity {
+            dst.context_slot(i).clear(heap);
+        }
     }
 }
 
 impl EdgeVisitable for ScriptContextTable {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
+        visitor.visit(self.header.map.as_raw());
         visitor.visit(self.names.as_raw());
         for i in 0..self.capacity() {
             visitor.visit(self.context_slot(i).as_raw());
         }
     }
-}
-
-pub fn eval_global_context<'s>(
-    vm: &VM,
-    heap: &mut Heap,
-    scope: &'s HandleScope<'_>,
-) -> Handle<'s, ContextObject> {
-    let info = heap.allocate_handle::<ScopeInfo>(
-        ScopeInfoInit {
-            names: HandleSlice::EMPTY,
-            infos: &[],
-            flags: (ScopeFlags::DECLARATION | ScopeFlags::SCRIPT).bits(),
-        },
-        scope,
-    );
-    let outer = vm.known().empty_context.get_handle(heap, scope);
-    let slots = vm.known().empty_fixed_array.get_handle(heap, scope);
-    heap.allocate_handle::<ContextObject>(
-        ContextInit {
-            outer: Some(outer),
-            slots,
-            scope_info: info,
-        },
-        scope,
-    )
-}
-
-pub fn global_lexical_get<'a>(
-    realm_table: Option<HeapRef<'_, ScriptContextTable>>,
-    heap: &'a Heap,
-    name: Value<'_>,
-) -> Result<Option<(Value<'a>, GlobalLexicalBinding<'a>)>, VmError> {
-    let table = realm_table.unwrap_or_else(|| heap.known().script_context_table.get(heap));
-    let Some(found) = table.lookup(heap, name) else {
-        return Ok(None);
-    };
-    let context = table.context(heap, found.context_index);
-    let value = context
-        .slots
-        .get(heap)
-        .element_slot(found.slot_index)
-        .get(heap);
-    if value == heap.known().the_hole.get(heap) {
-        return Err(VmError::UninitializedVariable);
-    }
-    Ok(Some((
-        value,
-        GlobalLexicalBinding {
-            context,
-            slot_index: found.slot_index,
-            info: found.info,
-        },
-    )))
-}
-
-pub fn global_lexical_set<'a>(
-    realm_table: Option<HeapRef<'_, ScriptContextTable>>,
-    heap: &'a Heap,
-    name: Value<'_>,
-    value: Value<'_>,
-) -> Result<Option<GlobalLexicalBinding<'a>>, VmError> {
-    let table = realm_table.unwrap_or_else(|| heap.known().script_context_table.get(heap));
-    let Some(found) = table.lookup(heap, name) else {
-        return Ok(None);
-    };
-    let context = table.context(heap, found.context_index);
-    let slots = context.slots.get(heap);
-    let slot = slots.element_slot(found.slot_index);
-    if slot.get(heap) == heap.known().the_hole.get(heap) {
-        return Err(VmError::UninitializedVariable);
-    }
-    if info_is_immutable(found.info) {
-        return Err(VmError::ConstAssign);
-    }
-    slot.set(heap, slots, value);
-    Ok(Some(GlobalLexicalBinding {
-        context,
-        slot_index: found.slot_index,
-        info: found.info,
-    }))
 }
 
 const GLOBAL_LEXICAL_TAG: i64 = 11;
@@ -462,50 +348,134 @@ fn read_global_lexical_site<'h>(
     ))
 }
 
-#[inline]
-pub fn probe_global_lexical<'h>(
-    heap: &'h Heap,
-    vector: HeapRef<'h, FeedbackVector>,
-    slot: usize,
-) -> Option<GlobalLexicalProbe<'h>> {
-    let (context, slot_index, _) = read_global_lexical_site(heap, vector, slot)?;
-    let value = context.slots.get(heap).at(heap, slot_index);
-    Some(if value == heap.known().the_hole.get(heap) {
-        GlobalLexicalProbe::Uninitialized
-    } else {
-        GlobalLexicalProbe::Value(value)
-    })
-}
-
-#[inline]
-pub fn store_global_lexical<'h>(
-    heap: &'h Heap,
-    vector: HeapRef<'h, FeedbackVector>,
-    slot: usize,
-    value: Value<'h>,
-) -> Option<Value<'h>> {
-    let (context, slot_index, info) = read_global_lexical_site(heap, vector, slot)?;
-    let slots = context.slots.get(heap);
-    let binding = slots.element_slot(slot_index);
-    if binding.get(heap) == heap.known().the_hole.get(heap) || info_is_immutable(info) {
-        return None;
+impl ScriptContextTable {
+    pub fn eval_global_context<'s>(
+        vm: &VM,
+        heap: &mut Heap,
+        scope: &'s HandleScope<'_>,
+    ) -> Handle<'s, ContextObject> {
+        let info = heap.alloc_handle(
+            scope,
+            ScopeInfoInit {
+                names: HandleSlice::EMPTY,
+                infos: &[],
+                flags: (ScopeFlags::DECLARATION | ScopeFlags::SCRIPT).bits(),
+            },
+        );
+        let outer = vm.known().empty_context.get_handle(heap, scope);
+        let slots = vm.known().empty_fixed_array.get_handle(heap, scope);
+        heap.alloc_handle(
+            scope,
+            ContextInit {
+                outer: Some(outer),
+                slots,
+                scope_info: info,
+            },
+        )
     }
-    binding.set(heap, slots, value);
-    Some(value)
-}
 
-pub fn record_global_lexical(
-    heap: &Heap,
-    vector: HeapRef<'_, FeedbackVector>,
-    slot: usize,
-    context: HeapRef<'_, ContextObject>,
-    slot_index: usize,
-    info: i64,
-) {
-    let payload = (slot_index as i64 & 0xffff_ffff) | ((info & 0xff) << 32);
-    let handler = MaybeWeakVal::from(Smi::new(GLOBAL_LEXICAL_TAG | (payload << 8)));
-    vector.write_site(heap, slot, |heap, state, handler_slot| {
-        handler_slot.set(heap, vector, handler);
-        state.set(heap, vector, context.erase().as_maybe_weak());
-    });
+    pub fn lexical_get<'a>(
+        realm_table: Option<HeapRef<'_, ScriptContextTable>>,
+        heap: &'a Heap,
+        name: Value<'_>,
+    ) -> Result<Option<(Value<'a>, GlobalLexicalBinding<'a>)>, VmError> {
+        let table = realm_table.unwrap_or_else(|| heap.known().script_context_table.get(heap));
+        let Some(found) = table.lookup(heap, name) else {
+            return Ok(None);
+        };
+        let context = table.context(heap, found.context_index);
+        let value = context
+            .slots
+            .get(heap)
+            .element_slot(found.slot_index)
+            .get(heap);
+        if value == heap.known().the_hole.get(heap) {
+            return Err(VmError::UninitializedVariable);
+        }
+        Ok(Some((
+            value,
+            GlobalLexicalBinding {
+                context,
+                slot_index: found.slot_index,
+                info: found.info,
+            },
+        )))
+    }
+
+    pub fn lexical_set<'a>(
+        realm_table: Option<HeapRef<'_, ScriptContextTable>>,
+        heap: &'a Heap,
+        name: Value<'_>,
+        value: Value<'_>,
+    ) -> Result<Option<GlobalLexicalBinding<'a>>, VmError> {
+        let table = realm_table.unwrap_or_else(|| heap.known().script_context_table.get(heap));
+        let Some(found) = table.lookup(heap, name) else {
+            return Ok(None);
+        };
+        let context = table.context(heap, found.context_index);
+        let slots = context.slots.get(heap);
+        let slot = slots.element_slot(found.slot_index);
+        if slot.get(heap) == heap.known().the_hole.get(heap) {
+            return Err(VmError::UninitializedVariable);
+        }
+        if BindingMode::from_info(found.info).is_immutable() {
+            return Err(VmError::ConstAssign);
+        }
+        slot.set(heap, slots, value);
+        Ok(Some(GlobalLexicalBinding {
+            context,
+            slot_index: found.slot_index,
+            info: found.info,
+        }))
+    }
+
+    #[inline]
+    pub fn probe_lexical<'h>(
+        heap: &'h Heap,
+        vector: HeapRef<'h, FeedbackVector>,
+        slot: usize,
+    ) -> Option<GlobalLexicalProbe<'h>> {
+        let (context, slot_index, _) = read_global_lexical_site(heap, vector, slot)?;
+        let value = context.slots.get(heap).at(heap, slot_index);
+        Some(if value == heap.known().the_hole.get(heap) {
+            GlobalLexicalProbe::Uninitialized
+        } else {
+            GlobalLexicalProbe::Value(value)
+        })
+    }
+
+    #[inline]
+    pub fn store_lexical<'h>(
+        heap: &'h Heap,
+        vector: HeapRef<'h, FeedbackVector>,
+        slot: usize,
+        value: Value<'h>,
+    ) -> Option<Value<'h>> {
+        let (context, slot_index, info) = read_global_lexical_site(heap, vector, slot)?;
+        let slots = context.slots.get(heap);
+        let binding = slots.element_slot(slot_index);
+        if binding.get(heap) == heap.known().the_hole.get(heap)
+            || BindingMode::from_info(info).is_immutable()
+        {
+            return None;
+        }
+        binding.set(heap, slots, value);
+        Some(value)
+    }
+
+    pub fn record_lexical(
+        heap: &Heap,
+        vector: HeapRef<'_, FeedbackVector>,
+        slot: usize,
+        context: HeapRef<'_, ContextObject>,
+        slot_index: usize,
+        info: i64,
+    ) {
+        let payload = (slot_index as i64 & 0xffff_ffff) | ((info & 0xff) << 32);
+        let handler = MaybeWeakVal::from(Smi::new(GLOBAL_LEXICAL_TAG | (payload << 8)));
+        vector.write_site(heap, slot, |heap, state, handler_slot| {
+            handler_slot.set(heap, vector, handler);
+            state.set(heap, vector, context.erase().as_maybe_weak());
+        });
+    }
 }

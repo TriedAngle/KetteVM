@@ -1,7 +1,7 @@
 use bitflags::bitflags;
 use std::io;
 use vm_core::{
-    Args, CallInfo, Errors, HandleSlice, Heap, HostCtx, KetteTools, Map, MapInit, MapKind, Object,
+    Args, Array, CallInfo, Errors, Heap, HostCtx, KetteTools, MapInit, MapKind, Object, ObjectInit,
     Result as VmResult, SetupError, SlotFlags, Smi, VM, Value, VmError, bail,
 };
 
@@ -53,11 +53,11 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
             .object_prototype
             .get_handle(heap, &scope)
             .erase();
-        let map = heap.allocate_handle::<Map>(
-            MapInit::object(MapKind::OBJECT.union(MapKind::EXTENDABLE), &[], prototype),
+        let map = heap.alloc_handle(
             &scope,
+            MapInit::object(MapKind::OBJECT.union(MapKind::EXTENDABLE), &[], prototype),
         );
-        let namespace = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
+        let namespace = heap.alloc_handle(&scope, ObjectInit::new(map));
         Object::install_methods(vm, heap, &scope, namespace, &methods);
 
         let constants = [
@@ -111,7 +111,7 @@ fn poller_create<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, _args: Args) -> VmRe
                     Smi::new(fd as i64).into_value(),
                     Smi::new(wake as i64).into_value(),
                 ]);
-                heap.new_array(&scope, values).erase()
+                Array::from_values(heap, &scope, values).erase()
             }))
         }
         Err(error) => os_error(ctx, error),
@@ -181,7 +181,7 @@ fn poller_wait<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResul
                     values.push(Smi::new(mask.bits()).into_value());
                 }
                 let values = scope.stage(&values);
-                heap.new_array(&scope, values).erase()
+                Array::from_values(heap, &scope, values).erase()
             }))
         }
         Err(error) => os_error(ctx, error),

@@ -1,6 +1,6 @@
 use crate::{
-    DenseString, Dynamic, GcSlot, Handle, HandleSlice, Heap, Map, Object, PropertyDescriptor,
-    Result, ThreadState, Thrown, VM, Value,
+    DenseString, Dynamic, GcSlot, Handle, HandleSlice, Heap, Map, Object, ObjectInit,
+    PropertyDescriptor, Result, ThreadState, Thrown, VM, Value,
 };
 use std::borrow::Cow;
 
@@ -184,7 +184,7 @@ impl Errors {
                     map,
                     HandleSlice::EMPTY,
                 )?,
-                None => scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY)),
+                None => heap.alloc_handle(&scope, ObjectInit::new(map)),
             };
             let known = vm.known();
             if message.get(heap) != known.undefined.get(heap) {
@@ -264,7 +264,7 @@ impl Errors {
     ) -> Thrown {
         state.handle_scope(|scope| {
             let map = Self::slot(heap, kind).get_handle(heap, &scope);
-            let object = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
+            let object = heap.alloc_handle(&scope, ObjectInit::new(map));
             let msg = DenseString::from_utf8(heap, &scope, message);
             let message_key = heap.known().strings.message.get_handle(heap, &scope);
             Object::define_own_property_ordinary(

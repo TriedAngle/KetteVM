@@ -1,31 +1,23 @@
-use crate::{
-    AtomicGcSlot, Dynamic, EdgeVisitable, GcAlloc, GcObject, GcSlot, Handle, Header, Heap, Map,
-    ObjectVtable, Smi, Value, Visitor,
-};
-use core::alloc::Layout;
+use crate::{Dynamic, GcInit, GcSlot, Header, Heap, Map, RefMode, RefTypes, Smi, Value, gc_object};
 
-#[repr(C)]
+#[gc_object(hash)]
 pub struct ProxyObject {
     pub header: Header,
     pub target: GcSlot,
     pub handler: GcSlot,
-    pub identity_hash: AtomicGcSlot<Smi>,
+    pub identity_hash: GcSlot<Smi>,
 }
 
-pub struct ProxyInit<'a> {
-    pub map: Handle<'a, Map>,
-    pub target: Handle<'a, Dynamic>,
-    pub handler: Handle<'a, Dynamic>,
+pub struct ProxyInit<M: RefTypes> {
+    pub map: M::Ref<Map>,
+    pub target: M::Ref<Dynamic>,
+    pub handler: M::Ref<Dynamic>,
 }
 
 impl ProxyObject {
-    pub fn layout_for() -> Layout {
-        Layout::new::<Self>()
-    }
-
     /// Whether the proxy has been revoked (handler nulled).
     pub fn is_revoked(&self, heap: &Heap) -> bool {
-        self.handler.raw() == heap.known().null.raw()
+        self.handler.get(heap) == heap.known().null.get_value(heap)
     }
 
     /// (target, handler) anchored to `heap`; caller checks revocation.
@@ -34,45 +26,19 @@ impl ProxyObject {
     }
 }
 
-static PROXY_OBJECT_VTABLE: ObjectVtable =
-    ObjectVtable::new::<ProxyObject>("ProxyObject", Some(Layout::new::<ProxyObject>()))
-        .with_hash::<ProxyObject>();
+impl<M: RefTypes> GcInit<M> for ProxyInit<M> {
+    type Target = ProxyObject;
 
-unsafe impl GcObject for ProxyObject {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &PROXY_OBJECT_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for ProxyObject {
-    type Init<'a> = ProxyInit<'a>;
-    const VTABLE: &'static ObjectVtable = &PROXY_OBJECT_VTABLE;
-
-    fn layout_for(_config: &Self::Init<'_>) -> Layout {
-        Self::layout_for()
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header.map.set(heap, &*self, config.map.get(heap));
-        self.target.set(heap, &*self, config.target.get(heap));
-        self.handler.set(heap, &*self, config.handler.get(heap));
-        self.identity_hash.store_smi(Smi::new(0));
-    }
-
-    fn layout(&self) -> Layout {
-        Self::layout_for()
-    }
-}
-
-impl EdgeVisitable for ProxyObject {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
-        visitor.visit(self.target.as_raw());
-        visitor.visit(self.handler.as_raw());
+    #[inline]
+    fn init<'h, const YOUNG: bool>(self, dst: &mut ProxyObject, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.header.map.init_value(M::get(self.map, heap));
+        dst.target
+            .write_init::<YOUNG>(heap, &*dst, M::get(self.target, heap));
+        dst.handler
+            .write_init::<YOUNG>(heap, &*dst, M::get(self.handler, heap));
+        dst.identity_hash.set_smi(Smi::new(0));
     }
 }

@@ -1,12 +1,14 @@
-use crate::{EdgeVisitable, GcAlloc, GcObject, Header, Heap, Map, ObjectVtable, Smi, Visitor};
+use crate::{GcInit, Header, Heap, RefMode, Smi, gc_object};
 use core::{alloc::Layout, cell::UnsafeCell};
 
-#[repr(C)]
+#[gc_object(leaf, layout = Self::layout_for(self.len()))]
 pub struct FixedByteArray {
     pub header: Header,
     pub size: Smi,
     pub values: [UnsafeCell<u8>; 0],
 }
+
+pub struct FixedByteArrayInit<'a>(pub &'a [u8]);
 
 impl FixedByteArray {
     pub fn layout_for(len: usize) -> Layout {
@@ -56,45 +58,25 @@ impl FixedByteArray {
     }
 }
 
-static FIXED_BYTE_ARRAY_VTABLE: ObjectVtable =
-    ObjectVtable::leaf::<FixedByteArray>("FixedByteArray", None);
+impl<M> GcInit<M> for FixedByteArrayInit<'_> {
+    type Target = FixedByteArray;
 
-unsafe impl GcObject for FixedByteArray {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &FIXED_BYTE_ARRAY_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for FixedByteArray {
-    type Init<'a> = &'a [u8];
-    const VTABLE: &'static ObjectVtable = &FIXED_BYTE_ARRAY_VTABLE;
-
-    fn layout_for(config: &Self::Init<'_>) -> Layout {
-        Self::layout_for(config.len())
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header
-            .map
-            .init_value(heap.known().byte_array_map.get(heap));
-        self.size = Smi::new(config.len() as i64);
-        unsafe {
-            core::ptr::copy_nonoverlapping(config.as_ptr(), self.data_ptr(), config.len());
-        }
-    }
-
+    #[inline]
     fn layout(&self) -> Layout {
-        Self::layout_for(self.len())
+        FixedByteArray::layout_for(self.0.len())
     }
-}
 
-impl EdgeVisitable for FixedByteArray {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
+    #[inline]
+    fn init<'h, const YOUNG: bool>(self, dst: &mut FixedByteArray, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.header
+            .map
+            .write_init::<YOUNG>(heap, &*dst, heap.known().byte_array_map.get(heap));
+        dst.size = Smi::new(self.0.len() as i64);
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.0.as_ptr(), dst.data_ptr(), self.0.len());
+        }
     }
 }

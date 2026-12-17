@@ -1,10 +1,10 @@
 use crate::{
-    Args, AtomicI64Object, AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit, CallInfo,
-    Convert, DenseString, Dynamic, Float, Handle, HandleScope, HandleSlice, Heap, HeapRef, HostCtx,
-    KetteTools, Map, MapInit, MapKind, Name, Object, PropertyDescriptor, Result as VmResult,
-    RuntimeId, SetupError, SlotFlags, Smi, SyncState, TaskSlot, Termination, ThreadKind,
-    ThreadObject, ThreadObjectInit, ThreadState, ThreadStatus, Thrown, VM, Value, VmError, bail,
-    extend_lifetime,
+    Args, Array, AtomicI64Object, AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit,
+    CallInfo, Convert, DenseString, Dynamic, FloatInit, Handle, HandleScope, HandleSlice, Heap,
+    HeapRef, HostCtx, KetteTools, MapInit, MapKind, Name, Object, ObjectInit, PropertyDescriptor,
+    Result as VmResult, RuntimeId, SetupError, SlotFlags, Smi, SyncState, TaskSlot, Termination,
+    ThreadKind, ThreadObject, ThreadObjectInit, ThreadState, ThreadStatus, Thrown, VM, Value,
+    VmError, bail, extend_lifetime,
 };
 use std::{
     sync::{Arc, OnceLock, atomic::Ordering},
@@ -13,217 +13,221 @@ use std::{
 
 static NANO_TIME_ORIGIN: OnceLock<Instant> = OnceLock::new();
 
-/// Install the `thread` and `atomic` primitives.
-pub fn install(vm: &mut VM) -> Result<(), SetupError> {
-    let new_platform = vm.register_leaf_native(thread_new_platform);
-    let park = vm.register_leaf_native(thread_park);
-    let mount = vm.register_native(thread_mount);
-    let thread_leaf_methods = vm.register_leaf_methods([
-        ("start", thread_start, 0),
-        ("join", thread_join, 0),
-        ("isAlive", thread_is_alive, 0),
-        ("name", thread_name, 0),
-        ("threadId", thread_id, 0),
-        ("newVirtual", thread_new_virtual, 2),
-        ("current", thread_current, 0),
-        ("unpark", thread_unpark, 0),
-        ("nanoTime", thread_nano_time, 0),
-        ("isReady", thread_is_ready, 0),
-        ("interruptNow", thread_interrupt, 0),
-        ("isInterrupted", thread_is_interrupted, 0),
-        ("sleep", thread_sleep, 1),
-        ("yield", thread_yield, 0),
-        ("availableProcessors", thread_available_processors, 0),
-        ("drainWake", thread_drain_wake, 0),
-    ]);
-    let atomic_i64_new_index = vm.register_leaf_native(atomic_i64_new);
-    let atomic_i64_methods = vm.register_leaf_methods([
-        ("load", atomic_i64_load, 0),
-        ("store", atomic_i64_store, 1),
-        ("swap", atomic_i64_swap, 1),
-        ("compareExchange", atomic_i64_compare_exchange, 2),
-        ("add", atomic_i64_add, 1),
-    ]);
-    let atomic_ref_new_index = vm.register_leaf_native(atomic_ref_new);
-    let atomic_ref_methods = vm.register_leaf_methods([
-        ("load", atomic_ref_load, 0),
-        ("store", atomic_ref_store, 1),
-        ("swap", atomic_ref_swap, 1),
-        ("compareExchange", atomic_ref_compare_exchange, 2),
-    ]);
+impl ThreadObject {
+    /// Install the `thread` and `atomic` primitives.
+    pub fn install(vm: &mut VM) -> Result<(), SetupError> {
+        let new_platform = vm.register_leaf_native(thread_new_platform);
+        let park = vm.register_leaf_native(thread_park);
+        let mount = vm.register_native(thread_mount);
+        let thread_leaf_methods = vm.register_leaf_methods([
+            ("start", thread_start, 0),
+            ("join", thread_join, 0),
+            ("isAlive", thread_is_alive, 0),
+            ("name", thread_name, 0),
+            ("threadId", thread_id, 0),
+            ("newVirtual", thread_new_virtual, 2),
+            ("current", thread_current, 0),
+            ("unpark", thread_unpark, 0),
+            ("nanoTime", thread_nano_time, 0),
+            ("isReady", thread_is_ready, 0),
+            ("interruptNow", thread_interrupt, 0),
+            ("isInterrupted", thread_is_interrupted, 0),
+            ("sleep", thread_sleep, 1),
+            ("yield", thread_yield, 0),
+            ("availableProcessors", thread_available_processors, 0),
+            ("drainWake", thread_drain_wake, 0),
+        ]);
+        let atomic_i64_new_index = vm.register_leaf_native(atomic_i64_new);
+        let atomic_i64_methods = vm.register_leaf_methods([
+            ("load", atomic_i64_load, 0),
+            ("store", atomic_i64_store, 1),
+            ("swap", atomic_i64_swap, 1),
+            ("compareExchange", atomic_i64_compare_exchange, 2),
+            ("add", atomic_i64_add, 1),
+        ]);
+        let atomic_ref_new_index = vm.register_leaf_native(atomic_ref_new);
+        let atomic_ref_methods = vm.register_leaf_methods([
+            ("load", atomic_ref_load, 0),
+            ("store", atomic_ref_store, 1),
+            ("swap", atomic_ref_swap, 1),
+            ("compareExchange", atomic_ref_compare_exchange, 2),
+        ]);
 
-    let mut thread = vm.attach();
-    thread.handle_scope(|thread_vm, heap, state, scope| {
-        let object_prototype = heap
-            .known()
-            .object_prototype
-            .get_handle(heap, &scope)
-            .erase();
-        let make_prototype = |heap: &mut Heap| {
-            let map = heap.allocate_handle::<Map>(
-                MapInit::object(
-                    MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                    &[],
-                    object_prototype,
-                ),
+        let mut thread = vm.attach();
+        thread.handle_scope(|thread_vm, heap, state, scope| {
+            let object_prototype = heap
+                .known()
+                .object_prototype
+                .get_handle(heap, &scope)
+                .erase();
+            let make_prototype = |heap: &mut Heap| {
+                let map = heap.alloc_handle(
+                    &scope,
+                    MapInit::object(
+                        MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                        &[],
+                        object_prototype,
+                    ),
+                );
+                heap.alloc_handle(&scope, ObjectInit::new(map))
+            };
+
+            let thread_prototype = make_prototype(heap);
+            Object::install_methods(
+                thread_vm,
+                heap,
                 &scope,
+                thread_prototype,
+                &thread_leaf_methods,
             );
-            scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY))
-        };
+            Object::install_methods(
+                thread_vm,
+                heap,
+                &scope,
+                thread_prototype,
+                &[
+                    ("new", new_platform, 2),
+                    ("newPlatform", new_platform, 2),
+                    ("mount", mount, 0),
+                    ("park", park, 0),
+                    ("parkNanos", park, 1),
+                ],
+            );
 
-        let thread_prototype = make_prototype(heap);
-        Object::install_methods(
-            thread_vm,
-            heap,
-            &scope,
-            thread_prototype,
-            &thread_leaf_methods,
-        );
-        Object::install_methods(
-            thread_vm,
-            heap,
-            &scope,
-            thread_prototype,
-            &[
-                ("new", new_platform, 2),
-                ("newPlatform", new_platform, 2),
-                ("mount", mount, 0),
-                ("park", park, 0),
-                ("parkNanos", park, 1),
-            ],
-        );
+            let map = heap.known().thread_object_map.get_handle(heap, &scope);
+            let m = map.get(heap);
+            m.prototype
+                .set_release(heap, m, thread_prototype.get(heap).erase());
 
-        let map = heap.known().thread_object_map.get_handle(heap, &scope);
-        let m = map.get(heap);
-        m.prototype.set(heap, m, thread_prototype.get(heap).erase());
+            let atomic_prototype = make_prototype(heap);
+            Object::install_methods(
+                thread_vm,
+                heap,
+                &scope,
+                atomic_prototype,
+                &atomic_i64_methods,
+            );
 
-        let atomic_prototype = make_prototype(heap);
-        Object::install_methods(
-            thread_vm,
-            heap,
-            &scope,
-            atomic_prototype,
-            &atomic_i64_methods,
-        );
+            let map = heap.known().atomic_i64_map.get_handle(heap, &scope);
+            let m = map.get(heap);
+            m.prototype
+                .set_release(heap, m, atomic_prototype.get(heap).erase());
 
-        let map = heap.known().atomic_i64_map.get_handle(heap, &scope);
-        let m = map.get(heap);
-        m.prototype.set(heap, m, atomic_prototype.get(heap).erase());
+            let atomic_ref_prototype = make_prototype(heap);
+            Object::install_methods(
+                thread_vm,
+                heap,
+                &scope,
+                atomic_ref_prototype,
+                &atomic_ref_methods,
+            );
+            let map = heap.known().atomic_ref_map.get_handle(heap, &scope);
+            let m = map.get(heap);
+            m.prototype
+                .set(heap, m, atomic_ref_prototype.get(heap).erase());
 
-        let atomic_ref_prototype = make_prototype(heap);
-        Object::install_methods(
-            thread_vm,
-            heap,
-            &scope,
-            atomic_ref_prototype,
-            &atomic_ref_methods,
-        );
-        let map = heap.known().atomic_ref_map.get_handle(heap, &scope);
-        let m = map.get(heap);
-        m.prototype
-            .set(heap, m, atomic_ref_prototype.get(heap).erase());
+            let main_name = thread_vm.interner().intern_str(heap, &scope, "main");
+            let main_tid = state.id();
+            let hole = heap.known().the_hole.get_handle(heap, &scope).erase();
+            let main = heap.alloc_handle(
+                &scope,
+                ThreadObjectInit {
+                    kind: ThreadKind::Platform,
+                    target: hole,
+                    name: main_name.erase(),
+                    state: ThreadStatus::Running,
+                    tid: main_tid as i64,
+                },
+            );
+            init_thread_fields(heap, thread_vm, &scope, main);
+            let main_object = scope
+                .cast::<Object>(heap, main.get(heap).erase())
+                .expect("main thread object");
+            for name in ["prototype", "parent"] {
+                Object::install_data(
+                    thread_vm,
+                    heap,
+                    &scope,
+                    main_object,
+                    name,
+                    thread_prototype.erase(),
+                    SlotFlags::DATA,
+                );
+            }
+            state.set_thread_object(main.get(heap));
 
-        let main_name = thread_vm.interner().intern_str(heap, &scope, "main");
-        let main_tid = state.id();
-        let hole = heap.known().the_hole.get_handle(heap, &scope).erase();
-        let main = heap.allocate_handle::<ThreadObject>(
-            ThreadObjectInit {
-                kind: ThreadKind::Platform,
-                target: hole,
-                name: main_name.erase(),
-                state: ThreadStatus::Running,
-                tid: main_tid as i64,
-            },
-            &scope,
-        );
-        init_thread_fields(heap, thread_vm, &scope, main);
-        let main_object = scope
-            .cast::<Object>(heap, main.get(heap).erase())
-            .expect("main thread object");
-        for name in ["prototype", "parent"] {
+            let atomic_i64 = make_prototype(heap);
+            Object::install_method(
+                thread_vm,
+                heap,
+                &scope,
+                atomic_i64,
+                "new",
+                atomic_i64_new_index,
+                1,
+            );
             Object::install_data(
                 thread_vm,
                 heap,
                 &scope,
-                main_object,
-                name,
-                thread_prototype.erase(),
+                atomic_i64,
+                "prototype",
+                atomic_prototype.erase(),
                 SlotFlags::DATA,
             );
-        }
-        state.set_thread_object(main.get(heap));
-
-        let atomic_i64 = make_prototype(heap);
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            atomic_i64,
-            "new",
-            atomic_i64_new_index,
-            1,
-        );
-        Object::install_data(
-            thread_vm,
-            heap,
-            &scope,
-            atomic_i64,
-            "prototype",
-            atomic_prototype.erase(),
-            SlotFlags::DATA,
-        );
-        let atomic_ref = make_prototype(heap);
-        Object::install_method(
-            thread_vm,
-            heap,
-            &scope,
-            atomic_ref,
-            "new",
-            atomic_ref_new_index,
-            1,
-        );
-        Object::install_data(
-            thread_vm,
-            heap,
-            &scope,
-            atomic_ref,
-            "prototype",
-            atomic_ref_prototype.erase(),
-            SlotFlags::DATA,
-        );
-        let atomic_namespace = make_prototype(heap);
-        for (name, value) in [
-            ("AtomicI64", atomic_i64.erase()),
-            ("AtomicRef", atomic_ref.erase()),
-        ] {
+            let atomic_ref = make_prototype(heap);
+            Object::install_method(
+                thread_vm,
+                heap,
+                &scope,
+                atomic_ref,
+                "new",
+                atomic_ref_new_index,
+                1,
+            );
             Object::install_data(
                 thread_vm,
                 heap,
                 &scope,
-                atomic_namespace,
-                name,
-                value,
+                atomic_ref,
+                "prototype",
+                atomic_ref_prototype.erase(),
                 SlotFlags::DATA,
             );
-        }
-        let primitives = KetteTools::primitives(heap, thread_vm.interner(), &scope)
-            .expect("KetteTools primitives are installed before threading");
-        for (name, value) in [
-            ("thread", main_object.erase()),
-            ("atomic", atomic_namespace.erase()),
-        ] {
-            Object::install_data(
-                thread_vm,
-                heap,
-                &scope,
-                primitives,
-                name,
-                value,
-                SlotFlags::DATA,
-            );
-        }
-        Ok(())
-    })
+            let atomic_namespace = make_prototype(heap);
+            for (name, value) in [
+                ("AtomicI64", atomic_i64.erase()),
+                ("AtomicRef", atomic_ref.erase()),
+            ] {
+                Object::install_data(
+                    thread_vm,
+                    heap,
+                    &scope,
+                    atomic_namespace,
+                    name,
+                    value,
+                    SlotFlags::DATA,
+                );
+            }
+            let primitives = KetteTools::primitives(heap, thread_vm.interner(), &scope)
+                .expect("KetteTools primitives are installed before threading");
+            for (name, value) in [
+                ("thread", main_object.erase()),
+                ("atomic", atomic_namespace.erase()),
+            ] {
+                Object::install_data(
+                    thread_vm,
+                    heap,
+                    &scope,
+                    primitives,
+                    name,
+                    value,
+                    SlotFlags::DATA,
+                );
+            }
+            Ok(())
+        })
+    }
 }
 
 fn sync_for<'h>(
@@ -282,7 +286,8 @@ fn thread_new_platform<'h>(
                 .intern_str(heap, &scope, &format!("thread-{id}"))
                 .erase()
         };
-        let object = heap.allocate_handle::<ThreadObject>(
+        let object = heap.alloc_handle(
+            &scope,
             ThreadObjectInit {
                 kind: ThreadKind::Platform,
                 target,
@@ -290,7 +295,6 @@ fn thread_new_platform<'h>(
                 state: ThreadStatus::New,
                 tid: id as i64,
             },
-            &scope,
         );
         init_thread_fields(heap, vm, &scope, object);
         Ok(object.get(heap).erase())
@@ -321,7 +325,8 @@ fn thread_new_virtual<'h>(
                 .erase()
         };
         let slot = vm.create_registered_task(heap, id);
-        let object = heap.allocate_handle::<ThreadObject>(
+        let object = heap.alloc_handle(
+            &scope,
             ThreadObjectInit {
                 kind: ThreadKind::Virtual,
                 target,
@@ -329,7 +334,6 @@ fn thread_new_virtual<'h>(
                 state: ThreadStatus::New,
                 tid: id as i64,
             },
-            &scope,
         );
         init_thread_fields(heap, vm, &scope, object);
         {
@@ -504,28 +508,30 @@ fn thread_name<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResul
     Ok(object.as_ref().name(heap))
 }
 
-/// Create the guest `Thread` object for a native thread context.
-pub fn create_thread_object(vm: &VM, heap: &mut Heap, state: &ThreadState) {
-    state.handle_scope(|scope| {
-        let id = state.id();
-        let name = vm
-            .interner()
-            .intern_str(heap, &scope, &format!("thread-{id}"))
-            .erase();
-        let hole = heap.known().the_hole.get_handle(heap, &scope).erase();
-        let object = heap.allocate_handle::<ThreadObject>(
-            ThreadObjectInit {
-                kind: ThreadKind::Platform,
-                target: hole,
-                name,
-                state: ThreadStatus::Running,
-                tid: id as i64,
-            },
-            &scope,
-        );
-        init_thread_fields(heap, vm, &scope, object);
-        state.set_thread_object(object.get(heap));
-    });
+impl ThreadObject {
+    /// Create the guest `Thread` object for a native thread context.
+    pub fn create_current(vm: &VM, heap: &mut Heap, state: &ThreadState) {
+        state.handle_scope(|scope| {
+            let id = state.id();
+            let name = vm
+                .interner()
+                .intern_str(heap, &scope, &format!("thread-{id}"))
+                .erase();
+            let hole = heap.known().the_hole.get_handle(heap, &scope).erase();
+            let object = heap.alloc_handle(
+                &scope,
+                ThreadObjectInit {
+                    kind: ThreadKind::Platform,
+                    target: hole,
+                    name,
+                    state: ThreadStatus::Running,
+                    tid: id as i64,
+                },
+            );
+            init_thread_fields(heap, vm, &scope, object);
+            state.set_thread_object(object.get(heap));
+        });
+    }
 }
 
 fn thread_id<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResult<Value<'h>> {
@@ -592,7 +598,7 @@ fn thread_drain_wake<'h>(
             }
         }
         let staged = scope.stage(&values);
-        heap.new_array(&scope, staged).erase()
+        Array::from_values(heap, &scope, staged).erase()
     }))
 }
 
@@ -710,7 +716,7 @@ fn thread_mount<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
         };
         let mut resubmit = false;
         if target_state.take_park_pending() {
-            // Shrink and unmount before publishing the park so another carrier cannot race on mount.
+            // Unmount before publishing park so another carrier cannot race on mount.
             target_state.stack().shrink(heap);
             let target_sync = target_state.sync_arc();
             drop(target_state);
@@ -767,7 +773,7 @@ fn thread_current<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, _args: Args) -> VmR
     if let Some(object) = state.thread_object(heap) {
         return Ok(extend_lifetime!(heap, object.erase()));
     }
-    create_thread_object(vm, heap, state);
+    ThreadObject::create_current(vm, heap, state);
     let object = state
         .thread_object(heap)
         .expect("thread object must be installed");
@@ -870,7 +876,7 @@ fn i64_to_value<'s>(
     if Smi::in_range(value) {
         return scope.handle(Smi::new(value).into_value());
     }
-    heap.allocate_handle::<Float>(value as f64, scope).erase()
+    heap.alloc_handle(scope, FloatInit(value as f64)).erase()
 }
 
 fn atomic_i64_new<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
@@ -879,7 +885,7 @@ fn atomic_i64_new<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmRe
         let Some(value) = number_to_i64(args.get(heap, 0), heap) else {
             bail!(heap, state, VmError::AtomicNonInteger);
         };
-        let cell = heap.allocate_handle::<AtomicI64Object>(AtomicI64ObjectInit { value }, &scope);
+        let cell = heap.alloc_handle(&scope, AtomicI64ObjectInit { value });
         Ok(cell.get(heap).erase())
     })
 }
@@ -956,7 +962,7 @@ fn atomic_ref_new<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmRe
         if value.get(heap).raw().is_weak_ptr() {
             bail!(heap, state, VmError::InvalidOperandType);
         }
-        let object = heap.allocate_handle::<AtomicRefObject>(AtomicRefObjectInit { value }, &scope);
+        let object = heap.alloc_handle(&scope, AtomicRefObjectInit { value });
         Ok(object.get(heap).erase())
     })
 }
@@ -1010,7 +1016,7 @@ fn atomic_ref_compare_exchange<'h>(
     if expected.raw().is_weak_ptr() || value.raw().is_weak_ptr() {
         bail!(heap, state, VmError::InvalidOperandType);
     }
-    Ok(object.compare_exchange(heap, object, expected.raw().to_bits(), value))
+    Ok(object.compare_exchange(heap, object, expected, value))
 }
 
 fn atomic_i64_add<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {

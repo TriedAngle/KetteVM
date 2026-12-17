@@ -24,10 +24,13 @@ pub mod symbol;
 pub mod thread;
 pub mod transition_array;
 
-pub use array::{FixedArray, HoleArrayInit, WeakFixedArray, WeakFixedArrayInit};
-pub use atom::Atom;
+pub use array::{
+    Array, ClearedWeakArrayInit, FixedArray, FixedArrayInit, HoleArrayInit, HoleWeakArrayInit,
+    WeakFixedArray,
+};
+pub use atom::{Atom, AtomInit};
 pub use atomic::{AtomicI64Object, AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit};
-pub use byte_array::FixedByteArray;
+pub use byte_array::{FixedByteArray, FixedByteArrayInit};
 pub use callable::{
     CallableInfoInit, CallableInfoObject, FunctionData, FunctionDataVal, FunctionKind,
 };
@@ -36,7 +39,6 @@ pub use code::{Code, CodeInit};
 pub use context::{
     BindingMode, ContextInit, ContextObject, HandlerEntry, HandlerEntryInit, HandlerTable,
     HandlerTableInit, INFO_GLOBAL, INFO_MODE_MASK, ScopeFlags, ScopeInfo, ScopeInfoInit,
-    info_is_immutable, info_is_lexical,
 };
 pub use data_handler::{DataHandler, DataHandlerInit};
 pub use dictionary_name::{NameDictionary, NameDictionaryInit};
@@ -46,32 +48,34 @@ pub use ffi_objects::{
     CValue, CValueFlags, CValueInit, ForeignLibrary, ForeignLibraryInit, TypeFields, TypeFlags,
     TypeInfo, TypeInfoInit,
 };
-pub use float::Float;
-pub use hash::{IdentityHash, key_hash, mix as mix_hash};
+pub use float::{Float, FloatInit};
+pub use gc_derive::gc_object;
+pub use hash::{Hash, IdentityHash};
 pub use map::{
-    AccessorInfo, AccessorInfoInit, AccessorPair, ElementsKind, Key, Map, MapInit, MapKind,
-    SlotDescriptor, SlotFlags,
+    AccessorInfo, AccessorInfoInit, AccessorPair, AccessorPairInit, ElementsKind, Key, Map,
+    MapInit, MapKind, SlotDescriptor, SlotFlags,
 };
-pub use object::{ArgumentsCreate, CallTarget, Object, ObjectInit, ObjectRawInit, ObjectSlotsInit};
-pub use prototype_info::PrototypeInfo;
+pub use object::{ArgumentsCreate, CallTarget, Object, ObjectInit};
+pub use prototype_info::{PrototypeInfo, PrototypeInfoInit};
 pub use proxy::{ProxyInit, ProxyObject};
 pub use script_context::{
     GlobalLexicalBinding, GlobalLexicalProbe, NameToIndexHashTable, NameToIndexHashTableInit,
-    ScriptContextTable, ScriptContextTableInit, probe_global_lexical, record_global_lexical,
-    store_global_lexical,
+    ScriptContextTable, ScriptContextTableInit,
 };
 pub use string::{
-    DenseString, Encoding, ExternalString, ExternalStringInit, StringData, StringOwn, StringRef,
-    Utf8String, decode_wtf8, flatten, string_content_hash, string_content_hash_units,
+    DenseString, DenseStringInit, Encoding, ExternalString, ExternalStringInit, StringData,
+    StringOwn, StringRef, Utf8String, Utf8StringInit,
 };
-pub use symbol::Symbol;
+pub use symbol::{Symbol, SymbolInit};
 pub use thread::{ThreadKind, ThreadObject, ThreadObjectInit, ThreadStatus};
 pub use transition_array::TransitionArray;
 
 use crate::{
-    AtomicGcSlot, EdgeVisitable, GcObject, Heap, HeapObject, HeapRef, RawValue, Visitor, WriteHost,
+    EdgeVisitable, GcObject, GcSlot, Handle, HandleSlice, Heap, HeapObject, HeapRef, RawValue,
+    Rootable, Value, Visitor, WriteHost,
 };
 use core::alloc::Layout;
+use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 type LayoutFn = unsafe fn(HeapRef<'_, HeapObject>) -> Layout;
@@ -82,36 +86,24 @@ type CallableInfoFn =
     for<'h> unsafe fn(HeapRef<'h, HeapObject>, &'h Heap) -> Option<HeapRef<'h, CallableInfoObject>>;
 
 /// Per-type runtime descriptor attached to every [`Map`].
-///
-/// Replaces any central object-kind enum for GC sizing/tracing, type-safe
-/// downcasting, and extensible hooks (`identity_hash`, `call_target`).
-/// All raw erased function pointers are private; callers invoke them safely
-/// through [`HeapRef<'_, HeapObject>`], whose header map witnesses the type.
 #[repr(C)]
 pub struct ObjectVtable {
-    /// When `None`, the object has no GC edges beyond `header.map` (leaf object:
-    /// `visit_edges` visits `header.map` inline with no indirect call).
+    /// `None` for leaf objects (only `header.map` is visited).
     visit: Option<VisitFn>,
-    /// When `Some`, every instance has this fixed layout (skips the indirect
-    /// `layout` call during GC).
     fixed_layout: Option<Layout>,
     layout: LayoutFn,
     pub name: &'static str,
     identity_hash: Option<IdentityHashFn>,
     call_target: Option<CallTargetFn>,
     callable_info: Option<CallableInfoFn>,
-    /// Interior-mutable marker so distinct static vtables cannot be merged by
-    /// the linker/ICF and retain unique pointer identity.
+    /// Prevents linker/ICF merging so every vtable has a unique address.
     _unique: AtomicU8,
 }
 
-/// Custom hash hook for non-`Object` heap types (attached via [`ObjectVtable::with_hash`]).
 pub trait CustomHash: GcAlloc {
     fn custom_hash(&self, heap: &Heap) -> u32;
 }
 
-/// Custom callable hook for `MapKind::CUSTOM_CALLABLE` types (attached via
-/// [`ObjectVtable::with_custom_callable`]).
 pub trait CustomCallable: GcAlloc + Sized {
     fn call_target<'h>(this: HeapRef<'h, Self>, heap: &'h Heap) -> Option<CallTarget<'h>>;
 
@@ -196,7 +188,7 @@ impl<'h> HeapRef<'h, HeapObject> {
     pub fn visit_edges(self, visitor: &mut dyn Visitor) {
         match self.vtable_no_heap().visit {
             Some(visit) => unsafe { visit(self, visitor) },
-            None => visitor.visit_atomic(self.header.map.as_raw()),
+            None => visitor.visit(self.header.map.as_raw()),
         }
     }
 
@@ -219,47 +211,105 @@ impl<'h> HeapRef<'h, HeapObject> {
     }
 }
 
-/// A second initialization config whose slots are already anchored, so the
-/// young bump paths need no handle scope.
-pub trait GcAllocRaw: GcAlloc {
-    type RawInit<'a>;
+/// Reference-family types for an object's `Init<M>` struct.
+pub trait RefTypes {
+    type Ref<T: Rootable>: Copy;
+    type Slice: Copy;
 
-    fn layout_for_raw(config: &Self::RawInit<'_>) -> Layout;
+    fn slice_len(v: Self::Slice) -> usize;
+}
 
-    fn init_raw_fields(&mut self, heap: &Heap, config: &Self::RawInit<'_>);
+pub trait RefMode<'h>: RefTypes {
+    fn get<T: Rootable>(v: Self::Ref<T>, heap: &'h Heap) -> T::Anchored<'h>;
+    fn slice_at(v: Self::Slice, heap: &'h Heap, index: usize) -> Value<'h>;
+}
+
+pub struct Rooted<'s>(PhantomData<&'s ()>);
+
+impl<'s> RefTypes for Rooted<'s> {
+    type Ref<T: Rootable> = Handle<'s, T>;
+    type Slice = HandleSlice<'s>;
+
+    #[inline(always)]
+    fn slice_len(v: HandleSlice<'s>) -> usize {
+        v.len()
+    }
+}
+
+impl<'s, 'h> RefMode<'h> for Rooted<'s> {
+    #[inline(always)]
+    fn get<T: Rootable>(v: Handle<'s, T>, heap: &'h Heap) -> T::Anchored<'h> {
+        v.get(heap)
+    }
+
+    #[inline(always)]
+    fn slice_at(v: HandleSlice<'s>, heap: &'h Heap, index: usize) -> Value<'h> {
+        v.get(index).expect("slice index in bounds").get(heap)
+    }
+}
+
+pub struct Direct<'h>(PhantomData<&'h ()>);
+
+impl<'h> RefTypes for Direct<'h> {
+    type Ref<T: Rootable> = T::Anchored<'h>;
+    type Slice = &'h [Value<'h>];
+
+    #[inline(always)]
+    fn slice_len(v: &'h [Value<'h>]) -> usize {
+        v.len()
+    }
+}
+
+impl<'h> RefMode<'h> for Direct<'h> {
+    #[inline(always)]
+    fn get<T: Rootable>(v: T::Anchored<'h>, _heap: &'h Heap) -> T::Anchored<'h> {
+        v
+    }
+
+    #[inline(always)]
+    fn slice_at(v: &'h [Value<'h>], _heap: &'h Heap, index: usize) -> Value<'h> {
+        v[index]
+    }
 }
 
 pub trait GcAlloc: GcObject + EdgeVisitable {
-    type Init<'a>;
-
     const VTABLE: &'static ObjectVtable;
-
-    fn layout_for(config: &Self::Init<'_>) -> Layout;
-
-    /// Initialize the fresh object. `heap` is borrowed for the duration
-    /// of the call only: no allocation is possible inside.
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>);
+    const FIXED_LAYOUT: Option<Layout>;
 
     fn layout(&self) -> Layout;
 }
 
+/// # Safety
+/// Every instance of `Self` must have layout `Layout::new::<Self>()`.
+pub unsafe trait FixedLayout: GcAlloc {}
+
+pub trait GcInit<M> {
+    type Target: GcAlloc;
+
+    #[inline(always)]
+    fn layout(&self) -> Layout {
+        const { Self::Target::FIXED_LAYOUT.expect("variable-size GcInit must override layout") }
+    }
+
+    /// Initialize `dst`; omits generational barriers when `YOUNG` is true.
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Self::Target, heap: &'h Heap)
+    where
+        M: RefMode<'h>;
+}
+
 #[repr(C)]
 pub struct Header {
-    /// Shared by mutators, the sweeper, and other threads reading a
-    /// guarded object: reads and writes use atomic access.
-    pub map: AtomicGcSlot<Map>,
+    pub map: GcSlot<Map>,
 }
 
 impl Header {
     #[inline(always)]
     pub fn map<'a>(&self, heap: &'a Heap) -> HeapRef<'a, Map> {
-        self.map.get(heap)
+        self.map.get_acquire(heap)
     }
 
-    /// Replace the map on a live object (Release, matching Acquire in `map`
-    /// and the concurrent sweeper's layout walk).
     #[inline(always)]
     pub fn set_map(&self, heap: &Heap, host: impl WriteHost, map: HeapRef<'_, Map>) {
-        self.map.set(heap, host, map);
+        self.map.set_release(heap, host, map);
     }
 }

@@ -1,6 +1,6 @@
 use crate::{
-    DenseString, Dynamic, EdgeVisitable, FixedArray, GcAlloc, GcObject, GcSlot, Handle,
-    HandleSlice, Header, Heap, HeapRef, Map, Object, ObjectVtable, Smi, Value, Visitor,
+    DenseString, Dynamic, EdgeVisitable, FixedArray, GcInit, GcSlot, Header, Heap, HeapRef, Object,
+    RefMode, RefTypes, Smi, Value, Visitor, gc_object,
 };
 use bitflags::bitflags;
 use core::alloc::Layout;
@@ -52,15 +52,7 @@ pub const INFO_MODE_MASK: i64 = 0xf;
 /// local belongs to the global declarative record
 pub const INFO_GLOBAL: i64 = 1 << 4;
 
-pub fn info_is_lexical(info: i64) -> bool {
-    BindingMode::from_info(info).is_lexical()
-}
-
-pub fn info_is_immutable(info: i64) -> bool {
-    BindingMode::from_info(info).is_immutable()
-}
-
-#[repr(C)]
+#[gc_object(custom_visit, layout = Self::layout_for(self.local_count()))]
 pub struct ScopeInfo {
     pub header: Header,
     pub flags: Smi,
@@ -69,8 +61,8 @@ pub struct ScopeInfo {
     pub data: [GcSlot<Dynamic>; 0],
 }
 
-pub struct ScopeInfoInit<'a> {
-    pub names: HandleSlice<'a>,
+pub struct ScopeInfoInit<'a, M: RefTypes> {
+    pub names: M::Slice,
     pub infos: &'a [i64],
     pub flags: i64,
 }
@@ -150,57 +142,44 @@ impl ScopeInfo {
     }
 }
 
-static SCOPE_INFO_VTABLE: ObjectVtable = ObjectVtable::new::<ScopeInfo>("ScopeInfo", None);
-
-unsafe impl GcObject for ScopeInfo {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &SCOPE_INFO_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for ScopeInfo {
-    type Init<'a> = ScopeInfoInit<'a>;
-    const VTABLE: &'static ObjectVtable = &SCOPE_INFO_VTABLE;
-
-    fn layout_for(config: &Self::Init<'_>) -> Layout {
-        Self::layout_for(config.names.len())
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        debug_assert_eq!(config.names.len(), config.infos.len());
-        self.header
-            .map
-            .init_value(heap.known().scope_info_map.get(heap));
-        self.flags = Smi::new(config.flags);
-        let count = config.names.len();
-        self.local_count = Smi::new(count as i64);
-        for (i, (name, &info)) in config.names.iter().zip(config.infos).enumerate() {
-            let name = name.get(heap).get_as::<DenseString>(heap).unwrap();
-            self.name_slot(i).set(heap, &*self, name);
-            self.info_slot(i, count).set_smi(Smi::new(info));
-        }
-    }
+impl<M: RefTypes> GcInit<M> for ScopeInfoInit<'_, M> {
+    type Target = ScopeInfo;
 
     fn layout(&self) -> Layout {
-        Self::layout_for(self.local_count())
+        ScopeInfo::layout_for(M::slice_len(self.names))
+    }
+
+    fn init<'h, const YOUNG: bool>(self, dst: &mut ScopeInfo, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        let count = M::slice_len(self.names);
+        debug_assert_eq!(count, self.infos.len());
+        dst.header
+            .map
+            .init_value(heap.known().scope_info_map.get(heap));
+        dst.flags = Smi::new(self.flags);
+        dst.local_count = Smi::new(count as i64);
+        for (i, &info) in self.infos.iter().enumerate() {
+            let name = M::slice_at(self.names, heap, i)
+                .get_as::<DenseString>(heap)
+                .unwrap();
+            dst.name_slot(i).write_init::<YOUNG>(heap, &*dst, name);
+            dst.info_slot(i, count).set_smi(Smi::new(info));
+        }
     }
 }
 
 impl EdgeVisitable for ScopeInfo {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
+        visitor.visit(self.header.map.as_raw());
         for slot in self.data_slots() {
             visitor.visit(slot.as_raw());
         }
     }
 }
 
-#[repr(C)]
+#[gc_object]
 pub struct ContextObject {
     pub header: Header,
     pub outer: GcSlot<Option<ContextObject>>,
@@ -210,58 +189,29 @@ pub struct ContextObject {
     pub extension: GcSlot<Option<Object>>,
 }
 
-pub struct ContextInit<'a> {
-    pub outer: Option<Handle<'a, ContextObject>>,
-    pub slots: Handle<'a, FixedArray>,
-    pub scope_info: Handle<'a, ScopeInfo>,
+pub struct ContextInit<M: RefTypes> {
+    pub outer: Option<M::Ref<ContextObject>>,
+    pub slots: M::Ref<FixedArray>,
+    pub scope_info: M::Ref<ScopeInfo>,
 }
 
-static CONTEXT_OBJECT_VTABLE: ObjectVtable =
-    ObjectVtable::new::<ContextObject>("ContextObject", Some(Layout::new::<ContextObject>()));
+impl<M: RefTypes> GcInit<M> for ContextInit<M> {
+    type Target = ContextObject;
 
-unsafe impl GcObject for ContextObject {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &CONTEXT_OBJECT_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for ContextObject {
-    type Init<'a> = ContextInit<'a>;
-    const VTABLE: &'static ObjectVtable = &CONTEXT_OBJECT_VTABLE;
-
-    fn layout_for(_config: &Self::Init<'_>) -> Layout {
-        Layout::new::<Self>()
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header
+    fn init<'h, const YOUNG: bool>(self, dst: &mut ContextObject, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.header
             .map
             .init_value(heap.known().context_map.get(heap));
-        self.outer
-            .set(heap, &*self, config.outer.map(|o| o.get(heap)));
-        self.slots.set(heap, &*self, config.slots.get(heap));
-        self.scope_info
-            .set(heap, &*self, config.scope_info.get(heap));
-        self.extension.clear(heap);
-    }
-
-    fn layout(&self) -> Layout {
-        Layout::new::<Self>()
-    }
-}
-
-impl EdgeVisitable for ContextObject {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
-        visitor.visit(self.outer.as_raw());
-        visitor.visit(self.slots.as_raw());
-        visitor.visit(self.scope_info.as_raw());
-        visitor.visit(self.extension.as_raw());
+        dst.outer
+            .write_init::<YOUNG>(heap, &*dst, self.outer.map(|o| M::get(o, heap)));
+        dst.slots
+            .write_init::<YOUNG>(heap, &*dst, M::get(self.slots, heap));
+        dst.scope_info
+            .write_init::<YOUNG>(heap, &*dst, M::get(self.scope_info, heap));
+        dst.extension.clear(heap);
     }
 }
 
@@ -290,7 +240,7 @@ impl HandlerEntryInit {
     }
 }
 
-#[repr(C)]
+#[gc_object(leaf, layout = Self::layout_for(self.len()))]
 pub struct HandlerTable {
     pub header: Header,
     pub size: Smi,
@@ -348,51 +298,29 @@ impl HandlerTable {
     }
 }
 
-static HANDLER_TABLE_VTABLE: ObjectVtable =
-    ObjectVtable::leaf::<HandlerTable>("HandlerTable", None);
+impl<M> GcInit<M> for HandlerTableInit<'_> {
+    type Target = HandlerTable;
 
-unsafe impl GcObject for HandlerTable {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &HANDLER_TABLE_VTABLE)
+    fn layout(&self) -> Layout {
+        HandlerTable::layout_for(self.entries.len())
     }
 
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for HandlerTable {
-    type Init<'a> = HandlerTableInit<'a>;
-    const VTABLE: &'static ObjectVtable = &HANDLER_TABLE_VTABLE;
-
-    fn layout_for(config: &Self::Init<'_>) -> Layout {
-        Self::layout_for(config.entries.len())
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header
+    fn init<'h, const YOUNG: bool>(self, dst: &mut HandlerTable, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.header
             .map
             .init_value(heap.known().handler_table_map.get(heap));
-        self.size = Smi::new(config.entries.len() as i64);
-        for (i, e) in config.entries.iter().enumerate() {
+        dst.size = Smi::new(self.entries.len() as i64);
+        for (i, e) in self.entries.iter().enumerate() {
             unsafe {
-                self.entry_ptr().add(i).write(HandlerEntry {
+                dst.entry_ptr().add(i).write(HandlerEntry {
                     try_start: Smi::new(e.try_start as i64),
                     try_end: Smi::new(e.try_end as i64),
                     handler_pc: Smi::new(e.handler_pc as i64),
                 });
             }
         }
-    }
-
-    fn layout(&self) -> Layout {
-        Self::layout_for(self.len())
-    }
-}
-
-impl EdgeVisitable for HandlerTable {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
     }
 }

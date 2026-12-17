@@ -1,12 +1,12 @@
 use crate::{
-    Dynamic, EdgeVisitable, GcAlloc, GcObject, GcSlot, Handle, HandleScope, Header, Heap, HeapRef,
-    Map, ObjectVtable, SlotFlags, Smi, Value, Visitor,
+    Dynamic, EdgeVisitable, GcInit, GcSlot, Handle, HandleScope, Header, Heap, HeapRef, RefMode,
+    SlotFlags, Smi, Value, Visitor, gc_object,
 };
 use bitflags::bitflags;
 use core::alloc::Layout;
 
 /// Sparse-array elements backing store: open-addressing hash table keyed by array index.
-#[repr(C)]
+#[gc_object(custom_visit, layout = Self::layout_for(self.capacity()))]
 pub struct NumberDictionary {
     pub header: Header,
     pub capacity: Smi,
@@ -245,8 +245,7 @@ impl NumberDictionary {
     ) -> Handle<'s, NumberDictionary> {
         let source = scope.handle(original.get(heap));
         let capacity = source.get(heap).capacity();
-        let clone =
-            heap.allocate_handle::<NumberDictionary>(NumberDictionaryInit { capacity }, scope);
+        let clone = heap.alloc_handle(scope, NumberDictionaryInit { capacity });
         let target = clone.get(heap);
         let src = source.get(heap);
         target.nof.set_smi(Smi::new(src.nof() as i64));
@@ -298,11 +297,11 @@ impl NumberDictionary {
             return *dict;
         }
         let nof = dict.get(heap).nof();
-        let fresh = heap.allocate_handle::<NumberDictionary>(
+        let fresh = heap.alloc_handle(
+            scope,
             NumberDictionaryInit {
                 capacity: Self::compute_capacity(nof + 1),
             },
-            scope,
         );
         dict.get(heap).rehash_into(heap, fresh.get(heap));
         fresh
@@ -376,52 +375,39 @@ impl NumberDictionary {
     }
 }
 
-static NUMBER_DICTIONARY_VTABLE: ObjectVtable =
-    ObjectVtable::new::<NumberDictionary>("NumberDictionary", None);
-
-unsafe impl GcObject for NumberDictionary {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &NUMBER_DICTIONARY_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for NumberDictionary {
-    type Init<'a> = NumberDictionaryInit;
-    const VTABLE: &'static ObjectVtable = &NUMBER_DICTIONARY_VTABLE;
-
-    fn layout_for(config: &Self::Init<'_>) -> Layout {
-        Self::layout_for(config.capacity)
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header
-            .map
-            .init_value(heap.known().number_dictionary_map.get(heap));
-        self.capacity = Smi::new(config.capacity as i64);
-        self.nof.set_smi(Smi::new(0));
-        self.nod.set_smi(Smi::new(0));
-        self.flags.set_smi(Smi::new(0));
-        let undefined = heap.known().undefined.get(heap).erase();
-        for entry in 0..config.capacity {
-            self.key_slot(entry).set(heap, &*self, undefined);
-            self.value_slot(entry).set(heap, &*self, undefined);
-            self.details_slot(entry).set(heap, &*self, undefined);
-        }
-    }
+impl<M> GcInit<M> for NumberDictionaryInit {
+    type Target = NumberDictionary;
 
     fn layout(&self) -> Layout {
-        Self::layout_for(self.capacity())
+        NumberDictionary::layout_for(self.capacity)
+    }
+
+    fn init<'h, const YOUNG: bool>(self, dst: &mut NumberDictionary, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.header
+            .map
+            .init_value(heap.known().number_dictionary_map.get(heap));
+        dst.capacity = Smi::new(self.capacity as i64);
+        dst.nof.set_smi(Smi::new(0));
+        dst.nod.set_smi(Smi::new(0));
+        dst.flags.set_smi(Smi::new(0));
+        let undefined = heap.known().undefined.get(heap).erase();
+        for entry in 0..self.capacity {
+            dst.key_slot(entry)
+                .write_init::<YOUNG>(heap, &*dst, undefined);
+            dst.value_slot(entry)
+                .write_init::<YOUNG>(heap, &*dst, undefined);
+            dst.details_slot(entry)
+                .write_init::<YOUNG>(heap, &*dst, undefined);
+        }
     }
 }
 
 impl EdgeVisitable for NumberDictionary {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
+        visitor.visit(self.header.map.as_raw());
         for slot in self.entry_slots() {
             visitor.visit(slot.as_raw());
         }

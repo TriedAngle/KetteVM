@@ -1,5 +1,5 @@
 use mark_sweep::{MarkSweep, MarkSweepConfig};
-use vm::{AtomicHandle, DenseString, FixedArray, Smi, VM, WeakHandle};
+use vm::{AtomicHandle, DenseString, FixedArrayInit, Smi, VM, WeakHandle};
 
 fn vm() -> VM {
     heap_tests::vm::<MarkSweep>(MarkSweepConfig::default())
@@ -14,7 +14,7 @@ fn unrooted_allocations_are_freed() {
         state.handle_scope(|scope| {
             for _ in 0..4 {
                 let smis = vec![vm::Smi::new(0).into_value(); 8192];
-                let _ = heap.allocate_handle::<FixedArray>(scope.stage(&smis), &scope);
+                let _ = heap.alloc_handle(&scope, FixedArrayInit::new(scope.stage(&smis)));
             }
         });
         let used1 = heap_tests::stats(vm.heap()).used;

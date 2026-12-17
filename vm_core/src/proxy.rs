@@ -8,7 +8,7 @@ use crate::access::{DefineRequest, GetRequest, MissMode, SetRequest};
 use crate::lookup::{Hit, Lookup, LookupMode, PropertyHit, PropertyKind};
 use crate::transition::Transition;
 use crate::{
-    Args, Compare, Convert, Dynamic, Handle, HandleScope, Heap, HeapRef, HostCtx, Key,
+    Args, Array, Compare, Convert, Dynamic, Handle, HandleScope, Heap, HeapRef, HostCtx, Key,
     LanguageMode, Name, Object, PartialDescriptor, PropertyDescriptor, ProxyInit, ProxyObject,
     Result, SetApplied, Smi, StoreSemantics, StringRef, Symbol, ThreadState, VM, Value, VmError,
     bail, errors::Errors,
@@ -384,7 +384,7 @@ impl Proxy {
         } else {
             known.proxy_map.get(heap)
         });
-        heap.allocate::<ProxyObject>(ProxyInit {
+        heap.alloc(ProxyInit {
             map,
             target,
             handler,
@@ -1024,7 +1024,8 @@ impl Proxy {
                     } => (target, handler, trap),
                 };
             let rest = if args.len() > 1 { &args[1..] } else { &[] };
-            let arr = scope.handle(heap.new_array(&scope, scope.stage_handles(rest)).erase());
+            let arr =
+                scope.handle(Array::from_values(heap, &scope, scope.stage_handles(rest)).erase());
             let result = call_trap(
                 vm,
                 heap,
@@ -1064,7 +1065,8 @@ impl Proxy {
                         trap,
                     } => (target, handler, trap),
                 };
-            let arr = scope.handle(heap.new_array(&scope, scope.stage_handles(&args)).erase());
+            let arr =
+                scope.handle(Array::from_values(heap, &scope, scope.stage_handles(&args)).erase());
             let result = call_trap(
                 vm,
                 heap,

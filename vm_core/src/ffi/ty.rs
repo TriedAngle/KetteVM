@@ -1,8 +1,8 @@
 use crate::ffi::CallPlan;
 use crate::ffi::{FfiError, FfiResult};
 use crate::{
-    Atom, EdgeVisitable, FixedArray, GcSlot, Handle, HandleScope, Heap, HeapRef, MaybeWeak, Smi,
-    TypeFlags, TypeInfo, TypeInfoInit, VM, Value, Visitor,
+    Atom, EdgeVisitable, FixedArrayInit, GcSlot, Handle, HandleScope, Heap, HeapRef, MaybeWeak,
+    Smi, TypeFlags, TypeInfo, TypeInfoInit, VM, Value, Visitor,
 };
 use core::alloc::Layout;
 use std::collections::HashMap;
@@ -295,7 +295,8 @@ impl TypeRegistry {
             return existing;
         }
         let id = self.reserve_id();
-        let ty = heap.allocate_handle::<TypeInfo>(
+        let ty = heap.alloc_handle(
+            scope,
             TypeInfoInit {
                 kind: TypeKind::Pointer,
                 id,
@@ -311,7 +312,6 @@ impl TypeRegistry {
                 result: None,
                 cif: 0,
             },
-            scope,
         );
         match self.publish(heap, scope, key, id, &ty) {
             Some(existing) => existing,
@@ -338,7 +338,8 @@ impl TypeRegistry {
             return Ok(existing);
         }
         let id = self.reserve_id();
-        let ty = heap.allocate_handle::<TypeInfo>(
+        let ty = heap.alloc_handle(
+            scope,
             TypeInfoInit {
                 kind: TypeKind::Array,
                 id,
@@ -354,7 +355,6 @@ impl TypeRegistry {
                 result: None,
                 cif: 0,
             },
-            scope,
         );
         Ok(match self.publish(heap, scope, key, id, &ty) {
             Some(existing) => existing,
@@ -388,9 +388,10 @@ impl TypeRegistry {
         let plan = CallPlan::new(heap, params, result, variadic)?;
         let id = self.reserve_id();
         let staged = scope.stage_handles(params);
-        let params_array = heap.allocate_handle::<FixedArray<TypeInfo>>(staged, scope);
+        let params_array = heap.alloc_handle(scope, FixedArrayInit::<_, TypeInfo>::typed(staged));
         let raw = Box::into_raw(Box::new(plan));
-        let ty = heap.allocate_handle::<TypeInfo>(
+        let ty = heap.alloc_handle(
+            scope,
             TypeInfoInit {
                 kind: TypeKind::Function,
                 id,
@@ -410,7 +411,6 @@ impl TypeRegistry {
                 result: Some(result.clone()),
                 cif: raw as usize,
             },
-            scope,
         );
         match self.publish(heap, scope, key, id, &ty) {
             Some(existing) => {
@@ -449,8 +449,9 @@ impl TypeRegistry {
             pairs.push(Smi::new(*value).into_value());
         }
         let pairs = scope.stage(&pairs);
-        let fields = heap.allocate_handle::<FixedArray>(pairs, scope);
-        let ty = heap.allocate_handle::<TypeInfo>(
+        let fields = heap.alloc_handle(scope, FixedArrayInit::new(pairs));
+        let ty = heap.alloc_handle(
+            scope,
             TypeInfoInit {
                 kind: TypeKind::Enum,
                 id,
@@ -466,7 +467,6 @@ impl TypeRegistry {
                 result: None,
                 cif: 0,
             },
-            scope,
         );
         self.inner
             .lock()
@@ -537,8 +537,9 @@ impl TypeRegistry {
         }
         let staged = scope.stage(&values);
         drop(values);
-        let field_array = heap.allocate_handle::<FixedArray>(staged, scope);
-        let ty = heap.allocate_handle::<TypeInfo>(
+        let field_array = heap.alloc_handle(scope, FixedArrayInit::new(staged));
+        let ty = heap.alloc_handle(
+            scope,
             TypeInfoInit {
                 kind: if union {
                     TypeKind::Union
@@ -558,7 +559,6 @@ impl TypeRegistry {
                 result: None,
                 cif: 0,
             },
-            scope,
         );
         Ok(match self.publish(heap, scope, key, id, &ty) {
             Some(existing) => existing,

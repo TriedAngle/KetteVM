@@ -2,7 +2,7 @@
 //! `ToPropertyDescriptor` / `FromPropertyDescriptor`).
 
 use crate::{
-    Convert, Dynamic, Handle, HandleScope, HandleSlice, Heap, Object, Result, SlotFlags, SlotName,
+    Convert, Dynamic, Handle, HandleScope, Heap, Object, ObjectInit, Result, SlotFlags, SlotName,
     ThreadState, VM, VmError, bail,
 };
 
@@ -321,9 +321,7 @@ impl Object {
         partial: &PartialDescriptor<'_>,
     ) -> Result<Handle<'s, Dynamic>> {
         let map = heap.known().object_initial_map.get_handle(heap, scope);
-        let obj = heap
-            .new_object(scope, map, HandleSlice::EMPTY)
-            .as_handle(scope);
+        let obj = heap.alloc_handle(scope, ObjectInit::new(map));
         let s = &heap.known().strings;
         let names = [
             scope.handle(s.value.get(heap)),

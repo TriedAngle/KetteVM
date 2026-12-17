@@ -1,7 +1,7 @@
 use core::{alloc::Layout, ptr::NonNull};
 use heap_api::{
     AllocError, GcHost, HeapBackend, HeapPtr, HeapStats, LocalHeap, RawCell, SharedHeap, Tlab,
-    Visitor, Word,
+    TlabKind, Visitor, Word,
 };
 use std::{sync::Arc, sync::atomic::AtomicUsize, sync::atomic::Ordering};
 
@@ -119,6 +119,12 @@ impl LocalHeap for DummyLocalHeap {
         let layout = Layout::from_size_align(min_size, Tlab::ALIGN).expect("allocation layout");
         let ptr = self.shared.allocate(layout)?;
         Ok(Tlab::new(ptr, min_size))
+    }
+
+    fn allocate_old(&self, min_size: usize) -> Result<Tlab, AllocError> {
+        let layout = Layout::from_size_align(min_size, Tlab::ALIGN).expect("allocation layout");
+        let ptr = self.shared.allocate(layout)?;
+        Ok(Tlab::with_kind(ptr, min_size, TlabKind::Old))
     }
 
     fn write_barrier(&self, _host: Word, _slot: &RawCell, _value: Word) {}

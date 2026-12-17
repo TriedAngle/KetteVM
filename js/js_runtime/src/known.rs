@@ -6,7 +6,7 @@
 //! and is rooted through its `EdgeVisitable` impl.
 
 use vm_core::{
-    DenseString, HandleScope, HandleSlice, Heap, Map, MapInit, MapKind, Object, Symbol,
+    DenseString, HandleScope, Heap, Map, MapInit, MapKind, Object, ObjectInit, Symbol, SymbolInit,
     define_roots, define_well_known_strings,
 };
 
@@ -53,27 +53,29 @@ impl JsKnown {
             (&self.to_string_tag_symbol, "Symbol.toStringTag"),
         ] {
             let description = DenseString::from_utf8(heap, scope, description);
-            let symbol = Symbol::new(heap, scope, Some(description));
-            slot.init_value(symbol.get(heap));
+            let symbol = heap.alloc(SymbolInit {
+                description: Some(description),
+            });
+            slot.init_value(symbol);
         }
         let object_prototype = heap
             .known()
             .object_prototype
             .get_handle(heap, scope)
             .erase();
-        let date_prototype_map = heap.allocate_handle::<Map>(
+        let date_prototype_map = heap.alloc_handle(
+            scope,
             MapInit::object(
                 MapKind::OBJECT.union(MapKind::EXTENDABLE),
                 &[],
                 object_prototype,
             ),
-            scope,
         );
-        let date_prototype =
-            scope.handle(heap.new_object(scope, date_prototype_map, HandleSlice::EMPTY));
+        let date_prototype = heap.alloc_handle(scope, ObjectInit::new(date_prototype_map));
         self.date_prototype.init_value(date_prototype.get(heap));
         let date_prototype_value = scope.handle(date_prototype.get(heap).erase());
-        let date_instance_map = heap.allocate_handle::<Map>(
+        let date_instance_map = heap.alloc_handle(
+            scope,
             MapInit::object(
                 MapKind::OBJECT
                     .union(MapKind::EXTENDABLE)
@@ -82,7 +84,6 @@ impl JsKnown {
                 date_prototype_value,
             )
             .with_internal_slots(1),
-            scope,
         );
         self.date_instance_map
             .init_value(date_instance_map.get(heap));

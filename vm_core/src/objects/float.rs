@@ -1,65 +1,34 @@
-use crate::{
-    EdgeVisitable, GcAlloc, GcAllocRaw, GcObject, Header, Heap, Map, ObjectVtable, Visitor,
-    WellKnown,
-};
-use core::alloc::Layout;
+use crate::{GcInit, Header, Heap, RefMode, Smi, Value, gc_object};
 
-#[repr(C)]
+#[gc_object]
 pub struct Float {
     pub header: Header,
     pub value: f64,
 }
 
-static FLOAT_VTABLE: ObjectVtable =
-    ObjectVtable::leaf::<Float>("Float", Some(Layout::new::<Float>()));
+pub struct FloatInit(pub f64);
 
-unsafe impl GcObject for Float {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &FLOAT_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for Float {
-    type Init<'a> = f64;
-    const VTABLE: &'static ObjectVtable = &FLOAT_VTABLE;
-
-    fn layout_for(_config: &Self::Init<'_>) -> Layout {
-        Layout::new::<Self>()
-    }
-
+impl Float {
     #[inline]
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header.map.init_value(heap.known().float_map.get(heap));
-        self.value = *config;
-    }
-
-    fn layout(&self) -> Layout {
-        Layout::new::<Self>()
+    pub fn from_f64<'h>(heap: &'h mut Heap, f: f64) -> Value<'h> {
+        if let Some(s) = Smi::from_f64(f) {
+            return s.into_value();
+        }
+        heap.alloc(FloatInit(f)).erase()
     }
 }
 
-impl GcAllocRaw for Float {
-    type RawInit<'a> = (Option<&'a WellKnown>, f64);
-
-    fn layout_for_raw(_config: &Self::RawInit<'_>) -> Layout {
-        Layout::new::<Self>()
-    }
+impl<M> GcInit<M> for FloatInit {
+    type Target = Float;
 
     #[inline(always)]
-    fn init_raw_fields(&mut self, heap: &Heap, &(roots, value): &Self::RawInit<'_>) {
-        let map = roots.unwrap_or_else(|| heap.known()).float_map.get(heap);
-        self.header.map.init_value(map);
-        self.value = value;
-    }
-}
-
-impl EdgeVisitable for Float {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Float, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.header
+            .map
+            .write_init::<YOUNG>(heap, &*dst, heap.known().float_map.get(heap));
+        dst.value = self.0;
     }
 }

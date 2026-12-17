@@ -1,7 +1,7 @@
 //! ES 22.1 (Math): function properties of the Math namespace object.
 
 use std::{sync::atomic::AtomicU64, sync::atomic::Ordering};
-use vm_core::{Args, CallInfo, Heap, HostCtx, Object, Result, ThreadState, VM, Value};
+use vm_core::{Args, CallInfo, Float, Heap, HostCtx, Object, Result, ThreadState, VM, Value};
 
 use crate::register_natives;
 
@@ -84,7 +84,7 @@ fn math_unary<'a>(
     f: impl Fn(f64) -> f64,
 ) -> vm_core::Result<Value<'a>> {
     let x = arg_as_f64(vm, heap, state, args, 0)?;
-    Ok(heap.new_number(f(x)))
+    Ok(Float::from_f64(heap, f(x)))
 }
 
 /// Shared body of the integer-preserving unaries (`floor`/`ceil`/`trunc`/
@@ -128,7 +128,7 @@ fn math_pow<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::R
     } = ctx;
     let base = arg_as_f64(vm, heap, state, args, 0)?;
     let exp = arg_as_f64(vm, heap, state, args, 1)?;
-    Ok(heap.new_number(base.powf(exp)))
+    Ok(Float::from_f64(heap, base.powf(exp)))
 }
 
 /// `Math.round(x)` (ES 22.1.2.24): ties round toward +∞ (`-0.5` → `-0`),
@@ -205,7 +205,7 @@ fn math_atan2<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core:
     } = ctx;
     let y = arg_as_f64(vm, heap, state, args, 0)?;
     let x = arg_as_f64(vm, heap, state, args, 1)?;
-    Ok(heap.new_number(y.atan2(x)))
+    Ok(Float::from_f64(heap, y.atan2(x)))
 }
 
 /// `Math.abs(x)` (ES 22.1.2.1).
@@ -274,7 +274,7 @@ fn math_minmax<'a>(ctx: HostCtx<'a>, args: Args, min: bool) -> vm_core::Result<V
         }
         i += 1;
     }
-    Ok(heap.new_number(result))
+    Ok(Float::from_f64(heap, result))
 }
 
 /// `Math.min(...args)` (ES 22.1.2.14).
@@ -295,7 +295,8 @@ fn math_random<'a>(
     _args: Args,
 ) -> vm_core::Result<Value<'a>> {
     let bits = random_bits() >> 11;
-    Ok(ctx
-        .heap
-        .new_number((bits as f64) * (1.0 / 9_007_199_254_740_992.0)))
+    Ok(Float::from_f64(
+        ctx.heap,
+        (bits as f64) * (1.0 / 9_007_199_254_740_992.0),
+    ))
 }

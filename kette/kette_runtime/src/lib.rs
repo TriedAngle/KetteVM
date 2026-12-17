@@ -1,14 +1,14 @@
 use std::io::Write;
 
 use vm_core::{
-    Args, Atom, CallInfo, CallableInfoObject, Convert, DefineRequest, DenseString, Dynamic,
-    EdgeVisitable, Edit, ElementsKind, Errors, Float, GetRequest, Handle, HandleScope, HandleSlice,
-    Heap, HeapRef, Hit, HostCtx, Key, LanguageMode, Lookup, LookupMode, Map, MapInit, MapKind,
-    NameToIndexHashTable, NameToIndexHashTableInit, NativeIndex, Object, ParentMode,
-    PartialDescriptor, PropertyDescriptor, PropertyHit, PropertyLocation, Prototype, Runtime,
-    RuntimeId, ScriptContextTable, ScriptContextTableInit, SetRequest, SetupError, SlotFlags, Smi,
-    StoreSemantics, StringRef, Symbol, ThreadState, Transition, VM, Value, Visitor, VmError, bail,
-    intrinsics::declare_globals, key_hash, request_shutdown, tools::KetteTools,
+    Args, Array, Atom, CallInfo, CallableInfoObject, Convert, DefineRequest, DenseString, Dynamic,
+    EdgeVisitable, Edit, ElementsKind, Errors, FixedArrayInit, Float, GetRequest, Handle,
+    HandleScope, Hash, Heap, HeapRef, Hit, HoleArrayInit, HostCtx, Key, LanguageMode, Lookup,
+    LookupMode, Map, MapInit, MapKind, NameToIndexHashTableInit, NativeIndex, Object, ObjectInit,
+    ParentMode, PartialDescriptor, PropertyDescriptor, PropertyHit, PropertyLocation, Prototype,
+    Runtime, RuntimeId, ScriptContextTableInit, SetRequest, SetupError, SlotFlags, Smi,
+    StoreSemantics, StringRef, Symbol, ThreadState, Transition, VM, Value, Visitor, VmCore,
+    VmError, bail, tools::KetteTools,
 };
 
 pub mod bit_array;
@@ -82,7 +82,7 @@ impl Runtime for KetteRuntime {
     }
 
     fn setup(vm: &mut VM, state: &mut Self) -> Result<(), SetupError> {
-        state.declare_globals = vm.register_native(declare_globals);
+        state.declare_globals = vm.register_native(VmCore::declare_globals);
         state.install_accessor = vm.register_native(install_accessor);
         state.clone = vm.register_native(object_clone);
         let clone_with = vm.register_native(object_clone_with);
@@ -230,7 +230,8 @@ impl Runtime for KetteRuntime {
                 object_prototype.erase(),
             );
             let callable_traits = realm_object(heap, &scope, object_initial_map);
-            let callable_map = heap.allocate_handle::<Map>(
+            let callable_map = heap.alloc_handle(
+                &scope,
                 MapInit::object(
                     MapKind::OBJECT
                         .union(MapKind::CALLABLE)
@@ -239,7 +240,6 @@ impl Runtime for KetteRuntime {
                     callable_traits.erase(),
                 )
                 .with_internal_slots(2),
-                &scope,
             );
 
             let array_template = heap.known().js_array_map.get_handle(heap, &scope);
@@ -247,13 +247,13 @@ impl Runtime for KetteRuntime {
             let length_name = scope.handle(length_descriptor.name(heap));
             let length_value = scope.handle(length_descriptor.value.get(heap));
             let length_descriptors = [(length_name, length_descriptor.flags(), length_value)];
-            let array_map = heap.allocate_handle::<Map>(
+            let array_map = heap.alloc_handle(
+                &scope,
                 MapInit::object(
                     MapKind::ARRAY.union(MapKind::EXTENDABLE),
                     &length_descriptors,
                     array_prototype.erase(),
                 ),
-                &scope,
             );
 
             let holey_array_map =
@@ -261,14 +261,9 @@ impl Runtime for KetteRuntime {
                     .target;
 
             let global = realm_object(heap, &scope, object_initial_map);
-            let names = heap.allocate_handle::<NameToIndexHashTable>(
-                NameToIndexHashTableInit { capacity: 16 },
-                &scope,
-            );
-            let script_context_table = heap.allocate_handle::<ScriptContextTable>(
-                ScriptContextTableInit { capacity: 0, names },
-                &scope,
-            );
+            let names = heap.alloc_handle(&scope, NameToIndexHashTableInit { capacity: 16 });
+            let script_context_table =
+                heap.alloc_handle(&scope, ScriptContextTableInit { capacity: 0, names });
 
             let number_traits_map = realm_map(
                 heap,
@@ -584,7 +579,7 @@ impl Runtime for KetteRuntime {
             );
 
             let map = module_map;
-            let console = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
+            let console = heap.alloc_handle(&scope, ObjectInit::new(map));
             install_methods(
                 thread_vm,
                 heap,
@@ -705,19 +700,18 @@ impl Runtime for KetteRuntime {
                 ],
             );
 
-            let proto_map = heap.allocate_handle::<Map>(
+            let proto_map = heap.alloc_handle(
+                &scope,
                 MapInit::object(
                     MapKind::OBJECT.union(MapKind::EXTENDABLE),
                     &[],
                     object_prototype.erase(),
                 ),
-                &scope,
             );
-            let bit_prototype =
-                scope.handle(heap.new_object(&scope, proto_map, HandleSlice::EMPTY));
-            let bit_array_map = heap.allocate_handle::<Map>(
-                MapInit::for_type::<bit_array::BitArray>(MapKind::NONE, &[], bit_prototype.erase()),
+            let bit_prototype = heap.alloc_handle(&scope, ObjectInit::new(proto_map));
+            let bit_array_map = heap.alloc_handle(
                 &scope,
+                MapInit::for_type::<bit_array::BitArray>(MapKind::NONE, &[], bit_prototype.erase()),
             );
             state
                 .known
@@ -742,7 +736,7 @@ impl Runtime for KetteRuntime {
                     ("toString", bit_text, 0),
                 ],
             );
-            let bit_module = scope.handle(heap.new_object(&scope, proto_map, HandleSlice::EMPTY));
+            let bit_module = heap.alloc_handle(&scope, ObjectInit::new(proto_map));
             install_methods(
                 thread_vm,
                 heap,
@@ -760,19 +754,18 @@ impl Runtime for KetteRuntime {
                 PropertyDescriptor::data(bit_module.erase()),
             );
 
-            let range_proto_map = heap.allocate_handle::<Map>(
+            let range_proto_map = heap.alloc_handle(
+                &scope,
                 MapInit::object(
                     MapKind::OBJECT.union(MapKind::EXTENDABLE),
                     &[],
                     object_prototype.erase(),
                 ),
-                &scope,
             );
-            let range_prototype =
-                scope.handle(heap.new_object(&scope, range_proto_map, HandleSlice::EMPTY));
-            let range_map = heap.allocate_handle::<Map>(
-                MapInit::for_type::<range::Range>(MapKind::NONE, &[], range_prototype.erase()),
+            let range_prototype = heap.alloc_handle(&scope, ObjectInit::new(range_proto_map));
+            let range_map = heap.alloc_handle(
                 &scope,
+                MapInit::for_type::<range::Range>(MapKind::NONE, &[], range_prototype.erase()),
             );
             state.known.range_map.init_value(range_map.get(heap));
             install_methods(
@@ -795,7 +788,7 @@ impl Runtime for KetteRuntime {
                     ("toString", range_text, 0),
                 ],
             );
-            let range_module = scope.handle(heap.new_object(&scope, proto_map, HandleSlice::EMPTY));
+            let range_module = heap.alloc_handle(&scope, ObjectInit::new(proto_map));
             install_methods(
                 thread_vm,
                 heap,
@@ -835,17 +828,16 @@ impl Runtime for KetteRuntime {
             );
 
             let byte_array_map = heap.known().byte_array_map.get_handle(heap, &scope);
-            let byte_proto_map = heap.allocate_handle::<Map>(
+            let byte_proto_map = heap.alloc_handle(
+                &scope,
                 MapInit::object(
                     MapKind::OBJECT.union(MapKind::EXTENDABLE),
                     &[],
                     object_prototype.erase(),
                 ),
-                &scope,
             );
-            let byte_prototype =
-                scope.handle(heap.new_object(&scope, byte_proto_map, HandleSlice::EMPTY));
-            byte_array_map.get(heap).prototype.set(
+            let byte_prototype = heap.alloc_handle(&scope, ObjectInit::new(byte_proto_map));
+            byte_array_map.get(heap).prototype.set_release(
                 heap,
                 byte_array_map.get(heap),
                 byte_prototype.get(heap).erase(),
@@ -888,8 +880,7 @@ impl Runtime for KetteRuntime {
                 byte_buffer_size,
                 callable_map,
             );
-            let byte_module =
-                scope.handle(heap.new_object(&scope, byte_proto_map, HandleSlice::EMPTY));
+            let byte_module = heap.alloc_handle(&scope, ObjectInit::new(byte_proto_map));
             install_methods(
                 thread_vm,
                 heap,
@@ -1013,7 +1004,7 @@ impl Runtime for KetteRuntime {
 
             let atom_name = thread_vm.interner().intern_str(heap, &scope, "Atom");
             let atom_name = scope.handle(atom_name.get(heap).erase());
-            let atom = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
+            let atom = heap.alloc_handle(&scope, ObjectInit::new(map));
             install_methods(
                 thread_vm,
                 heap,
@@ -1049,7 +1040,7 @@ impl Runtime for KetteRuntime {
             // `std/sys.ktt` instead.
             let primitives = KetteTools::primitives(heap, thread_vm.interner(), &scope)
                 .expect("KetteTools primitives are installed before the Kette runtime");
-            let os = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
+            let os = heap.alloc_handle(&scope, ObjectInit::new(map));
 
             let mut argument_handles = Vec::with_capacity(process.arguments.len());
             for argument in &process.arguments {
@@ -1057,7 +1048,7 @@ impl Runtime for KetteRuntime {
                 argument_handles.push(argument.erase());
             }
             let staged = scope.stage_handles(&argument_handles);
-            let arguments = scope.handle(heap.new_array(&scope, staged));
+            let arguments = scope.handle(Array::from_values(heap, &scope, staged));
 
             let script = match &process.script {
                 Some(script) => thread_vm
@@ -1078,15 +1069,15 @@ impl Runtime for KetteRuntime {
                 None => heap.known().null.get_handle(heap, &scope).erase(),
             };
 
-            let env_map = heap.allocate_handle::<Map>(
+            let env_map = heap.alloc_handle(
+                &scope,
                 MapInit::object(
                     MapKind::OBJECT.union(MapKind::EXTENDABLE),
                     &[],
                     object_prototype.erase(),
                 ),
-                &scope,
             );
-            let env = scope.handle(heap.new_object(&scope, env_map, HandleSlice::EMPTY));
+            let env = heap.alloc_handle(&scope, ObjectInit::new(env_map));
             for (key, value) in &process.env {
                 let value = thread_vm.interner().intern_str(heap, &scope, value);
                 Object::install_data(
@@ -1206,7 +1197,7 @@ fn realm_map<'s>(
     kind: MapKind,
     prototype: Handle<'_, Dynamic>,
 ) -> Handle<'s, Map> {
-    heap.allocate_handle::<Map>(MapInit::object(kind, &[], prototype), scope)
+    heap.alloc_handle(scope, MapInit::object(kind, &[], prototype))
 }
 
 fn realm_object<'s>(
@@ -1214,7 +1205,7 @@ fn realm_object<'s>(
     scope: &'s HandleScope<'_>,
     map: Handle<'_, Map>,
 ) -> Handle<'s, Object> {
-    scope.handle(heap.new_object(scope, map, HandleSlice::EMPTY))
+    heap.alloc_handle(scope, ObjectInit::new(map))
 }
 
 /// `Array ( ...values )` for the Kette realm.
@@ -1250,19 +1241,24 @@ fn array_constructor<'a>(
         } else {
             None
         };
+        let map = realm.array_map.get_handle(heap, &scope);
         let array = match single_len {
             Some(len) => {
-                let array = heap
-                    .new_array_with_capacity_with_realm(&scope, len, Some(realm))
-                    .as_handle(&scope);
+                let elements = heap.alloc_handle(&scope, HoleArrayInit { len });
+                let array =
+                    heap.alloc_handle(&scope, ObjectInit::new(map).with_elements(elements, 0));
                 Object::set_array_length(heap, &scope, &array, len);
                 array
             }
             None => {
                 let values: Vec<Value<'_>> = args.iter(heap).collect();
                 let staged = scope.stage(&values);
-                heap.new_array_with_realm(&scope, staged, Some(realm))
-                    .as_handle(&scope)
+                let mut init = ObjectInit::new(map);
+                if !staged.is_empty() {
+                    let elements = heap.alloc_handle(&scope, FixedArrayInit::new(staged));
+                    init = init.with_elements(elements, staged.len());
+                }
+                heap.alloc_handle(&scope, init)
             }
         };
         Ok(array.get(heap).erase())
@@ -1302,7 +1298,7 @@ fn os_exit<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Re
     } = ctx;
     let code = args.get(heap, 0).to_i64().unwrap_or(0) as i32;
     vm.set_exit_code(code);
-    Err(request_shutdown(vm, heap, state))
+    Err(KetteTools::request_shutdown(vm, heap, state))
 }
 
 fn object_clone<'a>(
@@ -1393,7 +1389,7 @@ fn object_key_hash<'a>(
 ) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, .. } = ctx;
     let value = args.get(heap, 0);
-    Ok(Smi::new(key_hash(heap, value) as i64).into_value())
+    Ok(Smi::new(Hash::key(heap, value) as i64).into_value())
 }
 
 /// `Object.isPlain(value)` — true for ordinary objects with the object parent.
@@ -1819,7 +1815,11 @@ fn tools_publish_flat_module<'a>(
         let Some(storage) = Object::clone_shallow(heap, &scope, staging_object.erase()) else {
             return heap.known().false_object.get(heap).erase();
         };
-        let prototype = module_object.get(heap).map(heap).prototype.get(heap);
+        let prototype = module_object
+            .get(heap)
+            .map(heap)
+            .prototype
+            .get_acquire(heap);
         if !storage
             .get(heap)
             .map(heap)

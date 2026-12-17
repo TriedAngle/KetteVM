@@ -1,7 +1,7 @@
 use super::*;
 use crate::slow::*;
 use crate::utils::*;
-use vm_core::{Atom, Compare, Float, Handle, WellKnown};
+use vm_core::{Array, Atom, Compare, Float, FloatInit, Handle, HoleArrayInit, ObjectInit};
 
 #[cfg(not(feature = "fast"))]
 use handler_derive::handler_loop_match as handler;
@@ -272,7 +272,7 @@ fn global_load_slow<'a>(
         }
         LoadProbe::NativeGetter(_) | LoadProbe::Miss => {}
     }
-    match probe_global_lexical(heap, vector, fb_slot) {
+    match ScriptContextTable::probe_lexical(heap, vector, fb_slot) {
         Some(GlobalLexicalProbe::Value(v)) => GlobalLoadFast::Value(v),
         Some(GlobalLexicalProbe::Uninitialized) => GlobalLoadFast::Uninitialized,
         None => GlobalLoadFast::Miss,
@@ -788,7 +788,7 @@ pub fn op_store_global(frame: Frame) {
             frame.set_acc(value);
             next!()
         }
-        if let Some(v) = store_global_lexical(heap, vector, fb, value) {
+        if let Some(v) = ScriptContextTable::store_lexical(heap, vector, fb, value) {
             frame.set_acc(v);
             next!()
         }
@@ -909,11 +909,11 @@ pub fn op_store_in_array_literal(frame: Frame) {
 // --- arithmetic ---
 
 #[inline(always)]
-fn try_box_number<'h>(heap: &'h mut Heap, roots: &WellKnown, val: f64) -> Option<Value<'h>> {
+fn try_box_number<'h>(heap: &'h Heap, val: f64) -> Option<Value<'h>> {
     if let Some(s) = Smi::from_f64(val) {
         return Some(s.into_value());
     }
-    heap.try_new_float_in(roots, val)
+    heap.try_alloc(FloatInit(val)).map(HeapRef::erase)
 }
 
 #[handler(Add)]
@@ -931,7 +931,7 @@ pub fn op_add(frame: Frame) {
         && let Some(b) = frame.acc().as_number_with_map(h, float_map)
     {
         let sum = a + b;
-        if let Some(v) = try_box_number(frame.ctx().heap_mut(), &roots, sum) {
+        if let Some(v) = try_box_number(frame.ctx().heap_mut(), sum) {
             frame.set_acc(v);
             next!()
         }
@@ -956,7 +956,7 @@ pub fn op_sub(frame: Frame) {
         && let Some(b) = frame.acc().as_number_with_map(heap, float_map)
     {
         let diff = a - b;
-        if let Some(v) = try_box_number(frame.ctx().heap_mut(), &roots, diff) {
+        if let Some(v) = try_box_number(frame.ctx().heap_mut(), diff) {
             frame.set_acc(v);
             next!()
         }
@@ -1009,7 +1009,7 @@ pub fn op_mul(frame: Frame) {
         && let Some(b) = frame.acc().as_number_with_map(heap, float_map)
     {
         let product = a * b;
-        if let Some(v) = try_box_number(frame.ctx().heap_mut(), &roots, product) {
+        if let Some(v) = try_box_number(frame.ctx().heap_mut(), product) {
             frame.set_acc(v);
             next!()
         }
@@ -1037,7 +1037,7 @@ pub fn op_div(frame: Frame) {
         && let Some(b) = frame.acc().as_number_with_map(heap, float_map)
     {
         let quotient = a / b;
-        if let Some(v) = try_box_number(frame.ctx().heap_mut(), &roots, quotient) {
+        if let Some(v) = try_box_number(frame.ctx().heap_mut(), quotient) {
             frame.set_acc(v);
             next!()
         }
@@ -1080,7 +1080,7 @@ pub fn op_negate(frame: Frame) {
     let float_map = roots.float_map.get(heap);
     if let Some(a) = frame.acc().as_number_with_map(heap, float_map) {
         let neg = -a;
-        if let Some(v) = try_box_number(frame.ctx().heap_mut(), &roots, neg) {
+        if let Some(v) = try_box_number(frame.ctx().heap_mut(), neg) {
             frame.set_acc(v);
             next!()
         }
@@ -1164,7 +1164,7 @@ pub fn op_add_loc(frame: Frame) {
         && let Some(b) = rhs.as_number_with_map(heap, float_map)
     {
         let sum = a + b;
-        if let Some(val) = try_box_number(frame.ctx().heap_mut(), &roots, sum) {
+        if let Some(val) = try_box_number(frame.ctx().heap_mut(), sum) {
             frame.regs().set(dst, val);
             frame.set_acc(val);
             next!()
@@ -1195,7 +1195,7 @@ pub fn op_sub_loc(frame: Frame) {
         && let Some(b) = rhs.as_number_with_map(heap, float_map)
     {
         let diff = a - b;
-        if let Some(val) = try_box_number(frame.ctx().heap_mut(), &roots, diff) {
+        if let Some(val) = try_box_number(frame.ctx().heap_mut(), diff) {
             frame.regs().set(dst, val);
             frame.set_acc(val);
             next!()
@@ -1493,9 +1493,11 @@ pub fn op_array_slice(frame: Frame) {
                 values.push(scope.handle(value));
             }
             let values = scope.stage_handles(&values);
-            return heap.new_array(&scope, values).erase();
+            return Array::from_values(heap, &scope, values).erase();
         }
-        let result = scope.handle(heap.new_array_with_capacity(&scope, count));
+        let map = roots.js_array_map.get_handle(heap, &scope);
+        let elements = heap.alloc_handle(&scope, HoleArrayInit { len: count });
+        let result = heap.alloc_handle(&scope, ObjectInit::new(map).with_elements(elements, 0));
         Object::set_array_length(heap, &scope, &result, count);
         for index in 0..count {
             if let Some(value) = source.get(heap).as_ref().element_value(heap, from + index) {
@@ -1674,8 +1676,8 @@ pub fn op_inc_loc(frame: Frame) {
         }
         // acc keeps the old value; park it before the allocating tail
         frame.set_acc(v);
-        if let Some(t) = frame.ctx().heap_mut().try_new_float(new) {
-            frame.regs().set(r, t);
+        if let Some(t) = frame.ctx().heap().try_alloc(FloatInit(new)) {
+            frame.regs().set(r, t.erase());
             next!()
         }
     }
@@ -1703,8 +1705,8 @@ pub fn op_dec_loc(frame: Frame) {
             next!()
         }
         frame.set_acc(v);
-        if let Some(t) = frame.ctx().heap_mut().try_new_float(new) {
-            frame.regs().set(r, t);
+        if let Some(t) = frame.ctx().heap().try_alloc(FloatInit(new)) {
+            frame.regs().set(r, t.erase());
             next!()
         }
     }
@@ -1827,11 +1829,12 @@ pub fn op_create_closure(frame: Frame) {
 #[handler(CreateEmptyArrayLiteral)]
 pub fn op_create_empty_array_literal(frame: Frame) {
     let realm = frame.ctx().realm();
-    if let Some(v) = frame
-        .ctx()
-        .heap_mut()
-        .try_new_array_literal_with_realm(realm)
-    {
+    let heap = frame.ctx().heap();
+    let map = match realm {
+        Some(realm) => realm.array_map.get(heap),
+        None => roots.js_array_map.get(heap),
+    };
+    if let Some(v) = heap.try_alloc(ObjectInit::new(map)) {
         frame.set_acc(v.erase());
         next!()
     }
@@ -1839,8 +1842,11 @@ pub fn op_create_empty_array_literal(frame: Frame) {
     let state = frame.ctx().state();
     let v = state.handle_scope(|scope| {
         let heap = frame.ctx().heap_mut();
-        heap.new_array_with_realm(&scope, HandleSlice::EMPTY, realm)
-            .erase()
+        let map = match realm {
+            Some(realm) => realm.array_map.get_handle(heap, &scope),
+            None => roots.js_array_map.get_handle(heap, &scope),
+        };
+        heap.alloc(ObjectInit::new(map)).erase()
     });
     frame.set_acc(v);
     reenter!(pc)
@@ -1850,11 +1856,19 @@ pub fn op_create_empty_array_literal(frame: Frame) {
 pub fn op_create_sized_array_literal(frame: Frame) {
     let capacity = frame.unsigned::<0>();
     let realm = frame.ctx().realm();
-    if let Some(v) = frame
-        .ctx()
-        .heap_mut()
-        .try_new_array_with_capacity_with_realm(capacity, realm)
-    {
+    let heap = frame.ctx().heap();
+    let map = match realm {
+        Some(realm) => realm.array_map.get(heap),
+        None => roots.js_array_map.get(heap),
+    };
+    let fast = if capacity == 0 {
+        heap.try_alloc(ObjectInit::new(map))
+    } else {
+        heap.try_alloc_then(HoleArrayInit { len: capacity }, |elements| {
+            ObjectInit::new(map).with_elements(elements, 0)
+        })
+    };
+    if let Some(v) = fast {
         frame.set_acc(v.erase());
         next!()
     }
@@ -1862,7 +1876,12 @@ pub fn op_create_sized_array_literal(frame: Frame) {
     let state = frame.ctx().state();
     let val = state.handle_scope(|scope| {
         let heap = frame.ctx().heap_mut();
-        heap.new_array_with_capacity_with_realm(&scope, capacity, realm)
+        let map = match realm {
+            Some(realm) => realm.array_map.get_handle(heap, &scope),
+            None => roots.js_array_map.get_handle(heap, &scope),
+        };
+        let elements = heap.alloc_handle(&scope, HoleArrayInit { len: capacity });
+        heap.alloc(ObjectInit::new(map).with_elements(elements, 0))
             .erase()
     });
     frame.set_acc(val);
@@ -1884,7 +1903,7 @@ pub fn op_create_rest_parameter(frame: Frame) {
             values.push(scope.handle(state.stack().reg(heap, base, (first + i + 1) as i32)));
         }
         let values = scope.stage_handles(&values);
-        heap.new_array(&scope, values).erase()
+        Array::from_values(heap, &scope, values).erase()
     });
     frame.set_acc(val);
     reenter!(pc)
@@ -1893,11 +1912,12 @@ pub fn op_create_rest_parameter(frame: Frame) {
 #[handler(CreateEmptyObjectLiteral)]
 pub fn op_create_empty_object_literal(frame: Frame) {
     let realm = frame.ctx().realm();
-    if let Some(v) = frame
-        .ctx()
-        .heap_mut()
-        .try_new_empty_object_with_realm(realm)
-    {
+    let heap = frame.ctx().heap();
+    let map = match realm {
+        Some(realm) => realm.object_initial_map.get(heap),
+        None => roots.object_initial_map.get(heap),
+    };
+    if let Some(v) = heap.try_alloc(ObjectInit::new(map)) {
         frame.set_acc(v.erase());
         next!()
     }
@@ -1909,7 +1929,7 @@ pub fn op_create_empty_object_literal(frame: Frame) {
             Some(realm) => realm.object_initial_map.get_handle(heap, &scope),
             None => roots.object_initial_map.get_handle(heap, &scope),
         };
-        heap.new_object(&scope, map, HandleSlice::EMPTY).erase()
+        heap.alloc(ObjectInit::new(map)).erase()
     });
     frame.set_acc(val);
     reenter!(pc)
@@ -1921,12 +1941,10 @@ pub fn op_create_object_literal(frame: Frame) {
     {
         let base = frame.ctx().frame_base();
         let state = frame.ctx().state();
-        let vector = state.stack().feedback_handle(frame.ctx().heap(), base);
-        if let Some(vector) = vector
-            && let Some(v) = frame
-                .ctx()
-                .heap_mut()
-                .try_new_object_from_literal(vector, fb)
+        let heap = frame.ctx().heap();
+        if let Some(vector) = state.stack().feedback_handle(heap, base)
+            && let Some(map) = vector.get(heap).read_map(heap, fb)
+            && let Some(v) = try_alloc_with_slots(heap, map, map.value_slot_count())
         {
             frame.set_acc(v.erase());
             next!()
@@ -1943,7 +1961,7 @@ pub fn op_create_object_literal(frame: Frame) {
             Some(realm) => realm.object_initial_map.get_handle(heap, &scope),
             None => roots.object_initial_map.get_handle(heap, &scope),
         };
-        heap.new_object(&scope, map, HandleSlice::EMPTY).erase()
+        heap.alloc(ObjectInit::new(map)).erase()
     });
     frame.set_acc(val);
     reenter!(pc)
@@ -2075,10 +2093,9 @@ pub fn op_create_function_context(frame: Frame) {
         let slots = if count == 0 {
             roots.empty_fixed_array.get_handle(heap, &scope)
         } else {
-            let values = scope.stage(&vec![roots.the_hole.get_value(heap); count]);
-            heap.allocate_handle::<FixedArray>(values, &scope)
+            heap.alloc_handle(&scope, HoleArrayInit { len: count })
         };
-        let ctx_obj = heap.allocate::<ContextObject>(ContextInit {
+        let ctx_obj = heap.alloc(ContextInit {
             outer: Some(outer),
             slots,
             scope_info,

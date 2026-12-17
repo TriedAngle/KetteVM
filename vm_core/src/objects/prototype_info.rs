@@ -1,63 +1,35 @@
-use crate::{
-    AtomicGcSlot, EdgeVisitable, GcAlloc, GcObject, Header, Heap, HeapRef, Map, ObjectVtable,
-    Visitor, WeakFixedArray,
-};
-use core::alloc::Layout;
+use crate::{GcInit, GcSlot, Header, Heap, HeapRef, Map, RefMode, WeakFixedArray, gc_object};
 
-#[repr(C)]
+#[gc_object]
 pub struct PrototypeInfo {
     pub header: Header,
     /// Weak dependent maps; RCU-published.
-    pub prototype_users: AtomicGcSlot<Option<WeakFixedArray<Map>>>,
+    pub prototype_users: GcSlot<Option<WeakFixedArray<Map>>>,
 }
 
 // Safety: all mutable fields on `PrototypeInfo` are atomic slots.
 unsafe impl Send for PrototypeInfo {}
 unsafe impl Sync for PrototypeInfo {}
 
+pub struct PrototypeInfoInit;
+
 impl PrototypeInfo {
     pub fn prototype_users<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, WeakFixedArray<Map>>> {
-        self.prototype_users.get(heap)
+        self.prototype_users.get_acquire(heap)
     }
 }
 
-static PROTOTYPE_INFO_VTABLE: ObjectVtable =
-    ObjectVtable::new::<PrototypeInfo>("PrototypeInfo", Some(Layout::new::<PrototypeInfo>()));
+impl<M> GcInit<M> for PrototypeInfoInit {
+    type Target = PrototypeInfo;
 
-unsafe impl GcObject for PrototypeInfo {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &PROTOTYPE_INFO_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for PrototypeInfo {
-    type Init<'a> = ();
-    const VTABLE: &'static ObjectVtable = &PROTOTYPE_INFO_VTABLE;
-
-    fn layout_for(_config: &Self::Init<'_>) -> Layout {
-        Layout::new::<Self>()
-    }
-
-    fn init(&mut self, heap: &Heap, _config: &Self::Init<'_>) {
-        self.header
+    #[inline]
+    fn init<'h, const YOUNG: bool>(self, dst: &mut PrototypeInfo, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.header
             .map
-            .init_value(heap.known().prototype_info_map.get(heap));
-        self.prototype_users.clear(heap);
-    }
-
-    fn layout(&self) -> Layout {
-        Layout::new::<Self>()
-    }
-}
-
-impl EdgeVisitable for PrototypeInfo {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
-        visitor.visit_atomic(self.prototype_users.as_raw());
+            .write_init::<YOUNG>(heap, &*dst, heap.known().prototype_info_map.get(heap));
+        dst.prototype_users.clear(heap);
     }
 }

@@ -8,7 +8,10 @@ use std::{
     sync::Arc, sync::atomic::AtomicBool, sync::atomic::AtomicUsize, sync::atomic::Ordering,
     time::Duration,
 };
-use vm::{AtomicHandle, DenseString, FixedArray, Handle, HandleScope, Heap, Smi, VM, WeakHandle};
+use vm::{
+    AllocSpace, AtomicHandle, DenseString, FixedArray, FixedArrayInit, Handle, HandleScope, Heap,
+    Smi, VM, WeakHandle,
+};
 
 fn test_vm() -> VM {
     vm::<MarkSweep>(MarkSweepConfig::default())
@@ -53,8 +56,10 @@ fn write_barrier_keeps_old_to_young_target_alive() {
     let mut thread = vm.attach();
 
     thread.handle_scope(|vm, heap, state, scope| {
-        let holder: Handle<FixedArray> =
-            heap.allocate_handle::<FixedArray>(scope.stage(&[Smi::new(0).into_value()]), &scope);
+        let holder: Handle<FixedArray> = heap.alloc_handle(
+            &scope,
+            FixedArrayInit::new(scope.stage(&[Smi::new(0).into_value()])),
+        );
 
         // promote the holder into the old generation
         heap.collect_minor();
@@ -141,8 +146,9 @@ fn allocation_continues_across_external_cycles() {
             while running.load(Ordering::Relaxed) {
                 thread.handle_scope(|_, heap, _, scope| {
                     for _ in 0..16 {
-                        let _ =
-                            heap.allocate::<FixedArray>(scope.stage(&[Smi::new(0).into_value()]));
+                        let _ = heap.alloc(FixedArrayInit::new(
+                            scope.stage(&[Smi::new(0).into_value()]),
+                        ));
                     }
                 });
                 allocations.fetch_add(1, Ordering::Relaxed);
@@ -160,4 +166,40 @@ fn allocation_continues_across_external_cycles() {
     }
 
     assert!(allocations.load(Ordering::Relaxed) > 0);
+}
+
+#[test]
+fn alloc_in_old_records_young_child_at_init() {
+    let vm = test_vm();
+    let mut thread = vm.attach();
+
+    thread.handle_scope(|vm, heap, state, scope| {
+        let mut weak = None;
+        let holder = scope.handle(state.handle_scope(|inner| {
+            let young = string(heap, &inner, "old-init-young-child");
+            assert!(vm.heap().is_young(young.get(heap).raw()));
+            weak = Some(WeakHandle::new(vm, young.get(heap)));
+            let staged = inner.stage(&[young.get(heap).erase()]);
+            let holder = heap.alloc_in(AllocSpace::Old, FixedArrayInit::new(staged));
+            assert!(!vm.heap().is_young(holder.raw()));
+            holder
+        }));
+        let weak = weak.unwrap();
+
+        heap.collect_minor();
+
+        assert!(
+            weak.get(heap).is_some(),
+            "old allocation init must record write barriers for young children"
+        );
+        let child = holder
+            .get(heap)
+            .at(heap, 0)
+            .get_as::<DenseString>(heap)
+            .expect("slot holds the promoted string");
+        assert!(heap_tests::matches_ascii(
+            child.data(heap),
+            b"old-init-young-child"
+        ));
+    });
 }

@@ -9,7 +9,7 @@ use bytecode::Opcode;
 use handler_derive::loop_call_table;
 use vm_core::{
     Acc, Ctx, Dynamic, EntryFn, ErasedRuntimeState, Handle, HandleSlice, Heap, Interpreter, Object,
-    Regs, Result, ThreadState, Thrown, Unwind, VM, Value, interpreter::unwind,
+    Regs, Result, ThreadState, Thrown, Unwind, VM, Value,
 };
 
 type DebugHandler = for<'h> fn(*const u8, Regs, &mut Acc, &mut Ctx<'h>, RootsArg<'h>) -> *const u8;
@@ -230,7 +230,7 @@ pub fn dispatch_at<'h>(ctx: &mut Ctx<'h>, mut ip: *const u8, mut acc: Acc) -> Re
                 ip = offset(ctx, pc);
                 continue;
             }
-            match unwind(ctx, ctx.throw_pc()) {
+            match Unwind::from_fault(ctx, ctx.throw_pc()) {
                 Unwind::Caught { pc, ex } => {
                     acc = Acc::set(ex);
                     regs = ctx.regs();

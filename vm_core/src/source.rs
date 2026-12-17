@@ -49,21 +49,21 @@ impl SourceUnit {
         Self {
             id,
             name,
-            hash: hash_source(source),
+            hash: Self::hash(source),
             mode,
             source: text,
             functions,
             callables: None,
         }
     }
-}
 
-/// FNV-1a over the source bytes.
-pub fn hash_source(source: &str) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &byte in source.as_bytes() {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    /// FNV-1a over the source bytes.
+    pub fn hash(source: &str) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &byte in source.as_bytes() {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
     }
-    hash
 }

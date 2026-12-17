@@ -50,10 +50,7 @@ pub mod value;
 
 pub use objects::descriptor::{PartialDescriptor, PropertyDescriptor};
 pub use objects::object::SetApplied;
-pub use objects::script_context::{
-    GlobalLexicalProbe, eval_global_context, global_lexical_get, global_lexical_set,
-    probe_global_lexical, record_global_lexical, store_global_lexical,
-};
+pub use objects::script_context::GlobalLexicalProbe;
 pub use objects::string;
 
 pub use ffi::FfiState;
@@ -64,10 +61,7 @@ pub use access::{
 pub use api::{
     EntryFn, ErasedRuntimeState, Interpreter, RUNTIME_SLOTS, ResumeFn, Runtime, RuntimeId,
 };
-pub use bootstrap::{
-    WellKnown, WellKnownStrings, bootstrap_basics, bootstrap_well_known, intern_well_known_strings,
-    smi_slot,
-};
+pub use bootstrap::{WellKnown, WellKnownStrings};
 pub use compare::Compare;
 pub use convert::{Convert, Hint, WrapperKind};
 pub use errors::{ErrorKind, Errors, VmError};
@@ -83,7 +77,7 @@ pub struct SetupError;
 
 /// VM operation result (`Err(Thrown)` signals a pending exception).
 pub type Result<T, E = Thrown> = core::result::Result<T, E>;
-pub use heap::{AllocToken, AtomicGcSlot, EdgeVisitable, GcSlot, GlobalHeap, Heap, Register};
+pub use heap::{EdgeVisitable, GcSlot, GlobalHeap, Heap, Register};
 pub use interner::StringInterner;
 pub use interpreter::{Acc, Ctx, Ops, Regs, Unwind};
 #[cfg(feature = "jit")]
@@ -96,32 +90,33 @@ pub use lookup::{
     Hit, LoadFeedback, Lookup, LookupMode, PropertyHit, PropertyKind, PropertyLocation,
     StoreFeedback, StoreOutcome,
 };
-pub use native::{CallInfo, HostCtx, NativeFn, NativeIndex, NativeRegistry, frame_context_value};
+pub use native::{CallInfo, HostCtx, NativeFn, NativeIndex, NativeRegistry};
 pub use objects::{
-    AccessorInfo, AccessorInfoInit, AccessorPair, ArgumentsCreate, Atom, AtomicI64Object,
-    AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit, BindingMode, CValue, CValueFlags,
-    CValueInit, CallHit, CallProbe, CallRecord, CallTarget, CallableInfoInit, CallableInfoObject,
-    Cell, CellInit, Code, CodeInit, ContextInit, ContextObject, CustomHash, DataHandler,
-    DataHandlerInit, DenseString, ElementsKind, Encoding, ExternalString, ExternalStringInit,
-    FeedbackVector, FeedbackVectorInit, FixedArray, FixedByteArray, Float, ForeignLibrary,
-    ForeignLibraryInit, FunctionData, FunctionDataVal, FunctionKind, GcAlloc, GcAllocRaw,
-    GlobalLexicalBinding, HandlerEntry, HandlerEntryInit, HandlerTable, HandlerTableInit, Header,
-    HoleArrayInit, INFO_GLOBAL, INFO_MODE_MASK, IdentityHash, Key, Map, MapInit, MapKind,
+    AccessorInfo, AccessorInfoInit, AccessorPair, AccessorPairInit, ArgumentsCreate, Array, Atom,
+    AtomInit, AtomicI64Object, AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit,
+    BindingMode, CValue, CValueFlags, CValueInit, CallHit, CallProbe, CallRecord, CallTarget,
+    CallableInfoInit, CallableInfoObject, Cell, CellInit, ClearedWeakArrayInit, Code, CodeInit,
+    ContextInit, ContextObject, CustomHash, DataHandler, DataHandlerInit, DenseString,
+    DenseStringInit, Direct, ElementsKind, Encoding, ExternalString, ExternalStringInit,
+    FeedbackVector, FeedbackVectorInit, FixedArray, FixedArrayInit, FixedByteArray,
+    FixedByteArrayInit, FixedLayout, Float, FloatInit, ForeignLibrary, ForeignLibraryInit,
+    FunctionData, FunctionDataVal, FunctionKind, GcAlloc, GcInit, GlobalLexicalBinding,
+    HandlerEntry, HandlerEntryInit, HandlerTable, HandlerTableInit, Hash, Header, HoleArrayInit,
+    HoleWeakArrayInit, INFO_GLOBAL, INFO_MODE_MASK, IdentityHash, Key, Map, MapInit, MapKind,
     NameDictionary, NameDictionaryInit, NameToIndexHashTable, NameToIndexHashTableInit,
-    NumberDictionary, NumberDictionaryInit, Object, ObjectInit, ObjectRawInit, ObjectSlotsInit,
-    ObjectVtable, PrototypeInfo, ProxyInit, ProxyObject, ScopeFlags, ScopeInfo, ScopeInfoInit,
-    ScriptContextTable, ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags, StringData,
-    StringOwn, StringRef, Symbol, ThreadKind, ThreadObject, ThreadObjectInit, ThreadStatus,
-    TransitionArray, TypeFlags, TypeInfo, TypeInfoInit, Utf8String, WeakFixedArray,
-    WeakFixedArrayInit, decode_wtf8, flatten, info_is_immutable, info_is_lexical, key_hash,
-    mix_hash, string_content_hash, string_content_hash_units,
+    NumberDictionary, NumberDictionaryInit, Object, ObjectInit, ObjectVtable, PrototypeInfo,
+    PrototypeInfoInit, ProxyInit, ProxyObject, RefMode, RefTypes, Rooted, ScopeFlags, ScopeInfo,
+    ScopeInfoInit, ScriptContextTable, ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags,
+    StringData, StringOwn, StringRef, Symbol, SymbolInit, ThreadKind, ThreadObject,
+    ThreadObjectInit, ThreadStatus, TransitionArray, TypeFlags, TypeInfo, TypeInfoInit, Utf8String,
+    Utf8StringInit, WeakFixedArray, gc_object,
 };
 pub use prototype::{ChainGuard, Prototype};
 pub use proxy::Proxy;
 pub use realm::{PrimitiveKind, Realm};
-pub use source::{SourceFunction, SourceUnit, hash_source};
+pub use source::{SourceFunction, SourceUnit};
 pub use stack::{Args, Callee, FrameMeta, MAX_STACK_SLOTS, RUST_STACK_BUDGET, Stack};
-pub use tools::{KetteTools, Termination, request_shutdown};
+pub use tools::{KetteTools, Termination};
 pub use transition::{Edit, Resolved, Row, Slots, Transition};
 pub use value::{
     Dynamic, GcObject, GcType, HeapObject, HeapRef, IntoRoot, MaybeWeak, MaybeWeakVal, Name,
@@ -130,8 +125,8 @@ pub use value::{
 };
 
 pub use heap_api::{
-    AllocError, CellRef, GcHost, HeapBackend, HeapPtr, HeapStats, LocalHeap, ObjectAddr, RawCell,
-    SharedHeap, Tlab, TlabKind, Visitor, WriteBarrier,
+    AllocError, AllocSpace, CellRef, GcHost, HeapBackend, HeapPtr, HeapStats, LocalHeap,
+    ObjectAddr, RawCell, SharedHeap, Tlab, TlabKind, Visitor, WriteBarrier,
 };
 
 pub type Local<'scope, T> = Handle<'scope, T>;
@@ -154,9 +149,8 @@ const _: () = {
     assert!(size_of::<GcSlot<Option<FixedArray>>>() == size_of::<Word>());
     assert!(size_of::<GcSlot<Smi>>() == size_of::<Word>());
     assert!(size_of::<GcSlot<DenseString>>() == size_of::<Word>());
-    assert!(size_of::<AtomicGcSlot>() == size_of::<Word>());
-    assert!(size_of::<AtomicGcSlot<Option<Map>>>() == size_of::<Word>());
-    assert!(size_of::<AtomicGcSlot<MaybeWeak<Cell>>>() == size_of::<Word>());
+    assert!(size_of::<GcSlot<Option<Map>>>() == size_of::<Word>());
+    assert!(size_of::<GcSlot<MaybeWeak<Cell>>>() == size_of::<Word>());
     assert!(size_of::<Register>() == size_of::<Word>());
 };
 
@@ -245,18 +239,18 @@ struct ParkState {
 }
 
 /// Atomic root slot for passing a `ThreadObject` across threads.
-struct ThreadRoot(AtomicGcSlot<Option<ThreadObject>>);
+struct ThreadRoot(GcSlot<Option<ThreadObject>>);
 
 // Safety: accessed only atomically while rooted in SyncState/ThreadRegistry.
 unsafe impl Send for ThreadRoot {}
 
 impl ThreadRoot {
     fn new(_heap: &Heap, thread: HeapRef<'_, ThreadObject>) -> Self {
-        Self(unsafe { AtomicGcSlot::from_raw(thread.raw()) })
+        Self(unsafe { GcSlot::from_raw(thread.raw()) })
     }
 
     fn load<'h>(&self, heap: &'h Heap) -> Option<HeapRef<'h, ThreadObject>> {
-        self.0.get(heap)
+        self.0.get_acquire(heap)
     }
 
     fn as_raw(&self) -> &RawCell {
@@ -381,7 +375,7 @@ impl ThreadRegistry {
             unsafe { slot.visit_edges(visitor) };
         }
         for slot in self.wake_queue.lock().unwrap().iter() {
-            visitor.visit_atomic(slot.as_raw());
+            visitor.visit(slot.as_raw());
         }
     }
 }
@@ -930,13 +924,13 @@ impl ThreadState {
                     if fn_map.raw() != map_now.raw() {
                         return None;
                     }
-                    if closure.slot(heap, offset).raw() != proto.raw() {
+                    if closure.slot(heap, offset).get(heap).raw() != proto.raw() {
                         return None;
                     }
                     let initial = t.get(heap, base + 4).as_strong()?.get_as::<Map>(heap)?;
                     return Some(initial);
                 }
-            } else if entry.raw() == heap.known().the_hole.raw() {
+            } else if entry == heap.known().the_hole.get_value(heap) {
                 return None;
             } else {
                 return None;
@@ -951,7 +945,7 @@ impl ThreadState {
             return;
         }
         self.handle_scope(|_scope| {
-            let table = heap.allocate_hole_weak_array(320);
+            let table = heap.alloc(HoleWeakArrayInit { len: 320 });
             self.construct_cache.set_some(table);
         });
     }
@@ -964,7 +958,7 @@ impl ThreadState {
         proto_slot: usize,
         initial_map: HeapRef<'_, Map>,
     ) {
-        let the_hole = heap.known().the_hole.raw();
+        let the_hole = heap.known().the_hole.get_value(heap);
         let table = self
             .construct_cache
             .get(heap)
@@ -976,7 +970,7 @@ impl ThreadState {
             let base = i * 5;
             let entry = table.get(heap, base);
             let slot = table.element_slot(base);
-            let free = entry.raw() == the_hole || (entry.raw().is_weak_ptr() && slot.is_cleared());
+            let free = entry == the_hole || (entry.raw().is_weak_ptr() && slot.is_cleared());
             if free {
                 table.set(heap, base, closure.erase().as_weak());
                 table.set(heap, base + 1, fn_map.erase().as_maybe_weak());
@@ -1116,7 +1110,7 @@ impl SharedVM {
 
     fn compact_transitions(&self, arrays: &[usize]) {
         self.heap.clear_stub_cache();
-        let hole = (self.known.the_hole.raw().to_bits() & !TAG_MASK) as usize;
+        let hole = (self.known.the_hole.as_raw().load_atomic(Ordering::Relaxed) & !TAG_MASK) as usize;
         for &addr in arrays {
             if addr == hole {
                 continue;
@@ -1361,7 +1355,7 @@ fn execute_top<'h>(
     let _ = heap.take_cancel();
 
     if state.thread_object(heap).is_none() {
-        threading::create_thread_object(vm, heap, state);
+        ThreadObject::create_current(vm, heap, state);
     }
     state.handle_scope(|scope| {
         let object = state
@@ -1473,9 +1467,9 @@ impl VM {
         });
         shared.heap.set_host(shared.gc_host());
         let mut local = shared.heap.new_local(&shared.known);
-        bootstrap_basics(&mut local);
-        intern_well_known_strings(&mut local, &shared.interner);
-        bootstrap_well_known(&mut local);
+        WellKnown::bootstrap_basics(&mut local);
+        WellKnown::intern_strings(&mut local, &shared.interner);
+        WellKnown::bootstrap(&mut local);
         // Promote bootstrap objects to old generation.
         local.collect_minor();
         Ok(Self { shared })

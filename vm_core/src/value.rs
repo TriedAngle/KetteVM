@@ -956,7 +956,7 @@ impl<'h> MaybeWeakVal<'h, Dynamic> {
 
 /// Bridges a lifetime-free slot/handle marker `T` to its anchored type `Anchored<'h>`.
 pub trait GcType: Sized + 'static {
-    type Anchored<'h>;
+    type Anchored<'h>: Copy;
 
     /// # Safety
     /// `raw` must be a valid word of type `Self` loaded under `heap`.
@@ -1136,8 +1136,8 @@ impl<T: StrongPayload> GcType for Option<T> {
                 return None;
             }
             debug_assert!(raw.is_strong_ptr(), "weak pointer in Option<GcObject>");
-            debug_assert!(raw != heap.known().the_hole.raw());
-        } else if raw == heap.known().the_hole.raw() {
+            debug_assert!(raw != heap.known().the_hole.get_value(heap).raw());
+        } else if raw == heap.known().the_hole.get_value(heap).raw() {
             return None;
         }
         Some(unsafe { T::decode(raw, heap) })
@@ -1148,7 +1148,7 @@ impl<T: StrongPayload> GcType for Option<T> {
         match val {
             Some(v) => T::encode(v, heap),
             None if T::IS_PTR_ONLY => RawValue::from_bits(0),
-            None => heap.known().the_hole.raw(),
+            None => heap.known().the_hole.get_value(heap).raw(),
         }
     }
 

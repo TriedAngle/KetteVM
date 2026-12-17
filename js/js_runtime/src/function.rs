@@ -3,9 +3,9 @@
 
 use crate::JSRuntime;
 use vm_core::{
-    Args, CallInfo, ContextObject, DenseString, Dynamic, Handle, HandleScope, HandleSlice, Heap,
-    HostCtx, Object, PropertyDescriptor, Result, Runtime, Smi, ThreadState, VM, Value, VmError,
-    bail, extend_lifetime, materialize::Materialize,
+    Args, Array, CallInfo, ContextObject, DenseString, Dynamic, FixedArrayInit, Float, Handle,
+    HandleScope, HandleSlice, Heap, HostCtx, Object, ObjectInit, PropertyDescriptor, Result,
+    Runtime, Smi, ThreadState, VM, Value, VmError, bail, extend_lifetime, materialize::Materialize,
 };
 
 use crate::register_natives;
@@ -264,25 +264,28 @@ fn function_bind<'a>(
         };
         let constructable = target_object.map(heap).kind().is_constructor();
         // BoundFunctionCreate: the [[Prototype]] is the target's
-        let prototype = scope.handle(target_object.map(heap).prototype.get(heap));
+        let prototype = scope.handle(target_object.map(heap).prototype.get_acquire(heap));
         let staged = scope.stage(
             &prepend
                 .iter()
                 .map(|value| value.get(heap))
                 .collect::<Vec<_>>(),
         );
-        let bound_args = scope.handle(heap.new_array(&scope, staged));
+        let bound_args = scope.handle(Array::from_values(heap, &scope, staged));
         let map = scope.handle(if constructable {
             vm.known().bound_constructor_map.get(heap)
         } else {
             vm.known().bound_function_map.get(heap)
         });
-        let slots = scope.stage(&[
-            target.get(heap),
-            this_arg.get(heap),
-            bound_args.get(heap).erase(),
-        ]);
-        let bound = scope.handle(heap.new_object(&scope, map, slots));
+        let slots = heap.alloc_handle(
+            &scope,
+            FixedArrayInit::new(scope.stage(&[
+                target.get(heap),
+                this_arg.get(heap),
+                bound_args.get(heap).erase(),
+            ])),
+        );
+        let bound = heap.alloc_handle(&scope, ObjectInit::new(map).with_slots(slots));
         if let Err(err) = Object::set_prototype_ordinary(heap, &scope, bound, prototype) {
             bail!(heap, state, err);
         }
@@ -336,7 +339,7 @@ fn copy_bound_name_and_length<'a>(
             }
         }
     }
-    let length_value = scope.handle(heap.new_number(length));
+    let length_value = scope.handle(Float::from_f64(heap, length));
     Object::define_own_property_ordinary(
         heap,
         scope,

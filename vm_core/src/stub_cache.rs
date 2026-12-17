@@ -1,5 +1,5 @@
 use crate::{
-    Dynamic, Heap, HeapRef, Map, MaybeWeakVal, Name, RawValue, STRONG_PTR, TAG_MASK, key_hash,
+    Dynamic, Hash, Heap, HeapRef, Map, MaybeWeakVal, Name, RawValue, STRONG_PTR, TAG_MASK,
 };
 use structures::TwoLevelCache;
 
@@ -82,7 +82,7 @@ impl Default for StubCache {
 fn offsets(heap: &Heap, name: Name<'_>, map: HeapRef<'_, Map>) -> (usize, usize) {
     let name_word = name.raw().to_bits();
     let map_word = map.raw().to_bits();
-    let hash = key_hash(heap, name.erase()) as u64;
+    let hash = Hash::key(heap, name.erase()) as u64;
     let primary = (map_word ^ (map_word >> 12)).wrapping_add(hash) as usize;
     let secondary = name_word.wrapping_add(map_word) as usize;
     let secondary = secondary + (secondary >> 10);

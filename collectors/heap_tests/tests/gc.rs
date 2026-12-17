@@ -1,5 +1,5 @@
 use heap_tests::for_each_backend;
-use vm::{DenseString, FixedArray, HeapBackend, Smi};
+use vm::{DenseString, FixedArrayInit, HeapBackend, Smi};
 
 fn well_known_survive_cycles<B: HeapBackend>()
 where
@@ -61,7 +61,7 @@ where
     thread.handle_scope(|vm, heap, _, scope| {
         let string = DenseString::from_latin1(heap, &scope, b"survivor");
         let staged = scope.stage(&[Smi::new(42).into_value(), string.get(heap).erase()]);
-        let array = heap.allocate_handle::<FixedArray>(staged, &scope);
+        let array = heap.alloc_handle(&scope, FixedArrayInit::new(staged));
 
         heap.collect();
         heap.collect();
@@ -96,12 +96,12 @@ where
 
     thread.handle_scope(|vm, heap, _, scope| {
         let bytes = [1u8, 2, 3, 4, 5];
-        let code = heap.allocate_handle::<vm::Code>(
+        let code = heap.alloc_handle(
+            &scope,
             vm::CodeInit {
                 runtime: heap_tests::runtime_id::<vm::VmCore>(vm),
                 bytes: &bytes,
             },
-            &scope,
         );
 
         heap.collect();
@@ -123,7 +123,9 @@ where
         let mut thread = vm.attach();
         thread.handle_scope(|_, heap, _, scope| {
             for _ in 0..8 {
-                let _ = heap.allocate::<FixedArray>(scope.stage(&[Smi::new(0).into_value()]));
+                let _ = heap.alloc(FixedArrayInit::new(
+                    scope.stage(&[Smi::new(0).into_value()]),
+                ));
             }
         });
     }

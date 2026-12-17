@@ -2,9 +2,10 @@
 
 use crate::prototype::Prototype;
 use crate::{
-    AccessorPair, Compare, Dynamic, ElementsKind, FixedArray, Handle, HandleScope, Heap, HeapRef,
-    Map, MapInit, MapKind, Name, Object, PartialDescriptor, RawValue, SlotDescriptor, SlotFlags,
-    SlotName, Smi, TransitionArray, Value, WeakFixedArray,
+    AccessorPair, AccessorPairInit, Compare, Dynamic, ElementsKind, FixedArray, Handle,
+    HandleScope, Heap, HeapRef, HoleArrayInit, HoleWeakArrayInit, Map, MapInit, MapKind, Name,
+    Object, PartialDescriptor, RawValue, SlotDescriptor, SlotFlags, SlotName, Smi, TransitionArray,
+    Value, WeakFixedArray,
 };
 use core::{hint, sync::atomic::Ordering};
 
@@ -194,7 +195,7 @@ impl Transition {
                         scope.handle(Smi::new(offset as i64).into_value())
                     }
                     Row::Accessor { get, set } => heap
-                        .allocate_handle::<AccessorPair>((get, set), scope)
+                        .alloc_handle(scope, AccessorPairInit { get, set })
                         .erase(),
                     Row::Native(info) => info,
                 };
@@ -206,7 +207,7 @@ impl Transition {
         let source_ref = source.get(heap);
         let vtable = source_ref.vtable();
         let mut kind = source_ref.kind();
-        let mut prototype = scope.handle(source_ref.prototype.get(heap));
+        let mut prototype = scope.handle(source_ref.prototype.get_acquire(heap));
         let mut rows = Vec::with_capacity(
             source_ref.descriptor_count() + usize::from(matches!(edit, Edit::Add { .. })),
         );
@@ -248,7 +249,8 @@ impl Transition {
             Edit::PreventExtensions => kind = kind.difference(MapKind::EXTENDABLE),
             Edit::Replace { .. } | Edit::Remove { .. } => {}
         }
-        let target = heap.allocate_handle::<Map>(
+        let target = heap.alloc_handle(
+            scope,
             MapInit {
                 vtable,
                 kind,
@@ -256,7 +258,6 @@ impl Transition {
                 prototype,
                 descriptors: &rows,
             },
-            scope,
         );
         if matches!(edit, Edit::Prototype(_)) {
             target.get(heap).sync_parent_flags(heap);
@@ -278,7 +279,7 @@ impl Transition {
         }
         let candidate = Self::derive(heap, scope, source, edit);
         let child = candidate.target.get(heap);
-        child.pred.set(heap, child, Some(source.get(heap)));
+        child.pred.set_release(heap, child, Some(source.get(heap)));
         let mut spare: Option<Handle<'_, WeakFixedArray>> = None;
         loop {
             let source_ref = source.get(heap);
@@ -313,10 +314,12 @@ impl Transition {
             let fresh = spare.map(|h| TransitionArray::new(h.get(heap)));
             let Some(fresh) = fresh.filter(|t| t.capacity() > count) else {
                 let capacity = count + 1 + (count / 4).max(1);
-                spare =
-                    Some(scope.handle(
-                        heap.allocate_hole_weak_array(TransitionArray::HEADER + 2 * capacity),
-                    ));
+                spare = Some(heap.alloc_handle(
+                    scope,
+                    HoleWeakArrayInit {
+                        len: TransitionArray::HEADER + 2 * capacity,
+                    },
+                ));
                 continue;
             };
             let mut live = 0;
@@ -370,9 +373,12 @@ impl Transition {
         let Slots::Store { offset } = resolved.slots else {
             unreachable!("only Store transitions can exceed slot capacity");
         };
-        let grown = heap
-            .allocate_hole_array(offset + 1 + Map::SLACK_MARGIN)
-            .as_handle(scope);
+        let grown = heap.alloc_handle(
+            scope,
+            HoleArrayInit {
+                len: offset + 1 + Map::SLACK_MARGIN,
+            },
+        );
         let receiver = receiver.get(heap);
         let old_map = receiver.map(heap);
         let old = receiver.slots(heap);
@@ -509,7 +515,7 @@ fn find_in_table<'h>(
     let array = table.array();
     for i in 0..count {
         let slot = TransitionArray::HEADER + 2 * i;
-        if array.element_slot(slot).raw_relaxed().raw_address_word() != key_word {
+        if array.get(heap, slot).raw().raw_address_word() != key_word {
             continue;
         }
         let Some(target) = array
@@ -529,7 +535,7 @@ fn find_in_table<'h>(
                     && row.matches(heap, flags, target.descriptor(index))
             }
             Edit::Remove { .. } => target.descriptor_count() == rows - 1,
-            Edit::Prototype(proto) => target.prototype.get(heap).ptr_eq(proto),
+            Edit::Prototype(proto) => target.prototype.get_acquire(heap).ptr_eq(proto),
             Edit::Elements(kind) => target.kind().elements() == kind,
             Edit::PreventExtensions => !target.kind().is_extendable(),
         };
@@ -550,7 +556,8 @@ impl AppendState {
         let word = table
             .array()
             .element_slot(Self::INDEX)
-            .load_word(Ordering::Acquire);
+            .as_raw()
+            .load_atomic(Ordering::Acquire);
         debug_assert!(RawValue::from_bits(word).is_smi());
         Self((word as i64) >> 1)
     }
@@ -580,12 +587,11 @@ impl AppendState {
     }
 
     fn publish(table: TransitionArray<'_>, count: usize) {
-        unsafe {
-            table
-                .array()
-                .element_slot(Self::INDEX)
-                .store_word(Smi::new(count as i64).encode().to_bits(), Ordering::Release);
-        }
+        table
+            .array()
+            .element_slot(Self::INDEX)
+            .as_raw()
+            .store_atomic(Smi::new(count as i64).encode().to_bits(), Ordering::Release);
     }
 }
 

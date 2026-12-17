@@ -1,8 +1,8 @@
 //! Prototype chain tracking, validity cells, cycle detection, and invalidation.
 
 use crate::{
-    Cell, CellInit, FixedArray, Handle, HandleScope, Heap, HeapRef, Map, MapKind, MaybeWeakVal,
-    Object, PrototypeInfo, Smi, Value, WeakFixedArray, WeakFixedArrayInit,
+    Cell, CellInit, ClearedWeakArrayInit, FixedArray, Handle, HandleScope, Heap, HeapRef, Map,
+    MapKind, MaybeWeakVal, Object, PrototypeInfo, PrototypeInfoInit, Smi, Value,
 };
 use core::sync::atomic::Ordering;
 
@@ -28,7 +28,7 @@ impl Prototype {
         let holder = if map_ref.is_prototype() {
             map
         } else {
-            let proto = map_ref.prototype.get(heap);
+            let proto = map_ref.prototype.get_acquire(heap);
             if is_nullish_or_hole(heap, proto) {
                 return ChainGuard::Empty;
             }
@@ -88,7 +88,7 @@ impl Prototype {
             visited.push(id);
             parent.get(heap).mark_prototype(heap);
             let info = get_or_create_info(heap, scope, parent);
-            register_user(heap, info, map);
+            register_user(heap, scope, info, map);
             if !collect_parent_maps(heap, scope, parent.get(heap), &mut parents) {
                 return false;
             }
@@ -138,7 +138,7 @@ impl Prototype {
                     i += 2;
                 }
             } else if let Some(obj) = word.as_heap_object() {
-                stack.push(obj.map(heap).prototype.get(heap));
+                stack.push(obj.map(heap).prototype.get_acquire(heap));
             }
         }
         false
@@ -188,9 +188,9 @@ impl Prototype {
                     }
                 }
             }
-            check(heap, map.prototype.get(heap), depth - 1)
+            check(heap, map.prototype.get_acquire(heap), depth - 1)
         }
-        check(heap, map.prototype.get(heap), 64)
+        check(heap, map.prototype.get_acquire(heap), 64)
     }
 }
 
@@ -243,11 +243,11 @@ fn publish_valid_cell<'s>(
     {
         return cell.as_handle(scope);
     }
-    let fresh = heap.allocate_handle::<Cell>(
+    let fresh = heap.alloc_handle(
+        scope,
         CellInit {
             value: MaybeWeakVal::from_smi(Smi::new(1)),
         },
-        scope,
     );
     loop {
         let holder_ref = holder.get(heap);
@@ -311,7 +311,7 @@ fn collect_parent_maps<'s>(
         out.push(scope.handle(obj.map(heap)));
         true
     };
-    let proto = map.prototype.get(heap);
+    let proto = map.prototype.get_acquire(heap);
     if map.is_multi_parent() {
         let Some(pairs) = proto.get_as::<FixedArray>(heap) else {
             return false;
@@ -339,10 +339,10 @@ fn get_or_create_info<'s>(
     if let Some(info) = map.get(heap).try_get_prototype_info(heap) {
         return info.as_handle(scope);
     }
-    let fresh = heap.allocate_handle::<PrototypeInfo>((), scope);
+    let fresh = heap.alloc_handle(scope, PrototypeInfoInit);
     loop {
         let map_ref = map.get(heap);
-        if let Some(winner) = map_ref.prototype_info.get(heap) {
+        if let Some(winner) = map_ref.prototype_info.get_acquire(heap) {
             return winner.as_handle(scope);
         }
         if map_ref
@@ -368,7 +368,7 @@ fn register_single_chain<'s>(
             return false;
         }
         visited.push(id);
-        let proto = current.get(heap).prototype.get(heap);
+        let proto = current.get(heap).prototype.get_acquire(heap);
         if is_nullish_or_hole(heap, proto) {
             return true;
         }
@@ -381,12 +381,17 @@ fn register_single_chain<'s>(
         let proto_map = scope.handle(proto_obj.map(heap));
         proto_map.get(heap).mark_prototype(heap);
         let info = get_or_create_info(heap, scope, proto_map);
-        register_user(heap, info, current);
+        register_user(heap, scope, info, current);
         current = proto_map;
     }
 }
 
-fn register_user(heap: &mut Heap, info: Handle<'_, PrototypeInfo>, child: Handle<'_, Map>) {
+fn register_user(
+    heap: &mut Heap,
+    scope: &HandleScope<'_>,
+    info: Handle<'_, PrototypeInfo>,
+    child: Handle<'_, Map>,
+) {
     loop {
         let live = {
             let info_ref = info.get(heap);
@@ -407,39 +412,37 @@ fn register_user(heap: &mut Heap, info: Handle<'_, PrototypeInfo>, child: Handle
                 }
             }
         };
-        let published = heap.allocate_token_enter_heap(
-            WeakFixedArray::<Map>::layout_for(live + 1),
-            |token, heap| {
-                let info_ref = info.get(heap);
-                let current = info_ref.prototype_users(heap);
-                let child_map = child.get(heap);
-                let mut words = Vec::with_capacity(live + 1);
-                if let Some(users) = current {
-                    for i in 0..users.len() {
-                        if let Some(u) = users.get(heap, i).as_strong() {
-                            if u.ptr_eq(child_map) {
-                                token.discard_remaining();
-                                return true;
-                            }
-                            if words.len() == live {
-                                token.discard_remaining();
-                                return false;
-                            }
-                            words.push(u.as_weak());
-                        }
+        let arr = heap.alloc_handle(scope, ClearedWeakArrayInit::<Map>::new(live + 1));
+        let arr_ref = arr.get(heap);
+        let info_ref = info.get(heap);
+        let current = info_ref.prototype_users(heap);
+        let child_map = child.get(heap);
+        let mut out = 0;
+        let mut overflow = false;
+        if let Some(users) = current {
+            for i in 0..users.len() {
+                if let Some(u) = users.get(heap, i).as_strong() {
+                    if u.ptr_eq(child_map) {
+                        return;
                     }
+                    if out == live {
+                        overflow = true;
+                        break;
+                    }
+                    arr_ref.set(heap, out, u.as_weak());
+                    out += 1;
                 }
-                words.push(child_map.as_weak());
-                let arr =
-                    token.allocate::<WeakFixedArray<Map>>(WeakFixedArrayInit { values: &words });
-                token.discard_remaining();
-                info_ref
-                    .prototype_users
-                    .publish(heap, info_ref, current, arr)
-                    .is_ok()
-            },
-        );
-        if published {
+            }
+        }
+        if overflow {
+            continue;
+        }
+        arr_ref.set(heap, out, child_map.as_weak());
+        if info_ref
+            .prototype_users
+            .publish(heap, info_ref, current, arr_ref)
+            .is_ok()
+        {
             return;
         }
     }

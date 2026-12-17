@@ -1,9 +1,7 @@
-use crate::ffi::memory;
-use crate::ffi::{FfiError, FfiResult, FfiState, TypeId, TypeKind, signature_may_reenter};
+use crate::ffi::{CallPlan, FfiError, FfiMemory, FfiResult, FfiState, TypeId, TypeKind};
 use crate::{
-    CValue, CValueFlags, CValueInit, CallableInfoInit, CallableInfoObject, DenseString,
-    FixedByteArray, ForeignLibrary, FunctionKind, Handle, HandleScope, Heap, LanguageMode,
-    TypeInfo, Utf8String,
+    CValue, CValueFlags, CValueInit, CallableInfoInit, DenseString, FixedByteArray, ForeignLibrary,
+    FunctionKind, Handle, HandleScope, Heap, LanguageMode, TypeInfo, Utf8String,
 };
 
 impl FfiState {
@@ -28,7 +26,7 @@ impl FfiState {
         let mut bytes = Vec::with_capacity(text.len() + 1);
         bytes.extend_from_slice(text.as_bytes());
         bytes.push(0);
-        memory::copy_in(base, &bytes);
+        FfiMemory::copy_in(base, &bytes);
         Ok(value)
     }
 
@@ -57,7 +55,7 @@ impl FfiState {
             bytes.extend_from_slice(&unit.to_ne_bytes());
         }
         bytes.extend_from_slice(&[0, 0]);
-        memory::copy_in(base, &bytes);
+        FfiMemory::copy_in(base, &bytes);
         Ok(value)
     }
 
@@ -70,9 +68,9 @@ impl FfiState {
         if address.is_null() {
             return Err(FfiError::NullPointer);
         }
-        let len = memory::c_str_len(address);
+        let len = FfiMemory::c_str_len(address);
         let mut bytes = vec![0u8; len];
-        memory::copy_out(address, &mut bytes);
+        FfiMemory::copy_out(address, &mut bytes);
         Utf8String::from_bytes(heap, scope, &bytes).ok_or(FfiError::InvalidUtf8)
     }
 
@@ -85,11 +83,11 @@ impl FfiState {
         if address.is_null() {
             return Err(FfiError::NullPointer);
         }
-        let len = memory::c_wstr_len(address);
+        let len = FfiMemory::c_wstr_len(address);
         let mut units = vec![0u16; len];
         for (index, unit) in units.iter_mut().enumerate() {
             let mut bytes = [0u8; 2];
-            memory::copy_out_at(address, index * 2, &mut bytes);
+            FfiMemory::copy_out_at(address, index * 2, &mut bytes);
             *unit = u16::from_ne_bytes(bytes);
         }
         Ok(DenseString::from_units(heap, scope, &units))
@@ -110,9 +108,10 @@ impl FfiState {
         if layout.align() > 16 {
             return Err(FfiError::UnsupportedAlignment(layout.align()));
         }
-        let address = memory::alloc_zeroed(layout.size(), layout.align())?;
+        let address = FfiMemory::alloc_zeroed(layout.size(), layout.align())?;
         let map = map.map(|map| scope.handle(map));
-        Ok(heap.allocate_handle::<CValue>(
+        Ok(heap.alloc_handle(
+            scope,
             CValueInit {
                 ty: ty.clone(),
                 map,
@@ -122,7 +121,6 @@ impl FfiState {
                 library: None,
                 callable: None,
             },
-            scope,
         ))
     }
 
@@ -151,7 +149,8 @@ impl FfiState {
         let storage = storage.map(|storage| scope.handle(storage));
         let library = library.map(|library| scope.handle(library));
         let map = map.map(|map| scope.handle(map));
-        heap.allocate_handle::<CValue>(
+        heap.alloc_handle(
+            scope,
             CValueInit {
                 ty: ty.clone(),
                 map,
@@ -161,7 +160,6 @@ impl FfiState {
                 library,
                 callable: None,
             },
-            scope,
         )
     }
 
@@ -225,7 +223,7 @@ impl FfiState {
             (source, ty.get(heap).size())
         };
         let destination = copy.get(heap).base(heap)?;
-        memory::copy_bytes(source, destination, size);
+        FfiMemory::copy_bytes(source, destination, size);
         Ok(copy)
     }
 
@@ -253,7 +251,8 @@ impl FfiState {
         let map = ty.get(heap).value_map(heap).map(|map| scope.handle(map));
         let storage = value.get(heap).storage(heap).map(|s| scope.handle(s));
         let library = value.get(heap).library(heap).map(|l| scope.handle(l));
-        Ok(heap.allocate_handle::<CValue>(
+        Ok(heap.alloc_handle(
+            scope,
             CValueInit {
                 ty: ty.clone(),
                 map,
@@ -263,7 +262,6 @@ impl FfiState {
                 library,
                 callable: None,
             },
-            scope,
         ))
     }
 
@@ -277,7 +275,8 @@ impl FfiState {
     ) -> Handle<'s, CValue> {
         let address = bytes.get(heap).as_ptr() as *mut u8;
         let map = ty.get(heap).value_map(heap).map(|map| scope.handle(map));
-        heap.allocate_handle::<CValue>(
+        heap.alloc_handle(
+            scope,
             CValueInit {
                 ty: ty.clone(),
                 map,
@@ -287,7 +286,6 @@ impl FfiState {
                 library: None,
                 callable: None,
             },
-            scope,
         )
     }
 
@@ -300,7 +298,7 @@ impl FfiState {
         if !value.is_owned() {
             return Err(FfiError::NotOwned);
         }
-        memory::free(value.address());
+        FfiMemory::free(value.address());
         value.kill(heap);
         Ok(())
     }
@@ -320,24 +318,25 @@ impl FfiState {
         }
         let params = info.params(heap).ok_or(FfiError::NotAFunction(info.id()))?;
         let arity = params.len();
-        let trampoline = if signature_may_reenter(heap, info) {
+        let trampoline = if CallPlan::signature_may_reenter(heap, info) {
             self.trampoline
         } else {
             self.leaf_trampoline
         };
-        let callable = heap.allocate_handle::<CallableInfoObject>(
+        let callable = heap.alloc_handle(
+            scope,
             CallableInfoInit::Native {
                 index: trampoline,
                 mode: LanguageMode::Strict,
             },
-            scope,
         );
         callable
             .get(heap)
             .set_metadata_full(heap, None, arity, arity, FunctionKind::Normal);
         let map = heap.known().c_function_map.get_handle(heap, scope);
         let storage = target.get(heap).storage(heap).map(|s| scope.handle(s));
-        Ok(heap.allocate_handle::<CValue>(
+        Ok(heap.alloc_handle(
+            scope,
             CValueInit {
                 ty: signature.clone(),
                 map: Some(map),
@@ -347,7 +346,6 @@ impl FfiState {
                 library: Some(library.clone()),
                 callable: Some(callable),
             },
-            scope,
         ))
     }
 }

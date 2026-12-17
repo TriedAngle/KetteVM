@@ -11,9 +11,9 @@ use std::marker::PhantomData;
 use vm_core::{
     Acc, CallTarget, CallableInfoObject, Callee, Compare, ContextInit, ContextObject, Convert, Ctx,
     Dynamic, Errors, FeedbackVector, FixedArray, GetRequest, GlobalLexicalProbe, HandleSlice, Heap,
-    HeapRef, InlineCache, LanguageMode, LoadProbe, NativeIndex, Object, Ops, Regs, ScopeInfo, Site,
-    Smi, StoreKind, StoreOp, StoreProbe, StringRef, Thrown, Value, VmError, bail,
-    bootstrap::WellKnown, probe_global_lexical, store_global_lexical,
+    HeapRef, InlineCache, LanguageMode, LoadProbe, NativeIndex, Object, Ops, Regs, ScopeInfo,
+    ScriptContextTable, Site, Smi, StoreKind, StoreOp, StoreProbe, StringRef, Thrown, Value,
+    VmError, bail, bootstrap::WellKnown,
 };
 
 pub mod handler;

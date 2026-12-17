@@ -1,8 +1,8 @@
 //! ES 20.1: the Object constructor, statics, and prototype methods.
 use crate::JSRuntime;
 use vm_core::{
-    Args, CallInfo, Compare, Convert, DenseString, Dynamic, Errors, Handle, HandleScope,
-    HandleSlice, Heap, HostCtx, NativeIndex, Object, PartialDescriptor, Result, Symbol,
+    Args, Array, CallInfo, Compare, Convert, DenseString, Dynamic, Errors, Handle, HandleScope,
+    HandleSlice, Heap, HostCtx, NativeIndex, Object, ObjectInit, PartialDescriptor, Result, Symbol,
     ThreadState, VM, Value, VmError, bail,
 };
 
@@ -119,13 +119,8 @@ fn object_constructor<'a>(
         }
         let value = args.get_handle(heap, 0);
         if value.get(heap).is_nullish(heap) {
-            return Ok(heap
-                .new_object(
-                    &scope,
-                    vm.known().object_initial_map.get_handle(heap, &scope),
-                    HandleSlice::EMPTY,
-                )
-                .erase());
+            let map = vm.known().object_initial_map.get_handle(heap, &scope);
+            return Ok(heap.alloc(ObjectInit::new(map)).erase());
         }
         // TODO: BigInt wrappers are unimplemented.
         match Convert::to_object(vm, heap, state, &scope, value) {
@@ -232,9 +227,7 @@ fn object_create<'a>(
             bail!(heap, state, VmError::InvalidOperandType);
         }
         let map = vm.known().object_initial_map.get_handle(heap, &scope);
-        let obj = heap
-            .new_object(&scope, map, HandleSlice::EMPTY)
-            .as_handle(&scope);
+        let obj = heap.alloc_handle(&scope, ObjectInit::new(map));
         if let Err(err) = Object::set_prototype_ordinary(heap, &scope, obj, proto) {
             bail!(heap, state, err);
         }
@@ -333,7 +326,7 @@ fn object_get_own_property_names<'a>(
             names.push(name);
         }
         let staged = scope.stage_handles(&names);
-        Ok(heap.new_array(&scope, staged).erase())
+        Ok(Array::from_values(heap, &scope, staged).erase())
     })
 }
 

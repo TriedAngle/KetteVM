@@ -1,10 +1,10 @@
 use crate::{
-    Cell, Dynamic, EdgeVisitable, GcAlloc, GcObject, GcSlot, Header, Heap, HeapRef, Map, MaybeWeak,
-    MaybeWeakVal, ObjectVtable, Smi, Visitor,
+    Cell, Dynamic, EdgeVisitable, GcInit, GcSlot, Header, Heap, MaybeWeak, MaybeWeakVal, RefMode,
+    RefTypes, Smi, Visitor, gc_object,
 };
 use core::alloc::Layout;
 
-#[repr(C)]
+#[gc_object(custom_visit, layout = Self::layout_for(self.data_len()))]
 pub struct DataHandler {
     pub header: Header,
     smi_handler: i32,
@@ -13,10 +13,10 @@ pub struct DataHandler {
     pub data: [GcSlot<MaybeWeak<Dynamic>>; 0],
 }
 
-pub struct DataHandlerInit<'a> {
+pub struct DataHandlerInit<'a, M: RefTypes> {
     pub smi_handler: Smi,
-    pub validity_cell: Option<HeapRef<'a, Cell>>,
-    pub data: &'a [MaybeWeakVal<'a, Dynamic>],
+    pub validity_cell: Option<M::Ref<Cell>>,
+    pub data: &'a [M::Ref<Dynamic>],
 }
 
 impl DataHandler {
@@ -64,51 +64,38 @@ impl DataHandler {
     }
 }
 
-static DATA_HANDLER_VTABLE: ObjectVtable = ObjectVtable::new::<DataHandler>("DataHandler", None);
-
-unsafe impl GcObject for DataHandler {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &DATA_HANDLER_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for DataHandler {
-    type Init<'a> = DataHandlerInit<'a>;
-    const VTABLE: &'static ObjectVtable = &DATA_HANDLER_VTABLE;
-
-    fn layout_for(config: &Self::Init<'_>) -> Layout {
-        Self::layout_for(config.data.len())
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header
-            .map
-            .init_value(heap.known().data_handler_map.get(heap));
-        let encoded = config.smi_handler.value();
-        self.smi_handler = i32::try_from(encoded).expect("DataHandler smi_handler fits i32");
-        self.data_len = u32::try_from(config.data.len()).expect("DataHandler data_len fits u32");
-        match config.validity_cell {
-            Some(cell) => self.validity_cell.set(heap, &*self, cell.as_maybe_weak()),
-            None => self.validity_cell.set(heap, &*self, MaybeWeakVal::CLEARED),
-        }
-        for (i, value) in config.data.iter().enumerate() {
-            self.data_slot(i).set(heap, &*self, *value);
-        }
-    }
+impl<M: RefTypes> GcInit<M> for DataHandlerInit<'_, M> {
+    type Target = DataHandler;
 
     fn layout(&self) -> Layout {
-        Self::layout_for(self.data_len())
+        DataHandler::layout_for(self.data.len())
+    }
+
+    fn init<'h, const YOUNG: bool>(self, dst: &mut DataHandler, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.header
+            .map
+            .init_value(heap.known().data_handler_map.get(heap));
+        let encoded = self.smi_handler.value();
+        dst.smi_handler = i32::try_from(encoded).expect("DataHandler smi_handler fits i32");
+        dst.data_len = u32::try_from(self.data.len()).expect("DataHandler data_len fits u32");
+        let cell = match self.validity_cell {
+            Some(cell) => M::get(cell, heap).as_maybe_weak(),
+            None => MaybeWeakVal::CLEARED,
+        };
+        dst.validity_cell.write_init::<YOUNG>(heap, &*dst, cell);
+        for (i, value) in self.data.iter().enumerate() {
+            dst.data_slot(i)
+                .write_init::<YOUNG>(heap, &*dst, M::get(*value, heap).as_weak());
+        }
     }
 }
 
 impl EdgeVisitable for DataHandler {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
+        visitor.visit(self.header.map.as_raw());
         visitor.visit(self.validity_cell.as_raw());
         for slot in self.data_slots() {
             visitor.visit(slot.as_raw());

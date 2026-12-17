@@ -1,8 +1,9 @@
 use crate::JSRuntime;
 use js_compiler::native::NativeIds;
 use vm_core::{
-    Args, CallInfo, DenseString, Dynamic, FixedArray, Handle, HandleScope, Heap, HostCtx, Object,
-    Result, Smi, StringRef, Symbol, ThreadState, VM, Value, VmError, bail, proxy::Proxy,
+    Args, CallInfo, DenseString, Dynamic, FixedArray, FixedArrayInit, Handle, HandleScope, Heap,
+    HostCtx, Object, ObjectInit, Result, Smi, StringRef, Symbol, ThreadState, VM, Value, VmError,
+    bail, proxy::Proxy,
 };
 
 register_natives! {
@@ -41,7 +42,7 @@ pub fn for_in_enumerate<'a>(
         let level = scope.handle(level);
         let keys = for_in_level_keys(vm, heap, state, &scope, level)?;
         let staged = scope.stage_handles(&keys);
-        let keys = heap.allocate_handle::<FixedArray>(staged, &scope);
+        let keys = heap.alloc_handle(&scope, FixedArrayInit::new(staged));
         let empty = vm.known().empty_fixed_array.get(heap);
         let map = known.for_in_enumerator_map.get_handle(heap, &scope);
         let words = [
@@ -50,8 +51,8 @@ pub fn for_in_enumerate<'a>(
             Smi::new(0).into_value(),
             empty.erase(),
         ];
-        let staged = scope.stage(&words);
-        let enumerator = heap.new_object(&scope, map, staged);
+        let slots = heap.alloc_handle(&scope, FixedArrayInit::new(scope.stage(&words)));
+        let enumerator = heap.alloc(ObjectInit::new(map).with_slots(slots));
         Ok(enumerator.erase())
     })
 }
@@ -184,7 +185,7 @@ pub fn for_in_next<'a>(
                 .collect();
             registered.push(key.get(heap));
             let staged = scope.stage(&registered);
-            let table = heap.allocate_handle::<FixedArray>(staged, &scope);
+            let table = heap.alloc_handle(&scope, FixedArrayInit::new(staged));
             enumerator
                 .get(heap)
                 .slots(heap)
@@ -212,7 +213,7 @@ fn for_in_advance(
     let proto = scope.handle(proto);
     let keys = for_in_level_keys(vm, heap, state, scope, proto)?;
     let staged = scope.stage_handles(&keys);
-    let keys = heap.allocate_handle::<FixedArray>(staged, scope);
+    let keys = heap.alloc_handle(scope, FixedArrayInit::new(staged));
     let slots = enumerator.get(heap).slots(heap);
     slots.set(heap, FOR_IN_LEVEL, proto.get(heap));
     slots.set(heap, FOR_IN_KEYS, keys.get(heap).erase());

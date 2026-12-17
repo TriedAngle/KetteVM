@@ -10,7 +10,7 @@ pub use barrier::{
     PAGE_LARGE_MARKED, PAGE_MARKING, PAGE_TO_INTERESTING, PAGE_YOUNG, WriteBarrier,
 };
 pub use heap::{
-    AllocError, GcHost, HeapBackend, HeapStats, LocalHeap, RawCell, SharedHeap, Visitor,
+    AllocError, AllocSpace, GcHost, HeapBackend, HeapStats, LocalHeap, RawCell, SharedHeap, Visitor,
 };
 pub use ptr::{CellRef, HeapPtr, ObjectAddr};
 pub use tlab::{Tlab, TlabKind};

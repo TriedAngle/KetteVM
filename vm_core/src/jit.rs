@@ -2,9 +2,8 @@ mod code;
 mod tools;
 
 pub use code::{CodeHeap, CodeHeapError, CodeHeapStats};
-pub use tools::install;
 
-use crate::{AtomicGcSlot, CallableInfoObject, Heap, HeapRef, MaybeWeak, Visitor};
+use crate::{CallableInfoObject, GcSlot, Heap, HeapRef, MaybeWeak, Visitor};
 use core::ptr::NonNull;
 use core::time::Duration;
 use std::collections::VecDeque;
@@ -86,7 +85,7 @@ pub struct JitEntry {
     calls: AtomicU32,
     loop_hits: AtomicU32,
     /// Weak backlink used only when a counter crosses its threshold.
-    info: AtomicGcSlot<MaybeWeak<CallableInfoObject>>,
+    info: GcSlot<MaybeWeak<CallableInfoObject>>,
 }
 
 // Safety: all fields on `JitEntry` are immutable or atomic; `info` is a VM-owned root cell.
@@ -101,7 +100,7 @@ impl JitEntry {
             code: AtomicPtr::new(core::ptr::null_mut()),
             calls: AtomicU32::new(0),
             loop_hits: AtomicU32::new(0),
-            info: unsafe { AtomicGcSlot::uninit() },
+            info: unsafe { GcSlot::uninit() },
         }
     }
 
@@ -112,15 +111,14 @@ impl JitEntry {
 
     pub fn attach_info(&self, info: HeapRef<'_, CallableInfoObject>) {
         let weak = info.as_weak();
-        unsafe {
-            self.info
-                .store_word(weak.raw().to_bits(), Ordering::Release);
-        }
+        self.info
+            .as_raw()
+            .store_atomic(weak.raw().to_bits(), Ordering::Release);
     }
 
     #[inline]
     pub fn callable_info<'h>(&self, heap: &'h Heap) -> Option<HeapRef<'h, CallableInfoObject>> {
-        self.info.get(heap).as_strong()
+        self.info.get_acquire(heap).as_strong()
     }
 
     #[inline(always)]
@@ -197,7 +195,7 @@ pub enum JitRequestReason {
 struct JitRequest {
     token: u32,
     entry: NonNull<JitEntry>,
-    info: AtomicGcSlot<Option<CallableInfoObject>>,
+    info: GcSlot<Option<CallableInfoObject>>,
     reason: JitRequestReason,
 }
 
@@ -386,14 +384,13 @@ impl JitState {
         let request = Box::new(JitRequest {
             token: entry.token(),
             entry: NonNull::from(entry),
-            info: unsafe { AtomicGcSlot::uninit() },
+            info: unsafe { GcSlot::uninit() },
             reason,
         });
-        unsafe {
-            request
-                .info
-                .store_word(info.raw().to_bits(), Ordering::Release);
-        }
+        request
+            .info
+            .as_raw()
+            .store_atomic(info.raw().to_bits(), Ordering::Release);
         self.requests.lock().unwrap().push_back(request);
         self.wakeup.notify_all();
     }
@@ -428,7 +425,7 @@ impl JitState {
     ) -> Option<HeapRef<'h, CallableInfoObject>> {
         let compiling = self.compiling.lock().unwrap();
         let request = compiling.iter().find(|request| request.token == token)?;
-        request.info.get(heap)
+        request.info.get_acquire(heap)
     }
 
     pub fn wait(&self, timeout: Duration) -> bool {
@@ -661,13 +658,13 @@ impl JitState {
 
     pub fn visit_roots(&self, visitor: &mut dyn Visitor) {
         for entry in self.entries.lock().unwrap().iter() {
-            visitor.visit_atomic(entry.info.as_raw());
+            visitor.visit(entry.info.as_raw());
         }
         for request in self.requests.lock().unwrap().iter() {
-            visitor.visit_atomic(request.info.as_raw());
+            visitor.visit(request.info.as_raw());
         }
         for request in self.compiling.lock().unwrap().iter() {
-            visitor.visit_atomic(request.info.as_raw());
+            visitor.visit(request.info.as_raw());
         }
     }
 }

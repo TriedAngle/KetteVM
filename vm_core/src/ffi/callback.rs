@@ -1,7 +1,4 @@
-use crate::ffi::call::encode_value;
-use crate::ffi::{
-    ClosureEntry, EntryPtr, FfiError, FfiResult, FfiState, TypeKind, cif_for_signature,
-};
+use crate::ffi::{CallPlan, ClosureEntry, EntryPtr, FfiError, FfiResult, FfiState, TypeKind};
 
 use crate::{
     CValue, CValueFlags, CValueInit, CallTarget, Dynamic, ErasedRuntimeState, GcSlot, Handle,
@@ -84,73 +81,75 @@ impl Drop for CallbackCtx {
     }
 }
 
-/// Create a C function pointer that calls `guest` and has `signature`.
-pub fn callback<'s>(
-    ffi: &FfiState,
-    vm: &VM,
-    heap: &mut Heap,
-    scope: &'s HandleScope<'_>,
-    signature: &Handle<TypeInfo>,
-    guest: &Handle<Dynamic>,
-) -> FfiResult<Handle<'s, CValue>> {
-    let info = signature.get(heap);
-    if info.kind() != TypeKind::Function {
-        return Err(FfiError::NotAFunction(info.id()));
-    }
-    if info.is_variadic() {
-        return Err(FfiError::VariadicCallback);
-    }
-    let cif = cif_for_signature(heap, info)?;
-    let params = info.params(heap).ok_or(FfiError::NotAFunction(info.id()))?;
-    let result = info.result(heap).ok_or(FfiError::NotAFunction(info.id()))?;
-    let callback = guest
-        .get(heap)
-        .get_as::<Object>(heap)
-        .ok_or(FfiError::NotCallable)?;
-    if callback.map(heap).kind().is_bound() {
-        return Err(FfiError::InvalidArgument(
-            "a bound function cannot be used as a callback",
-        ));
-    }
-    // parameters the signature never supplies would always be `undefined`
-    if let Some(CallTarget::Bytecode { info, .. }) = guest.get(heap).call_target(heap) {
-        let declared = info.formal_parameter_count();
-        if declared > params.len() {
-            return Err(FfiError::ArgCount {
-                expected: params.len(),
-                found: declared,
-            });
+impl FfiState {
+    /// Create a C function pointer that calls `guest` and has `signature`.
+    pub fn callback<'s>(
+        &self,
+        vm: &VM,
+        heap: &mut Heap,
+        scope: &'s HandleScope<'_>,
+        signature: &Handle<TypeInfo>,
+        guest: &Handle<Dynamic>,
+    ) -> FfiResult<Handle<'s, CValue>> {
+        let info = signature.get(heap);
+        if info.kind() != TypeKind::Function {
+            return Err(FfiError::NotAFunction(info.id()));
         }
+        if info.is_variadic() {
+            return Err(FfiError::VariadicCallback);
+        }
+        let cif = CallPlan::cif_for_signature(heap, info)?;
+        let params = info.params(heap).ok_or(FfiError::NotAFunction(info.id()))?;
+        let result = info.result(heap).ok_or(FfiError::NotAFunction(info.id()))?;
+        let callback = guest
+            .get(heap)
+            .get_as::<Object>(heap)
+            .ok_or(FfiError::NotCallable)?;
+        if callback.map(heap).kind().is_bound() {
+            return Err(FfiError::InvalidArgument(
+                "a bound function cannot be used as a callback",
+            ));
+        }
+        // parameters the signature never supplies would always be `undefined`
+        if let Some(CallTarget::Bytecode { info, .. }) = guest.get(heap).call_target(heap) {
+            let declared = info.formal_parameter_count();
+            if declared > params.len() {
+                return Err(FfiError::ArgCount {
+                    expected: params.len(),
+                    found: declared,
+                });
+            }
+        }
+        let entry: &'static ClosureEntry = Box::leak(Box::new(ClosureEntry {
+            params: unsafe { GcSlot::new(params) },
+            result: unsafe { GcSlot::new(result) },
+            result_size: if result.kind() == TypeKind::Void {
+                0
+            } else {
+                result.size()
+            },
+            callback: unsafe { GcSlot::new(callback) },
+        }));
+        let userdata: &'static EntryPtr = Box::leak(Box::new(EntryPtr {
+            entry,
+            vm: vm.downgrade(),
+        }));
+        let closure: Closure<'static> = Closure::new(cif, closure_trampoline, userdata);
+        let address = *closure.code_ptr() as *const () as *mut u8;
+        self.register_closure(entry, Box::new(closure));
+        Ok(heap.alloc_handle(
+            scope,
+            CValueInit {
+                ty: signature.clone(),
+                map: None,
+                address,
+                flags: CValueFlags::NONE,
+                storage: None,
+                library: None,
+                callable: None,
+            },
+        ))
     }
-    let entry: &'static ClosureEntry = Box::leak(Box::new(ClosureEntry {
-        params: unsafe { GcSlot::new(params) },
-        result: unsafe { GcSlot::new(result) },
-        result_size: if result.kind() == TypeKind::Void {
-            0
-        } else {
-            result.size()
-        },
-        callback: unsafe { GcSlot::new(callback) },
-    }));
-    let userdata: &'static EntryPtr = Box::leak(Box::new(EntryPtr {
-        entry,
-        vm: vm.downgrade(),
-    }));
-    let closure: Closure<'static> = Closure::new(cif, closure_trampoline, userdata);
-    let address = *closure.code_ptr() as *const () as *mut u8;
-    ffi.register_closure(entry, Box::new(closure));
-    Ok(heap.allocate_handle::<CValue>(
-        CValueInit {
-            ty: signature.clone(),
-            map: None,
-            address,
-            flags: CValueFlags::NONE,
-            storage: None,
-            library: None,
-            callable: None,
-        },
-        scope,
-    ))
 }
 
 /// Zero the result buffer; libffi does not initialize it, and early returns
@@ -202,7 +201,7 @@ fn invoke(
             return;
         }
         let out = unsafe { core::slice::from_raw_parts_mut(result as *mut u8, result_ty.size()) };
-        if encode_value(heap, result_ty, value.get(heap), out).is_err() {
+        if CallPlan::encode_value(heap, result_ty, value.get(heap), out).is_err() {
             state.set_callback_threw();
         }
     });

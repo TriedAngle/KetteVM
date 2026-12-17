@@ -1,4 +1,5 @@
 use crate::HeapPtr;
+use core::cell::Cell;
 
 /// A thread-local allocation window: memory the owning thread bumps into
 /// objects without touching the collector.
@@ -16,7 +17,7 @@ pub enum TlabKind {
 
 #[derive(Debug)]
 pub struct Tlab {
-    cursor: Option<HeapPtr<u8>>,
+    cursor: Cell<Option<HeapPtr<u8>>>,
     end: usize,
     kind: TlabKind,
 }
@@ -28,7 +29,7 @@ impl Tlab {
 
     pub const fn empty() -> Self {
         Self {
-            cursor: None,
+            cursor: Cell::new(None),
             end: 0,
             kind: TlabKind::Young,
         }
@@ -44,7 +45,7 @@ impl Tlab {
         debug_assert_eq!(start.addr() % Self::ALIGN, 0);
         debug_assert_eq!(len % Self::ALIGN, 0);
         Self {
-            cursor: Some(start),
+            cursor: Cell::new(Some(start)),
             end: start.addr() + len,
             kind,
         }
@@ -58,27 +59,29 @@ impl Tlab {
     /// Bytes left before the next window refill.
     #[inline(always)]
     pub fn remaining(&self) -> usize {
-        self.cursor.map_or(0, |cursor| self.end - cursor.addr())
+        self.cursor
+            .get()
+            .map_or(0, |cursor| self.end - cursor.addr())
     }
 
     /// Reserve `size` bytes (a multiple of `ALIGN`) from the window, or
     /// `None` when it does not fit. Never touches the collector.
     #[inline(always)]
-    pub fn try_alloc(&mut self, size: usize) -> Option<HeapPtr<u8>> {
-        let cursor = self.cursor?;
-        let next = cursor.addr() + size;
+    pub fn try_alloc(&self, size: usize) -> Option<HeapPtr<u8>> {
+        let cursor = self.cursor.get()?;
+        let next = cursor.addr().checked_add(size)?;
         if next > self.end {
             return None;
         }
         // Safety: the window is one collector allocation; `next` is in it.
-        self.cursor = Some(unsafe { cursor.offset(size) });
+        self.cursor.set(Some(unsafe { cursor.offset(size) }));
         Some(cursor)
     }
 
     /// Drop the window: after a park or collection the collector may
     /// reclaim the span, so the owner must treat it as gone.
     pub fn invalidate(&mut self) {
-        self.cursor = None;
+        self.cursor.set(None);
         self.end = 0;
         self.kind = TlabKind::Young;
     }

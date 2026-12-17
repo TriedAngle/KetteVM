@@ -5,8 +5,8 @@
 //! Kette and JS string representations.
 
 use vm_core::{
-    Args, Atom, CallInfo, DenseString, Dynamic, Errors, Float, GetRequest, Handle, HandleScope,
-    HandleSlice, Heap, HostCtx, Map, MapInit, MapKind, Object, PropertyDescriptor, Result,
+    Args, Array, Atom, CallInfo, DenseString, Dynamic, Errors, Float, GetRequest, Handle,
+    HandleScope, Heap, HostCtx, MapInit, MapKind, Object, ObjectInit, PropertyDescriptor, Result,
     SetupError, SlotFlags, Smi, StringRef, Symbol, ThreadState, VM, Value, VmError, bail,
 };
 
@@ -142,7 +142,7 @@ impl<'i, 'h, 's, 'd> Parser<'i, 'h, 's, 'd> {
             }
             b'-' | b'0'..=b'9' => {
                 let number = self.number()?;
-                Ok(self.scope.handle(self.heap.new_number(number)))
+                Ok(self.scope.handle(Float::from_f64(self.heap, number)))
             }
             _ => self.fail("unexpected character"),
         }
@@ -211,8 +211,15 @@ impl<'i, 'h, 's, 'd> Parser<'i, 'h, 's, 'd> {
         self.skip_whitespace();
         if self.consume(b']') {
             self.depth -= 1;
-            let array = self.heap.new_array(self.scope, HandleSlice::EMPTY);
-            return Ok(self.scope.handle(array.erase()));
+            let map = self
+                .heap
+                .known()
+                .js_array_map
+                .get_handle(self.heap, self.scope);
+            return Ok(self
+                .heap
+                .alloc_handle(self.scope, ObjectInit::new(map))
+                .erase());
         }
         loop {
             values.push(self.value()?);
@@ -225,7 +232,7 @@ impl<'i, 'h, 's, 'd> Parser<'i, 'h, 's, 'd> {
                     self.pos += 1;
                     self.depth -= 1;
                     let staged = self.scope.stage_handles(&values);
-                    let array = self.heap.new_array(self.scope, staged);
+                    let array = Array::from_values(self.heap, self.scope, staged);
                     return Ok(self.scope.handle(array.erase()));
                 }
                 _ => return self.fail("expected ',' or ']'"),
@@ -392,16 +399,17 @@ impl<'i, 'h, 's, 'd> Parser<'i, 'h, 's, 'd> {
             .known()
             .object_prototype
             .get_handle(self.heap, self.scope);
-        let map = self.heap.allocate_handle::<Map>(
+        let map = self.heap.alloc_handle(
+            self.scope,
             MapInit::object(
                 MapKind::OBJECT.union(MapKind::EXTENDABLE),
                 &[],
                 prototype.erase(),
             ),
-            self.scope,
         );
-        let object = self.heap.new_object(self.scope, map, HandleSlice::EMPTY);
-        self.scope.handle(object.erase())
+        self.heap
+            .alloc_handle(self.scope, ObjectInit::new(map))
+            .erase()
     }
 
     fn fail<T>(&self, message: &str) -> ParseResult<T> {
@@ -540,15 +548,15 @@ pub fn install(vm: &mut VM) -> std::result::Result<(), SetupError> {
     let mut thread = vm.attach();
     thread.handle_scope(|vm, heap, _, scope| {
         let prototype = heap.known().object_prototype.get_handle(heap, &scope);
-        let map = heap.allocate_handle::<Map>(
+        let map = heap.alloc_handle(
+            &scope,
             MapInit::object(
                 MapKind::OBJECT.union(MapKind::EXTENDABLE),
                 &[],
                 prototype.erase(),
             ),
-            &scope,
         );
-        let json = scope.handle(heap.new_object(&scope, map, HandleSlice::EMPTY));
+        let json = heap.alloc_handle(&scope, ObjectInit::new(map));
         Object::install_methods(vm, heap, &scope, json, &methods);
         let global = heap.known().global_object.get_handle(heap, &scope);
         Object::install_data(

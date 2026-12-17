@@ -1,6 +1,8 @@
 use crate::bit_array::BitArray;
 use crate::bitops;
-use vm_core::{Args, CallInfo, Convert, HostCtx, Smi, StringRef, Utf8String, Value, VmError, bail};
+use vm_core::{
+    Args, CallInfo, Convert, Float, HostCtx, Smi, StringRef, Utf8String, Value, VmError, bail,
+};
 
 fn string_bytes(heap: &vm_core::Heap, value: Value<'_>) -> Option<Vec<u8>> {
     let string = StringRef::try_from(heap, value)?;
@@ -86,7 +88,7 @@ macro_rules! numeric_binary {
             };
             let op: fn(f64, f64) -> f64 = $body;
             let result = op(a, b);
-            Ok(heap.new_number(result))
+            Ok(Float::from_f64(heap, result))
         }
     };
 }
@@ -103,7 +105,7 @@ macro_rules! numeric_unary {
                 bail!(heap, state, VmError::InvalidOperandType)
             };
             let op: fn(f64) -> f64 = $body;
-            Ok(heap.new_number(op(a)))
+            Ok(Float::from_f64(heap, op(a)))
         }
     };
 }
@@ -125,7 +127,7 @@ macro_rules! numeric_integral {
                 bail!(heap, state, VmError::InvalidOperandType)
             };
             let op: fn(f64) -> f64 = $body;
-            Ok(heap.new_number(op(a)))
+            Ok(Float::from_f64(heap, op(a)))
         }
     };
 }
@@ -203,12 +205,12 @@ pub fn number_sub<'a>(
         let Some(a) = number(receiver, heap) else {
             bail!(heap, state, VmError::InvalidOperandType)
         };
-        Ok(heap.new_number(-a))
+        Ok(Float::from_f64(heap, -a))
     } else {
         let (Some(a), Some(b)) = (number(receiver, heap), number(args.get(heap, 0), heap)) else {
             bail!(heap, state, VmError::InvalidOperandType)
         };
-        Ok(heap.new_number(a - b))
+        Ok(Float::from_f64(heap, a - b))
     }
 }
 

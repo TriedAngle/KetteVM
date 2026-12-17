@@ -1,13 +1,12 @@
 use crate::{
-    Atom, AtomicGcSlot, CallableInfoInit, CallableInfoObject, Code, ContextObject, Convert,
-    DenseString, Dynamic, EdgeVisitable, ExternalString, FixedArray, Float, FunctionDataVal,
-    FunctionKind, GcAlloc, GcAllocRaw, GcObject, GcSlot, Handle, HandleScope, HandleSlice, Header,
-    Heap, HeapObject, HeapRef, Hint, HostCtx, Key, LanguageMode, Map, MapInit, MapKind, Name,
-    NameDictionary, NativeIndex, NumberDictionary, ObjectVtable, PropertyDescriptor, Result,
-    SlotFlags, SlotName, Smi, Symbol, ThreadState, Utf8String, VM, Value, Visitor, VmError,
-    WrapperKind, bail, errors::Errors,
+    Atom, CallableInfoInit, CallableInfoObject, Code, ContextObject, Convert, DenseString, Dynamic,
+    ExternalString, FixedArray, FixedArrayInit, Float, FunctionDataVal, FunctionKind, GcAlloc,
+    GcInit, GcSlot, Handle, HandleScope, HandleSlice, Header, Heap, HeapObject, HeapRef, Hint,
+    HoleArrayInit, HostCtx, Key, LanguageMode, Map, MapInit, MapKind, Name, NameDictionary,
+    NativeIndex, NumberDictionary, PropertyDescriptor, RefMode, RefTypes, Result, SlotFlags,
+    SlotName, Smi, Symbol, ThreadState, Utf8String, VM, Value, VmError, WrapperKind, bail,
+    errors::Errors, gc_object,
 };
-use core::alloc::Layout;
 use core::ptr::NonNull;
 
 macro_rules! build_closure {
@@ -34,7 +33,8 @@ macro_rules! build_closure {
         } else {
             scope.stage(&[info.erase().get(heap), context.erase().get(heap)])
         };
-        let function = heap.new_object(scope, map, args).as_handle(scope);
+        let slots = heap.alloc_handle(scope, FixedArrayInit::new(args));
+        let function = heap.alloc_handle(scope, ObjectInit::new(map).with_slots(slots));
 
         let length_key = heap.known().strings.length.get_handle(heap, scope);
         let name_key = heap.known().strings.name.get_handle(heap, scope);
@@ -71,9 +71,7 @@ macro_rules! build_closure {
 
         if kind.needs_prototype() {
             let proto_map = heap.known().object_initial_map.get_handle(heap, scope);
-            let proto = heap
-                .new_object(scope, proto_map, HandleSlice::EMPTY)
-                .as_handle(scope);
+            let proto = heap.alloc_handle(scope, ObjectInit::new(proto_map));
             let constructor = heap.known().strings.constructor.get_handle(heap, scope);
             let prototype = heap.known().strings.prototype.get_handle(heap, scope);
             assert!(
@@ -120,7 +118,7 @@ pub enum SetApplied {
     Rejected,
 }
 
-#[repr(C)]
+#[gc_object(custom_matches = map.kind().has_object_layout())]
 pub struct Object {
     pub header: Header,
     pub slots: GcSlot<FixedArray>,
@@ -129,7 +127,7 @@ pub struct Object {
     pub elements: GcSlot<Dynamic>,
     pub length: GcSlot<Smi>,
     /// Lazily assigned identity hash (`Smi`). Zero means unset.
-    pub identity_hash: AtomicGcSlot<Smi>,
+    pub identity_hash: GcSlot<Smi>,
 }
 
 pub enum CallTarget<'h> {
@@ -306,7 +304,7 @@ impl<'h> HeapRef<'h, HeapObject> {
         visited: &mut Vec<usize>,
     ) -> Option<HeapRef<'h, HeapObject>> {
         let map = self.map(heap);
-        let proto = map.prototype.get(heap);
+        let proto = map.prototype.get_acquire(heap);
         if map.is_multi_parent() {
             return parent_list_callable(heap, proto, visited);
         }
@@ -323,18 +321,43 @@ fn clone_fixed_array<'s>(
     if len == 0 {
         return scope.handle(heap.known().empty_fixed_array.get(heap));
     }
-    let clone = heap.allocate_hole_array(len).as_handle(scope);
+    let clone = heap.alloc_handle(scope, HoleArrayInit { len });
     for i in 0..len {
         clone.get(heap).set(heap, i, source.get(heap).at(heap, i));
     }
     clone
 }
 
-pub struct ObjectInit<'a> {
-    pub map: Handle<'a, Map>,
-    pub slots: Handle<'a, FixedArray>,
-    pub elements: Handle<'a, FixedArray>,
+pub struct ObjectInit<M: RefTypes> {
+    pub map: M::Ref<Map>,
+    pub slots: Option<M::Ref<FixedArray>>,
+    pub elements: Option<M::Ref<FixedArray>>,
     pub length: usize,
+}
+
+impl<M: RefTypes> ObjectInit<M> {
+    #[inline(always)]
+    pub fn new(map: M::Ref<Map>) -> Self {
+        Self {
+            map,
+            slots: None,
+            elements: None,
+            length: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub fn with_slots(mut self, slots: M::Ref<FixedArray>) -> Self {
+        self.slots = Some(slots);
+        self
+    }
+
+    #[inline(always)]
+    pub fn with_elements(mut self, elements: M::Ref<FixedArray>, length: usize) -> Self {
+        self.elements = Some(elements);
+        self.length = length;
+        self
+    }
 }
 
 /// Fresh arguments object inputs (ES 10.4.4.6 / 10.4.4.7).
@@ -347,88 +370,23 @@ pub struct ArgumentsCreate<'a> {
     pub throw_type_error: Handle<'a, Dynamic>,
 }
 
-pub struct ObjectSlotsInit<'m, 'v> {
-    pub map: Handle<'m, Map>,
-    pub values: HandleSlice<'v>,
-    pub elements: Handle<'m, FixedArray>,
-    pub length: usize,
-}
-
-pub struct ObjectRawInit<'h> {
-    pub map: HeapRef<'h, Map>,
-    pub slots: HeapRef<'h, FixedArray>,
-    pub elements: HeapRef<'h, FixedArray>,
-    pub length: usize,
-}
-
-impl GcAllocRaw for Object {
-    type RawInit<'h> = ObjectRawInit<'h>;
-
-    fn layout_for_raw(_config: &Self::RawInit<'_>) -> Layout {
-        Object::layout_for()
-    }
+impl<M: RefTypes> GcInit<M> for ObjectInit<M> {
+    type Target = Object;
 
     #[inline(always)]
-    fn init_raw_fields(&mut self, heap: &Heap, config: &Self::RawInit<'_>) {
-        self.init_fields(
-            heap,
-            config.map,
-            config.slots,
-            config.elements,
-            config.length,
-        );
-    }
-}
-
-static OBJECT_VTABLE: ObjectVtable =
-    ObjectVtable::new::<Object>("Object", Some(Layout::new::<Object>()));
-
-unsafe impl GcObject for Object {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        map.kind().has_object_layout()
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for Object {
-    type Init<'a> = ObjectInit<'a>;
-    const VTABLE: &'static ObjectVtable = &OBJECT_VTABLE;
-
-    fn layout_for(_config: &Self::Init<'_>) -> Layout {
-        Self::layout_for()
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        let map = config.map.get(heap);
-        let slots = config.slots.get(heap);
-        let elements = config.elements.get(heap);
-        self.init_fields(heap, map, slots, elements, config.length);
-    }
-
-    fn layout(&self) -> Layout {
-        Self::layout_for()
-    }
-}
-
-impl EdgeVisitable for Object {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
-        visitor.visit(self.slots.as_raw());
-        visitor.visit(self.elements.as_raw());
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Object, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        let map = M::get(self.map, heap);
+        let empty = heap.known().empty_fixed_array.get(heap);
+        let slots = self.slots.map_or(empty, |s| M::get(s, heap));
+        let elements = self.elements.map_or(empty, |e| M::get(e, heap));
+        dst.init_fields::<YOUNG>(heap, map, slots, elements, self.length);
     }
 }
 
 impl Object {
-    pub const VTABLE: &'static ObjectVtable = &OBJECT_VTABLE;
-
-    pub fn layout_for() -> Layout {
-        Layout::new::<Self>()
-    }
-
     #[inline(always)]
     pub fn callable_info<'h>(&self, heap: &'h Heap) -> Option<HeapRef<'h, CallableInfoObject>> {
         let map = self.map(heap);
@@ -453,12 +411,12 @@ impl Object {
 
     #[inline(always)]
     pub fn map<'h>(&self, heap: &'h Heap) -> HeapRef<'h, Map> {
-        self.header.map.get(heap)
+        self.header.map(heap)
     }
 
     #[inline(always)]
     pub fn prototype<'h>(&self, heap: &'h Heap) -> Value<'h> {
-        self.map(heap).prototype.get(heap)
+        self.map(heap).prototype.get_acquire(heap)
     }
 
     #[inline(always)]
@@ -502,7 +460,7 @@ impl Object {
     }
 
     #[inline(always)]
-    pub fn init_fields(
+    pub fn init_fields<const YOUNG: bool>(
         &mut self,
         heap: &Heap,
         map: HeapRef<'_, Map>,
@@ -510,17 +468,12 @@ impl Object {
         elements: HeapRef<'_, FixedArray>,
         length: usize,
     ) {
-        if heap.allocation_is_young() {
-            self.header.map.init_value(map);
-            self.slots.init_value(slots);
-            self.elements.init_value(elements.erase());
-        } else {
-            self.header.map.set(heap, &*self, map);
-            self.slots.set(heap, &*self, slots);
-            self.elements.set(heap, &*self, elements.erase());
-        }
+        self.header.map.init_value(map);
+        self.slots.write_init::<YOUNG>(heap, &*self, slots);
+        self.elements
+            .write_init::<YOUNG>(heap, &*self, elements.erase());
         self.length.set_smi(Smi::new(length as i64));
-        self.identity_hash.store_smi(Smi::new(0));
+        self.identity_hash.set_smi(Smi::new(0));
     }
 
     pub fn clone_shallow<'s>(
@@ -540,15 +493,14 @@ impl Object {
         let map = scope.handle(source.get(heap).map(heap));
         let slots = clone_fixed_array(heap, scope, scope.handle(source.get(heap).slots(heap)));
         let length = source.get(heap).length();
-        let empty = scope.handle(heap.known().empty_fixed_array.get(heap));
-        let clone = heap.allocate_handle::<Object>(
+        let clone = heap.alloc_handle(
+            scope,
             ObjectInit {
                 map,
-                slots,
-                elements: empty,
+                slots: Some(slots),
+                elements: None,
                 length,
             },
-            scope,
         );
         if let Some(dictionary) = source.get(heap).property_dictionary(heap) {
             let dictionary = scope.handle(dictionary);
@@ -613,7 +565,8 @@ impl Object {
         let kind = MapKind::OBJECT
             .union(MapKind::EXTENDABLE)
             .union(MapKind::ARGUMENTS);
-        let map = heap.allocate_handle::<Map>(
+        let map = heap.alloc_handle(
+            scope,
             MapInit {
                 vtable: Object::VTABLE,
                 kind,
@@ -625,26 +578,23 @@ impl Object {
                     .get_handle(heap, scope)
                     .erase(),
             },
-            scope,
         );
-        let elements = if init.values.is_empty() {
-            scope.handle(heap.known().empty_fixed_array.get(heap))
-        } else {
-            heap.allocate_handle::<FixedArray>(init.values, scope)
-        };
+        let elements = (!init.values.is_empty())
+            .then(|| heap.alloc_handle(scope, FixedArrayInit::new(init.values)));
         let parameter_map = match init.parameter_map {
             Some(map) => map.get(heap).erase(),
             None => heap.known().undefined.get(heap).erase(),
         };
-        let obj = scope.handle(heap.allocate_object(
+        let slots = heap.alloc_handle(scope, FixedArrayInit::new(scope.stage(&[parameter_map])));
+        let obj = heap.alloc_handle(
             scope,
-            ObjectSlotsInit {
+            ObjectInit {
                 map,
-                values: scope.stage(&[parameter_map]),
+                slots: Some(slots),
                 elements,
                 length: init.values.len(),
             },
-        ));
+        );
 
         let length_key = heap.known().strings.length.get_handle(heap, scope);
         assert!(
@@ -822,7 +772,7 @@ impl Object {
     ) -> Result<Value<'h>> {
         let a = Self::to_numeric(vm, heap, state, a)?;
         let b = Self::to_numeric(vm, heap, state, b)?;
-        Ok(heap.new_number(op(a, b)))
+        Ok(Float::from_f64(heap, op(a, b)))
     }
 
     pub fn to_property_key<'h>(
@@ -948,7 +898,7 @@ impl Object {
             return false;
         };
         let map = obj.map(heap);
-        let proto = map.prototype.get(heap);
+        let proto = map.prototype.get_acquire(heap);
         if proto.ptr_eq(target) {
             return true;
         }
@@ -989,7 +939,11 @@ impl Object {
             state,
             crate::GetRequest::new(new_target, proto_name),
         )?);
-        let obj = scope.handle(heap.new_object(scope, map, slots));
+        let mut init = ObjectInit::new(map);
+        if !slots.is_empty() {
+            init = init.with_slots(heap.alloc_handle(scope, FixedArrayInit::new(slots)));
+        }
+        let obj = heap.alloc_handle(scope, init);
         if let Some(proto) = scope.cast::<Object>(heap, proto.get(heap))
             && let Err(err) = Object::set_prototype_ordinary(heap, scope, obj, proto.erase())
         {
@@ -1122,12 +1076,12 @@ impl Object {
         map: Handle<'_, Map>,
     ) -> Handle<'s, Object> {
         let name_str = name.map(|n| vm.interner().intern_str(heap, scope, n));
-        let info = heap.allocate_handle::<CallableInfoObject>(
+        let info = heap.alloc_handle(
+            scope,
             CallableInfoInit::Native {
                 index,
                 mode: LanguageMode::Strict,
             },
-            scope,
         );
         info.get(heap).set_metadata_full(
             heap,
@@ -1137,15 +1091,15 @@ impl Object {
             FunctionKind::Normal,
         );
         let empty_context = heap.known().empty_context.get_handle(heap, scope);
-        let obj = scope.handle(heap.new_object(
+        let slots = heap.alloc_handle(
             scope,
-            map,
-            scope.stage(&[
+            FixedArrayInit::new(scope.stage(&[
                 info.get(heap).erase(),
                 empty_context.get(heap).erase(),
                 Smi::new(0).into_value(),
-            ]),
-        ));
+            ])),
+        );
+        let obj = heap.alloc_handle(scope, ObjectInit::new(map).with_slots(slots));
         let length_name = heap.known().strings.length.get_handle(heap, scope);
         Object::define_own_property_ordinary(
             heap,

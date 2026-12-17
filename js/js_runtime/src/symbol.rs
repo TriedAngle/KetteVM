@@ -1,7 +1,7 @@
 //! ES 20.4: Symbol objects.
 use vm_core::{
-    Args, CallInfo, DenseString, Errors, FixedArray, Handle, HandleScope, Heap, HostCtx, MapKind,
-    Object, Symbol, Value, VmError, bail,
+    Args, CallInfo, DenseString, Errors, FixedArray, Handle, HandleScope, Heap, HoleArrayInit,
+    HostCtx, MapKind, Object, Symbol, SymbolInit, Value, VmError, bail,
 };
 
 use crate::register_natives;
@@ -34,14 +34,16 @@ fn symbol_constructor<'a>(
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let description = scope.handle(args.get(heap, 0));
         if description.get(heap) == vm.known().undefined.get(heap).erase() {
-            return Ok(Symbol::new(heap, &scope, None).get(heap).erase());
+            return Ok(heap.alloc(SymbolInit { description: None }).erase());
         }
         let description = scope.handle(Object::to_string(vm, heap, state, description)?);
         let description = scope
             .cast::<DenseString>(heap, description.get(heap))
             .expect("ToString returns a String");
-        Ok(Symbol::new(heap, &scope, Some(description))
-            .get(heap)
+        Ok(heap
+            .alloc(SymbolInit {
+                description: Some(description),
+            })
             .erase())
     })
 }
@@ -140,7 +142,12 @@ fn symbol_for<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core:
                 return Ok(table.as_ref().at(heap, index + 1));
             }
         }
-        let symbol = Symbol::new(heap, &scope, Some(key));
+        let symbol = heap.alloc_handle(
+            &scope,
+            SymbolInit {
+                description: Some(key),
+            },
+        );
         register_symbol(heap, &scope, key, symbol);
         Ok(symbol.get(heap).erase())
     })
@@ -224,7 +231,7 @@ fn register_symbol(
     symbol: Handle<'_, Symbol>,
 ) {
     let length = heap.known().global_symbol_registry.get(heap).as_ref().len();
-    let table: Handle<'_, FixedArray> = heap.allocate_hole_array(length + 2).as_handle(scope);
+    let table: Handle<'_, FixedArray> = heap.alloc_handle(scope, HoleArrayInit { len: length + 2 });
     // re-read the registry: the allocation above may have moved it
     let registry = heap.known().global_symbol_registry.get(heap);
     for index in 0..length {

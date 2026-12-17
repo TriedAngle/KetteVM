@@ -893,10 +893,6 @@ impl Marker<'_> {
 
 impl Visitor for Marker<'_> {
     fn visit(&mut self, cell: &RawCell) {
-        self.visit_word(cell.load(), cell);
-    }
-
-    fn visit_atomic(&mut self, cell: &RawCell) {
         self.visit_word(cell.load_atomic(Ordering::Acquire), cell);
     }
 
@@ -1057,18 +1053,14 @@ impl MinorJob<'_> {
         new
     }
 
-    fn visit_word(&mut self, word: Word, cell: &RawCell, atomic: bool) {
+    fn visit_word(&mut self, word: Word, cell: &RawCell) {
         let tag = word & TAG_MASK;
         if tag == STRONG_PTR {
             let addr = (word & !TAG_MASK) as usize;
             if self.state.is_young_addr(addr) {
                 let value =
                     self.evacuate(self.state.reservation.object(addr)).addr() as Word | STRONG_PTR;
-                if atomic {
-                    cell.store_atomic(value, Ordering::Release);
-                } else {
-                    cell.store_raw(value);
-                }
+                cell.store_atomic(value, Ordering::Release);
             }
         } else if tag == WEAK_PTR && word != CLEARED {
             let addr = (word & !TAG_MASK) as usize;
@@ -1081,11 +1073,7 @@ impl MinorJob<'_> {
 
 impl Visitor for MinorJob<'_> {
     fn visit(&mut self, cell: &RawCell) {
-        self.visit_word(cell.load(), cell, false);
-    }
-
-    fn visit_atomic(&mut self, cell: &RawCell) {
-        self.visit_word(cell.load_atomic(Ordering::Acquire), cell, true);
+        self.visit_word(cell.load_atomic(Ordering::Acquire), cell);
     }
 
     fn visit_root(&mut self, slot: &Cell<Word>) {
@@ -1203,6 +1191,46 @@ impl LocalHeap for MarkSweepLocal {
             if let Some(tlab) = self.try_young_tlab(min_size) {
                 return Ok(tlab);
             }
+        }
+        loop {
+            if let Some(ptr) = self.state.alloc_old(layout) {
+                return Ok(Tlab::with_kind(ptr, min_size, TlabKind::Old));
+            }
+            match self.state.collect_terminal(Some(self), layout) {
+                Some(Some(ptr)) => return Ok(Tlab::with_kind(ptr, min_size, TlabKind::Old)),
+                Some(None) => return Err(AllocError::OutOfMemory(layout)),
+                None => continue,
+            }
+        }
+    }
+
+    fn allocate_old(&self, min_size: usize) -> Result<Tlab, AllocError> {
+        self.park_if_requested();
+        let layout = Layout::from_size_align(min_size, ALIGN).expect("allocation layout");
+        self.maybe_collect();
+        if min_size > self.state.large_threshold {
+            for _ in 0..=TRANSIENT_ATTEMPTS {
+                let marking = self.state.marking.load(Ordering::Acquire);
+                if let Ok(page) = self.state.large.allocate(min_size, marking) {
+                    self.state
+                        .old_allocated
+                        .fetch_add(min_size, Ordering::Relaxed);
+                    return Ok(Tlab::with_kind(
+                        page.object_base_ptr(),
+                        min_size,
+                        TlabKind::Large,
+                    ));
+                }
+                self.state.collect(Some(self));
+            }
+            return Err(AllocError::OutOfMemory(layout));
+        }
+        for _ in 0..TRANSIENT_ATTEMPTS {
+            if let Some(ptr) = self.state.alloc_old(layout) {
+                return Ok(Tlab::with_kind(ptr, min_size, TlabKind::Old));
+            }
+            self.maybe_collect();
+            self.state.collect(Some(self));
         }
         loop {
             if let Some(ptr) = self.state.alloc_old(layout) {

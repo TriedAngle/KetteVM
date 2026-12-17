@@ -1,8 +1,6 @@
 use crate::{
-    AtomicGcSlot, Dynamic, EdgeVisitable, GcAlloc, GcObject, GcSlot, Handle, Header, Heap, Map,
-    Object, ObjectVtable, RuntimeId, Smi, Value, Visitor,
+    Dynamic, GcInit, GcSlot, Heap, Object, RefMode, RefTypes, RuntimeId, Smi, Value, gc_object,
 };
-use core::alloc::Layout;
 use core::sync::atomic::{AtomicU16, Ordering};
 
 /// Guest-visible thread kind.
@@ -52,7 +50,7 @@ impl ThreadStatus {
 }
 
 /// Guest-facing thread object.
-#[repr(C)]
+#[gc_object(base = base)]
 pub struct ThreadObject {
     pub base: Object,
     /// Stable guest id; also the VM thread-state key.
@@ -61,17 +59,17 @@ pub struct ThreadObject {
     pub kind: Smi,
     pub target: GcSlot<Dynamic>,
     pub name: GcSlot<Dynamic>,
-    pub state: AtomicGcSlot<Smi>,
+    pub state: GcSlot<Smi>,
     /// Interrupt flag.
-    pub interrupted: AtomicGcSlot<Smi>,
+    pub interrupted: GcSlot<Smi>,
     runtime: AtomicU16,
-    pub exception: AtomicGcSlot<Option<Dynamic>>,
+    pub exception: GcSlot<Option<Dynamic>>,
 }
 
-pub struct ThreadObjectInit<'a> {
+pub struct ThreadObjectInit<M: RefTypes> {
     pub kind: ThreadKind,
-    pub target: Handle<'a, Dynamic>,
-    pub name: Handle<'a, Dynamic>,
+    pub target: M::Ref<Dynamic>,
+    pub name: M::Ref<Dynamic>,
     pub state: ThreadStatus,
     pub tid: i64,
 }
@@ -102,7 +100,7 @@ impl ThreadObject {
     }
 
     pub fn set_state(&self, state: ThreadStatus) {
-        self.state.store_smi(Smi::new(state as i64));
+        self.state.set_smi_release(Smi::new(state as i64));
     }
 
     pub fn is_alive(&self, heap: &Heap) -> bool {
@@ -114,7 +112,8 @@ impl ThreadObject {
     }
 
     pub fn set_interrupted(&self, interrupted: bool) {
-        self.interrupted.store_smi(Smi::new(interrupted as i64));
+        self.interrupted
+            .set_smi_release(Smi::new(interrupted as i64));
     }
 
     pub fn runtime(&self) -> Option<RuntimeId> {
@@ -129,64 +128,37 @@ impl ThreadObject {
     }
 
     pub fn exception<'a>(&self, heap: &'a Heap) -> Option<Value<'a>> {
-        self.exception.get(heap)
+        self.exception.get_acquire(heap)
     }
 
     pub fn set_exception(&self, heap: &Heap, exception: Value<'_>) {
-        self.exception.set(heap, self, Some(exception));
+        self.exception.set_release(heap, self, Some(exception));
     }
 
     pub fn clear_exception(&self, heap: &Heap) {
-        self.exception.clear(heap);
+        self.exception.clear_release(heap);
     }
 }
 
-static THREAD_OBJECT_VTABLE: ObjectVtable =
-    ObjectVtable::new::<ThreadObject>("ThreadObject", Some(Layout::new::<ThreadObject>()));
+impl<M: RefTypes> GcInit<M> for ThreadObjectInit<M> {
+    type Target = ThreadObject;
 
-unsafe impl GcObject for ThreadObject {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &THREAD_OBJECT_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.base.header
-    }
-}
-
-impl GcAlloc for ThreadObject {
-    type Init<'a> = ThreadObjectInit<'a>;
-    const VTABLE: &'static ObjectVtable = &THREAD_OBJECT_VTABLE;
-
-    fn layout_for(_config: &Self::Init<'_>) -> Layout {
-        Layout::new::<Self>()
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
+    fn init<'h, const YOUNG: bool>(self, dst: &mut ThreadObject, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
         let map = heap.known().thread_object_map.get(heap);
         let empty = heap.known().empty_fixed_array.get(heap);
-        self.base.init_fields(heap, map, empty, empty, 0);
-        self.tid = Smi::new(config.tid);
-        self.kind = Smi::new(config.kind as i64);
-        self.target.set(heap, &*self, config.target.get(heap));
-        self.name.set(heap, &*self, config.name.get(heap));
-        self.state.store_smi(Smi::new(config.state as i64));
-        self.interrupted.store_smi(Smi::new(0));
-        self.runtime = AtomicU16::new(u16::MAX);
-        self.exception = unsafe { AtomicGcSlot::from_raw(heap.known().the_hole.raw()) };
-    }
-
-    fn layout(&self) -> Layout {
-        Layout::new::<Self>()
-    }
-}
-
-impl EdgeVisitable for ThreadObject {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        self.base.visit_edges(visitor);
-        visitor.visit(self.target.as_raw());
-        visitor.visit(self.name.as_raw());
-        visitor.visit_atomic(self.exception.as_raw());
+        dst.base.init_fields::<YOUNG>(heap, map, empty, empty, 0);
+        dst.tid = Smi::new(self.tid);
+        dst.kind = Smi::new(self.kind as i64);
+        dst.target
+            .write_init::<YOUNG>(heap, &*dst, M::get(self.target, heap));
+        dst.name
+            .write_init::<YOUNG>(heap, &*dst, M::get(self.name, heap));
+        dst.state.set_smi(Smi::new(self.state as i64));
+        dst.interrupted.set_smi(Smi::new(0));
+        dst.runtime = AtomicU16::new(u16::MAX);
+        dst.exception.clear(heap);
     }
 }

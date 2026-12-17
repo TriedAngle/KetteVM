@@ -1,5 +1,5 @@
 use vm_core::{
-    Args, CallInfo, DenseString, Errors, FixedByteArray, HostCtx, Smi, StringRef, Utf8String,
+    Args, CallInfo, DenseString, Errors, FixedByteArrayInit, HostCtx, Smi, StringRef, Utf8String,
     Value, VmError, bail,
 };
 
@@ -146,7 +146,7 @@ pub fn bytes<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> vm_core::
         bail!(heap, state, VmError::InvalidOperandType)
     };
     Ok(state.handle_scope(|scope| {
-        heap.allocate_handle::<FixedByteArray>(bytes.as_slice(), &scope)
+        heap.alloc_handle(&scope, FixedByteArrayInit(bytes.as_slice()))
             .get(heap)
             .erase()
     }))

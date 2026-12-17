@@ -1,9 +1,9 @@
 use crate::{
-    AtomicGcSlot, CallableInfoObject, Code, ContextObject, Dynamic, EdgeVisitable, FunctionDataVal,
-    GcAlloc, GcObject, Header, Heap, HeapRef, Map, MaybeWeak, MaybeWeakVal, NativeIndex, Object,
-    ObjectVtable, RawValue, RuntimeId, Smi, Value, Visitor, WeakFixedArray,
+    CallableInfoObject, Code, ContextObject, Dynamic, EdgeVisitable, FunctionDataVal, GcInit,
+    GcSlot, Header, Heap, HeapRef, Map, MaybeWeak, MaybeWeakVal, NativeIndex, Object, RefMode,
+    RuntimeId, Smi, Value, Visitor, WeakFixedArray, gc_object,
 };
-use core::{alloc::Layout, sync::atomic::Ordering};
+use core::alloc::Layout;
 use structures::seqlock::SeqLock;
 
 pub struct CallHit<'h> {
@@ -27,12 +27,12 @@ pub enum CallRecord<'h> {
 /// Shared feedback storage. Each site is a `[state, handler]` pair:
 /// hole (unset), weak map + handler (mono), strong `WeakFixedArray`
 /// (poly), or strong megamorphic sentinel.
-#[repr(C)]
+#[gc_object(custom_visit, layout = Self::layout_for(self.len()))]
 pub struct FeedbackVector {
     pub header: Header,
     pub length: Smi,
     seq: SeqLock,
-    pub slots: [AtomicGcSlot<MaybeWeak<Dynamic>>; 0],
+    pub slots: [GcSlot<MaybeWeak<Dynamic>>; 0],
 }
 
 pub struct FeedbackVectorInit {
@@ -48,7 +48,7 @@ pub struct SiteRead<'a> {
 impl FeedbackVector {
     pub fn layout_for(len: usize) -> Layout {
         let slots_layout =
-            Layout::array::<AtomicGcSlot<MaybeWeak<Dynamic>>>(len).expect("feedback slots layout");
+            Layout::array::<GcSlot<MaybeWeak<Dynamic>>>(len).expect("feedback slots layout");
         Layout::new::<Self>()
             .extend(slots_layout)
             .expect("feedback vector layout")
@@ -62,7 +62,7 @@ impl FeedbackVector {
     }
 
     #[inline(always)]
-    fn slot(&self, i: usize) -> &AtomicGcSlot<MaybeWeak<Dynamic>> {
+    fn slot(&self, i: usize) -> &GcSlot<MaybeWeak<Dynamic>> {
         debug_assert!(i < self.len());
         unsafe { &*self.slots.as_ptr().add(i) }
     }
@@ -70,22 +70,16 @@ impl FeedbackVector {
     #[inline(always)]
     pub fn read_site<'a>(&self, heap: &'a Heap, slot: usize) -> MaybeWeakVal<'a, Dynamic> {
         debug_assert!(slot < self.len());
-        self.slot(slot).get(heap)
+        self.slot(slot).get_acquire(heap)
     }
 
     #[inline(always)]
-    pub fn read_pair<'a>(&self, _heap: &'a Heap, slot: usize) -> SiteRead<'a> {
+    pub fn read_pair<'a>(&self, heap: &'a Heap, slot: usize) -> SiteRead<'a> {
         debug_assert!(slot + 1 < self.len());
-        let (state, handler) = self.seq.read(|| {
-            (
-                self.slot(slot).load_word(Ordering::Relaxed),
-                self.slot(slot + 1).load_word(Ordering::Relaxed),
-            )
-        });
-        SiteRead {
-            state: unsafe { MaybeWeakVal::from_raw_unchecked(RawValue::from_bits(state)) },
-            handler: unsafe { MaybeWeakVal::from_raw_unchecked(RawValue::from_bits(handler)) },
-        }
+        let (state, handler) = self
+            .seq
+            .read(|| (self.slot(slot).get(heap), self.slot(slot + 1).get(heap)));
+        SiteRead { state, handler }
     }
 
     #[inline(always)]
@@ -128,7 +122,7 @@ impl FeedbackVector {
         &self,
         heap: &Heap,
         slot: usize,
-        f: impl FnOnce(&Heap, &AtomicGcSlot<MaybeWeak<Dynamic>>, &AtomicGcSlot<MaybeWeak<Dynamic>>) -> T,
+        f: impl FnOnce(&Heap, &GcSlot<MaybeWeak<Dynamic>>, &GcSlot<MaybeWeak<Dynamic>>) -> T,
     ) -> T {
         debug_assert!(slot + 1 < self.len());
         self.seq
@@ -144,12 +138,12 @@ impl FeedbackVector {
     ) -> bool {
         let hole = heap.known().the_hole.get(heap);
         self.write_site(heap, slot, |heap, state, handler_slot| {
-            let current = state.get(heap);
+            let current = state.get_acquire(heap);
             if current.as_strong().is_some_and(|s| s != hole) {
                 return false;
             }
-            handler_slot.set(heap, self, handler);
-            state.set(heap, self, map.erase().as_weak());
+            handler_slot.set_release(heap, self, handler);
+            state.set_release(heap, self, map.erase().as_weak());
             true
         })
     }
@@ -162,10 +156,10 @@ impl FeedbackVector {
         handler: MaybeWeakVal<'_, Dynamic>,
     ) -> bool {
         self.write_site(heap, slot, |heap, state, handler_slot| {
-            if !state.get(heap).is_weak_ref_to(map) {
+            if !state.get_acquire(heap).is_weak_ref_to(map) {
                 return false;
             }
-            handler_slot.set(heap, self, handler);
+            handler_slot.set_release(heap, self, handler);
             true
         })
     }
@@ -173,19 +167,19 @@ impl FeedbackVector {
     pub fn set_poly(&self, heap: &Heap, slot: usize, pairs: HeapRef<'_, WeakFixedArray>) {
         debug_assert!(slot < self.len());
         self.slot(slot)
-            .set(heap, self, pairs.erase().as_maybe_weak());
+            .set_release(heap, self, pairs.erase().as_maybe_weak());
     }
 
     #[inline(always)]
     pub fn is_megamorphic(&self, heap: &Heap, slot: usize) -> bool {
-        self.read_site(heap, slot).raw() == heap.known().megamorphic_symbol.raw()
+        self.read_site(heap, slot) == heap.known().megamorphic_symbol.get_value(heap)
     }
 
     pub fn set_megamorphic(&self, heap: &Heap, slot: usize) {
         debug_assert!(slot < self.len());
         let symbol = heap.known().megamorphic_symbol.get(heap);
         self.slot(slot)
-            .set(heap, self, symbol.erase().as_maybe_weak());
+            .set_release(heap, self, symbol.erase().as_maybe_weak());
     }
 
     pub fn read_map<'a>(&self, heap: &'a Heap, slot: usize) -> Option<HeapRef<'a, Map>> {
@@ -195,8 +189,8 @@ impl FeedbackVector {
     pub fn set_map(&self, heap: &Heap, slot: usize, map: HeapRef<'_, Map>) {
         let hole = heap.known().the_hole.get(heap).erase().as_maybe_weak();
         self.write_site(heap, slot, |heap, state, handler| {
-            handler.set(heap, self, hole);
-            state.set(heap, self, map.erase().as_maybe_weak());
+            handler.set_release(heap, self, hole);
+            state.set_release(heap, self, map.erase().as_maybe_weak());
         });
     }
 
@@ -210,7 +204,7 @@ impl FeedbackVector {
     ) -> CallProbe<'h> {
         let state = self.read_site(heap, slot);
         if !state.is_weak_ptr() {
-            if state.raw() == heap.known().megamorphic_symbol.raw() {
+            if state == heap.known().megamorphic_symbol.get_value(heap) {
                 return probe_call_megamorphic(heap, callee, caller_runtime);
             }
             return CallProbe::Miss;
@@ -264,11 +258,11 @@ impl FeedbackVector {
             CallRecord::Bytecode(info) => info.erase().as_weak(),
         };
         self.write_site(heap, slot, |heap, state, handler_slot| {
-            let cur_state = state.get(heap);
+            let cur_state = state.get_acquire(heap);
             if cur_state == mega {
                 return;
             }
-            let cur_handler = handler_slot.get(heap);
+            let cur_handler = handler_slot.get_acquire(heap);
             let same_target = cur_state.is_weak_ref_to(callee);
             let same_info =
                 matches!(record, CallRecord::Bytecode(info) if cur_handler.is_weak_ref_to(info));
@@ -277,11 +271,11 @@ impl FeedbackVector {
                 && !same_target
                 && !same_info
             {
-                state.set(heap, self, mega.as_maybe_weak());
+                state.set_release(heap, self, mega.as_maybe_weak());
                 return;
             }
-            handler_slot.set(heap, self, payload);
-            state.set(heap, self, callee.as_weak());
+            handler_slot.set_release(heap, self, payload);
+            state.set_release(heap, self, callee.as_weak());
         });
     }
 }
@@ -332,50 +326,34 @@ fn probe_call_megamorphic<'h>(
     }
 }
 
-static FEEDBACK_VECTOR_VTABLE: ObjectVtable =
-    ObjectVtable::new::<FeedbackVector>("FeedbackVector", None);
-
-unsafe impl GcObject for FeedbackVector {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &FEEDBACK_VECTOR_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for FeedbackVector {
-    type Init<'a> = FeedbackVectorInit;
-    const VTABLE: &'static ObjectVtable = &FEEDBACK_VECTOR_VTABLE;
-
-    fn layout_for(config: &Self::Init<'_>) -> Layout {
-        Self::layout_for(config.length)
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.seq.reset();
-        self.header
-            .map
-            .init_value(heap.known().feedback_vector_map.get(heap));
-        self.length = Smi::new(config.length as i64);
-        let fill = heap.known().the_hole.get(heap).erase().as_maybe_weak();
-        for i in 0..config.length {
-            self.slot(i).set_relaxed(heap, &*self, fill);
-        }
-    }
+impl<M> GcInit<M> for FeedbackVectorInit {
+    type Target = FeedbackVector;
 
     fn layout(&self) -> Layout {
-        Self::layout_for(self.len())
+        FeedbackVector::layout_for(self.length)
+    }
+
+    fn init<'h, const YOUNG: bool>(self, dst: &mut FeedbackVector, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.seq.reset();
+        dst.header
+            .map
+            .init_value(heap.known().feedback_vector_map.get(heap));
+        dst.length = Smi::new(self.length as i64);
+        let fill = heap.known().the_hole.get(heap).erase().as_maybe_weak();
+        for i in 0..self.length {
+            dst.slot(i).write_init::<YOUNG>(heap, &*dst, fill);
+        }
     }
 }
 
 impl EdgeVisitable for FeedbackVector {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
+        visitor.visit(self.header.map.as_raw());
         for i in 0..self.len() {
-            visitor.visit_atomic(self.slot(i).as_raw());
+            visitor.visit(self.slot(i).as_raw());
         }
     }
 }

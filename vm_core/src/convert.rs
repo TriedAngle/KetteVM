@@ -1,7 +1,7 @@
 use crate::{
-    DenseString, Dynamic, ExternalString, Float, Handle, HandleScope, Heap, HeapObject, HeapRef,
-    Map, MapKind, Object, Result, StringData, StringRef, Symbol, ThreadState, Utf8String, VM,
-    Value, VmError, WellKnown, bail, flatten,
+    DenseString, Dynamic, ExternalString, FixedArrayInit, Float, Handle, HandleScope, Heap,
+    HeapObject, HeapRef, Map, MapKind, Object, ObjectInit, Result, StringData, StringRef, Symbol,
+    ThreadState, Utf8String, VM, Value, VmError, WellKnown, bail,
 };
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -166,7 +166,7 @@ impl<'h> Value<'h> {
             WrapperKind::Boolean => known.boolean_prototype.get_value(heap),
             WrapperKind::String => {
                 if self.get_as::<Utf8String>(heap).is_some() {
-                    known.utf8_string_map.get(heap).prototype.get(heap)
+                    known.utf8_string_map.get(heap).prototype.get_acquire(heap)
                 } else {
                     known.string_prototype.get_value(heap)
                 }
@@ -242,7 +242,8 @@ impl Convert {
         };
         let map = scope.handle(map);
         let value = scope.handle(value.get(heap));
-        let object = heap.new_object(scope, map, scope.stage(&[value.get(heap)]));
+        let slots = heap.alloc_handle(scope, FixedArrayInit::new(scope.stage(&[value.get(heap)])));
+        let object = heap.alloc(ObjectInit::new(map).with_slots(slots));
         Ok(scope.handle(object.upcast()))
     }
 
@@ -391,7 +392,7 @@ impl Convert {
             if v.get(heap).get_as::<DenseString>(heap).is_some() {
                 return Ok(v.get(heap));
             }
-            let flat = flatten(heap, scope, v).expect("string value flattens");
+            let flat = DenseString::flatten(heap, scope, v).expect("string value flattens");
             return Ok(flat.get(heap).erase());
         }
         let known = heap.known();

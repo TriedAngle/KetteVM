@@ -1,9 +1,7 @@
-use crate::{
-    EdgeVisitable, GcAlloc, GcObject, Header, Heap, Map, ObjectVtable, RuntimeId, Smi, Visitor,
-};
+use crate::{GcInit, Header, Heap, RefMode, RuntimeId, Smi, gc_object};
 use core::alloc::Layout;
 
-#[repr(C)]
+#[gc_object(leaf, layout = Self::layout_for(self.len()))]
 pub struct Code {
     pub header: Header,
     pub size: Smi,
@@ -52,47 +50,30 @@ impl Code {
     }
 }
 
-static CODE_VTABLE: ObjectVtable = ObjectVtable::leaf::<Code>("Code", None);
+impl<M> GcInit<M> for CodeInit<'_> {
+    type Target = Code;
 
-unsafe impl GcObject for Code {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &CODE_VTABLE)
+    #[inline]
+    fn layout(&self) -> Layout {
+        Code::layout_for(self.bytes.len())
     }
 
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for Code {
-    type Init<'a> = CodeInit<'a>;
-    const VTABLE: &'static ObjectVtable = &CODE_VTABLE;
-
-    fn layout_for(config: &Self::Init<'_>) -> Layout {
-        Self::layout_for(config.bytes.len())
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header.map.init_value(heap.known().code_map.get(heap));
-        self.size = Smi::new(config.bytes.len() as i64);
-        self.runtime = Smi::new(config.runtime.0 as i64);
+    #[inline]
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Code, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.header
+            .map
+            .write_init::<YOUNG>(heap, &*dst, heap.known().code_map.get(heap));
+        dst.size = Smi::new(self.bytes.len() as i64);
+        dst.runtime = Smi::new(self.runtime.0 as i64);
         unsafe {
             core::ptr::copy_nonoverlapping(
-                config.bytes.as_ptr(),
-                self.values.as_mut_ptr(),
-                config.bytes.len(),
-            )
-        };
-    }
-
-    fn layout(&self) -> Layout {
-        Self::layout_for(self.len())
-    }
-}
-
-impl EdgeVisitable for Code {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
+                self.bytes.as_ptr(),
+                dst.values.as_mut_ptr(),
+                self.bytes.len(),
+            );
+        }
     }
 }

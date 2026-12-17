@@ -1,21 +1,17 @@
-use core::alloc::Layout;
-use vm_core::{
-    AtomicGcSlot, EdgeVisitable, GcAlloc, GcObject, GcSlot, Handle, Header, Heap, IdentityHash,
-    Map, ObjectVtable, Smi, Visitor,
-};
+use vm_core::{GcInit, GcSlot, Header, Heap, IdentityHash, Map, RefMode, RefTypes, Smi, gc_object};
 
-#[repr(C)]
+#[gc_object(crate = vm_core, hash)]
 pub struct Range {
     pub header: Header,
     pub start: Smi,
     pub end: Smi,
     pub current: GcSlot<Smi>,
     pub inclusive: Smi,
-    pub identity_hash: AtomicGcSlot<Smi>,
+    pub identity_hash: GcSlot<Smi>,
 }
 
-pub struct RangeInit<'a> {
-    pub map: Handle<'a, Map>,
+pub struct RangeInit<M: RefTypes> {
+    pub map: M::Ref<Map>,
     pub start: i64,
     pub end: i64,
     pub current: i64,
@@ -86,49 +82,23 @@ impl Range {
 
 impl IdentityHash for Range {
     #[inline]
-    fn identity_hash_slot(&self) -> &AtomicGcSlot<Smi> {
+    fn identity_hash_slot(&self) -> &GcSlot<Smi> {
         &self.identity_hash
     }
 }
 
-static RANGE_VTABLE: ObjectVtable =
-    ObjectVtable::leaf::<Range>("Range", Some(Layout::new::<Range>())).with_hash::<Range>();
+impl<M: RefTypes> GcInit<M> for RangeInit<M> {
+    type Target = Range;
 
-unsafe impl GcObject for Range {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &RANGE_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for Range {
-    type Init<'a> = RangeInit<'a>;
-    const VTABLE: &'static ObjectVtable = &RANGE_VTABLE;
-
-    fn layout_for(_config: &Self::Init<'_>) -> Layout {
-        Layout::new::<Self>()
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header.map.init_value(config.map.get(heap));
-        self.start = Smi::new(config.start);
-        self.end = Smi::new(config.end);
-        self.current.set_smi(Smi::new(config.current));
-        self.inclusive = Smi::new(if config.inclusive { 1 } else { 0 });
-        self.identity_hash.store_smi(Smi::new(0));
-    }
-
-    fn layout(&self) -> Layout {
-        Layout::new::<Self>()
-    }
-}
-
-impl EdgeVisitable for Range {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Range, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.header.map.init_value(M::get(self.map, heap));
+        dst.start = Smi::new(self.start);
+        dst.end = Smi::new(self.end);
+        dst.current.set_smi(Smi::new(self.current));
+        dst.inclusive = Smi::new(if self.inclusive { 1 } else { 0 });
+        dst.identity_hash.set_smi(Smi::new(0));
     }
 }

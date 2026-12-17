@@ -1,6 +1,13 @@
 use crate::{ObjectAddr, Tlab, Word, WriteBarrier};
 use core::{alloc::Layout, cell::Cell, sync::atomic::AtomicU64, sync::atomic::Ordering};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AllocSpace {
+    #[default]
+    Young,
+    Old,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AllocError {
     OutOfMemory(Layout),
@@ -79,15 +86,9 @@ impl RawCell {
 pub trait Visitor {
     fn visit(&mut self, cell: &RawCell);
 
-    /// Visit a slot published with atomic stores/CAS.
-    #[inline(always)]
-    fn visit_atomic(&mut self, cell: &RawCell) {
-        self.visit(cell);
-    }
-
     /// Visit a map's transition table.
     fn visit_map_transitions(&mut self, cell: &RawCell) {
-        self.visit_atomic(cell);
+        self.visit(cell);
     }
 
     /// Visit a non-atomic STW-only strong root slot (such as a VM stack register).
@@ -99,10 +100,6 @@ pub trait Visitor {
 impl<V: Visitor + ?Sized> Visitor for &mut V {
     fn visit(&mut self, cell: &RawCell) {
         (**self).visit(cell)
-    }
-
-    fn visit_atomic(&mut self, cell: &RawCell) {
-        (**self).visit_atomic(cell)
     }
 
     fn visit_map_transitions(&mut self, cell: &RawCell) {
@@ -146,6 +143,8 @@ pub trait LocalHeap: Send {
     /// bump it immediately). Large or contended allocations hand back a
     /// one-object window instead of a reusable buffer.
     fn allocate_slow(&self, min_size: usize) -> Result<Tlab, AllocError>;
+    /// Direct old-generation allocation without disturbing the young TLAB.
+    fn allocate_old(&self, min_size: usize) -> Result<Tlab, AllocError>;
     fn write_barrier_config(&self) -> WriteBarrier {
         WriteBarrier::disabled()
     }

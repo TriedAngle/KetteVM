@@ -1,11 +1,10 @@
 #[cfg(feature = "jit")]
 use crate::JitEntry;
 use crate::{
-    Code, DenseString, EdgeVisitable, FeedbackVector, FixedArray, GcAlloc, GcObject, GcSlot,
-    GcType, Handle, HandlerTable, Header, Heap, HeapRef, LanguageMode, Map, Name, NativeIndex,
-    ObjectVtable, RawValue, Smi, StrongPayload, Visitor, Word,
+    Code, DenseString, FeedbackVector, FixedArray, GcInit, GcSlot, GcType, Handle, HandlerTable,
+    Header, Heap, HeapRef, LanguageMode, Name, NativeIndex, RawValue, RefMode, RefTypes, Smi,
+    StrongPayload, Word, gc_object,
 };
-use core::alloc::Layout;
 use core::cell::Cell;
 #[cfg(feature = "jit")]
 use core::ptr::NonNull;
@@ -232,7 +231,7 @@ impl GcType for FunctionData {
 }
 impl StrongPayload for FunctionData {}
 
-#[repr(C)]
+#[gc_object]
 pub struct CallableInfoObject {
     pub header: Header,
     /// `function_data`: a `Code` for bytecode functions or a `Smi`
@@ -321,13 +320,13 @@ impl FunctionKind {
     }
 }
 
-pub enum CallableInfoInit<'a> {
+pub enum CallableInfoInit<M: RefTypes> {
     /// A compiled bytecode function.
     Bytecode {
-        code: Handle<'a, Code>,
-        constants: Handle<'a, FixedArray>,
+        code: M::Ref<Code>,
+        constants: M::Ref<FixedArray>,
         register_count: usize,
-        handlers: Option<Handle<'a, HandlerTable>>,
+        handlers: Option<M::Ref<HandlerTable>>,
         expected_slots: usize,
         mode: LanguageMode,
         tail_callable: bool,
@@ -342,36 +341,18 @@ pub enum CallableInfoInit<'a> {
     },
 }
 
-static CALLABLE_INFO_VTABLE: ObjectVtable = ObjectVtable::new::<CallableInfoObject>(
-    "CallableInfoObject",
-    Some(Layout::new::<CallableInfoObject>()),
-);
+impl<M: RefTypes> GcInit<M> for CallableInfoInit<M> {
+    type Target = CallableInfoObject;
 
-unsafe impl GcObject for CallableInfoObject {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &CALLABLE_INFO_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for CallableInfoObject {
-    type Init<'a> = CallableInfoInit<'a>;
-    const VTABLE: &'static ObjectVtable = &CALLABLE_INFO_VTABLE;
-
-    fn layout_for(_config: &Self::Init<'_>) -> Layout {
-        Layout::new::<Self>()
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header
+    fn init<'h, const YOUNG: bool>(self, dst: &mut CallableInfoObject, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.header
             .map
             .init_value(heap.known().callable_map.get(heap));
         let empty = heap.known().empty_fixed_array.get(heap);
-        match config {
+        match self {
             CallableInfoInit::Bytecode {
                 code,
                 constants,
@@ -384,63 +365,52 @@ impl GcAlloc for CallableInfoObject {
                 source_unit,
                 source_span,
             } => {
-                self.function_data
-                    .set(heap, &*self, FunctionDataVal::Code(code.get(heap)));
-                self.constants.set(heap, &*self, constants.get(heap));
-                self.flags.set(CallableFlags::new(
-                    *register_count,
+                dst.function_data.write_init::<YOUNG>(
+                    heap,
+                    &*dst,
+                    FunctionDataVal::Code(M::get(code, heap)),
+                );
+                dst.constants
+                    .write_init::<YOUNG>(heap, &*dst, M::get(constants, heap));
+                dst.flags.set(CallableFlags::new(
+                    register_count,
                     1,
                     FunctionKind::Normal,
-                    *mode,
-                    *tail_callable,
-                    *needs_bind_this,
+                    mode,
+                    tail_callable,
+                    needs_bind_this,
                 ));
-                self.metadata
-                    .set(CallableMetadata::new(0, *expected_slots, *source_unit));
-                self.source_span.set(CallableSourceSpan::new(
+                dst.metadata
+                    .set(CallableMetadata::new(0, expected_slots, source_unit));
+                dst.source_span.set(CallableSourceSpan::new(
                     source_span.start as u32,
                     source_span.end as u32,
                 ));
-                self.handlers
-                    .set(heap, &*self, handlers.map(|h| h.get(heap)));
+                dst.handlers
+                    .write_init::<YOUNG>(heap, &*dst, handlers.map(|h| M::get(h, heap)));
             }
             CallableInfoInit::Native { index, mode } => {
-                self.function_data
-                    .set(heap, &*self, FunctionDataVal::Native(*index));
-                self.constants.set(heap, &*self, empty);
-                self.flags.set(CallableFlags::new(
+                dst.function_data
+                    .write_init::<YOUNG>(heap, &*dst, FunctionDataVal::Native(index));
+                dst.constants.write_init::<YOUNG>(heap, &*dst, empty);
+                dst.flags.set(CallableFlags::new(
                     0,
                     1,
                     FunctionKind::Normal,
-                    *mode,
+                    mode,
                     false,
                     false,
                 ));
-                self.metadata.set(CallableMetadata::new(0, 0, 0));
-                self.source_span.set(CallableSourceSpan::new(0, 0));
-                self.handlers.clear(heap);
+                dst.metadata.set(CallableMetadata::new(0, 0, 0));
+                dst.source_span.set(CallableSourceSpan::new(0, 0));
+                dst.handlers.clear(heap);
             }
         }
-        self.feedback.clear(heap);
+        dst.feedback.clear(heap);
         #[cfg(feature = "jit")]
-        self.jit_entry
+        dst.jit_entry
             .store(core::ptr::null_mut(), Ordering::Relaxed);
-        self.name.clear(heap);
-    }
-
-    fn layout(&self) -> Layout {
-        Layout::new::<Self>()
-    }
-}
-
-impl EdgeVisitable for CallableInfoObject {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
-        visitor.visit(self.function_data.as_raw());
-        visitor.visit(self.constants.as_raw());
-        visitor.visit(self.handlers.as_raw());
-        visitor.visit(self.feedback.as_raw());
-        visitor.visit(self.name.as_raw());
+        dst.name.clear(heap);
     }
 }
 

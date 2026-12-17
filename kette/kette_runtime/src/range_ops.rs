@@ -29,7 +29,7 @@ fn allocate<'a>(
             .known
             .range_map
             .get_handle(heap, &scope);
-        heap.allocate::<Range>(RangeInit {
+        heap.alloc(RangeInit {
             map,
             start,
             end,

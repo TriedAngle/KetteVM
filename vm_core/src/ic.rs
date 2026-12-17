@@ -8,10 +8,10 @@ use crate::prototype::{ChainGuard, Prototype};
 use crate::stub_cache::StubCache;
 use crate::transition::{Resolved, Slots, Transition};
 use crate::{
-    AccessorPair, DataHandler, DataHandlerInit, DenseString, Dynamic, FeedbackVector, FixedArray,
-    Handle, HandleScope, Heap, HeapObject, HeapRef, Key, LanguageMode, Map, MapKind, MaybeWeakVal,
-    Name, NativeIndex, Object, Realm, SlotName, Smi, Value, WeakFixedArray, WeakFixedArrayInit,
-    WellKnown,
+    AccessorPair, ClearedWeakArrayInit, DataHandler, DataHandlerInit, DenseString, Dynamic,
+    FeedbackVector, FixedArray, Handle, HandleScope, Heap, HeapObject, HeapRef, Key, LanguageMode,
+    Map, MapKind, MaybeWeakVal, Name, NativeIndex, Object, Realm, SlotName, Smi, Value,
+    WeakFixedArray, WellKnown,
 };
 
 use bitflags::bitflags;
@@ -54,10 +54,12 @@ macro_rules! handler_kinds {
             }
         }
 
-        pub fn handler_kind_name(kind: i64) -> &'static str {
-            match kind {
-                $( $code => $name, )*
-                _ => "unknown",
+        impl InlineCache {
+            pub fn handler_kind_name(kind: i64) -> &'static str {
+                match kind {
+                    $( $code => $name, )*
+                    _ => "unknown",
+                }
             }
         }
     };
@@ -193,7 +195,10 @@ impl InlineCache {
         site: Site<HeapRef<'h, FeedbackVector>>,
         receiver: Value<'h>,
     ) -> Option<Value<'h>> {
-        let any = receiver.as_heap_object()?;
+        let Some(any) = receiver.as_heap_object() else {
+            core::hint::cold_path();
+            return None;
+        };
         let map = any.map(heap);
         let handler = find_load_handler_inline(heap, roots, site, map).ok()?;
         try_load_fast_handler(heap, any, map, handler)
@@ -848,8 +853,9 @@ fn find_load_handler_inline<'h>(
     let Some(strong) = state.as_strong() else {
         return Err(None);
     };
-    let raw = strong.raw();
-    if raw == roots.the_hole.raw() || raw == roots.megamorphic_symbol.raw() {
+    if strong == roots.the_hole.get_value(heap)
+        || strong == roots.megamorphic_symbol.get_value(heap)
+    {
         return Err(None);
     }
     let Some(obj) = strong.as_heap_object() else {
@@ -1152,19 +1158,14 @@ fn guarded<'s>(
         ChainGuard::Empty => None,
         ChainGuard::Cell(cell) => Some(cell),
     };
-    let dh = heap.allocate_token_enter_heap(DataHandler::layout_for(data.len()), |token, heap| {
-        let validity_cell = cell.map(|c| c.get(heap));
-        let words: Vec<MaybeWeakVal<'_, Dynamic>> =
-            data.iter().map(|w| w.get(heap).as_weak()).collect();
-        token.allocate_handle::<DataHandler>(
-            DataHandlerInit {
-                smi_handler,
-                validity_cell,
-                data: &words,
-            },
-            scope,
-        )
-    });
+    let dh = heap.alloc_handle(
+        scope,
+        DataHandlerInit {
+            smi_handler,
+            validity_cell: cell,
+            data,
+        },
+    );
     Handler::Data(dh)
 }
 
@@ -1190,35 +1191,20 @@ fn update_site(
                 }
                 return;
             }
-            let arr = heap.allocate_token_enter_heap(
-                WeakFixedArray::<Dynamic>::layout_for(4),
-                |token, heap| {
-                    let snap = site.vector.get(heap).read_pair(heap, site.slot);
-                    let Some(old_map) = snap
-                        .state
-                        .is_weak_ptr()
-                        .then(|| snap.state.as_strong())
-                        .flatten()
-                    else {
-                        token.discard_remaining();
-                        return None;
-                    };
-                    let words = [
-                        old_map.as_weak(),
-                        snap.handler,
-                        map.get(heap).erase().as_weak(),
-                        handler.word(heap),
-                    ];
-                    let arr =
-                        token.allocate::<WeakFixedArray>(WeakFixedArrayInit { values: &words });
-                    token.discard_remaining();
-                    Some(scope.handle(arr))
-                },
-            );
-            if let Some(arr) = arr {
-                site.vector
-                    .get(heap)
-                    .set_poly(heap, site.slot, arr.get(heap));
+            let arr = heap.alloc_handle(scope, ClearedWeakArrayInit::<Dynamic>::new(4));
+            let snap = site.vector.get(heap).read_pair(heap, site.slot);
+            if let Some(old_map) = snap
+                .state
+                .is_weak_ptr()
+                .then(|| snap.state.as_strong())
+                .flatten()
+            {
+                let arr_ref = arr.get(heap);
+                arr_ref.set(heap, 0, old_map.as_weak());
+                arr_ref.set(heap, 1, snap.handler);
+                arr_ref.set(heap, 2, map.get(heap).erase().as_weak());
+                arr_ref.set(heap, 3, handler.word(heap));
+                site.vector.get(heap).set_poly(heap, site.slot, arr_ref);
                 return;
             }
         } else if let Some(strong) = snap.state.as_strong() {
@@ -1241,37 +1227,28 @@ fn update_site(
                     return;
                 }
                 let new_len = 2 * (live + 1);
-                let arr = heap.allocate_token_enter_heap(
-                    WeakFixedArray::<Dynamic>::layout_for(new_len),
-                    |token, heap| {
-                        let pairs_t = pairs.get(heap);
-                        let mut words = Vec::with_capacity(new_len);
-                        let (mut replaced, mut i) = (false, 0usize);
-                        while i + 1 < pairs_t.len() {
-                            if let Some(m) = pairs_t.get(heap, i).as_strong() {
-                                words.push(m.as_weak());
-                                if !replaced && m == map.get(heap) {
-                                    words.push(handler.word(heap));
-                                    replaced = true;
-                                } else {
-                                    words.push(pairs_t.get(heap, i + 1));
-                                }
-                            }
-                            i += 2;
+                let arr = heap.alloc_handle(scope, ClearedWeakArrayInit::<Dynamic>::new(new_len));
+                let arr_ref = arr.get(heap);
+                let pairs_t = pairs.get(heap);
+                let (mut replaced, mut out, mut i) = (false, 0usize, 0usize);
+                while i + 1 < pairs_t.len() {
+                    if let Some(m) = pairs_t.get(heap, i).as_strong() {
+                        arr_ref.set(heap, out, m.as_weak());
+                        if !replaced && m == map.get(heap) {
+                            arr_ref.set(heap, out + 1, handler.word(heap));
+                            replaced = true;
+                        } else {
+                            arr_ref.set(heap, out + 1, pairs_t.get(heap, i + 1));
                         }
-                        if !replaced {
-                            words.push(map.get(heap).erase().as_weak());
-                            words.push(handler.word(heap));
-                        }
-                        let arr =
-                            token.allocate::<WeakFixedArray>(WeakFixedArrayInit { values: &words });
-                        token.discard_remaining();
-                        scope.handle(arr)
-                    },
-                );
-                site.vector
-                    .get(heap)
-                    .set_poly(heap, site.slot, arr.get(heap));
+                        out += 2;
+                    }
+                    i += 2;
+                }
+                if !replaced {
+                    arr_ref.set(heap, out, map.get(heap).erase().as_weak());
+                    arr_ref.set(heap, out + 1, handler.word(heap));
+                }
+                site.vector.get(heap).set_poly(heap, site.slot, arr_ref);
                 return;
             }
         }

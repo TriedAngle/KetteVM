@@ -1,12 +1,11 @@
 use core::alloc::Layout;
 use vm_core::{
-    CustomHash, EdgeVisitable, GcAlloc, GcObject, GcSlot, Handle, Header, Heap, HeapRef, Map,
-    ObjectVtable, Smi, Visitor, mix_hash,
+    CustomHash, GcInit, GcSlot, Hash, Header, Heap, HeapRef, Map, RefMode, RefTypes, Smi, gc_object,
 };
 
 /// Immutable bit string: inline bytes or a view into an inline root.
 /// Bits are MSB-first.
-#[repr(C)]
+#[gc_object(crate = vm_core, hash, layout = self.compute_layout())]
 pub struct BitArray {
     pub header: Header,
     pub bit_offset: Smi,
@@ -16,15 +15,15 @@ pub struct BitArray {
     pub values: [u8; 0],
 }
 
-pub enum BitArrayInit<'a> {
+pub enum BitArrayInit<'a, M: RefTypes> {
     Inline {
-        map: Handle<'a, Map>,
+        map: M::Ref<Map>,
         bytes: &'a [u8],
         bit_len: usize,
     },
     View {
-        map: Handle<'a, Map>,
-        origin: Handle<'a, BitArray>,
+        map: M::Ref<Map>,
+        origin: M::Ref<BitArray>,
         bit_offset: usize,
         bit_len: usize,
     },
@@ -113,63 +112,58 @@ impl BitArray {
         }
         current
     }
+    fn compute_layout(&self) -> Layout {
+        if self.origin.is_some() {
+            Layout::new::<Self>()
+        } else {
+            Self::inline_layout(self.byte_len())
+        }
+    }
 }
 
 impl CustomHash for BitArray {
     fn custom_hash(&self, heap: &Heap) -> u32 {
         let len = self.bit_len();
-        let mut hash = mix_hash(len as u64 ^ 0x51ed_270b) as u64;
+        let mut hash = Hash::mix(len as u64 ^ 0x51ed_270b) as u64;
         let mut index = 0;
         while index < len {
             let take = (len - index).min(63);
             let chunk = self.read_bits(heap, index, take);
-            hash = mix_hash(hash ^ chunk ^ index as u64) as u64;
+            hash = Hash::mix(hash ^ chunk ^ index as u64) as u64;
             index += take;
         }
-        mix_hash(hash)
+        Hash::mix(hash)
     }
 }
 
-static BIT_ARRAY_VTABLE: ObjectVtable =
-    ObjectVtable::new::<BitArray>("BitArray", None).with_hash::<BitArray>();
+impl<M: RefTypes> GcInit<M> for BitArrayInit<'_, M> {
+    type Target = BitArray;
 
-unsafe impl GcObject for BitArray {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &BIT_ARRAY_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for BitArray {
-    type Init<'a> = BitArrayInit<'a>;
-    const VTABLE: &'static ObjectVtable = &BIT_ARRAY_VTABLE;
-
-    fn layout_for(config: &Self::Init<'_>) -> Layout {
-        match config {
-            BitArrayInit::Inline { bytes, .. } => Self::inline_layout(bytes.len()),
-            BitArrayInit::View { .. } => Layout::new::<Self>(),
+    fn layout(&self) -> Layout {
+        match self {
+            BitArrayInit::Inline { bytes, .. } => BitArray::inline_layout(bytes.len()),
+            BitArrayInit::View { .. } => Layout::new::<BitArray>(),
         }
     }
 
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        match config {
+    fn init<'h, const YOUNG: bool>(self, dst: &mut BitArray, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        match self {
             BitArrayInit::Inline {
                 map,
                 bytes,
                 bit_len,
             } => {
-                self.header.map.init_value(map.get(heap));
-                self.bit_offset = Smi::new(0);
-                self.bit_len = Smi::new(*bit_len as i64);
-                self.origin.clear(heap);
+                dst.header.map.init_value(M::get(map, heap));
+                dst.bit_offset = Smi::new(0);
+                dst.bit_len = Smi::new(bit_len as i64);
+                dst.origin.clear(heap);
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         bytes.as_ptr(),
-                        self.values.as_mut_ptr(),
+                        dst.values.as_mut_ptr(),
                         bytes.len(),
                     );
                 }
@@ -180,26 +174,12 @@ impl GcAlloc for BitArray {
                 bit_offset,
                 bit_len,
             } => {
-                self.header.map.init_value(map.get(heap));
-                self.bit_offset = Smi::new(*bit_offset as i64);
-                self.bit_len = Smi::new(*bit_len as i64);
-                self.origin.set(heap, &*self, Some(origin.get(heap)));
+                dst.header.map.init_value(M::get(map, heap));
+                dst.bit_offset = Smi::new(bit_offset as i64);
+                dst.bit_len = Smi::new(bit_len as i64);
+                dst.origin
+                    .write_init::<YOUNG>(heap, &*dst, Some(M::get(origin, heap)));
             }
         }
-    }
-
-    fn layout(&self) -> Layout {
-        if self.origin.raw().is_strong_ptr() {
-            Layout::new::<Self>()
-        } else {
-            Self::inline_layout(self.byte_len())
-        }
-    }
-}
-
-impl EdgeVisitable for BitArray {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
-        visitor.visit(self.origin.as_raw());
     }
 }

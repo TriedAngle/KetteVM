@@ -1,5 +1,4 @@
-use crate::ffi::platform;
-use crate::ffi::{FfiError, FfiResult, FfiState, TypeId};
+use crate::ffi::{FfiError, FfiPlatform, FfiResult, FfiState, TypeId};
 use crate::{
     CValue, CValueFlags, CValueInit, ForeignLibrary, ForeignLibraryInit, Handle, HandleScope, Heap,
     TypeInfo, VM,
@@ -14,14 +13,15 @@ impl FfiState {
         scope: &'s HandleScope<'_>,
         path: Option<&str>,
     ) -> FfiResult<Handle<'s, ForeignLibrary>> {
-        let address = platform::open(path)? as *mut u8;
+        let address = FfiPlatform::open(path)? as *mut u8;
         let void = heap
             .known()
             .ffi_types
             .get(heap, TypeId::VOID)
             .expect("C FFI builtins are installed during VM setup");
         let void = scope.handle(void);
-        let handle = heap.allocate_handle::<CValue>(
+        let handle = heap.alloc_handle(
+            scope,
             CValueInit {
                 ty: void,
                 map: None,
@@ -31,10 +31,9 @@ impl FfiState {
                 library: None,
                 callable: None,
             },
-            scope,
         );
         let path = vm.interner().intern_str(heap, scope, path.unwrap_or(""));
-        Ok(heap.allocate_handle::<ForeignLibrary>(ForeignLibraryInit { handle, path }, scope))
+        Ok(heap.alloc_handle(scope, ForeignLibraryInit { handle, path }))
     }
 
     /// Unload a library. Idempotent.
@@ -44,7 +43,7 @@ impl FfiState {
         if handle.is_dead() {
             return Ok(());
         }
-        platform::close(handle.address() as usize)?;
+        FfiPlatform::close(handle.address() as usize)?;
         handle.kill(heap);
         Ok(())
     }
@@ -68,7 +67,7 @@ impl FfiState {
             }
             library.handle(heap).address() as usize
         };
-        let address = platform::symbol(lookup, name)? as *mut u8;
+        let address = FfiPlatform::symbol(lookup, name)? as *mut u8;
         // `ty` describes the pointer; the value is what it points at.
         let pointee = ty.get(heap).pointee(heap);
         let ty = match pointee {
@@ -76,7 +75,8 @@ impl FfiState {
             None => ty.clone(),
         };
         let map = ty.get(heap).value_map(heap).map(|map| scope.handle(map));
-        let value = heap.allocate_handle::<CValue>(
+        let value = heap.alloc_handle(
+            scope,
             CValueInit {
                 ty: ty.clone(),
                 map,
@@ -86,7 +86,6 @@ impl FfiState {
                 library: None,
                 callable: None,
             },
-            scope,
         );
         value.get(heap).set_library(heap, library.get(heap));
         Ok(value)

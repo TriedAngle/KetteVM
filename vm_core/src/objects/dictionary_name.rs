@@ -1,13 +1,13 @@
 use crate::{
-    Atom, Dynamic, EdgeVisitable, GcAlloc, GcObject, GcSlot, Handle, HandleScope, Header, Heap,
-    HeapRef, Map, MapInit, MapKind, Name, NumberDictionary, Object, ObjectVtable, SlotFlags,
-    SlotName, Smi, StringRef, Value, Visitor,
+    Atom, Dynamic, EdgeVisitable, GcInit, GcSlot, Handle, HandleScope, Header, Heap, HeapRef,
+    HoleArrayInit, Map, MapInit, MapKind, Name, NumberDictionary, Object, RefMode, SlotFlags,
+    SlotName, Smi, StringRef, Value, Visitor, gc_object,
 };
 use core::alloc::Layout;
 
 /// Sparse named-property store: open-addressing table keyed by `SlotName`.
 /// Entries are `[key | value | details | order]`.
-#[repr(C)]
+#[gc_object(custom_visit, layout = Self::layout_for(self.capacity()))]
 pub struct NameDictionary {
     pub header: Header,
     pub capacity: Smi,
@@ -265,7 +265,7 @@ impl NameDictionary {
     ) -> Handle<'s, NameDictionary> {
         let source = scope.handle(original.get(heap));
         let capacity = source.get(heap).capacity();
-        let clone = heap.allocate_handle::<NameDictionary>(NameDictionaryInit { capacity }, scope);
+        let clone = heap.alloc_handle(scope, NameDictionaryInit { capacity });
         let target = clone.get(heap);
         let src = source.get(heap);
         target.nof.set_smi(Smi::new(src.nof() as i64));
@@ -324,11 +324,11 @@ impl NameDictionary {
             return *dict;
         }
         let nof = dict.get(heap).nof();
-        let fresh = heap.allocate_handle::<NameDictionary>(
+        let fresh = heap.alloc_handle(
+            scope,
             NameDictionaryInit {
                 capacity: Self::compute_capacity(nof + 1),
             },
-            scope,
         );
         dict.get(heap).rehash_into(heap, fresh.get(heap));
         fresh
@@ -358,11 +358,12 @@ impl NameDictionary {
                 scope.handle(map),
                 map.vtable(),
                 map.kind(),
-                scope.handle(map.prototype.get(heap)),
+                scope.handle(map.prototype.get_acquire(heap)),
                 rows,
             )
         };
-        let map = heap.allocate_handle::<Map>(
+        let map = heap.alloc_handle(
+            scope,
             MapInit {
                 vtable,
                 kind: kind.union(MapKind::PROPERTIES_DICTIONARY),
@@ -370,18 +371,17 @@ impl NameDictionary {
                 descriptors: &[],
                 prototype,
             },
-            scope,
         );
-        let mut dict = heap.allocate_handle::<NameDictionary>(
+        let mut dict = heap.alloc_handle(
+            scope,
             NameDictionaryInit {
                 capacity: Self::compute_capacity(rows.len()),
             },
-            scope,
         );
         for (name, flags, value) in &rows {
             dict = Self::insert(heap, scope, &dict, *name, *value, *flags);
         }
-        let slots = heap.allocate_hole_array(1).as_handle(scope);
+        let slots = heap.alloc_handle(scope, HoleArrayInit { len: 1 });
         slots.get(heap).set(heap, 0, dict.get(heap).erase());
         let obj = receiver.get(heap);
         obj.slots.set(heap, obj, slots.get(heap));
@@ -390,53 +390,41 @@ impl NameDictionary {
     }
 }
 
-static NAME_DICTIONARY_VTABLE: ObjectVtable =
-    ObjectVtable::new::<NameDictionary>("NameDictionary", None);
-
-unsafe impl GcObject for NameDictionary {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable(), &NAME_DICTIONARY_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for NameDictionary {
-    type Init<'a> = NameDictionaryInit;
-    const VTABLE: &'static ObjectVtable = &NAME_DICTIONARY_VTABLE;
-
-    fn layout_for(config: &Self::Init<'_>) -> Layout {
-        Self::layout_for(config.capacity)
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header
-            .map
-            .init_value(heap.known().name_dictionary_map.get(heap));
-        self.capacity = Smi::new(config.capacity as i64);
-        self.nof.set_smi(Smi::new(0));
-        self.nod.set_smi(Smi::new(0));
-        self.next_order.set_smi(Smi::new(0));
-        let undefined = heap.known().undefined.get(heap).erase();
-        for entry in 0..config.capacity {
-            self.key_slot(entry).set(heap, &*self, undefined);
-            self.value_slot(entry).set(heap, &*self, undefined);
-            self.details_slot(entry).set(heap, &*self, undefined);
-            self.order_slot(entry).set(heap, &*self, undefined);
-        }
-    }
+impl<M> GcInit<M> for NameDictionaryInit {
+    type Target = NameDictionary;
 
     fn layout(&self) -> Layout {
-        Self::layout_for(self.capacity())
+        NameDictionary::layout_for(self.capacity)
+    }
+
+    fn init<'h, const YOUNG: bool>(self, dst: &mut NameDictionary, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.header
+            .map
+            .init_value(heap.known().name_dictionary_map.get(heap));
+        dst.capacity = Smi::new(self.capacity as i64);
+        dst.nof.set_smi(Smi::new(0));
+        dst.nod.set_smi(Smi::new(0));
+        dst.next_order.set_smi(Smi::new(0));
+        let undefined = heap.known().undefined.get(heap).erase();
+        for entry in 0..self.capacity {
+            dst.key_slot(entry)
+                .write_init::<YOUNG>(heap, &*dst, undefined);
+            dst.value_slot(entry)
+                .write_init::<YOUNG>(heap, &*dst, undefined);
+            dst.details_slot(entry)
+                .write_init::<YOUNG>(heap, &*dst, undefined);
+            dst.order_slot(entry)
+                .write_init::<YOUNG>(heap, &*dst, undefined);
+        }
     }
 }
 
 impl EdgeVisitable for NameDictionary {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
+        visitor.visit(self.header.map.as_raw());
         for slot in self.entry_slots() {
             visitor.visit(slot.as_raw());
         }

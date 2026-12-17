@@ -1,18 +1,18 @@
 use crate::{
-    Atom, AtomicGcSlot, Cell, DenseString, Dynamic, EdgeVisitable, ExternalString, FixedArray,
-    GcAlloc, GcObject, GcSlot, Handle, Header, Heap, HeapRef, MaybeWeak, MaybeWeakVal, Name,
-    NativeIndex, Object, ObjectVtable, PrototypeInfo, SlotName, Smi, StringRef, Symbol,
-    TransitionArray, Utf8String, Value, Visitor, WeakFixedArray, WithMap,
+    Atom, Cell, DenseString, Dynamic, EdgeVisitable, ExternalString, FixedArray, GcAlloc, GcInit,
+    GcSlot, Header, Heap, HeapRef, MaybeWeak, MaybeWeakVal, Name, NativeIndex, Object,
+    ObjectVtable, PrototypeInfo, RawValue, RefMode, RefTypes, SlotName, Smi, StringRef, Symbol,
+    TransitionArray, Utf8String, Value, Visitor, WeakFixedArray, WithMap, gc_object,
 };
 use bitflags::bitflags;
 use core::alloc::Layout;
 use core::sync::atomic::Ordering;
 
-#[repr(C)]
+#[gc_object(custom_visit, layout = Self::layout_for(self.descriptor_count()))]
 pub struct Map {
     pub header: Header,
     /// Object capability flags and atomic dynamic flags.
-    pub flags: AtomicGcSlot<Smi>,
+    pub flags: GcSlot<Smi>,
     pub vtable: &'static ObjectVtable,
     descriptor_count: u16,
     value_slot_count: u16,
@@ -21,12 +21,12 @@ pub struct Map {
     /// - an object: single parent (JS `[[Prototype]]`)
     /// - a `FixedArray` of objects: multiple parents in priority order
     /// - the hole: no parents (null-proto root)
-    pub prototype: AtomicGcSlot<Dynamic>,
-    pub prototype_validity_cell: AtomicGcSlot<MaybeWeak<Cell>>,
+    pub prototype: GcSlot<Dynamic>,
+    pub prototype_validity_cell: GcSlot<MaybeWeak<Cell>>,
     /// Shared transition-tree edges: `[name, target]` pairs (RCU-published).
-    pub transitions: AtomicGcSlot<Option<WeakFixedArray>>,
-    pub pred: AtomicGcSlot<Option<Map>>,
-    pub prototype_info: AtomicGcSlot<Option<PrototypeInfo>>,
+    pub transitions: GcSlot<Option<WeakFixedArray>>,
+    pub pred: GcSlot<Option<Map>>,
+    pub prototype_info: GcSlot<Option<PrototypeInfo>>,
     pub descriptors: [SlotDescriptor; 0],
 }
 
@@ -79,7 +79,7 @@ impl Map {
 
     #[inline(always)]
     pub fn kind(&self) -> MapKind {
-        MapKind::new(self.flags.load_smi_relaxed().value() as u64)
+        MapKind::new(self.flags.to_smi_unchecked().value() as u64)
     }
 
     #[inline(always)]
@@ -96,7 +96,7 @@ impl Map {
         if flags == MapKind::NONE {
             return;
         }
-        let mut current = self.flags.load_smi_relaxed();
+        let mut current = self.flags.to_smi_unchecked();
         loop {
             let kind = MapKind::new(current.value() as u64);
             let new_kind = kind.union(flags);
@@ -133,18 +133,18 @@ impl Map {
         if !self.is_multi_parent() {
             return;
         }
-        let Some(pairs) = self.prototype.get(heap).get_as::<FixedArray>(heap) else {
+        let Some(pairs) = self.prototype.get_acquire(heap).get_as::<FixedArray>(heap) else {
             return;
         };
         self.mark_flags(list_parent_flags(heap, pairs), heap);
     }
 
     pub fn try_get_prototype_info<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, PrototypeInfo>> {
-        self.prototype_info.get(heap)
+        self.prototype_info.get_acquire(heap)
     }
 
     pub fn published_validity_cell<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, Cell>> {
-        self.prototype_validity_cell.get(heap).as_strong()
+        self.prototype_validity_cell.get_acquire(heap).as_strong()
     }
 
     pub fn is_prototype_validity_cell_valid(&self, heap: &Heap) -> bool {
@@ -156,7 +156,7 @@ impl Map {
 
     pub fn set_validity_cell(&self, heap: &Heap, cell: HeapRef<'_, Cell>) {
         self.prototype_validity_cell
-            .set(heap, self, cell.as_maybe_weak());
+            .set_release(heap, self, cell.as_maybe_weak());
     }
 
     pub fn set_validity_cell_sentinel(&self, heap: &Heap) {
@@ -189,7 +189,7 @@ impl Map {
     }
 
     pub fn transition_array<'a>(&self, heap: &'a Heap) -> Option<TransitionArray<'a>> {
-        self.transitions.get(heap).map(TransitionArray::new)
+        self.transitions.get_acquire(heap).map(TransitionArray::new)
     }
 }
 
@@ -217,22 +217,22 @@ fn list_parent_flags(heap: &Heap, pairs: HeapRef<'_, FixedArray>) -> MapKind {
     flags
 }
 
-pub struct MapInit<'a> {
+pub struct MapInit<'a, M: RefTypes> {
     pub vtable: &'static ObjectVtable,
     pub kind: MapKind,
     /// Hidden VM slots reserved at `Object::slots[0..internal_slots]` before
     /// descriptor-backed data properties.
     pub internal_slots: usize,
-    pub descriptors: &'a [(Handle<'a, SlotName>, SlotFlags, Handle<'a, Dynamic>)],
+    pub descriptors: &'a [(M::Ref<SlotName>, SlotFlags, M::Ref<Dynamic>)],
     /// the hole = no prototype (null-proto for JS maps).
-    pub prototype: Handle<'a, Dynamic>,
+    pub prototype: M::Ref<Dynamic>,
 }
 
-impl<'a> MapInit<'a> {
+impl<'a, M: RefTypes> MapInit<'a, M> {
     pub fn object(
         kind: MapKind,
-        descriptors: &'a [(Handle<'a, SlotName>, SlotFlags, Handle<'a, Dynamic>)],
-        prototype: Handle<'a, Dynamic>,
+        descriptors: &'a [(M::Ref<SlotName>, SlotFlags, M::Ref<Dynamic>)],
+        prototype: M::Ref<Dynamic>,
     ) -> Self {
         Self {
             vtable: Object::VTABLE,
@@ -245,8 +245,8 @@ impl<'a> MapInit<'a> {
 
     pub fn for_type<T: GcAlloc>(
         kind: MapKind,
-        descriptors: &'a [(Handle<'a, SlotName>, SlotFlags, Handle<'a, Dynamic>)],
-        prototype: Handle<'a, Dynamic>,
+        descriptors: &'a [(M::Ref<SlotName>, SlotFlags, M::Ref<Dynamic>)],
+        prototype: M::Ref<Dynamic>,
     ) -> Self {
         Self {
             vtable: T::VTABLE,
@@ -263,87 +263,76 @@ impl<'a> MapInit<'a> {
     }
 }
 
-static MAP_VTABLE: ObjectVtable = ObjectVtable::new::<Map>("Map", None);
+impl<M: RefTypes> GcInit<M> for MapInit<'_, M> {
+    type Target = Map;
 
-unsafe impl GcObject for Map {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable, &MAP_VTABLE)
+    fn layout(&self) -> Layout {
+        Map::layout_for(self.descriptors.len())
     }
 
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for Map {
-    type Init<'a> = MapInit<'a>;
-    const VTABLE: &'static ObjectVtable = &MAP_VTABLE;
-
-    fn layout_for(config: &Self::Init<'_>) -> Layout {
-        Self::layout_for(config.descriptors.len())
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Map, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
         // Use raw word so bootstrap can allocate `map_map` before wiring it to itself.
-        unsafe { self.header.map.init_raw(heap.known().map_map.raw()) };
-        self.vtable = config.vtable;
-        let data_slots = config
+        let map_word = RawValue::from_bits(
+            heap.known()
+                .map_map
+                .as_raw()
+                .load_atomic(Ordering::Relaxed),
+        );
+        unsafe { dst.header.map.init_raw(map_word) };
+        dst.vtable = self.vtable;
+        let data_slots = self
             .descriptors
             .iter()
             .filter(|(_, flags, _)| !flags.is_accessor())
             .count();
-        self.descriptor_count =
-            u16::try_from(config.descriptors.len()).expect("descriptor_count fits u16");
-        self.internal_slot_count =
-            u16::try_from(config.internal_slots).expect("internal_slot_count fits u16");
-        self.value_slot_count =
-            u16::try_from(config.internal_slots + data_slots).expect("value_slot_count fits u16");
-        let prototype = config.prototype.get(heap);
+        dst.descriptor_count =
+            u16::try_from(self.descriptors.len()).expect("descriptor_count fits u16");
+        dst.internal_slot_count =
+            u16::try_from(self.internal_slots).expect("internal_slot_count fits u16");
+        dst.value_slot_count =
+            u16::try_from(self.internal_slots + data_slots).expect("value_slot_count fits u16");
+        let prototype = M::get(self.prototype, heap);
         debug_assert_eq!(
             prototype.get_as::<FixedArray>(heap).is_some(),
-            config.kind.contains(MapKind::MULTI_PARENT),
+            self.kind.contains(MapKind::MULTI_PARENT),
             "MULTI_PARENT must match the prototype storage"
         );
-        self.flags.store_smi(Smi::new(config.kind.bits() as i64));
-        self.prototype.set(heap, &*self, prototype);
-        self.pred.clear(heap);
-        self.transitions.clear(heap);
-        if config.kind.is_receiver() {
-            self.prototype_validity_cell.set_relaxed(
-                heap,
-                &*self,
-                heap.known()
-                    .invalid_prototype_validity_cell
-                    .get(heap)
-                    .as_maybe_weak(),
-            );
+        dst.flags.set_smi(Smi::new(self.kind.bits() as i64));
+        dst.prototype.write_init::<YOUNG>(heap, &*dst, prototype);
+        dst.pred.clear(heap);
+        dst.transitions.clear(heap);
+        let validity_cell = if self.kind.is_receiver() {
+            heap.known()
+                .invalid_prototype_validity_cell
+                .get(heap)
+                .as_maybe_weak()
         } else {
-            self.prototype_validity_cell
-                .set_relaxed(heap, &*self, Self::NO_VALIDITY_CELL);
-        }
-        self.prototype_info.clear(heap);
-        for (i, (name, flags, value)) in config.descriptors.iter().enumerate() {
-            let d = self.descriptor(i);
-            d.name.set(heap, &*self, name.get(heap));
+            Map::NO_VALIDITY_CELL
+        };
+        dst.prototype_validity_cell
+            .write_init::<YOUNG>(heap, &*dst, validity_cell);
+        dst.prototype_info.clear(heap);
+        for (i, (name, flags, value)) in self.descriptors.iter().enumerate() {
+            let d = dst.descriptor(i);
+            d.name.write_init::<YOUNG>(heap, &*dst, M::get(*name, heap));
             d.flags.set_smi(Smi::new(flags.bits() as i64));
-            d.value.set(heap, &*self, value.get(heap));
+            d.value
+                .write_init::<YOUNG>(heap, &*dst, M::get(*value, heap));
         }
-    }
-
-    fn layout(&self) -> Layout {
-        Self::layout_for(self.descriptor_count())
     }
 }
 
 impl EdgeVisitable for Map {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
-        visitor.visit_atomic(self.prototype.as_raw());
-        visitor.visit_atomic(self.pred.as_raw());
+        visitor.visit(self.header.map.as_raw());
+        visitor.visit(self.prototype.as_raw());
+        visitor.visit(self.pred.as_raw());
         visitor.visit_map_transitions(self.transitions.as_raw());
-        visitor.visit_atomic(self.prototype_info.as_raw());
-        visitor.visit_atomic(self.prototype_validity_cell.as_raw());
+        visitor.visit(self.prototype_info.as_raw());
+        visitor.visit(self.prototype_validity_cell.as_raw());
         for d in self.descriptors() {
             visitor.visit(d.name.as_raw());
             visitor.visit(d.value.as_raw());
@@ -741,58 +730,37 @@ fn classify_non_dense_key<'a>(heap: &'a Heap, obj: WithMap<'a>) -> Option<Key<'a
     None
 }
 
-#[repr(C)]
+#[gc_object]
 pub struct AccessorPair {
     pub header: Header,
     pub get: GcSlot,
     pub set: GcSlot,
 }
 
-static ACCESSOR_PAIR_VTABLE: ObjectVtable =
-    ObjectVtable::new::<AccessorPair>("AccessorPair", Some(Layout::new::<AccessorPair>()));
-
-unsafe impl GcObject for AccessorPair {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable, &ACCESSOR_PAIR_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
+pub struct AccessorPairInit<M: RefTypes> {
+    pub get: M::Ref<Dynamic>,
+    pub set: M::Ref<Dynamic>,
 }
 
-impl GcAlloc for AccessorPair {
-    type Init<'a> = (Handle<'a, Dynamic>, Handle<'a, Dynamic>);
-    const VTABLE: &'static ObjectVtable = &ACCESSOR_PAIR_VTABLE;
+impl<M: RefTypes> GcInit<M> for AccessorPairInit<M> {
+    type Target = AccessorPair;
 
-    fn layout_for(_config: &Self::Init<'_>) -> Layout {
-        Layout::new::<Self>()
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header
+    fn init<'h, const YOUNG: bool>(self, dst: &mut AccessorPair, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.header
             .map
             .init_value(heap.known().accessor_pair_map.get(heap));
-        self.get.set(heap, &*self, config.0.get(heap));
-        self.set.set(heap, &*self, config.1.get(heap));
-    }
-
-    fn layout(&self) -> Layout {
-        Layout::new::<Self>()
-    }
-}
-
-impl EdgeVisitable for AccessorPair {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
-        visitor.visit(self.get.as_raw());
-        visitor.visit(self.set.as_raw());
+        dst.get
+            .write_init::<YOUNG>(heap, &*dst, M::get(self.get, heap));
+        dst.set
+            .write_init::<YOUNG>(heap, &*dst, M::get(self.set, heap));
     }
 }
 
 /// A native accessor declaration backed by runtime-registry indices.
-#[repr(C)]
+#[gc_object]
 pub struct AccessorInfo {
     pub header: Header,
     pub getter: GcSlot<Smi>,
@@ -800,10 +768,10 @@ pub struct AccessorInfo {
     pub data: GcSlot<Option<Dynamic>>,
 }
 
-pub struct AccessorInfoInit<'a> {
+pub struct AccessorInfoInit<M: RefTypes> {
     pub getter: Option<NativeIndex>,
     pub setter: Option<NativeIndex>,
-    pub data: Option<Handle<'a, Dynamic>>,
+    pub data: Option<M::Ref<Dynamic>>,
 }
 
 impl AccessorInfo {
@@ -841,46 +809,19 @@ impl AccessorInfo {
     }
 }
 
-static ACCESSOR_INFO_VTABLE: ObjectVtable =
-    ObjectVtable::new::<AccessorInfo>("AccessorInfo", Some(Layout::new::<AccessorInfo>()));
+impl<M: RefTypes> GcInit<M> for AccessorInfoInit<M> {
+    type Target = AccessorInfo;
 
-unsafe impl GcObject for AccessorInfo {
-    #[inline(always)]
-    fn matches_map(map: &Map) -> bool {
-        core::ptr::eq(map.vtable, &ACCESSOR_INFO_VTABLE)
-    }
-
-    fn header(&self) -> &Header {
-        &self.header
-    }
-}
-
-impl GcAlloc for AccessorInfo {
-    type Init<'a> = AccessorInfoInit<'a>;
-    const VTABLE: &'static ObjectVtable = &ACCESSOR_INFO_VTABLE;
-
-    fn layout_for(_config: &Self::Init<'_>) -> Layout {
-        Layout::new::<Self>()
-    }
-
-    fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header
+    fn init<'h, const YOUNG: bool>(self, dst: &mut AccessorInfo, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.header
             .map
             .init_value(heap.known().accessor_info_map.get(heap));
-        self.getter.set_smi(Self::encode(config.getter));
-        self.setter.set_smi(Self::encode(config.setter));
-        self.data
-            .set(heap, &*self, config.data.map(|d| d.get(heap)));
-    }
-
-    fn layout(&self) -> Layout {
-        Layout::new::<Self>()
-    }
-}
-
-impl EdgeVisitable for AccessorInfo {
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        visitor.visit_atomic(self.header.map.as_raw());
-        visitor.visit(self.data.as_raw());
+        dst.getter.set_smi(AccessorInfo::encode(self.getter));
+        dst.setter.set_smi(AccessorInfo::encode(self.setter));
+        dst.data
+            .write_init::<YOUNG>(heap, &*dst, self.data.map(|d| M::get(d, heap)));
     }
 }

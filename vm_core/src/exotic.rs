@@ -1,6 +1,6 @@
 //! Exotic object MOP dispatch tables (ES 10.1 / 10.4 / 10.5).
 
-use crate::access::{self, DefineRequest};
+use crate::access::DefineRequest;
 use crate::lookup::Hit;
 use crate::proxy::Proxy;
 use crate::transition::Transition;
@@ -131,14 +131,14 @@ pub const ORDINARY: ExoticOps = ExoticOps {
     on_element_delete: None,
     can_add_element: None,
     read_native_value: None,
-    get_own_property: access::ordinary_get_own_property,
-    define_own_property: access::ordinary_define_own_property,
-    delete_property: access::ordinary_delete_property,
-    own_property_keys: access::ordinary_own_property_keys,
-    is_extendable: access::ordinary_is_extendable,
-    prevent_extensions: access::ordinary_prevent_extensions,
-    get_prototype_of: access::ordinary_get_prototype_of,
-    set_prototype_of: access::ordinary_set_prototype_of,
+    get_own_property: Object::ordinary_get_own_property,
+    define_own_property: Object::ordinary_define_own_property,
+    delete_property: Object::ordinary_delete_property,
+    own_property_keys: Object::ordinary_own_property_keys,
+    is_extendable: Object::ordinary_is_extendable,
+    prevent_extensions: Object::ordinary_prevent_extensions,
+    get_prototype_of: Object::ordinary_get_prototype_of,
+    set_prototype_of: Object::ordinary_set_prototype_of,
 };
 
 pub const ARRAY: ExoticOps = ExoticOps {
@@ -204,7 +204,7 @@ fn array_define_own_property<'s>(
             .expect("array exotic target is a Object");
         return array_set_length(vm, heap, state, scope, receiver, req.descriptor);
     }
-    access::ordinary_define_own_property(vm, heap, state, scope, req)
+    Object::ordinary_define_own_property(vm, heap, state, scope, req)
 }
 
 fn array_set_length<'s>(
@@ -224,7 +224,7 @@ fn array_set_length<'s>(
     let length_value = heap.known().strings.length.get_handle(heap, scope).erase();
     let array_value = scope.handle(array.get(heap).erase());
     let Some(value) = partial.value else {
-        return access::ordinary_define_own_property(
+        return Object::ordinary_define_own_property(
             vm,
             heap,
             state,
@@ -252,7 +252,7 @@ fn array_set_length<'s>(
             writable: Some(false),
             ..PartialDescriptor::default()
         };
-        access::ordinary_define_own_property(
+        Object::ordinary_define_own_property(
             vm,
             heap,
             state,
@@ -356,7 +356,7 @@ fn arguments_define_own_property<'s>(
             effective.value = Some(scope.handle(v));
         }
     }
-    let allowed = access::ordinary_define_own_property(
+    let allowed = Object::ordinary_define_own_property(
         vm,
         heap,
         state,
@@ -394,39 +394,41 @@ fn string_probe_own<'h>(heap: &'h Heap, at: Value<'h>, key: &Key<'h>) -> Option<
         .map(|own| Hit::StringOwn { holder: at, own })
 }
 
-pub fn string_own_value<'s>(
-    heap: &mut Heap,
-    scope: &'s HandleScope<'_>,
-    holder: Handle<'_, Dynamic>,
-    own: StringOwn,
-) -> Handle<'s, Dynamic> {
-    match own {
-        StringOwn::Length(len) => scope.handle(Smi::new(len as i64).into_value()),
-        StringOwn::Index(i) => {
-            let unit = StringRef::from_receiver(heap, holder.get(heap))
-                .expect("string own hit from string receiver")
-                .code_unit(heap, i);
-            if (unit as usize) < 256 {
-                scope.handle(heap.known().latin1_chars.get(heap).at(heap, unit as usize))
-            } else {
-                DenseString::from_units(heap, scope, &[unit]).erase()
+impl StringOwn {
+    pub fn value<'s>(
+        heap: &mut Heap,
+        scope: &'s HandleScope<'_>,
+        holder: Handle<'_, Dynamic>,
+        own: StringOwn,
+    ) -> Handle<'s, Dynamic> {
+        match own {
+            StringOwn::Length(len) => scope.handle(Smi::new(len as i64).into_value()),
+            StringOwn::Index(i) => {
+                let unit = StringRef::from_receiver(heap, holder.get(heap))
+                    .expect("string own hit from string receiver")
+                    .code_unit(heap, i);
+                if (unit as usize) < 256 {
+                    scope.handle(heap.known().latin1_chars.get(heap).at(heap, unit as usize))
+                } else {
+                    DenseString::from_units(heap, scope, &[unit]).erase()
+                }
             }
         }
     }
-}
 
-pub fn string_own_descriptor<'s>(
-    heap: &mut Heap,
-    scope: &'s HandleScope<'_>,
-    holder: Handle<'_, Dynamic>,
-    own: StringOwn,
-) -> PropertyDescriptor<'s> {
-    let value = string_own_value(heap, scope, holder, own);
-    PropertyDescriptor::Data {
-        value,
-        writable: false,
-        enumerable: matches!(own, StringOwn::Index(_)),
-        configurable: false,
+    pub fn descriptor<'s>(
+        heap: &mut Heap,
+        scope: &'s HandleScope<'_>,
+        holder: Handle<'_, Dynamic>,
+        own: StringOwn,
+    ) -> PropertyDescriptor<'s> {
+        let value = Self::value(heap, scope, holder, own);
+        PropertyDescriptor::Data {
+            value,
+            writable: false,
+            enumerable: matches!(own, StringOwn::Index(_)),
+            configurable: false,
+        }
     }
 }
 
@@ -443,7 +445,7 @@ fn string_define_own_property<'s>(
     let own = StringRef::from_receiver(heap, req.target.get(heap))
         .and_then(|s| s.own_key(heap, req.key.get(heap).as_name()));
     if let Some(own) = own {
-        let current = string_own_descriptor(heap, scope, req.target, own);
+        let current = StringOwn::descriptor(heap, scope, req.target, own);
         let current = PartialDescriptor::from(&current);
         let extendable = receiver.get(heap).map(heap).kind().is_extendable();
         return Ok(Transition::is_compatible_property_descriptor(
@@ -453,7 +455,7 @@ fn string_define_own_property<'s>(
             Some(&current),
         ));
     }
-    access::ordinary_define_own_property(vm, heap, state, scope, req)
+    Object::ordinary_define_own_property(vm, heap, state, scope, req)
 }
 
 fn string_delete_property(
@@ -469,7 +471,7 @@ fn string_delete_property(
     {
         return Ok(false);
     }
-    access::ordinary_delete_property(vm, heap, state, scope, target, key)
+    Object::ordinary_delete_property(vm, heap, state, scope, target, key)
 }
 
 fn string_own_property_keys<'s>(
@@ -498,7 +500,7 @@ fn string_own_property_keys<'s>(
         }
     }
     keys.push(heap.known().strings.length.get_handle(heap, scope).erase());
-    access::collect_ordinary_named_keys(heap, scope, object, true, &mut keys);
+    Object::collect_ordinary_named_keys(heap, scope, object, true, &mut keys);
     Ok(keys)
 }
 
