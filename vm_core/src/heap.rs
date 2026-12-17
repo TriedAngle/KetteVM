@@ -2,9 +2,9 @@ use crate::stub_cache::StubCache;
 use crate::{
     AllocError, Dynamic, FeedbackVector, FixedArray, Float, GcAlloc, GcAllocRaw, GcHost, GcObject,
     GcType, Handle, HandleScope, HandleSlice, HeapBackend, HeapRef, HoleArrayInit, IntoRoot,
-    LocalHeap, Map, MaybeWeak, Object, ObjectInit, ObjectSlotsInit, RawCell, RawValue, Realm,
-    Rootable, SharedHeap, Smi, StrongPayload, ThreadState, Tlab, TlabKind, Value, Visitor,
-    WEAK_PTR, WeakFixedArray, Word, WriteBarrier, WriteHost, bootstrap::WellKnown,
+    LocalHeap, Map, MaybeWeak, Object, ObjectInit, ObjectRawInit, ObjectSlotsInit, RawCell,
+    RawValue, Realm, Rootable, SharedHeap, Smi, StrongPayload, ThreadState, Tlab, TlabKind, Value,
+    Visitor, WEAK_PTR, WeakFixedArray, Word, WriteBarrier, WriteHost, bootstrap::WellKnown,
 };
 use core::{
     alloc::Layout, cell::Cell, marker::PhantomData, ops::FnOnce, ptr::NonNull,
@@ -173,8 +173,10 @@ impl<T: GcType> GcSlot<T> {
         self.cell.store_raw(T::encode(value, heap).to_bits());
     }
 
+    /// # Safety
+    /// `raw` must be a valid word for `T`, and this slot must not need a write barrier.
     #[inline(always)]
-    pub fn init_raw(&self, raw: RawValue) {
+    pub unsafe fn init_raw(&self, raw: RawValue) {
         self.cell.store_raw(raw.to_bits());
     }
 
@@ -185,10 +187,10 @@ impl<T: GcType> GcSlot<T> {
 }
 
 impl<T: Rootable> GcSlot<T> {
-    /// Create a fresh slot from a live rooted value (no write barrier; only for
-    /// brand-new root slots not yet published to the heap).
+    /// # Safety
+    /// The returned slot must live inside a GC-visited container (no write barrier).
     #[inline(always)]
-    pub fn new(value: impl IntoRoot<Marker = T>) -> Self {
+    pub unsafe fn new(value: impl IntoRoot<Marker = T>) -> Self {
         let raw = value.into_raw_root();
         debug_assert!(!raw.is_weak_ptr(), "weak value stored into a strong slot");
         unsafe { Self::from_raw(raw) }
@@ -205,9 +207,10 @@ impl<T: Rootable> GcSlot<T> {
         scope.handle_slot(self)
     }
 
-    /// The slot itself used as a handle (only for `'static` root-table slots).
+    /// # Safety
+    /// `self` must be a VM-owned root slot visited by GC for `'static`.
     #[inline]
-    pub fn root_handle(&'static self) -> Handle<'static, T> {
+    pub unsafe fn root_handle(&'static self) -> Handle<'static, T> {
         unsafe { Handle::from_location_stamped(NonNull::from(self).cast(), None) }
     }
 
@@ -221,8 +224,10 @@ impl<T: Rootable> GcSlot<T> {
 }
 
 impl<T: GcObject> GcSlot<Option<T>> {
+    /// # Safety
+    /// The returned slot must live inside a GC-visited container.
     #[inline(always)]
-    pub fn new_none() -> Self {
+    pub unsafe fn new_none() -> Self {
         unsafe { Self::from_raw(RawValue::from_bits(0)) }
     }
 
@@ -260,12 +265,16 @@ impl<T: StrongPayload> GcSlot<Option<T>> {
 }
 
 impl<T: GcObject> GcSlot<MaybeWeak<T>> {
-    pub fn new_weak(value: HeapRef<'_, T>) -> Self {
+    /// # Safety
+    /// The returned slot must live inside a GC-visited container.
+    pub unsafe fn new_weak(value: HeapRef<'_, T>) -> Self {
         let weak = RawValue::from_bits(value.raw().to_bits() | WEAK_PTR);
         unsafe { Self::from_raw(weak) }
     }
 
-    pub fn new_strong(value: HeapRef<'_, T>) -> Self {
+    /// # Safety
+    /// The returned slot must live inside a GC-visited container.
+    pub unsafe fn new_strong(value: HeapRef<'_, T>) -> Self {
         unsafe { Self::from_raw(value.raw()) }
     }
 
@@ -317,9 +326,10 @@ impl<T: GcType> AtomicGcSlot<T> {
         }
     }
 
-    /// An uninitialized placeholder holding `Smi(0)` (a valid GC-visited word).
-    /// Safe for `Option<T: GcObject>` and `MaybeWeak<T>` where `Smi(0)` decodes as empty.
-    pub fn uninit() -> Self {
+    /// # Safety
+    /// `Smi(0)` must be a valid word for `T` (e.g. `Option<T: GcObject>` or `MaybeWeak<T>`),
+    /// and the slot must live inside a GC-visited container.
+    pub unsafe fn uninit() -> Self {
         unsafe { Self::from_raw(Smi::new(0).encode()) }
     }
 
@@ -328,8 +338,10 @@ impl<T: GcType> AtomicGcSlot<T> {
         self.cell.load_atomic(order)
     }
 
+    /// # Safety
+    /// `word` must be a valid encoded value for `T`, and any needed write barrier must run.
     #[inline(always)]
-    pub fn store_word(&self, word: Word, order: Ordering) {
+    pub unsafe fn store_word(&self, word: Word, order: Ordering) {
         self.cell.store_atomic(word, order);
     }
 
@@ -380,16 +392,20 @@ impl<T: GcType> AtomicGcSlot<T> {
         if let Some(word) = T::barrier_word(raw) {
             heap.write_barrier_raw(host.host_word(), &self.cell, word);
         }
-        self.store_word(raw.to_bits(), order);
+        unsafe { self.store_word(raw.to_bits(), order) };
     }
 
+    /// # Safety
+    /// `raw` must be a valid word for `T`, and this slot must not need a write barrier.
     #[inline(always)]
-    pub fn init_raw(&self, raw: RawValue) {
-        self.store_word(raw.to_bits(), Ordering::Relaxed);
+    pub unsafe fn init_raw(&self, raw: RawValue) {
+        unsafe { self.store_word(raw.to_bits(), Ordering::Relaxed) };
     }
 
+    /// # Safety
+    /// `new` must be a valid encoded value for `T`, and any needed write barrier must run.
     #[inline]
-    pub fn compare_exchange_word(&self, current: Word, new: Word) -> Result<Word, Word> {
+    pub unsafe fn compare_exchange_word(&self, current: Word, new: Word) -> Result<Word, Word> {
         self.cell
             .compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire)
     }
@@ -437,7 +453,7 @@ impl<T: Rootable> AtomicGcSlot<T> {
     pub fn init_value(&self, value: impl IntoRoot<Marker = T>) {
         let raw = value.into_raw_root();
         debug_assert!(!raw.is_weak_ptr(), "weak value stored into a strong slot");
-        self.store_word(raw.to_bits(), Ordering::Relaxed);
+        unsafe { self.store_word(raw.to_bits(), Ordering::Relaxed) };
     }
 }
 
@@ -464,14 +480,14 @@ impl AtomicGcSlot<Smi> {
 
     #[inline(always)]
     pub fn store_smi(&self, value: Smi) {
-        self.store_word(value.encode().to_bits(), Ordering::Release);
+        unsafe { self.store_word(value.encode().to_bits(), Ordering::Release) };
     }
 
     pub fn compare_exchange_smi(&self, current: Smi, new: Smi) -> Result<Smi, Smi> {
         let decode = |word: Word| {
             Smi::decode(RawValue::from_bits(word)).expect("AtomicGcSlot<Smi> invariant violated")
         };
-        self.compare_exchange_word(current.encode().to_bits(), new.encode().to_bits())
+        unsafe { self.compare_exchange_word(current.encode().to_bits(), new.encode().to_bits()) }
             .map(decode)
             .map_err(decode)
     }
@@ -480,36 +496,38 @@ impl AtomicGcSlot<Smi> {
 impl<T: StrongPayload> AtomicGcSlot<Option<T>> {
     #[inline(always)]
     pub fn clear(&self, heap: &Heap) {
-        self.store_word(
-            <Option<T> as GcType>::encode(None, heap).to_bits(),
-            Ordering::Release,
-        );
-    }
-
-    #[inline(always)]
-    pub fn decode<'h>(&self, heap: &'h Heap, word: Word) -> Option<T::Anchored<'h>> {
-        unsafe { <Option<T> as GcType>::decode(RawValue::from_bits(word), heap) }
+        unsafe {
+            self.store_word(
+                <Option<T> as GcType>::encode(None, heap).to_bits(),
+                Ordering::Release,
+            );
+        }
     }
 
     pub fn publish(
         &self,
         heap: &Heap,
         host: impl WriteHost,
-        expected: Word,
+        expected: Option<T::Anchored<'_>>,
         value: T::Anchored<'_>,
     ) -> Result<(), Word> {
-        self.compare_exchange(heap, host, expected, Some(value))
+        let expected_word = <Option<T> as GcType>::encode(expected, heap).to_bits();
+        self.compare_exchange(heap, host, expected_word, Some(value))
             .map(|_| ())
     }
 }
 
 impl<T: GcObject> AtomicGcSlot<MaybeWeak<T>> {
-    pub fn new_weak(value: HeapRef<'_, T>) -> Self {
+    /// # Safety
+    /// The returned slot must live inside a GC-visited container.
+    pub unsafe fn new_weak(value: HeapRef<'_, T>) -> Self {
         let weak = RawValue::from_bits(value.raw().to_bits() | WEAK_PTR);
         unsafe { Self::from_raw(weak) }
     }
 
-    pub fn new_strong(value: HeapRef<'_, T>) -> Self {
+    /// # Safety
+    /// The returned slot must live inside a GC-visited container.
+    pub unsafe fn new_strong(value: HeapRef<'_, T>) -> Self {
         unsafe { Self::from_raw(value.raw()) }
     }
 
@@ -872,13 +890,13 @@ impl Heap {
     }
 
     fn init_hole_array_raw<'h>(&'h self, raw: NonNull<u8>, len: usize) -> HeapRef<'h, FixedArray> {
-        let fill = self.known().the_hole.raw();
+        let fill = self.known().the_hole.get(self).erase();
         let mut ptr = raw.cast::<FixedArray>();
         let obj = unsafe { ptr.as_mut() };
-        obj.header.map.init_raw(self.known().array_map.raw());
+        obj.header.map.init_value(self.known().array_map.get(self));
         obj.size = Smi::new(len as i64);
         for i in 0..len {
-            obj.element_slot(i).init_raw(fill);
+            obj.element_slot(i).init_value(fill);
         }
         let object = unsafe { HeapRef::from_non_null(ptr) };
         self.init_object_metadata(object, self.tlab.kind());
@@ -893,13 +911,15 @@ impl Heap {
         let raw = self
             .allocate_raw(WeakFixedArray::<Dynamic>::layout_for(len))
             .expect("heap allocation failed (out of memory)");
-        let fill = self.known().the_hole.raw();
+        let fill = self.known().the_hole.get(self).erase().as_maybe_weak();
         let mut ptr = raw.cast::<WeakFixedArray>();
         let obj = unsafe { ptr.as_mut() };
-        obj.header.map.init_raw(self.known().weak_array_map.raw());
+        obj.header
+            .map
+            .init_value(self.known().weak_array_map.get(self));
         obj.size = Smi::new(len as i64);
         for i in 0..len {
-            obj.element_slot(i).init_raw(fill);
+            obj.element_slot(i).set_relaxed(self, &*obj, fill);
         }
         let object = unsafe { HeapRef::from_non_null(ptr) };
         self.init_object_metadata(object, self.tlab.kind());
@@ -983,12 +1003,13 @@ impl Heap {
         let capacity = callee_obj
             .callable_info(self)
             .map_or(0, |info| info.expected_slots());
-        let map = state.construct_initial_map(self, callee_obj)?;
-        if map.value_slot_count() > capacity {
+        if state
+            .construct_initial_map(self, callee_obj)?
+            .value_slot_count()
+            > capacity
+        {
             return None;
         }
-        let map_raw = map.raw();
-        let empty_raw = self.known().empty_fixed_array.raw();
         let total = if capacity == 0 {
             AllocToken::total_for(&[Object::layout_for()])
         } else {
@@ -998,18 +1019,21 @@ impl Heap {
             ])
         };
         let token = self.try_allocate_token(total)?;
-        let slots_raw = if capacity == 0 {
-            empty_raw
+        let heap = token.heap();
+        let callee_obj = callee.get(heap).get_as::<Object>(heap)?;
+        let map = state.construct_initial_map(heap, callee_obj)?;
+        let empty = heap.known().empty_fixed_array.get(heap);
+        let slots = if capacity == 0 {
+            empty
         } else {
-            token
-                .allocate_raw::<FixedArray>(HoleArrayInit { len: capacity })
-                .raw()
+            token.allocate_raw::<FixedArray>(HoleArrayInit { len: capacity })
         };
-        Some(
-            token.allocate_typed(Object::layout_for(), |obj: &mut Object, _| {
-                obj.init_raw_young_words(map_raw, slots_raw, empty_raw, 0)
-            }),
-        )
+        Some(token.allocate_raw::<Object>(ObjectRawInit {
+            map,
+            slots,
+            elements: empty,
+            length: 0,
+        }))
     }
 
     #[inline(always)]
@@ -1039,12 +1063,12 @@ impl Heap {
         let size = Object::layout_for().size().next_multiple_of(Tlab::ALIGN);
         let raw = self.tlab.try_alloc(size)?.as_non_null();
         let map = match realm {
-            Some(realm) => realm.array_map.raw(),
-            None => self.known().js_array_map.raw(),
+            Some(realm) => realm.array_map.get(self),
+            None => self.known().js_array_map.get(self),
         };
-        let empty = self.known().empty_fixed_array.raw();
+        let empty = self.known().empty_fixed_array.get(self);
         let mut ptr = raw.cast::<Object>();
-        unsafe { ptr.as_mut() }.init_raw_young_words(map, empty, empty, 0);
+        unsafe { ptr.as_mut() }.init_fields(self, map, empty, empty, 0);
         let object = unsafe { HeapRef::from_non_null(ptr) };
         self.init_object_metadata(object, TlabKind::Young);
         Some(object)
@@ -1063,10 +1087,7 @@ impl Heap {
         if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
-        let map = vector.get(self).read_map(self, slot)?;
-        let capacity = map.value_slot_count();
-        let map_raw = map.raw();
-        let empty_raw = self.known().empty_fixed_array.raw();
+        let capacity = vector.get(self).read_map(self, slot)?.value_slot_count();
         let total = if capacity == 0 {
             AllocToken::total_for(&[Object::layout_for()])
         } else {
@@ -1076,18 +1097,20 @@ impl Heap {
             ])
         };
         let token = self.try_allocate_token(total)?;
-        let slots_raw = if capacity == 0 {
-            empty_raw
+        let heap = token.heap();
+        let map = vector.get(heap).read_map(heap, slot)?;
+        let empty = heap.known().empty_fixed_array.get(heap);
+        let slots = if capacity == 0 {
+            empty
         } else {
-            token
-                .allocate_raw::<FixedArray>(HoleArrayInit { len: capacity })
-                .raw()
+            token.allocate_raw::<FixedArray>(HoleArrayInit { len: capacity })
         };
-        Some(
-            token.allocate_typed(Object::layout_for(), |obj: &mut Object, _| {
-                obj.init_raw_young_words(map_raw, slots_raw, empty_raw, 0)
-            }),
-        )
+        Some(token.allocate_raw::<Object>(ObjectRawInit {
+            map,
+            slots,
+            elements: empty,
+            length: 0,
+        }))
     }
 
     #[inline(always)]
@@ -1105,12 +1128,12 @@ impl Heap {
         let size = Object::layout_for().size().next_multiple_of(Tlab::ALIGN);
         let raw = self.tlab.try_alloc(size)?.as_non_null();
         let map = match realm {
-            Some(realm) => realm.object_initial_map.raw(),
-            None => self.known().object_initial_map.raw(),
+            Some(realm) => realm.object_initial_map.get(self),
+            None => self.known().object_initial_map.get(self),
         };
-        let empty = self.known().empty_fixed_array.raw();
+        let empty = self.known().empty_fixed_array.get(self);
         let mut ptr = raw.cast::<Object>();
-        unsafe { ptr.as_mut() }.init_raw_young_words(map, empty, empty, 0);
+        unsafe { ptr.as_mut() }.init_fields(self, map, empty, empty, 0);
         let object = unsafe { HeapRef::from_non_null(ptr) };
         self.init_object_metadata(object, TlabKind::Young);
         Some(object)
@@ -1205,23 +1228,6 @@ impl Heap {
         if self.stress_armed.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
-        let empty_raw = self.known().empty_fixed_array.raw();
-        let map_raw = match realm {
-            Some(realm) => {
-                if length == 0 {
-                    realm.array_map.raw()
-                } else {
-                    realm.holey_array_map.raw()
-                }
-            }
-            None => {
-                if length == 0 {
-                    self.known().js_array_map.raw()
-                } else {
-                    self.known().holey_array_map.raw()
-                }
-            }
-        };
         let total = if capacity == 0 {
             AllocToken::total_for(&[Object::layout_for()])
         } else {
@@ -1231,18 +1237,25 @@ impl Heap {
             ])
         };
         let token = self.try_allocate_token(total)?;
-        let elements_raw = if capacity == 0 {
-            empty_raw
-        } else {
-            token
-                .allocate_raw::<FixedArray>(HoleArrayInit { len: capacity })
-                .raw()
+        let heap = token.heap();
+        let empty = heap.known().empty_fixed_array.get(heap);
+        let map = match realm {
+            Some(realm) if length == 0 => realm.array_map.get(heap),
+            Some(realm) => realm.holey_array_map.get(heap),
+            None if length == 0 => heap.known().js_array_map.get(heap),
+            None => heap.known().holey_array_map.get(heap),
         };
-        Some(
-            token.allocate_typed(Object::layout_for(), |obj: &mut Object, _| {
-                obj.init_raw_young_words(map_raw, empty_raw, elements_raw, length)
-            }),
-        )
+        let elements = if capacity == 0 {
+            empty
+        } else {
+            token.allocate_raw::<FixedArray>(HoleArrayInit { len: capacity })
+        };
+        Some(token.allocate_raw::<Object>(ObjectRawInit {
+            map,
+            slots: empty,
+            elements,
+            length,
+        }))
     }
 
     pub fn new_array_with_realm(

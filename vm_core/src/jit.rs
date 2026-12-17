@@ -4,7 +4,7 @@ mod tools;
 pub use code::{CodeHeap, CodeHeapError, CodeHeapStats};
 pub use tools::install;
 
-use crate::{AtomicGcSlot, CallableInfoObject, Heap, HeapRef, MaybeWeak, RawValue, Visitor};
+use crate::{AtomicGcSlot, CallableInfoObject, Heap, HeapRef, MaybeWeak, Visitor};
 use core::ptr::NonNull;
 use core::time::Duration;
 use std::collections::VecDeque;
@@ -101,7 +101,7 @@ impl JitEntry {
             code: AtomicPtr::new(core::ptr::null_mut()),
             calls: AtomicU32::new(0),
             loop_hits: AtomicU32::new(0),
-            info: AtomicGcSlot::uninit(),
+            info: unsafe { AtomicGcSlot::uninit() },
         }
     }
 
@@ -112,8 +112,10 @@ impl JitEntry {
 
     pub fn attach_info(&self, info: HeapRef<'_, CallableInfoObject>) {
         let weak = info.as_weak();
-        self.info
-            .store_word(weak.raw().to_bits(), Ordering::Release);
+        unsafe {
+            self.info
+                .store_word(weak.raw().to_bits(), Ordering::Release);
+        }
     }
 
     #[inline]
@@ -202,19 +204,8 @@ struct JitRequest {
 // Safety: entries live until VM teardown and the info slot is atomic.
 unsafe impl Send for JitRequest {}
 
-/// Remove finished requests from the compiling set without invalidating a
-/// slot a caller may still be snapshotting. Requests are tiny; leaking the
-/// box keeps the root slot address stable for the VM lifetime.
 fn retire_requests(compiling: &mut Vec<Box<JitRequest>>, tokens: &[u32]) {
-    let mut index = 0;
-    while index < compiling.len() {
-        if tokens.contains(&compiling[index].token) {
-            let request = compiling.swap_remove(index);
-            Box::leak(request);
-        } else {
-            index += 1;
-        }
-    }
+    compiling.retain(|request| !tokens.contains(&request.token));
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -395,12 +386,14 @@ impl JitState {
         let request = Box::new(JitRequest {
             token: entry.token(),
             entry: NonNull::from(entry),
-            info: AtomicGcSlot::uninit(),
+            info: unsafe { AtomicGcSlot::uninit() },
             reason,
         });
-        request
-            .info
-            .store_word(info.raw().to_bits(), Ordering::Release);
+        unsafe {
+            request
+                .info
+                .store_word(info.raw().to_bits(), Ordering::Release);
+        }
         self.requests.lock().unwrap().push_back(request);
         self.wakeup.notify_all();
     }
@@ -427,16 +420,15 @@ impl JitState {
         batch
     }
 
-    /// The GC-visited slot holding a compiling request's callable info.
-    /// The slot stays stable until `install_batch` or `fail` removes it.
-    pub fn request_info_slot(&self, token: u32) -> Option<NonNull<RawValue>> {
+    /// Returns the callable info for a compiling request token.
+    pub fn request_info<'h>(
+        &self,
+        heap: &'h Heap,
+        token: u32,
+    ) -> Option<HeapRef<'h, CallableInfoObject>> {
         let compiling = self.compiling.lock().unwrap();
         let request = compiling.iter().find(|request| request.token == token)?;
-        let word = RawValue::from_bits(request.info.as_raw().load());
-        if !word.is_strong_ptr() {
-            return None;
-        }
-        NonNull::new(request.info.as_raw().as_ptr().cast::<RawValue>())
+        request.info.get(heap)
     }
 
     pub fn wait(&self, timeout: Duration) -> bool {
@@ -626,7 +618,7 @@ impl JitState {
             .lock()
             .unwrap()
             .push((token, message.to_string()));
-        Box::leak(compiling.remove(index));
+        compiling.remove(index);
         true
     }
 

@@ -9,7 +9,10 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::time::{Duration, Instant};
 use std::{
-    sync::Arc, sync::Condvar, sync::Mutex, sync::Weak,
+    sync::Arc,
+    sync::Condvar,
+    sync::Mutex,
+    sync::Weak,
     sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering},
 };
 
@@ -227,6 +230,7 @@ pub struct VM {
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum ParkRequest {
     Park,
+    Retry,
     Yield,
 }
 
@@ -409,10 +413,12 @@ impl SyncState {
     }
 
     fn wait_finished(&self, heap: &mut Heap) {
-        let mut finished = self.finished.lock().unwrap();
-        while !*finished {
-            finished = heap.enter_syscall(|| self.finished_event.wait(finished).unwrap());
-        }
+        heap.enter_syscall(|| {
+            let mut finished = self.finished.lock().unwrap();
+            while !*finished {
+                finished = self.finished_event.wait(finished).unwrap();
+            }
+        });
     }
 
     fn after_mount(&self) -> bool {
@@ -431,24 +437,26 @@ impl SyncState {
         }
     }
 
-    fn pin_park(&self, request: ParkRequest) {
-        if request != ParkRequest::Park {
+    fn pin_park(&self, heap: &mut Heap, request: ParkRequest) {
+        if request == ParkRequest::Yield {
             return;
         }
-        let mut park = self.park_state.lock().unwrap();
-        if !park.blocked {
-            return;
-        }
-        park.pinned = true;
-        while park.blocked {
-            if park.permit {
-                park.permit = false;
-                park.blocked = false;
-                break;
+        heap.enter_syscall(|| {
+            let mut park = self.park_state.lock().unwrap();
+            if !park.blocked {
+                return;
             }
-            park = self.park_event.wait(park).unwrap();
-        }
-        park.pinned = false;
+            park.pinned = true;
+            while park.blocked {
+                if park.permit {
+                    park.permit = false;
+                    park.blocked = false;
+                    break;
+                }
+                park = self.park_event.wait(park).unwrap();
+            }
+            park.pinned = false;
+        });
     }
 
     fn unpark(&self) -> bool {
@@ -505,7 +513,7 @@ impl SyncState {
         true
     }
 
-    fn park_timed_virtual(&self, duration: Duration) -> bool {
+    fn park_timed_virtual(&self, heap: &mut Heap, duration: Duration) -> bool {
         let mut park = self.park_state.lock().unwrap();
         park.timed_out = false;
         if park.permit {
@@ -517,7 +525,7 @@ impl SyncState {
             return true;
         }
         drop(park);
-        std::thread::sleep(duration);
+        heap.enter_syscall(|| std::thread::sleep(duration));
         true
     }
 
@@ -538,10 +546,7 @@ impl SyncState {
                             park.blocked = false;
                             break true;
                         }
-                        let (next, _) = self
-                            .park_event
-                            .wait_timeout(park, deadline - now)
-                            .unwrap();
+                        let (next, _) = self.park_event.wait_timeout(park, deadline - now).unwrap();
                         park = next;
                     }
                 }
@@ -710,6 +715,10 @@ impl ThreadState {
         &self.stack
     }
 
+    fn sync_arc(&self) -> Arc<SyncState> {
+        Arc::clone(&self.sync)
+    }
+
     /// Publishes a park after yield; returns true if the carrier should resubmit the task.
     pub fn after_mount(&self) -> bool {
         self.sync.after_mount()
@@ -734,9 +743,24 @@ impl ThreadState {
         }
     }
 
+    fn park_for_retry(&self, heap: &mut Heap) -> bool {
+        let Some(thread) = self.thread_object(heap) else {
+            return false;
+        };
+        if !thread.is_virtual(heap) || !self.is_frame_active() {
+            return false;
+        }
+        if self.sync.park_virtual(thread) {
+            self.park_request.set(Some(ParkRequest::Retry));
+            true
+        } else {
+            false
+        }
+    }
+
     /// Blocks the carrier thread until unpark for a nested (un-unwindable) park.
-    pub fn pin_park(&self, request: ParkRequest) {
-        self.sync.pin_park(request);
+    pub fn pin_park(&self, heap: &mut Heap, request: ParkRequest) {
+        self.sync.pin_park(heap, request);
     }
 
     #[inline(always)]
@@ -779,6 +803,19 @@ impl ThreadState {
         self.park_pending.replace(false)
     }
 
+    #[cold]
+    #[inline(never)]
+    pub fn suspend_for_park(&self, pc: usize, next_pc: usize, acc: Value<'_>) {
+        let resume = if self.take_park_request() == Some(ParkRequest::Retry) {
+            pc
+        } else {
+            next_pc
+        };
+        self.set_resume_pc(resume);
+        self.acc.store(acc);
+        self.set_park_pending(true);
+    }
+
     #[inline(always)]
     pub fn enter_execute(&self) {
         self.execute_depth.set(self.execute_depth.get() + 1);
@@ -815,7 +852,7 @@ impl ThreadState {
         if !thread.is_virtual(heap) {
             return self.park_platform(heap, Some(duration));
         }
-        self.sync.park_timed_virtual(duration)
+        self.sync.park_timed_virtual(heap, duration)
     }
 
     fn park_platform(&self, heap: &mut Heap, timeout: Option<Duration>) -> bool {
@@ -961,13 +998,12 @@ impl ThreadState {
         self.has_pending_exception.set(true);
     }
 
-    pub fn take_pending_exception(&self) -> Option<RawValue> {
-        if self.has_pending_exception.get() {
-            self.has_pending_exception.set(false);
-            Some(self.pending_exception.raw())
-        } else {
-            None
-        }
+    pub fn has_pending_exception(&self) -> bool {
+        self.has_pending_exception.get()
+    }
+
+    pub fn clear_pending_exception(&self) {
+        self.has_pending_exception.set(false);
     }
 
     pub fn take_pending_exception_value<'h>(&self, heap: &'h Heap) -> Option<Value<'h>> {
@@ -1142,8 +1178,28 @@ impl Thread {
         (&self.vm, &mut self.heap, &self.task)
     }
 
-    pub fn take_pending_exception(&self) -> Option<RawValue> {
-        self.task.take_pending_exception()
+    pub fn has_pending_exception(&self) -> bool {
+        self.task.has_pending_exception()
+    }
+
+    pub fn take_pending_exception_with<T>(
+        &mut self,
+        f: impl for<'s> FnOnce(
+            &VM,
+            &mut Heap,
+            &ThreadState,
+            &'s HandleScope<'_>,
+            Handle<'s, Dynamic>,
+        ) -> T,
+    ) -> Option<T> {
+        let vm = &self.vm;
+        let heap = &mut self.heap;
+        let state = &self.task;
+        state.handle_scope(|scope| {
+            let ex = state.take_pending_exception_value(heap)?;
+            let ex = scope.handle(ex);
+            Some(f(vm, heap, state, &scope, ex))
+        })
     }
 
     #[inline(always)]
@@ -1155,16 +1211,7 @@ impl Thread {
         f(&self.vm, &mut self.heap, &self.task, &scope)
     }
 
-    pub fn execute(
-        &mut self,
-        callable: Handle<'_, Object>,
-        args: &[RawValue],
-        runtime: RuntimeId,
-    ) -> Result<RawValue, Thrown> {
-        execute_raw(&self.vm, &mut self.heap, &self.task, callable, args, runtime)
-    }
-
-    fn execute_target(&mut self, runtime: RuntimeId) -> Result<RawValue, Thrown> {
+    fn execute_target(&mut self, runtime: RuntimeId) -> Result<(), Thrown> {
         let vm = &self.vm;
         let heap = &mut self.heap;
         let state = &self.task;
@@ -1172,7 +1219,8 @@ impl Thread {
             let object = state.thread_object(heap).ok_or(Thrown)?;
             let target = object.as_ref().target(heap);
             let callable = scope.cast::<Object>(heap, target).ok_or(Thrown)?;
-            execute_raw(vm, heap, state, callable, &[], runtime)
+            vm.execute_top(heap, state, callable, HandleSlice::EMPTY, runtime)?;
+            Ok(())
         })
     }
 
@@ -1185,69 +1233,130 @@ impl Thread {
         drop(heap);
     }
 
-    pub fn run_program(
+    pub fn run_program_with<T>(
         &mut self,
         program: bytecode::Program,
         runtime: RuntimeId,
-    ) -> Result<RawValue, ScriptError> {
+        f: impl for<'s> FnOnce(
+            &VM,
+            &mut Heap,
+            &ThreadState,
+            &'s HandleScope<'_>,
+            Handle<'s, Dynamic>,
+        ) -> T,
+    ) -> Result<T, ScriptError> {
         let vm = &self.vm;
         let heap = &mut self.heap;
         let state = &self.task;
         state.handle_scope(|scope| {
             let empty = heap.known().empty_context.get_handle(heap, scope);
             let closure = materialize::Materialize::closure_vm(
-                vm,
-                heap,
-                state,
-                scope,
-                &program,
-                runtime,
-                empty,
-                None,
+                vm, heap, state, scope, &program, runtime, empty, None,
             )
             .0;
-            execute_raw(vm, heap, state, closure, &[], runtime).map_err(ScriptError::Vm)
+            let value = vm
+                .execute_top(heap, state, closure, HandleSlice::EMPTY, runtime)
+                .map_err(ScriptError::Vm)?;
+            let rooted = scope.handle(value);
+            Ok(f(vm, heap, state, &scope, rooted))
         })
     }
 
-    fn eval_mode<R: Runtime>(
+    pub fn run_program(
+        &mut self,
+        program: bytecode::Program,
+        runtime: RuntimeId,
+    ) -> Result<(), ScriptError> {
+        self.run_program_with(program, runtime, |_, _, _, _, _| ())
+    }
+
+    fn eval_mode_with<R: Runtime, T>(
         &mut self,
         src: &str,
         mode: bytecode::SourceMode,
-    ) -> Result<RawValue, ScriptError> {
+        f: impl for<'s> FnOnce(
+            &VM,
+            &mut Heap,
+            &ThreadState,
+            &'s HandleScope<'_>,
+            Handle<'s, Dynamic>,
+        ) -> T,
+    ) -> Result<T, ScriptError> {
         let program = self
             .vm()
             .runtime::<R>()
             .compile(src, mode, self.vm().source_info())
             .expect("runtime does not provide a compiler")
             .map_err(ScriptError::from_frontend)?;
-        self.run_program(program, R::ID)
+        self.run_program_with(program, R::ID, f)
     }
 
-    pub fn eval<R: Runtime>(&mut self, src: &str) -> Result<RawValue, ScriptError> {
-        self.eval_mode::<R>(src, bytecode::SourceMode::Script)
+    pub fn eval_with<R: Runtime, T>(
+        &mut self,
+        src: &str,
+        f: impl for<'s> FnOnce(
+            &VM,
+            &mut Heap,
+            &ThreadState,
+            &'s HandleScope<'_>,
+            Handle<'s, Dynamic>,
+        ) -> T,
+    ) -> Result<T, ScriptError> {
+        self.eval_mode_with::<R, T>(src, bytecode::SourceMode::Script, f)
     }
 
-    pub fn eval_file<R: Runtime>(&mut self, src: &str) -> Result<RawValue, ScriptError> {
-        self.eval_mode::<R>(src, bytecode::SourceMode::File)
+    pub fn eval<R: Runtime>(&mut self, src: &str) -> Result<(), ScriptError> {
+        self.eval_with::<R, ()>(src, |_, _, _, _, _| ())
     }
 
-    pub fn eval_repl<R: Runtime>(&mut self, src: &str) -> Result<RawValue, ScriptError> {
-        self.eval_mode::<R>(src, bytecode::SourceMode::Repl)
+    pub fn eval_file_with<R: Runtime, T>(
+        &mut self,
+        src: &str,
+        f: impl for<'s> FnOnce(
+            &VM,
+            &mut Heap,
+            &ThreadState,
+            &'s HandleScope<'_>,
+            Handle<'s, Dynamic>,
+        ) -> T,
+    ) -> Result<T, ScriptError> {
+        self.eval_mode_with::<R, T>(src, bytecode::SourceMode::File, f)
+    }
+
+    pub fn eval_file<R: Runtime>(&mut self, src: &str) -> Result<(), ScriptError> {
+        self.eval_file_with::<R, ()>(src, |_, _, _, _, _| ())
+    }
+
+    pub fn eval_repl_with<R: Runtime, T>(
+        &mut self,
+        src: &str,
+        f: impl for<'s> FnOnce(
+            &VM,
+            &mut Heap,
+            &ThreadState,
+            &'s HandleScope<'_>,
+            Handle<'s, Dynamic>,
+        ) -> T,
+    ) -> Result<T, ScriptError> {
+        self.eval_mode_with::<R, T>(src, bytecode::SourceMode::Repl, f)
+    }
+
+    pub fn eval_repl<R: Runtime>(&mut self, src: &str) -> Result<(), ScriptError> {
+        self.eval_repl_with::<R, ()>(src, |_, _, _, _, _| ())
     }
 }
 
-fn execute_raw<'a>(
-    vm: &'a VM,
-    heap: &'a mut Heap,
-    state: &'a ThreadState,
+fn execute_top<'h>(
+    vm: &'h VM,
+    heap: &'h mut Heap,
+    state: &'h ThreadState,
     callable: Handle<'_, Object>,
-    args: &[RawValue],
+    args: HandleSlice<'_>,
     runtime: RuntimeId,
-) -> Result<RawValue, Thrown> {
+) -> Result<Value<'h>, Thrown> {
     debug_assert_eq!(state.stack().top(), 0);
     debug_assert!(!state.is_frame_active());
-    let _ = state.take_pending_exception();
+    state.clear_pending_exception();
     state.clear_termination();
     let _ = heap.take_cancel();
 
@@ -1261,29 +1370,24 @@ fn execute_raw<'a>(
         let object = scope.handle(object);
         debug_assert!(
             !object.get(heap).is_virtual(heap),
-            "Thread::execute runs on a platform thread"
+            "execute_top runs on a platform thread"
         );
         debug_assert_eq!(object.get(heap).tid(heap) as u64, state.id());
         object.get(heap).set_runtime(runtime);
         object.get(heap).set_state(ThreadStatus::Running);
         state.set_thread_object(object.get(heap));
         let callable = scope.handle(callable.get(heap));
-        let raw_values: Vec<Value<'_>> = args
-            .iter()
-            .map(|value| unsafe { Value::from_raw_unchecked(*value) })
-            .collect();
-        let staged = scope.stage(&raw_values);
         let runtime_ref = vm.runtime_by_id(runtime);
         let outcome = vm
-            .execute(runtime_ref, heap, state, callable, staged, None)
-            .map(|value| value.raw());
+            .execute(runtime_ref, heap, state, callable, args, None)
+            .map(|value| scope.handle(value));
         let keep_exception = outcome.is_err();
         finish_task(vm, heap, object.get(heap), state, !keep_exception);
         if state.termination().is_some() {
-            let _ = state.take_pending_exception();
-            return Ok(vm.known().undefined.get(heap).raw());
+            state.clear_pending_exception();
+            return Ok(vm.known().undefined.get(heap).erase());
         }
-        outcome
+        outcome.map(|value| value.get(heap))
     })
 }
 
@@ -1480,6 +1584,18 @@ impl VM {
 
     pub fn interner(&self) -> &StringInterner {
         &self.shared.interner
+    }
+
+    /// Runs a top-level call on a platform thread. `args` uses the `[this, params...]` layout.
+    pub fn execute_top<'h>(
+        &'h self,
+        heap: &'h mut Heap,
+        state: &'h ThreadState,
+        callable: Handle<'_, Object>,
+        args: HandleSlice<'_>,
+        runtime: RuntimeId,
+    ) -> Result<Value<'h>, Thrown> {
+        execute_top(self, heap, state, callable, args, runtime)
     }
 
     #[inline]

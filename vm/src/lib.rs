@@ -10,11 +10,11 @@ pub use js_runtime::JSRuntime;
 pub use kette_runtime::KetteRuntime;
 
 pub trait VmEval {
-    fn eval<R: Runtime>(&self, source: &str) -> Result<RawValue, ScriptError>;
+    fn eval<R: Runtime>(&self, source: &str) -> Result<(), ScriptError>;
 }
 
 impl VmEval for VM {
-    fn eval<R: Runtime>(&self, source: &str) -> Result<RawValue, ScriptError> {
+    fn eval<R: Runtime>(&self, source: &str) -> Result<(), ScriptError> {
         let mut thread = self.attach();
         thread.eval::<R>(source)
     }

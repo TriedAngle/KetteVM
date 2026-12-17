@@ -26,8 +26,10 @@ fn run<I: Interpreter>(src: &str) {
     thread
         .run_program(program, JSRuntime::ID)
         .expect("script runs");
-    if let Some(ex) = thread.take_pending_exception() {
-        eprintln!("uncaught exception: {ex:?}");
+    if let Some(ex) =
+        thread.take_pending_exception_with(|_, heap, _, _, ex| format!("{:?}", ex.get(heap)))
+    {
+        eprintln!("uncaught exception: {ex}");
         std::process::exit(1);
     }
 }

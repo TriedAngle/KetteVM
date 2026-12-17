@@ -166,8 +166,7 @@ fn run_one(harness: &str, path: &Path) -> Result<(), String> {
         Ok(_) => Ok(()),
         Err(vm::ScriptError::Vm(_)) => {
             let exception = thread
-                .take_pending_exception()
-                .map(|e| format!("{e:?}"))
+                .take_pending_exception_with(|_, heap, _, _, e| format!("{:?}", e.get(heap)))
                 .unwrap_or_else(|| "uncaught exception".into());
             Err(exception)
         }

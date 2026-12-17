@@ -519,7 +519,7 @@ fn extension_property<'s>(
             ..
         })
         | vm_core::Hit::Parent { value, .. } => Some(scope.handle(value)),
-        _ => Some(heap.known().undefined.root_handle().erase()),
+        _ => Some(heap.known().undefined.get_handle(heap, scope).erase()),
     }
 }
 

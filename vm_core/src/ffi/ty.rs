@@ -276,7 +276,9 @@ impl TypeRegistry {
             inner.interned.remove(&key);
             inner.types.remove(&existing);
         }
-        inner.types.insert(id, GcSlot::new_weak(ty.get(heap)));
+        inner
+            .types
+            .insert(id, unsafe { GcSlot::new_weak(ty.get(heap)) });
         inner.interned.insert(key, id);
         None
     }
@@ -470,7 +472,7 @@ impl TypeRegistry {
             .lock()
             .expect("ffi type registry poisoned")
             .types
-            .insert(id, GcSlot::new_weak(ty.get(heap)));
+            .insert(id, unsafe { GcSlot::new_weak(ty.get(heap)) });
         let _ = vm;
         Ok(ty)
     }

@@ -29,7 +29,7 @@ pub struct FfiTypes {
 impl Default for FfiTypes {
     fn default() -> Self {
         Self {
-            slots: std::array::from_fn(|_| GcSlot::new_none()),
+            slots: std::array::from_fn(|_| unsafe { GcSlot::new_none() }),
         }
     }
 }

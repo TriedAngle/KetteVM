@@ -51,9 +51,11 @@ impl<'a> TransitionArray<'a> {
 
     fn set_count(self, _heap: &Heap, count: usize) {
         let word = Smi::new(count as i64).encode().to_bits();
-        self.array
-            .element_slot(Self::COUNT_INDEX)
-            .store_word(word, Ordering::Release);
+        unsafe {
+            self.array
+                .element_slot(Self::COUNT_INDEX)
+                .store_word(word, Ordering::Release);
+        }
     }
 
     /// Append one pair; the caller must have reserved capacity.
@@ -106,12 +108,14 @@ impl<'a> TransitionArray<'a> {
             }
             if live != i {
                 let key = array.element_slot(key_index).raw_relaxed();
-                array
-                    .element_slot(header + 2 * live)
-                    .store_word(key.to_bits(), Ordering::Relaxed);
-                array
-                    .element_slot(header + 2 * live + 1)
-                    .store_word(target.to_bits(), Ordering::Relaxed);
+                unsafe {
+                    array
+                        .element_slot(header + 2 * live)
+                        .store_word(key.to_bits(), Ordering::Relaxed);
+                    array
+                        .element_slot(header + 2 * live + 1)
+                        .store_word(target.to_bits(), Ordering::Relaxed);
+                }
             }
             live += 1;
         }
@@ -119,16 +123,20 @@ impl<'a> TransitionArray<'a> {
             return;
         }
         for i in live..count {
-            array
-                .element_slot(header + 2 * i)
-                .store_word(0, Ordering::Relaxed);
-            array
-                .element_slot(header + 2 * i + 1)
-                .store_word(0, Ordering::Relaxed);
+            unsafe {
+                array
+                    .element_slot(header + 2 * i)
+                    .store_word(0, Ordering::Relaxed);
+                array
+                    .element_slot(header + 2 * i + 1)
+                    .store_word(0, Ordering::Relaxed);
+            }
         }
         let word = Smi::new(live as i64).encode().to_bits();
-        array
-            .element_slot(Self::COUNT_INDEX)
-            .store_word(word, Ordering::Release);
+        unsafe {
+            array
+                .element_slot(Self::COUNT_INDEX)
+                .store_word(word, Ordering::Release);
+        }
     }
 }

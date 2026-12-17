@@ -153,7 +153,7 @@ impl Args {
     pub fn get_handle<'s>(&'s self, heap: &Heap, i: usize) -> Handle<'s, Dynamic> {
         self.check();
         if i >= self.count {
-            return heap.known().undefined.root_handle().erase();
+            return unsafe { heap.known().undefined.root_handle().erase() };
         }
         unsafe {
             let location = core::ptr::NonNull::new_unchecked(self.ptr.as_ptr().add(i));

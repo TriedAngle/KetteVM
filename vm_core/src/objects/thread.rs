@@ -166,7 +166,7 @@ impl GcAlloc for ThreadObject {
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
         let map = heap.known().thread_object_map.get(heap);
         let empty = heap.known().empty_fixed_array.get(heap);
-        self.base.init_raw(heap, map, empty, empty, 0);
+        self.base.init_fields(heap, map, empty, empty, 0);
         self.tid = Smi::new(config.tid);
         self.kind = Smi::new(config.kind as i64);
         self.target.set(heap, &*self, config.target.get(heap));

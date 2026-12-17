@@ -123,14 +123,14 @@ pub fn callback<'s>(
         }
     }
     let entry: &'static ClosureEntry = Box::leak(Box::new(ClosureEntry {
-        params: GcSlot::new(params),
-        result: GcSlot::new(result),
+        params: unsafe { GcSlot::new(params) },
+        result: unsafe { GcSlot::new(result) },
         result_size: if result.kind() == TypeKind::Void {
             0
         } else {
             result.size()
         },
-        callback: GcSlot::new(callback),
+        callback: unsafe { GcSlot::new(callback) },
     }));
     let userdata: &'static EntryPtr = Box::leak(Box::new(EntryPtr {
         entry,
@@ -241,7 +241,7 @@ unsafe extern "C" fn closure_trampoline(
         if state.callback_threw() {
             eprintln!("kettevm: uncaught exception in a C-thread callback");
         }
-        let _ = state.take_pending_exception();
+        state.clear_pending_exception();
         drop(ctx);
     }));
     if outcome.is_err() {

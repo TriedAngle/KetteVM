@@ -446,8 +446,14 @@ fn thread_join<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResul
         let current = state.thread_object(heap);
         let current_virtual = current.is_some_and(|thread| thread.is_virtual(heap));
         let current = current.map(|thread| scope.handle(thread));
-        if current_virtual {
+        if current_virtual && state.execute_depth() <= 1 {
             while object.get(heap).state(heap) != ThreadStatus::Terminated {
+                if current.is_some_and(|thread| thread.get(heap).is_interrupted(heap)) {
+                    break;
+                }
+                if heap.safepoint_poll() {
+                    return Err(shutdown_now(vm, heap, state));
+                }
                 let Some(wait_sync) = sync_for(vm, heap, object.get(heap)) else {
                     break;
                 };
@@ -457,9 +463,8 @@ fn thread_join<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResul
                 if !wait_sync.try_add_waiter(heap, current.get(heap)) {
                     break;
                 }
-                state.park(&mut heap);
-                if current.get(heap).is_interrupted(heap) {
-                    break;
+                if state.park_for_retry(&mut heap) {
+                    return Ok(vm.known().undefined.get(heap).erase());
                 }
             }
         } else if object.get(heap).state(heap) != ThreadStatus::Terminated
@@ -705,13 +710,13 @@ fn thread_mount<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
         };
         let mut resubmit = false;
         if target_state.take_park_pending() {
-            resubmit = target_state.after_mount();
+            // Shrink and unmount before publishing the park so another carrier cannot race on mount.
+            target_state.stack().shrink(heap);
+            let target_sync = target_state.sync_arc();
+            drop(target_state);
+            resubmit = target_sync.after_mount();
             if resubmit {
                 target.get(heap).set_state(ThreadStatus::Ready);
-            } else {
-                // Fully parked: no Rust frame holds a stack window, so this
-                // is the safe point to release the high-water mark.
-                target_state.stack().shrink(heap);
             }
         } else {
             if result.is_err()
@@ -721,8 +726,8 @@ fn thread_mount<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
             }
             target.get(heap).set_state(ThreadStatus::Terminated);
             let waiters = target_state.finish();
-            vm.wake_waiters(heap, waiters);
             vm.remove_mounted(target_state);
+            vm.wake_waiters(heap, waiters);
         }
         Ok(Convert::boolean(heap, resubmit))
     })
@@ -941,24 +946,17 @@ fn atomic_i64_compare_exchange<'h>(
 
 fn atomic_ref_new<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
     let HostCtx { heap, state, .. } = ctx;
-    let value = args.get_handle(heap, 0);
     let has_value = !args.is_empty();
     state.handle_scope(|scope| {
         let value = if has_value {
-            value
+            scope.handle(args.get_handle(heap, 0).get(heap))
         } else {
             heap.known().null.get_handle(heap, &scope).erase()
         };
-        let raw = value.get(heap).raw();
-        if raw.is_weak_ptr() {
+        if value.get(heap).raw().is_weak_ptr() {
             bail!(heap, state, VmError::InvalidOperandType);
         }
-        let object = heap.allocate_handle::<AtomicRefObject>(
-            AtomicRefObjectInit {
-                value: unsafe { Value::from_raw_unchecked(raw) },
-            },
-            &scope,
-        );
+        let object = heap.allocate_handle::<AtomicRefObject>(AtomicRefObjectInit { value }, &scope);
         Ok(object.get(heap).erase())
     })
 }

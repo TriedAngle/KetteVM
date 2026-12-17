@@ -49,12 +49,12 @@ pub trait IdentityHash {
                 .unwrap_or(0);
         }
         let hash = next_identity_hash();
-        let encoded = Smi::new(hash as i64).encode().to_bits();
-        match self.identity_hash_slot().compare_exchange_word(0, encoded) {
+        match self
+            .identity_hash_slot()
+            .compare_exchange_smi(Smi::new(0), Smi::new(hash as i64))
+        {
             Ok(_) => hash,
-            Err(old) => Smi::decode(RawValue::from_bits(old))
-                .map(|smi| smi.value() as u32)
-                .unwrap_or(hash),
+            Err(old) => old.value() as u32,
         }
     }
 }

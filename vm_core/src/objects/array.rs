@@ -112,11 +112,11 @@ impl GcAllocRaw for FixedArray<Dynamic> {
 
     #[inline(always)]
     fn init_raw_fields(&mut self, heap: &Heap, config: &Self::RawInit<'_>) {
-        self.header.map.init_raw(heap.known().array_map.raw());
+        self.header.map.init_value(heap.known().array_map.get(heap));
         self.size = Smi::new(config.len as i64);
-        let fill = heap.known().the_hole.raw();
+        let fill = heap.known().the_hole.get(heap).erase();
         for i in 0..config.len {
-            self.element_slot(i).init_raw(fill);
+            self.element_slot(i).init_value(fill);
         }
     }
 }

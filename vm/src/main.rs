@@ -2,8 +2,8 @@ use kette_runtime::process::split_arguments;
 use mark_sweep::{MarkSweep, MarkSweepConfig};
 use std::{io::Write, path::Path};
 use vm::{
-    DefaultInterpreter, Float, Heap, JSRuntime, KetteRuntime, Name, Object, RawValue, Runtime,
-    ScriptError, Smi, Thread, VM, Value, VmCore, core_std,
+    DefaultInterpreter, Float, Heap, JSRuntime, KetteRuntime, Name, Object, Runtime, ScriptError,
+    Thread, VM, Value, VmCore, core_std,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -208,16 +208,22 @@ fn repl(thread: &mut Thread, language: Language) {
             break;
         }
         let result = match language {
-            Language::Javascript => thread.eval_repl::<JSRuntime>(line),
-            Language::Kette => thread.eval_repl::<KetteRuntime>(line),
+            Language::Javascript => thread
+                .eval_repl_with::<JSRuntime, _>(line, |_, heap, _, scope, v| {
+                    show_value(heap, scope, v)
+                }),
+            Language::Kette => thread
+                .eval_repl_with::<KetteRuntime, _>(line, |_, heap, _, scope, v| {
+                    show_value(heap, scope, v)
+                }),
             Language::Infer => unreachable!("infer is resolved before the REPL starts"),
         };
         match result {
-            Ok(v) => {
+            Ok(text) => {
                 if report_uncaught(thread) {
                     continue;
                 }
-                println!("{}", show_value(thread, v));
+                println!("{text}");
             }
             Err(ScriptError::Vm(_)) => {
                 report_uncaught(thread);
@@ -228,47 +234,43 @@ fn repl(thread: &mut Thread, language: Language) {
 }
 
 fn report_uncaught(thread: &mut Thread) -> bool {
-    match thread.take_pending_exception() {
-        Some(ex) => {
-            eprintln!("uncaught exception: {}", show_value(thread, ex));
+    match thread.take_pending_exception_with(|_, heap, _, scope, ex| show_value(heap, scope, ex)) {
+        Some(text) => {
+            eprintln!("uncaught exception: {text}");
             true
         }
         None => false,
     }
 }
 
-fn show_value(thread: &mut Thread, v: RawValue) -> String {
-    if let Some(smi) = Smi::decode(v) {
+fn show_value(heap: &Heap, scope: &vm::HandleScope<'_>, v: vm::Handle<'_, vm::Dynamic>) -> String {
+    let tagged = v.get(heap);
+    if let Some(smi) = tagged.as_smi() {
         return smi.value().to_string();
     }
-    thread.handle_scope(|_, heap, _, scope| {
-        // Safety: `v` comes from this execution and no collection has run
-        // since it was produced.
-        let tagged = unsafe { Value::from_raw_unchecked(v) };
-        let known = heap.known();
-        if tagged == known.undefined.get(heap) {
-            return "undefined".into();
-        }
-        if tagged == known.null.get(heap) {
-            return "null".into();
-        }
-        if tagged == known.true_object.get(heap) {
-            return "true".into();
-        }
-        if tagged == known.false_object.get(heap) {
-            return "false".into();
-        }
-        if let Some(f) = tagged.get_as::<Float>(heap) {
-            return f.value.to_string();
-        }
-        if let Some(s) = vm::StringRef::try_from(heap, tagged) {
-            return s.to_rust_string(heap);
-        }
-        if let Some(text) = error_text(heap, &scope, tagged) {
-            return text;
-        }
-        format!("{tagged:?}")
-    })
+    let known = heap.known();
+    if tagged == known.undefined.get(heap) {
+        return "undefined".into();
+    }
+    if tagged == known.null.get(heap) {
+        return "null".into();
+    }
+    if tagged == known.true_object.get(heap) {
+        return "true".into();
+    }
+    if tagged == known.false_object.get(heap) {
+        return "false".into();
+    }
+    if let Some(f) = tagged.get_as::<Float>(heap) {
+        return f.value.to_string();
+    }
+    if let Some(s) = vm::StringRef::try_from(heap, tagged) {
+        return s.to_rust_string(heap);
+    }
+    if let Some(text) = error_text(heap, scope, tagged) {
+        return text;
+    }
+    format!("{tagged:?}")
 }
 
 fn error_text(heap: &Heap, scope: &vm::HandleScope<'_>, v: Value<'_>) -> Option<String> {

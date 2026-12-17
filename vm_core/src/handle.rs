@@ -110,6 +110,7 @@ pub struct HandleData {
 
 struct HandleBlock {
     slots: Box<[GcSlot]>,
+    used: usize,
 }
 
 struct HandleDataImpl {
@@ -151,13 +152,20 @@ impl HandleDataImpl {
     }
 
     fn extend_sized(&mut self, size: usize) {
+        let live = self.live_in_active();
+        if let Some(block) = self.blocks.last_mut() {
+            block.used = live;
+        }
         let fill = self.fill.raw();
         let block = (0..size)
             .map(|_| unsafe { GcSlot::from_raw(fill) })
             .collect::<Box<[GcSlot]>>();
         self.next = block.as_ptr() as *mut RawValue;
         self.limit = self.next.wrapping_add(block.len());
-        self.blocks.push(HandleBlock { slots: block });
+        self.blocks.push(HandleBlock {
+            slots: block,
+            used: 0,
+        });
     }
 
     fn live_in_active(&self) -> usize {
@@ -174,9 +182,10 @@ impl HandleDataImpl {
         if self.depth != scope_depth {
             outer_scope_allocation_panic();
         }
+        let avail = (self.limit.addr() - self.next.addr()) / core::mem::size_of::<RawValue>();
         if n > HANDLE_BLOCK_SIZE {
             self.extend_sized(n);
-        } else if self.next.addr() + n * core::mem::size_of::<RawValue>() > self.limit.addr() {
+        } else if n > avail {
             self.extend();
         }
         let start = self.next;
@@ -190,7 +199,7 @@ impl HandleDataImpl {
             return;
         };
         for block in full {
-            for slot in &block.slots {
+            for slot in &block.slots[..block.used] {
                 visitor.visit(slot.as_raw());
             }
         }

@@ -138,7 +138,9 @@ impl StringInterner {
                 }
             }
         }
-        bucket.push((bytes.into(), AtomicGcSlot::new_strong(handle.get(heap))));
+        bucket.push((bytes.into(), unsafe {
+            AtomicGcSlot::new_strong(handle.get(heap))
+        }));
         handle
     }
 
@@ -158,7 +160,7 @@ impl StringInterner {
                 table
                     .entry(hash)
                     .or_default()
-                    .push((key, AtomicGcSlot::new_strong(handle.get(heap))));
+                    .push((key, unsafe { AtomicGcSlot::new_strong(handle.get(heap)) }));
                 handle
             }
         }

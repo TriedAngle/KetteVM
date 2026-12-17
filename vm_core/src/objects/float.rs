@@ -34,7 +34,7 @@ impl GcAlloc for Float {
 
     #[inline]
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
-        self.header.map.init_raw(heap.known().float_map.raw());
+        self.header.map.init_value(heap.known().float_map.get(heap));
         self.value = *config;
     }
 

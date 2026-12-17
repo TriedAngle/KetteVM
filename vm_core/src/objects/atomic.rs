@@ -1,6 +1,6 @@
 use crate::{
-    AtomicGcSlot, Dynamic, EdgeVisitable, GcAlloc, GcObject, Header, Heap, Map, ObjectVtable,
-    RawValue, Value, Visitor, Word, WriteHost,
+    AtomicGcSlot, Dynamic, EdgeVisitable, GcAlloc, GcObject, Handle, Header, Heap, Map,
+    ObjectVtable, RawValue, Value, Visitor, Word, WriteHost,
 };
 use core::alloc::Layout;
 use core::sync::atomic::{AtomicI64, Ordering};
@@ -71,7 +71,7 @@ pub struct AtomicRefObject {
 }
 
 pub struct AtomicRefObjectInit<'a> {
-    pub value: Value<'a>,
+    pub value: Handle<'a, Dynamic>,
 }
 
 impl AtomicRefObject {
@@ -128,7 +128,7 @@ impl GcAlloc for AtomicRefObject {
         self.header
             .map
             .init_value(heap.known().atomic_ref_map.get(heap));
-        self.value.init_value(config.value);
+        self.value.init_value(config.value.get(heap));
     }
 
     fn layout(&self) -> Layout {

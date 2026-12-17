@@ -3,8 +3,8 @@ use crate::{
     DenseString, Dynamic, EdgeVisitable, ExternalString, FixedArray, Float, FunctionDataVal,
     FunctionKind, GcAlloc, GcAllocRaw, GcObject, GcSlot, Handle, HandleScope, HandleSlice, Header,
     Heap, HeapObject, HeapRef, Hint, HostCtx, Key, LanguageMode, Map, MapInit, MapKind, Name,
-    NameDictionary, NativeIndex, NumberDictionary, ObjectVtable, PropertyDescriptor, RawValue,
-    Result, SlotFlags, SlotName, Smi, Symbol, ThreadState, Utf8String, VM, Value, Visitor, VmError,
+    NameDictionary, NativeIndex, NumberDictionary, ObjectVtable, PropertyDescriptor, Result,
+    SlotFlags, SlotName, Smi, Symbol, ThreadState, Utf8String, VM, Value, Visitor, VmError,
     WrapperKind, bail, errors::Errors,
 };
 use core::alloc::Layout;
@@ -370,17 +370,13 @@ impl GcAllocRaw for Object {
 
     #[inline(always)]
     fn init_raw_fields(&mut self, heap: &Heap, config: &Self::RawInit<'_>) {
-        if heap.allocation_is_young() {
-            self.init_raw_young(config.map, config.slots, config.elements, config.length);
-        } else {
-            self.init_raw(
-                heap,
-                config.map,
-                config.slots,
-                config.elements,
-                config.length,
-            );
-        }
+        self.init_fields(
+            heap,
+            config.map,
+            config.slots,
+            config.elements,
+            config.length,
+        );
     }
 }
 
@@ -410,11 +406,7 @@ impl GcAlloc for Object {
         let map = config.map.get(heap);
         let slots = config.slots.get(heap);
         let elements = config.elements.get(heap);
-        if heap.allocation_is_young() {
-            self.init_raw_young(map, slots, elements, config.length);
-        } else {
-            self.init_raw(heap, map, slots, elements, config.length);
-        }
+        self.init_fields(heap, map, slots, elements, config.length);
     }
 
     fn layout(&self) -> Layout {
@@ -509,8 +501,8 @@ impl Object {
         None
     }
 
-    #[inline]
-    pub fn init_raw(
+    #[inline(always)]
+    pub fn init_fields(
         &mut self,
         heap: &Heap,
         map: HeapRef<'_, Map>,
@@ -518,40 +510,17 @@ impl Object {
         elements: HeapRef<'_, FixedArray>,
         length: usize,
     ) {
-        self.header.map.set(heap, &*self, map);
-        self.slots.set(heap, &*self, slots);
-        self.elements.set(heap, &*self, elements.erase());
+        if heap.allocation_is_young() {
+            self.header.map.init_value(map);
+            self.slots.init_value(slots);
+            self.elements.init_value(elements.erase());
+        } else {
+            self.header.map.set(heap, &*self, map);
+            self.slots.set(heap, &*self, slots);
+            self.elements.set(heap, &*self, elements.erase());
+        }
         self.length.set_smi(Smi::new(length as i64));
-        self.identity_hash.init_raw(Smi::new(0).encode());
-    }
-
-    #[inline(always)]
-    pub fn init_raw_young(
-        &mut self,
-        map: HeapRef<'_, Map>,
-        slots: HeapRef<'_, FixedArray>,
-        elements: HeapRef<'_, FixedArray>,
-        length: usize,
-    ) {
-        self.init_raw_young_words(map.raw(), slots.raw(), elements.raw(), length);
-    }
-
-    #[inline(always)]
-    pub fn init_raw_young_words(
-        &mut self,
-        map: RawValue,
-        slots: RawValue,
-        elements: RawValue,
-        length: usize,
-    ) {
-        debug_assert!(map.is_strong_ptr());
-        debug_assert!(slots.is_strong_ptr());
-        debug_assert!(elements.is_strong_ptr());
-        self.header.map.init_raw(map);
-        self.slots.init_raw(slots);
-        self.elements.init_raw(elements);
-        self.length.set_smi(Smi::new(length as i64));
-        self.identity_hash.init_raw(Smi::new(0).encode());
+        self.identity_hash.store_smi(Smi::new(0));
     }
 
     pub fn clone_shallow<'s>(

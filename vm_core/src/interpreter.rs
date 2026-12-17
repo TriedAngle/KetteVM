@@ -559,7 +559,7 @@ impl<'s> Ctx<'s> {
 
     #[inline(always)]
     pub fn call_native_direct(&mut self, rt: NativeIndex, args: Args) -> Result<Value<'_>> {
-        let receiver = self.heap().known().undefined.root_handle().erase();
+        let receiver = unsafe { self.heap().known().undefined.root_handle().erase() };
         self.call_native_inner(rt, None, receiver, args, true, args)
     }
 
@@ -573,10 +573,13 @@ impl<'s> Ctx<'s> {
         force_staged: bool,
         root: Args,
     ) -> Result<Value<'_>> {
+        if self.state.execute_depth() > 1 {
+            return self.call_native_nested(rt, callee, receiver, args, force_staged, root);
+        }
         let (vm, state) = (self.vm, self.state);
         let (f, leaf) = vm.native_entry(rt);
         let leaf = leaf && !force_staged;
-        let v = if leaf {
+        if leaf {
             let stack = state.stack();
             let saved = stack.top();
             let bump = stack.rooting_top(root);
@@ -598,12 +601,51 @@ impl<'s> Ctx<'s> {
             let args = scope.stage_args(args);
             let nctx = HostCtx::new(vm, state.runtime(vm, heap), heap, state);
             f(nctx, CallInfo::new(callee, receiver, None), args)
-        };
-        let nested = state.execute_depth() > 1;
-        if nested && let Some(request) = state.take_park_request() {
-            state.pin_park(request);
         }
-        v
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn call_native_nested(
+        &mut self,
+        rt: NativeIndex,
+        callee: Option<Handle<'_, Dynamic>>,
+        receiver: Handle<'_, Dynamic>,
+        args: Args,
+        force_staged: bool,
+        root: Args,
+    ) -> Result<Value<'_>> {
+        let (vm, state) = (self.vm, self.state);
+        let (f, leaf) = vm.native_entry(rt);
+        let leaf = leaf && !force_staged;
+        let scope = state.scope();
+        let heap = &mut *self.heap;
+        let v = if leaf {
+            let stack = state.stack();
+            let saved = stack.top();
+            let bump = stack.rooting_top(root);
+            if let Some(top) = bump {
+                stack.set_top(top);
+            }
+            let runtime = state.runtime(vm, heap);
+            let nctx = HostCtx::new(vm, runtime, heap, state);
+            let v =
+                f(nctx, CallInfo::new(callee, receiver, None), args).map(|val| scope.handle(val));
+            if bump.is_some() {
+                stack.set_top(saved);
+            }
+            v
+        } else {
+            let receiver = scope.handle(receiver.get(heap));
+            let callee = callee.map(|callee| scope.handle(callee.get(heap)));
+            let args = scope.stage_args(args);
+            let nctx = HostCtx::new(vm, state.runtime(vm, heap), heap, state);
+            f(nctx, CallInfo::new(callee, receiver, None), args).map(|val| scope.handle(val))
+        };
+        if let Some(request) = state.take_park_request() {
+            state.pin_park(heap, request);
+        }
+        v.map(|rooted| rooted.get(heap))
     }
 
     #[inline(always)]

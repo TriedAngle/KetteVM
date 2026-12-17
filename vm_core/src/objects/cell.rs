@@ -26,8 +26,10 @@ impl Cell {
     }
 
     pub fn clear(&self) {
-        self.maybe_value
-            .store_word(RawValue::CLEARED.to_bits(), Ordering::Relaxed);
+        unsafe {
+            self.maybe_value
+                .store_word(RawValue::CLEARED.to_bits(), Ordering::Relaxed);
+        }
     }
 }
 

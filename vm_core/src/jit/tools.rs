@@ -273,16 +273,19 @@ fn jit_request_info<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> Vm
             "jit.requestInfo expects a token",
         ));
     };
-    let Some(slot) = vm.jit().request_info_slot(token) else {
-        return Err(Errors::throw_with(
-            heap,
-            state,
-            VmError::InvalidOperandType,
-            "jit.requestInfo expects an active request token",
-        ));
-    };
     state.handle_scope(|scope| {
-        let info = unsafe { Handle::<CallableInfoObject>::from_location_stamped(slot, None) };
+        let Some(info) = vm
+            .jit()
+            .request_info(heap, token)
+            .map(|info| scope.handle(info))
+        else {
+            return Err(Errors::throw_with(
+                heap,
+                state,
+                VmError::InvalidOperandType,
+                "jit.requestInfo expects an active request token",
+            ));
+        };
         match snapshot(vm, heap, &scope, info, token as i64, -1) {
             Some(record) => Ok(record.get(heap)),
             None => Err(Errors::throw_with(

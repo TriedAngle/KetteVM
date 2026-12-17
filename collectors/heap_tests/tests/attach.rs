@@ -38,7 +38,10 @@ where
     let vm = heap_tests::vm::<B>(B::Config::default());
     let _first = vm.attach();
     let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm.attach()));
-    assert!(second.is_err(), "second simultaneous attach on the same OS thread must panic");
+    assert!(
+        second.is_err(),
+        "second simultaneous attach on the same OS thread must panic"
+    );
 }
 
 for_each_backend!(

@@ -2,7 +2,7 @@ use crate::{
     Atom, AtomicGcSlot, Cell, DenseString, Dynamic, EdgeVisitable, ExternalString, FixedArray,
     GcAlloc, GcObject, GcSlot, Handle, Header, Heap, HeapRef, MaybeWeak, MaybeWeakVal, Name,
     NativeIndex, Object, ObjectVtable, PrototypeInfo, SlotName, Smi, StringRef, Symbol,
-    TransitionArray, Utf8String, Value, Visitor, WeakFixedArray, WithMap, Word,
+    TransitionArray, Utf8String, Value, Visitor, WeakFixedArray, WithMap,
 };
 use bitflags::bitflags;
 use core::alloc::Layout;
@@ -191,16 +191,6 @@ impl Map {
     pub fn transition_array<'a>(&self, heap: &'a Heap) -> Option<TransitionArray<'a>> {
         self.transitions.get(heap).map(TransitionArray::new)
     }
-
-    pub fn transition_array_from_word<'a>(
-        &self,
-        heap: &'a Heap,
-        word: Word,
-    ) -> Option<TransitionArray<'a>> {
-        self.transitions
-            .decode(heap, word)
-            .map(TransitionArray::new)
-    }
 }
 
 /// Inherited map flags from a parent-pair list.
@@ -296,7 +286,7 @@ impl GcAlloc for Map {
 
     fn init(&mut self, heap: &Heap, config: &Self::Init<'_>) {
         // Use raw word so bootstrap can allocate `map_map` before wiring it to itself.
-        self.header.map.init_raw(heap.known().map_map.raw());
+        unsafe { self.header.map.init_raw(heap.known().map_map.raw()) };
         self.vtable = config.vtable;
         let data_slots = config
             .descriptors

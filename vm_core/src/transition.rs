@@ -283,8 +283,7 @@ impl Transition {
         loop {
             let source_ref = source.get(heap);
             let anchored_edit = edit.get(heap);
-            let expected = source_ref.transitions.load_word(Ordering::Acquire);
-            let current = source_ref.transition_array_from_word(heap, expected);
+            let current = source_ref.transition_array(heap);
             let key = edge_key(heap, source_ref, anchored_edit);
             let child = candidate.target.get(heap);
             let mut count = 0;
@@ -339,7 +338,7 @@ impl Transition {
             AppendState::publish(fresh, live + 1);
             if source_ref
                 .transitions
-                .publish(heap, source_ref, expected, fresh.array())
+                .publish(heap, source_ref, current.map(|t| t.array()), fresh.array())
                 .is_ok()
             {
                 return candidate;
@@ -581,10 +580,12 @@ impl AppendState {
     }
 
     fn publish(table: TransitionArray<'_>, count: usize) {
-        table
-            .array()
-            .element_slot(Self::INDEX)
-            .store_word(Smi::new(count as i64).encode().to_bits(), Ordering::Release);
+        unsafe {
+            table
+                .array()
+                .element_slot(Self::INDEX)
+                .store_word(Smi::new(count as i64).encode().to_bits(), Ordering::Release);
+        }
     }
 }
 

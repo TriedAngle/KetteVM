@@ -159,8 +159,9 @@ where
         let vm2 = vm.clone();
         workers.push(std::thread::spawn(move || {
             let mut thread = vm2.attach();
-            let result = thread.eval::<vm::JSRuntime>(script);
-            result.map(|v| v.to_i64().expect("smi result"))
+            thread.eval_with::<vm::JSRuntime, _>(script, |_, heap, _, _, v| {
+                v.get(heap).as_smi().expect("smi result").value()
+            })
         }));
     }
 

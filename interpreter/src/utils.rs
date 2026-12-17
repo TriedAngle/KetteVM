@@ -29,7 +29,7 @@ pub fn call_native_target<'a>(
     let runtime: &'a dyn ErasedRuntimeState = unsafe { core::mem::transmute(runtime) };
     let receiver = args
         .get(0)
-        .unwrap_or_else(|| heap.known().undefined.root_handle().erase());
+        .unwrap_or_else(|| unsafe { heap.known().undefined.root_handle().erase() });
     let nctx = HostCtx::new(vm, runtime, heap, state);
     f(
         nctx,

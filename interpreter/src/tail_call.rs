@@ -130,10 +130,8 @@ macro_rules! reenter {
         let size =
             (if STRIDE == 2 { 2 } else { 1 }) + STRIDE * const { Opcode::$op.operands().len() };
         if $ctx.state().park_requested() {
-            let _ = $ctx.state().take_park_request();
-            $ctx.state().set_resume_pc(pc + size);
-            $ctx.state().acc_slot().store($acc.get($ctx.heap()));
-            $ctx.state().set_park_pending(true);
+            $ctx.state()
+                .suspend_for_park(pc, pc + size, $acc.get($ctx.heap()));
             return $acc;
         }
         let p = fault_ip.wrapping_add(size);
@@ -151,10 +149,8 @@ macro_rules! reenter {
                 let size = (if STRIDE == 2 { 2 } else { 1 })
                     + STRIDE * const { Opcode::$op.operands().len() };
                 if $ctx.state().park_requested() {
-                    let _ = $ctx.state().take_park_request();
-                    $ctx.state().set_resume_pc(pc + size);
-                    $ctx.state().acc_slot().store(acc.get($ctx.heap()));
-                    $ctx.state().set_park_pending(true);
+                    $ctx.state()
+                        .suspend_for_park(pc, pc + size, acc.get($ctx.heap()));
                     return acc;
                 }
                 let p = fault_ip.wrapping_add(size);
@@ -226,10 +222,8 @@ macro_rules! call_enter {
                     let size = (if STRIDE == 2 { 2 } else { 1 })
                         + STRIDE * const { Opcode::$op.operands().len() };
                     if $ctx.state().park_requested() {
-                        let _ = $ctx.state().take_park_request();
-                        $ctx.state().set_resume_pc($pc + size);
-                        $ctx.state().acc_slot().store(acc.get($ctx.heap()));
-                        $ctx.state().set_park_pending(true);
+                        $ctx.state()
+                            .suspend_for_park($pc, $pc + size, acc.get($ctx.heap()));
                         return acc;
                     }
                     let p = unsafe { fault_ip.add(size) };

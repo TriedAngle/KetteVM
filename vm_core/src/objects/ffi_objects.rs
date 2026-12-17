@@ -175,7 +175,7 @@ impl GcAlloc for CValue {
             None => heap.known().c_value_map.get(heap),
         };
         let empty = heap.known().empty_fixed_array.get(heap);
-        self.base.init_raw(heap, map, empty, empty, 0);
+        self.base.init_fields(heap, map, empty, empty, 0);
         self.ty.set(heap, &*self, config.ty.get(heap));
         self.address = Smi::new(config.address as usize as i64);
         self.flags.set_smi(Smi::new(config.flags.bits() as i64));

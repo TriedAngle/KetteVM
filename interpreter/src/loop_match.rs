@@ -117,10 +117,8 @@ macro_rules! reenter_result {
                 *$acc = Acc::set(v);
                 $ctx.reload_code();
                 if $ctx.state().park_requested() {
-                    let _ = $ctx.state().take_park_request();
-                    $ctx.state().set_resume_pc($next_pc);
-                    $ctx.state().acc_slot().store(acc!($acc, $ctx));
-                    $ctx.state().set_park_pending(true);
+                    $ctx.state()
+                        .suspend_for_park($pc, $next_pc, acc!($acc, $ctx));
                     core::ptr::null()
                 } else {
                     reenter_offset($ctx, $regs, $next_pc)
@@ -146,10 +144,8 @@ macro_rules! reenter {
             $ctx.set_throw_pc($pc);
             throw_ptr()
         } else if $ctx.state().park_requested() {
-            let _ = $ctx.state().take_park_request();
-            $ctx.state().set_resume_pc($next_pc);
-            $ctx.state().acc_slot().store(acc!($acc, $ctx));
-            $ctx.state().set_park_pending(true);
+            $ctx.state()
+                .suspend_for_park($pc, $next_pc, acc!($acc, $ctx));
             core::ptr::null()
         } else {
             reenter_offset($ctx, $regs, $next_pc)

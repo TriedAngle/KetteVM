@@ -342,13 +342,12 @@ fn get_or_create_info<'s>(
     let fresh = heap.allocate_handle::<PrototypeInfo>((), scope);
     loop {
         let map_ref = map.get(heap);
-        let expected = map_ref.prototype_info.load_word(Ordering::Acquire);
-        if let Some(winner) = map_ref.prototype_info.decode(heap, expected) {
+        if let Some(winner) = map_ref.prototype_info.get(heap) {
             return winner.as_handle(scope);
         }
         if map_ref
             .prototype_info
-            .publish(heap, map_ref, expected, fresh.get(heap))
+            .publish(heap, map_ref, None, fresh.get(heap))
             .is_ok()
         {
             return fresh;
@@ -412,8 +411,7 @@ fn register_user(heap: &mut Heap, info: Handle<'_, PrototypeInfo>, child: Handle
             WeakFixedArray::<Map>::layout_for(live + 1),
             |token, heap| {
                 let info_ref = info.get(heap);
-                let expected = info_ref.prototype_users.load_word(Ordering::Acquire);
-                let current = info_ref.prototype_users.decode(heap, expected);
+                let current = info_ref.prototype_users(heap);
                 let child_map = child.get(heap);
                 let mut words = Vec::with_capacity(live + 1);
                 if let Some(users) = current {
@@ -437,7 +435,7 @@ fn register_user(heap: &mut Heap, info: Handle<'_, PrototypeInfo>, child: Handle
                 token.discard_remaining();
                 info_ref
                     .prototype_users
-                    .publish(heap, info_ref, expected, arr)
+                    .publish(heap, info_ref, current, arr)
                     .is_ok()
             },
         );
