@@ -88,8 +88,8 @@ pub use lookup::{
 };
 pub use native::{CallInfo, HostCtx, NativeFn, NativeIndex, NativeRegistry};
 pub use objects::{
-    AccessorInfo, AccessorInfoInit, AccessorPair, AccessorPairInit, Alloc, ArgumentsCreate, Array, Atom,
-    AtomInit, AtomicI64Object, AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit,
+    AccessorInfo, AccessorInfoInit, AccessorPair, AccessorPairInit, Alloc, ArgumentsCreate, Array,
+    Atom, AtomInit, AtomicI64Object, AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit,
     BindingMode, CallHit, CallProbe, CallRecord, CallTarget, CallableInfoInit, CallableInfoObject,
     Cell, CellInit, ClearedWeakArrayInit, Code, CodeInit, ContextInit, ContextObject,
     CustomCallable, CustomHash, DataHandler, DataHandlerInit, DenseString, DenseStringInit, Direct,
@@ -98,13 +98,13 @@ pub use objects::{
     FunctionData, FunctionDataVal, FunctionKind, GcAlloc, GcInit, GlobalLexicalBinding,
     HandlerEntry, HandlerEntryInit, HandlerTable, HandlerTableInit, Hash, Header, HoleArrayInit,
     HoleWeakArrayInit, INFO_GLOBAL, INFO_MODE_MASK, IdentityHash, InlineArray, InlineLen, Key, Map,
-    MapInit, MapKind, NameDictionary, NameDictionaryInit, NameToIndexHashTable, NameToIndexHashTableInit,
-    NumberDictionary, NumberDictionaryInit, Object, ObjectInit, ObjectVtable, PrototypeInfo,
-    PrototypeInfoInit, ProxyInit, ProxyObject, RefMode, RefTypes, Rooted, ScopeFlags, ScopeInfo,
-    ScopeInfoInit, ScriptContextTable, ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags,
-    StringData, StringOwn, StringRef, Symbol, SymbolInit, ThreadKind, ThreadObject,
-    ThreadObjectInit, ThreadStatus, TransitionArray, TypedArrayInit, Utf8String, Utf8StringInit,
-    WeakFixedArray, gc_object,
+    MapInit, MapKind, NameDictionary, NameDictionaryInit, NameToIndexHashTable,
+    NameToIndexHashTableInit, NumberDictionary, NumberDictionaryInit, Object, ObjectInit,
+    ObjectVtable, PrototypeInfo, PrototypeInfoInit, ProxyInit, ProxyObject, RefMode, RefTypes,
+    Rooted, ScopeFlags, ScopeInfo, ScopeInfoInit, ScriptContextTable, ScriptContextTableInit,
+    SiteRead, SlotDescriptor, SlotFlags, StringData, StringOwn, StringRef, Symbol, SymbolInit,
+    ThreadKind, ThreadObject, ThreadObjectInit, ThreadStatus, TransitionArray, TypedArrayInit,
+    Utf8String, Utf8StringInit, WeakFixedArray, gc_object,
 };
 pub use prototype::{ChainGuard, Prototype};
 pub use proxy::Proxy;

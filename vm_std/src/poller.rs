@@ -1,6 +1,6 @@
 use std::io;
-pub use syscalls::poller::{PollEvents, PollOp};
 use syscalls::poller;
+pub use syscalls::poller::{PollEvents, PollOp};
 use vm_core::{
     Args, Array, CallInfo, Errors, Heap, HostCtx, KetteTools, MapInit, MapKind, Object, ObjectInit,
     Result as VmResult, SetupError, SlotFlags, Smi, VM, Value, VmError, bail,

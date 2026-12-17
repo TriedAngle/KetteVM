@@ -2,12 +2,11 @@ use crate::{
     AccessorInfo, AccessorInfoInit, AccessorPair, Atom, AtomicI64Object, AtomicRefObject,
     CallableInfoObject, Cell, CellInit, Code, ContextInit, ContextObject, DataHandler, DenseString,
     Dynamic, Edit, ElementsKind, ExternalString, FeedbackVector, FixedArray, FixedArrayInit,
-    FixedByteArray, Float, GcAlloc, Handle, HandleScope, HandleSlice, HandlerTable,
-    Heap, Map, MapInit, MapKind, MaybeWeakVal, NameDictionary, NameToIndexHashTable,
-    NameToIndexHashTableInit, NumberDictionary, Object, ObjectInit, PropertyDescriptor,
-    PrototypeInfo, ProxyObject, ScopeInfo, ScopeInfoInit, ScriptContextTable,
-    ScriptContextTableInit, SlotFlags, SlotName, Smi, StringInterner, Symbol, SymbolInit,
-    ThreadObject, Transition, Utf8String, WeakFixedArray,
+    FixedByteArray, Float, GcAlloc, Handle, HandleScope, HandleSlice, HandlerTable, Heap, Map,
+    MapInit, MapKind, MaybeWeakVal, NameDictionary, NameToIndexHashTable, NameToIndexHashTableInit,
+    NumberDictionary, Object, ObjectInit, PropertyDescriptor, PrototypeInfo, ProxyObject,
+    ScopeInfo, ScopeInfoInit, ScriptContextTable, ScriptContextTableInit, SlotFlags, SlotName, Smi,
+    StringInterner, Symbol, SymbolInit, ThreadObject, Transition, Utf8String, WeakFixedArray,
 };
 
 /// Define a GC-rooted table of `GcSlot<T>` fields (plus optional nested

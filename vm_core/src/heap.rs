@@ -814,7 +814,9 @@ impl Heap {
         let (ptr, a_size) = self.reserve_pair::<B::Target>(first.layout())?;
         let first_ref = self.init_at::<Direct<'h>, A, true>(ptr, a_size, first);
         let b_init = second(first_ref);
-        let b_size = Layout::new::<B::Target>().size().next_multiple_of(Tlab::ALIGN);
+        let b_size = Layout::new::<B::Target>()
+            .size()
+            .next_multiple_of(Tlab::ALIGN);
         debug_assert_eq!(b_init.layout(), Layout::new::<B::Target>());
         let b_ptr = unsafe { NonNull::new_unchecked(ptr.as_ptr().add(a_size)) };
         Some(self.init_at::<Direct<'h>, B, true>(b_ptr, b_size, b_init))
@@ -839,7 +841,9 @@ impl Heap {
         let heap: &'h Heap = self;
         let first_ref = heap.init_at::<Direct<'h>, A, true>(ptr, a_size, first);
         let b_init = second(heap, first_ref);
-        let b_size = Layout::new::<B::Target>().size().next_multiple_of(Tlab::ALIGN);
+        let b_size = Layout::new::<B::Target>()
+            .size()
+            .next_multiple_of(Tlab::ALIGN);
         debug_assert_eq!(b_init.layout(), Layout::new::<B::Target>());
         let b_ptr = unsafe { NonNull::new_unchecked(ptr.as_ptr().add(a_size)) };
         heap.init_at::<Direct<'h>, B, true>(b_ptr, b_size, b_init)

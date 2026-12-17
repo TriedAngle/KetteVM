@@ -112,11 +112,8 @@ impl<M> GcInit<M> for NameToIndexHashTableInit {
         NameToIndexHashTable::layout_for(self.capacity)
     }
 
-    fn init<'h, const YOUNG: bool>(
-        self,
-        dst: &mut Alloc<'_, NameToIndexHashTable>,
-        heap: &'h Heap,
-    ) where
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, NameToIndexHashTable>, heap: &'h Heap)
+    where
         M: RefMode<'h>,
     {
         dst.header
@@ -285,11 +282,8 @@ impl<M: RefTypes> GcInit<M> for ScriptContextTableInit<M> {
         ScriptContextTable::layout_for(self.capacity)
     }
 
-    fn init<'h, const YOUNG: bool>(
-        self,
-        dst: &mut Alloc<'_, ScriptContextTable>,
-        heap: &'h Heap,
-    ) where
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, ScriptContextTable>, heap: &'h Heap)
+    where
         M: RefMode<'h>,
     {
         dst.header

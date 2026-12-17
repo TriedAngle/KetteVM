@@ -95,8 +95,11 @@ impl<M: RefTypes> GcInit<M> for DataHandlerInit<'_, M> {
             None => MaybeWeakVal::CLEARED,
         };
         dst.validity_cell.write_init::<YOUNG>(heap, &*dst, cell);
-        dst.init_inline_slots::<YOUNG, _, _>(heap, |o| &mut o.data, meta, |i| {
-            M::get(self.data[i], heap).as_weak()
-        });
+        dst.init_inline_slots::<YOUNG, _, _>(
+            heap,
+            |o| &mut o.data,
+            meta,
+            |i| M::get(self.data[i], heap).as_weak(),
+        );
     }
 }

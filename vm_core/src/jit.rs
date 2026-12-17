@@ -7,8 +7,8 @@ use crate::{CallableInfoObject, GcSlot, Heap, HeapRef, MaybeWeak, Visitor};
 use core::ptr::NonNull;
 use core::time::Duration;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub const JIT_CALL_THRESHOLD: u32 = 10_000;
 pub const JIT_LOOP_THRESHOLD: u32 = 100_000;

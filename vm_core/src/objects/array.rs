@@ -99,9 +99,12 @@ impl<M: RefTypes> GcInit<M> for FixedArrayInit<M> {
     {
         dst.header.map.init_value(heap.known().array_map.get(heap));
         let len = M::slice_len(self.values);
-        dst.init_inline_slots::<YOUNG, _, _>(heap, |o| &mut o.values, Smi::new(len as i64), |i| {
-            M::slice_at(self.values, heap, i)
-        });
+        dst.init_inline_slots::<YOUNG, _, _>(
+            heap,
+            |o| &mut o.values,
+            Smi::new(len as i64),
+            |i| M::slice_at(self.values, heap, i),
+        );
     }
 }
 

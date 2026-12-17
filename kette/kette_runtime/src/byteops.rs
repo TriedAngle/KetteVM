@@ -146,9 +146,10 @@ pub fn copy_from<'a>(
     ) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
-    let (Some(target_end), Some(source_end)) =
-        (target_offset.checked_add(len), source_offset.checked_add(len))
-    else {
+    let (Some(target_end), Some(source_end)) = (
+        target_offset.checked_add(len),
+        source_offset.checked_add(len),
+    ) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     if target_end > target.as_ref().len() || source_end > source.as_ref().len() {
@@ -187,9 +188,10 @@ pub fn copy_within<'a>(
     ) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
-    let (Some(target_end), Some(source_end)) =
-        (target_offset.checked_add(len), source_offset.checked_add(len))
-    else {
+    let (Some(target_end), Some(source_end)) = (
+        target_offset.checked_add(len),
+        source_offset.checked_add(len),
+    ) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let cells = bytes.as_ref().as_cells();

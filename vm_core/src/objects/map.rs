@@ -318,16 +318,20 @@ impl<M: RefTypes> GcInit<M> for MapInit<'_, M> {
         dst.prototype_validity_cell
             .write_init::<YOUNG>(heap, &*dst, validity_cell);
         dst.prototype_info.clear(heap);
-        dst.init_inline_with(|o| &mut o.descriptors, counts, |i| {
-            // Safety: `SlotDescriptor` lives inside `Map`, and `name`/`value` are initialized below.
-            unsafe {
-                SlotDescriptor {
-                    name: GcSlot::uninit(),
-                    flags: GcSlot::new_smi(Smi::new(self.descriptors[i].1.bits() as i64)),
-                    value: GcSlot::uninit(),
+        dst.init_inline_with(
+            |o| &mut o.descriptors,
+            counts,
+            |i| {
+                // Safety: `SlotDescriptor` lives inside `Map`, and `name`/`value` are initialized below.
+                unsafe {
+                    SlotDescriptor {
+                        name: GcSlot::uninit(),
+                        flags: GcSlot::new_smi(Smi::new(self.descriptors[i].1.bits() as i64)),
+                        value: GcSlot::uninit(),
+                    }
                 }
-            }
-        });
+            },
+        );
         for (i, (name, _, value)) in self.descriptors.iter().enumerate() {
             let d = dst.descriptor(i);
             d.name.write_init::<YOUNG>(heap, &*dst, M::get(*name, heap));

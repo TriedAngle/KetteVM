@@ -503,7 +503,13 @@ impl Stack {
     pub fn frame_header(&self, base: usize) -> &FrameHeader {
         debug_assert!(base >= HEADER_SLOTS);
         // Safety: `base` anchors a live frame whose header occupies `[base - HEADER_SLOTS..base]`.
-        unsafe { &*self.slots().as_ptr().add(base - HEADER_SLOTS).cast::<FrameHeader>() }
+        unsafe {
+            &*self
+                .slots()
+                .as_ptr()
+                .add(base - HEADER_SLOTS)
+                .cast::<FrameHeader>()
+        }
     }
 
     /// Rooted handle to the frame's feedback vector slot.
@@ -629,7 +635,9 @@ impl Stack {
             false,
         );
         // Safety: `anchor <= needed <= slots.len()`.
-        Some((frame, unsafe { slots.as_ptr().add(anchor) as *mut Register }))
+        Some((frame, unsafe {
+            slots.as_ptr().add(anchor) as *mut Register
+        }))
     }
 
     #[inline(always)]
