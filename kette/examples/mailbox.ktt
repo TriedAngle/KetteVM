@@ -1,0 +1,65 @@
+// Erlang-style virtual-thread actors using native `receive` and per-thread mailboxes.
+// Run: cargo run -- kette/examples/mailbox.ktt
+
+KetteTools.evalFile("kette/std/startup.ktt")
+use std.threads { Thread }
+use std.collections.pool { ThreadPool }
+
+let pool = ThreadPool.newWithSize(2)
+
+let counter = pool.spawnNamed("counter", {
+    let* loop = |total| {
+        receive {
+            [:add, n] if n > 0 => loop(total + n)
+            [:sub, n] if n > 0 => loop(total - n)
+            { op: :get, ref: ref, from: from } => {
+                from.send([:reply, ref, total])
+                loop(total)
+            }
+            [:stop, from] => from.send([:stopped, total])
+        }
+    }
+    loop(0)
+})
+
+let client = pool.spawnNamed("client", {
+    let me = Thread.current()
+
+    // Queue unrelated notices ahead of our RPC reply to test selective receive.
+    me.send([:notice, "background-1"])
+    me.send([:notice, "background-2"])
+
+    counter.send([:add, 10])
+    counter.send([:add, 5])
+    counter.send([:sub, 3])
+
+    // `makeRef()` records a receive mark; `^ref` lets the compiler skip older messages automatically.
+    let ref = Thread.makeRef()
+    counter.send({ op: :get, ref: ref, from: me })
+
+    let value = receive {
+        [:reply, ^ref, v] => v
+    }
+    print("counter value: " + value)
+
+    // Earlier notices are still preserved in arrival order.
+    let n1 = receive { [:notice, text] => text }
+    let n2 = receive { [:notice, text] => text }
+    print("preserved notices: " + n1 + ", " + n2)
+
+    counter.send([:stop, me])
+    let final = receive {
+        [:stopped, v] => v
+    }
+    print("counter stopped at: " + final)
+
+    let idle = receive {
+        [:never] => "received"
+        after 10 => "timeout"
+    }
+    print("idle check: " + idle)
+})
+
+client.join()
+counter.join()
+pool.shutdown()

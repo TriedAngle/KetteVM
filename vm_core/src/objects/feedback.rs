@@ -82,7 +82,7 @@ impl FeedbackVector {
         state: MaybeWeakVal<'a, Dynamic>,
         map: HeapRef<'a, Map>,
     ) -> Option<MaybeWeakVal<'a, Dynamic>> {
-        let pairs = state.as_strong()?.get_as::<WeakFixedArray>(heap)?;
+        let pairs = state.as_strong()?.cast::<WeakFixedArray>(heap)?;
         let len = pairs.len();
         let mut i = 0;
         while i + 1 < len {
@@ -177,7 +177,7 @@ impl FeedbackVector {
     }
 
     pub fn read_map<'a>(&self, heap: &'a Heap, slot: usize) -> Option<HeapRef<'a, Map>> {
-        self.read_site(heap, slot).as_strong()?.get_as::<Map>(heap)
+        self.read_site(heap, slot).as_strong()?.cast::<Map>(heap)
     }
 
     pub fn set_map(&self, heap: &Heap, slot: usize, map: HeapRef<'_, Map>) {

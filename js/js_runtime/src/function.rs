@@ -45,7 +45,7 @@ fn function_constructor<'a>(
             } else {
                 let text = scope.handle(Object::to_string(vm, heap, state, arg)?);
                 text.get(heap)
-                    .get_as::<DenseString>(heap)
+                    .cast::<DenseString>(heap)
                     .map(|s| s.to_rust_string(heap))
                     .unwrap_or_default()
             };
@@ -121,7 +121,7 @@ fn function_to_string<'a>(
         ) {
             Some(PropertyDescriptor::Data { value, .. }) => value
                 .get(heap)
-                .get_as::<DenseString>(heap)
+                .cast::<DenseString>(heap)
                 .map(|s| s.to_rust_string(heap)),
             _ => None,
         };
@@ -358,7 +358,7 @@ fn copy_bound_name_and_length<'a>(
         Err(err) => return Err(err),
     };
     // SetFunctionName(F, targetName, "bound"); a non-string name adds nothing
-    let name = match target_name.get(heap).get_as::<DenseString>(heap) {
+    let name = match target_name.get(heap).cast::<DenseString>(heap) {
         Some(name) => format!("bound {}", name.to_rust_string(heap)),
         None => "bound ".to_string(),
     };

@@ -1,5 +1,5 @@
 use mark_sweep::{MarkSweep, MarkSweepConfig};
-use vm::{AtomicHandle, DenseString, FixedArrayInit, Smi, VM, WeakHandle};
+use vm::{DenseString, FixedArrayInit, GlobalHandle, Smi, VM, WeakHandle};
 
 fn vm() -> VM {
     heap_tests::vm::<MarkSweep>(MarkSweepConfig::default())
@@ -73,13 +73,13 @@ fn weak_to_live_stays_uncleared() {
 }
 
 #[test]
-fn atomic_handle_keeps_target_alive() {
+fn global_handle_keeps_target_alive() {
     let vm = vm();
     let mut thread = vm.attach();
     let (handle, weak) = thread.handle_scope(|vm, heap, _, scope| {
-        let target = DenseString::from_utf8(heap, &scope, "atomic-live");
+        let target = DenseString::from_utf8(heap, &scope, "global-live");
         let value = target.get(heap);
-        (vm.create_atomic_handle(value), WeakHandle::new(vm, value))
+        (vm.create_global_handle(value), WeakHandle::new(vm, value))
     });
 
     thread.heap().collect();
@@ -87,25 +87,25 @@ fn atomic_handle_keeps_target_alive() {
     let heap = thread.heap();
     assert!(weak.get(heap).is_some());
     let value = handle.get(heap);
-    assert!(heap_tests::matches_ascii(value.data(heap), b"atomic-live"));
+    assert!(heap_tests::matches_ascii(value.data(heap), b"global-live"));
 
     drop(handle);
     thread.heap().collect();
 
     assert!(
         weak.get(thread.heap()).is_none(),
-        "the target must die once the atomic handle is dropped"
+        "the target must die once the global handle is dropped"
     );
 }
 
 #[test]
-fn atomic_handle_clone_keeps_root_until_last_drop() {
+fn global_handle_clone_keeps_root_until_last_drop() {
     let vm = vm();
     let mut thread = vm.attach();
     let (handle, weak) = thread.handle_scope(|vm, heap, _, scope| {
         let target = DenseString::from_utf8(heap, &scope, "clone-live");
         let value = target.get(heap);
-        (AtomicHandle::new(vm, value), WeakHandle::new(vm, value))
+        (GlobalHandle::new(vm, value), WeakHandle::new(vm, value))
     });
 
     let clone = handle.clone();
@@ -125,10 +125,10 @@ fn atomic_handle_clone_keeps_root_until_last_drop() {
 }
 
 #[test]
-fn atomic_handle_set_is_shared_between_clones() {
+fn global_handle_set_is_shared_between_clones() {
     let vm = vm();
     let mut thread = vm.attach();
-    let handle = AtomicHandle::new(&vm, Smi::new(1));
+    let handle = GlobalHandle::new(&vm, Smi::new(1));
     let clone = handle.clone();
 
     handle.set(Smi::new(2));
@@ -139,11 +139,11 @@ fn atomic_handle_set_is_shared_between_clones() {
 }
 
 #[test]
-fn many_atomic_handles_stay_valid() {
+fn many_global_handles_stay_valid() {
     let vm = vm();
     let mut thread = vm.attach();
     let handles = (0..300)
-        .map(|i| AtomicHandle::new(&vm, Smi::new(i)))
+        .map(|i| GlobalHandle::new(&vm, Smi::new(i)))
         .collect::<Vec<_>>();
 
     for (i, handle) in handles.iter().enumerate() {
@@ -152,7 +152,7 @@ fn many_atomic_handles_stay_valid() {
 }
 
 #[test]
-fn atomic_handle_crosses_threads_and_survives_gc() {
+fn global_handle_crosses_threads_and_survives_gc() {
     let vm = vm();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
@@ -161,7 +161,7 @@ fn atomic_handle_crosses_threads_and_survives_gc() {
             let mut thread = sender_vm.attach();
             let handle = thread.handle_scope(|_, heap, _, scope| {
                 let value = DenseString::from_utf8(heap, &scope, "cross-thread");
-                AtomicHandle::new(&sender_vm, value.get(heap))
+                GlobalHandle::new(&sender_vm, value.get(heap))
             });
             tx.send(handle).unwrap();
         });

@@ -163,6 +163,24 @@ impl Validator {
                     }
                 }
             }
+            Expr::Receive(expr) => {
+                for arm in expr.arms() {
+                    if let Some(guard) = arm.guard() {
+                        self.expr(guard);
+                    }
+                    if let Some(body) = arm.body() {
+                        self.expr(body);
+                    }
+                }
+                if let Some(after) = expr.after() {
+                    if let Some(timeout) = after.timeout() {
+                        self.expr(timeout);
+                    }
+                    if let Some(body) = after.body() {
+                        self.expr(body);
+                    }
+                }
+            }
         }
     }
 

@@ -263,7 +263,7 @@ fn show_value(heap: &Heap, scope: &vm::HandleScope<'_>, v: vm::Handle<'_, vm::Dy
     if tagged == known.false_object.get(heap) {
         return "false".into();
     }
-    if let Some(f) = tagged.get_as::<Float>(heap) {
+    if let Some(f) = tagged.cast::<Float>(heap) {
         return f.value.to_string();
     }
     if let Some(s) = vm::StringRef::try_from(heap, tagged) {

@@ -152,7 +152,7 @@ impl Object {
                     let text = req
                         .key
                         .get(heap)
-                        .get_as::<DenseString>(heap)
+                        .cast::<DenseString>(heap)
                         .map(|s| s.to_rust_string(heap))
                         .unwrap_or_default();
                     bail!(heap, state, VmError::NotDefined, &text);
@@ -384,7 +384,7 @@ impl Object {
                         .map(heap)
                         .prototype
                         .get(heap)
-                        .get_as::<FixedArray>(heap)
+                        .cast::<FixedArray>(heap)
                         .expect("parent hit implies a parent list");
                     pairs
                         .element_slot(slot)
@@ -547,8 +547,7 @@ impl Object {
             && map.kind().is_plain_object()
             && !map.kind().has_internal_slots()
             && map.descriptors().iter().all(|d| {
-                !(d.flags().is_accessor()
-                    && d.value.get(heap).get_as::<AccessorInfo>(heap).is_some())
+                !(d.flags().is_accessor() && d.value.get(heap).cast::<AccessorInfo>(heap).is_some())
             });
         if should_migrate {
             let old_map = NameDictionary::migrate_object(heap, scope, receiver);
@@ -885,7 +884,7 @@ impl Object {
             let next_name = name.get(heap).erase();
             let mut replaced = false;
             let base = scope.handle(receiver.get(heap).prototype(heap));
-            if let Some(existing) = base.get(heap).get_as::<FixedArray>(heap) {
+            if let Some(existing) = base.get(heap).cast::<FixedArray>(heap) {
                 let mut i = 0;
                 while i < existing.len() {
                     let existing_name = existing.at(heap, i);
@@ -1065,7 +1064,7 @@ impl Object {
         target: Handle<'_, Dynamic>,
     ) -> Result<Vec<Handle<'s, Dynamic>>> {
         let mut keys = Vec::new();
-        let Some(object) = target.get(heap).get_as::<Object>(heap) else {
+        let Some(object) = target.get(heap).cast::<Object>(heap) else {
             return Ok(keys);
         };
         for index in object.element_keys(heap) {
@@ -1085,7 +1084,7 @@ impl Object {
         let length_sym = heap.known().strings.length.get(heap).erase();
         let push_name = |name: Name<'_>, symbols: bool, keys: &mut Vec<Handle<'s, Dynamic>>| {
             let word = name.erase();
-            if word.get_as::<Symbol>(heap).is_some() != symbols {
+            if word.cast::<Symbol>(heap).is_some() != symbols {
                 return;
             }
             if skip_length && word.ptr_eq(length_sym) {
@@ -1160,7 +1159,7 @@ impl Object {
         let proto = if map.is_multi_parent() {
             map.prototype
                 .get(heap)
-                .get_as::<FixedArray>(heap)
+                .cast::<FixedArray>(heap)
                 .filter(|pairs| pairs.len() >= 2)
                 .map(|pairs| pairs.at(heap, 1))
                 .unwrap_or_else(|| heap.known().null.get(heap).erase())

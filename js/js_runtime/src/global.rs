@@ -112,7 +112,7 @@ fn parse_float<'a>(
         let s = scope.handle(Object::to_string(vm, heap, state, input)?);
         let dense = s
             .get(heap)
-            .get_as::<DenseString>(heap)
+            .cast::<DenseString>(heap)
             .expect("ToString returns a string");
         let text = dense.data(heap);
         let start = text.trim_start_index();
@@ -147,7 +147,7 @@ fn parse_int<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::
         let radix = Convert::number_to_int32(Object::to_numeric(vm, heap, state, radix_arg)?);
         let dense = s
             .get(heap)
-            .get_as::<DenseString>(heap)
+            .cast::<DenseString>(heap)
             .expect("ToString returns a string");
         let text = dense.data(heap);
         let mut lo = text.trim_start_index();
@@ -213,7 +213,7 @@ fn print<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Resu
         let s = scope.handle(Object::to_string(vm, heap, state, arg)?);
         let text = s
             .get(heap)
-            .get_as::<DenseString>(heap)
+            .cast::<DenseString>(heap)
             .map(|s| s.to_rust_string(heap))
             .unwrap_or_default();
         println!("{text}");
@@ -241,8 +241,7 @@ fn primitive_to_string(heap: &Heap, roots: &WellKnown, v: Value<'_>) -> Option<S
     if v == known.false_object.get(heap) {
         return Some("false".to_string());
     }
-    v.get_as::<DenseString>(heap)
-        .map(|s| s.to_rust_string(heap))
+    v.cast::<DenseString>(heap).map(|s| s.to_rust_string(heap))
 }
 
 /// The cold half: full ToString for boxed numbers, objects, and symbols.
@@ -258,7 +257,7 @@ fn console_arg_cold(
         let s = scope.handle(Object::to_string(vm, heap, state, arg)?);
         let text = s
             .get(heap)
-            .get_as::<DenseString>(heap)
+            .cast::<DenseString>(heap)
             .map(|s| s.to_rust_string(heap))
             .unwrap_or_default();
         Ok(text)

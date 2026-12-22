@@ -68,8 +68,8 @@ pub use thread::{ThreadKind, ThreadObject, ThreadObjectInit, ThreadStatus};
 pub use transition_array::TransitionArray;
 
 use crate::{
-    EdgeVisitable, GcObject, GcSlot, Handle, HandleSlice, Heap, HeapObject, HeapRef, RawValue,
-    Rootable, Value, Visitor, WriteHost,
+    CloneError, Cloner, Dynamic, EdgeVisitable, GcObject, GcSlot, Handle, HandleScope, HandleSlice,
+    Heap, HeapObject, HeapRef, RawValue, Rootable, Value, Visitor, WriteHost,
 };
 use core::alloc::Layout;
 use core::marker::PhantomData;
@@ -81,6 +81,12 @@ type IdentityHashFn = unsafe fn(HeapRef<'_, HeapObject>, &Heap) -> u32;
 type CallTargetFn = for<'h> unsafe fn(HeapRef<'h, HeapObject>, &'h Heap) -> Option<CallTarget<'h>>;
 type CallableInfoFn =
     for<'h> unsafe fn(HeapRef<'h, HeapObject>, &'h Heap) -> Option<HeapRef<'h, CallableInfoObject>>;
+type CloneDeepFn = for<'s> unsafe fn(
+    &mut Heap,
+    &'s HandleScope<'_>,
+    Handle<'_, HeapObject>,
+    &mut Cloner<'s>,
+) -> core::result::Result<Handle<'s, Dynamic>, CloneError>;
 
 /// Per-type runtime descriptor attached to every [`Map`].
 #[repr(C)]
@@ -92,6 +98,7 @@ pub struct ObjectVtable {
     identity_hash: Option<IdentityHashFn>,
     call_target: Option<CallTargetFn>,
     callable_info: Option<CallableInfoFn>,
+    clone_deep: Option<CloneDeepFn>,
     /// Prevents linker/ICF merging so every vtable has a unique address.
     _unique: AtomicU8,
 }
@@ -107,6 +114,15 @@ pub trait CustomCallable: GcAlloc + Sized {
         this: HeapRef<'h, Self>,
         heap: &'h Heap,
     ) -> Option<HeapRef<'h, CallableInfoObject>>;
+}
+
+pub trait CustomClone: GcAlloc + Sized {
+    fn clone_deep<'s>(
+        heap: &mut Heap,
+        scope: &'s HandleScope<'_>,
+        this: Handle<'_, Self>,
+        cloner: &mut Cloner<'s>,
+    ) -> core::result::Result<Handle<'s, Dynamic>, CloneError>;
 }
 
 impl ObjectVtable {
@@ -125,6 +141,7 @@ impl ObjectVtable {
             identity_hash: None,
             call_target: None,
             callable_info: None,
+            clone_deep: None,
             _unique: AtomicU8::new(0),
         }
     }
@@ -152,6 +169,20 @@ impl ObjectVtable {
         }
         self.call_target = Some(call_target_fn::<T>);
         self.callable_info = Some(callable_info_fn::<T>);
+        self
+    }
+
+    pub const fn with_clone<T: CustomClone>(mut self) -> Self {
+        unsafe fn clone_deep_fn<'s, T: CustomClone>(
+            heap: &mut Heap,
+            scope: &'s HandleScope<'_>,
+            obj: Handle<'_, HeapObject>,
+            cloner: &mut Cloner<'s>,
+        ) -> core::result::Result<Handle<'s, Dynamic>, CloneError> {
+            let typed = scope.handle(unsafe { obj.get(heap).cast_unchecked::<T>() });
+            T::clone_deep(heap, scope, typed, cloner)
+        }
+        self.clone_deep = Some(clone_deep_fn::<T>);
         self
     }
 }
@@ -194,6 +225,11 @@ impl<'h> HeapRef<'h, HeapObject> {
     pub fn custom_callable_info(self, heap: &'h Heap) -> Option<HeapRef<'h, CallableInfoObject>> {
         let f = self.map(heap).vtable().callable_info?;
         unsafe { f(self, heap) }
+    }
+
+    #[inline(always)]
+    pub fn custom_clone_deep(self, heap: &Heap) -> Option<CloneDeepFn> {
+        self.map(heap).vtable().clone_deep
     }
 }
 

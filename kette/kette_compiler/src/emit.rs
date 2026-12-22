@@ -8,40 +8,31 @@ use bytecode::{
 use kette_syntax::ast::{
     AssignExpr, AstNode, AtomLiteral, BinaryExpr, BitString, CallExpr, Expr, ForExpr, GetExpr,
     IfExpr, IndexExpr, LetStmt, MatchArm, MatchExpr, Object, ObjectEntry, Pattern, PatternValue,
-    SendExpr, Slot, SlotEntry, SlotKind, Stmt, ThrowExpr, TryExpr, UnaryExpr, UseStmt, WhileExpr,
+    ReceiveExpr, SendExpr, Slot, SlotEntry, SlotKind, Stmt, ThrowExpr, TryExpr, UnaryExpr, UseStmt,
+    WhileExpr,
 };
 use kette_syntax::ops::{AssignOp, BinaryOp};
-use kette_syntax::resolve::{Binding, BindingId, BindingKind, Resolution, Resolved};
+use kette_syntax::resolve::{Binding, BindingId, BindingKind, Resolution, Resolved, ScopeId};
 use kette_syntax::{NodeId, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, Tree};
 use vm_core::{BindingMode, INFO_GLOBAL, NativeIndex, ScopeFlags, Smi};
 
 use crate::bit_program::{Segment, SegmentFlags, SegmentKind, SizeForm};
 use crate::plan::{Frame, FrameId, FrameKind, Location, Plan};
-use crate::{CompileError, bit_program};
+use crate::{CompileError, KetteBuiltins, bit_program};
 
 pub fn generate(
     tree: &Tree,
     resolved: &Resolved,
     mode: SourceMode,
     source_info: SourceInfo,
-    declare_globals: NativeIndex,
-    install_accessor: NativeIndex,
+    builtins: KetteBuiltins,
 ) -> Result<Program, CompileError> {
     let _span = trace::info_span!("kette::lower").entered();
     let plan = Plan::build(tree, resolved);
     let mut program = Program::with_capacity(plan.frames.len());
     for frame in 0..plan.frames.len() {
         let frame = FrameId(frame as u32);
-        let generator = FunctionGen::new(
-            tree,
-            resolved,
-            &plan,
-            frame,
-            mode,
-            source_info,
-            declare_globals,
-            install_accessor,
-        );
+        let generator = FunctionGen::new(tree, resolved, &plan, frame, mode, source_info, builtins);
         let function = generator.generate()?;
         program.add_function(function);
     }
@@ -182,6 +173,8 @@ struct MatchBuild<'a, 'f> {
     hole: Reg,
     plans: Vec<MatchPlan<'a>>,
     fail_message: ConstIdx,
+    fail_target: Option<Label>,
+    before_arm: Option<NativeIndex>,
     result: Option<Reg>,
     tail: bool,
     use_selection: bool,
@@ -214,8 +207,7 @@ struct FunctionGen<'a> {
     frame: &'a Frame,
     mode: SourceMode,
     source_info: SourceInfo,
-    declare_globals: NativeIndex,
-    install_accessor: NativeIndex,
+    builtins: KetteBuiltins,
     b: FnBuilder,
     ctx_save: Reg,
     completion: Reg,
@@ -232,8 +224,7 @@ impl<'a> FunctionGen<'a> {
         frame_id: FrameId,
         mode: SourceMode,
         source_info: SourceInfo,
-        declare_globals: NativeIndex,
-        install_accessor: NativeIndex,
+        builtins: KetteBuiltins,
     ) -> Self {
         let frame = plan.frame(frame_id);
         let arity = match frame.kind {
@@ -252,8 +243,7 @@ impl<'a> FunctionGen<'a> {
             frame,
             mode,
             source_info,
-            declare_globals,
-            install_accessor,
+            builtins,
             b,
             ctx_save,
             completion,
@@ -549,7 +539,7 @@ impl<'a> FunctionGen<'a> {
             };
             let index = self.b.constant(Constant::GlobalDeclarations(declarations));
             self.b
-                .call_native_staged(self.declare_globals, &[RtArg::Const(index)]);
+                .call_native_staged(self.builtins.declare_globals, &[RtArg::Const(index)]);
         }
         self.b.load_undefined();
         self.b.store(self.completion);
@@ -667,6 +657,10 @@ impl<'a> FunctionGen<'a> {
             }
             Expr::Match(expr) => {
                 self.match_expr(expr, true)?;
+                Ok(true)
+            }
+            Expr::Receive(expr) => {
+                self.receive_expr(expr, true)?;
                 Ok(true)
             }
             Expr::Paren(paren) => {
@@ -894,6 +888,7 @@ impl<'a> FunctionGen<'a> {
             Expr::Send(expr) => self.send_expr(expr, false),
             Expr::Call(expr) => self.call_expr(expr, false),
             Expr::Match(expr) => self.match_expr(expr, false),
+            Expr::Receive(expr) => self.receive_expr(expr, false),
             Expr::BitString(bits) => self.bit_string_expr(bits),
         }
     }
@@ -1977,7 +1972,7 @@ impl<'a> FunctionGen<'a> {
                         let name = self.b.name(&name);
                         self.expr(value)?;
                         self.b.call_native_staged(
-                            self.install_accessor,
+                            self.builtins.install_accessor,
                             &[
                                 RtArg::Reg(object),
                                 RtArg::Const(name),
@@ -2098,6 +2093,232 @@ impl<'a> FunctionGen<'a> {
         self.b.bind(end);
         self.b.load(result);
         Ok(())
+    }
+
+    fn receive_expr(&mut self, expr: ReceiveExpr<'a>, tail: bool) -> Result<(), CompileError> {
+        let arms: Vec<MatchArm<'a>> = expr.arms().collect();
+        let after = expr.after();
+        if arms.is_empty() && after.is_none() {
+            return self.err_node(
+                expr.syntax().id(),
+                "receive requires at least one arm or an after clause",
+            );
+        }
+
+        let temps = self.b.temp_scope();
+        let result = temps.temp();
+        self.b.load_null();
+        self.b.store(result);
+
+        // Seek to a recorded receive mark if every arm requires matching the same outer binding.
+        if let Some(ref_binding) = self.find_common_receive_ref(&arms) {
+            self.load_binding(ref_binding)?;
+            let ref_reg = self.b.stage_acc(&temps);
+            self.b
+                .call_native_staged(self.builtins.mailbox_seek_ref, &[RtArg::Reg(ref_reg)]);
+        } else {
+            self.b.call_native_staged(self.builtins.mailbox_reset, &[]);
+        }
+
+        let deadline = if let Some(after) = after {
+            let Some(timeout) = after.timeout() else {
+                return self.err_node(after.syntax().id(), "missing receive after timeout");
+            };
+            self.expr(timeout)?;
+            let timeout_reg = self.b.stage_acc(&temps);
+            self.b
+                .call_native_staged(self.builtins.mailbox_deadline, &[RtArg::Reg(timeout_reg)]);
+            Some(self.b.stage_acc(&temps))
+        } else {
+            None
+        };
+
+        let loop_label = self.b.new_label();
+        let skip_label = self.b.new_label();
+        let timeout_label = self.b.new_label();
+        let end = self.b.new_label();
+        let msg = temps.temp();
+
+        self.b.bind(loop_label);
+        if let Some(deadline_reg) = deadline {
+            self.b
+                .call_native_staged(self.builtins.mailbox_wait, &[RtArg::Reg(deadline_reg)]);
+        } else {
+            self.b.call_native_staged(self.builtins.mailbox_wait, &[]);
+        }
+        self.b.jump_if_falsy(timeout_label);
+        self.b.call_native_staged(self.builtins.mailbox_peek, &[]);
+        self.b.store(msg);
+
+        let message = Constant::String(b"receive: no pattern matched".to_vec().into_boxed_slice());
+        let message = self.b.constant(message);
+        let mailbox_take = self.builtins.mailbox_take;
+        {
+            let mut build =
+                MatchBuild::new(self, vec![msg], message, Some(result), tail, end, None);
+            build.fail_target = Some(skip_label);
+            build.before_arm = Some(mailbox_take);
+            for arm in arms {
+                build.add_arm(arm)?;
+            }
+            let root = build.build()?;
+            build.emit(root)?;
+        }
+
+        self.b.bind(skip_label);
+        self.b.call_native_staged(self.builtins.mailbox_skip, &[]);
+        self.b.jump(loop_label);
+
+        self.b.bind(timeout_label);
+        self.b.call_native_staged(self.builtins.mailbox_reset, &[]);
+        if let Some(after) = after
+            && let Some(body) = after.body()
+        {
+            match body {
+                Expr::Object(object)
+                    if object.params().is_none()
+                        && !object.has_slots()
+                        && object.statements().next().is_some() =>
+                {
+                    self.inline_body_with(object, result, tail)?;
+                }
+                other => {
+                    let mut tailed = false;
+                    if tail {
+                        tailed = self.tail_expr(other)?;
+                    }
+                    if !tailed {
+                        self.expr(other)?;
+                        self.b.store(result);
+                    }
+                }
+            }
+        }
+
+        self.b.bind(end);
+        self.b.load(result);
+        Ok(())
+    }
+
+    fn find_common_receive_ref(&self, arms: &[MatchArm<'a>]) -> Option<BindingId> {
+        let mut common: Option<Vec<BindingId>> = None;
+        for arm in arms {
+            let mut refs = Vec::new();
+            if let Some(pattern) = arm.pattern() {
+                self.collect_pattern_refs(pattern, &mut refs);
+            }
+            if let Some(guard) = arm.guard()
+                && let Some(arm_scope) = self.resolved.scope_of(arm.syntax().id())
+            {
+                self.collect_guard_refs(guard, arm_scope, &mut refs);
+            }
+            refs.sort();
+            refs.dedup();
+            common = Some(match common {
+                None => refs,
+                Some(existing) => existing
+                    .into_iter()
+                    .filter(|id| refs.contains(id))
+                    .collect(),
+            });
+            if common.as_ref().is_some_and(Vec::is_empty) {
+                return None;
+            }
+        }
+        common.and_then(|refs| refs.into_iter().next())
+    }
+
+    fn collect_pattern_refs(&self, pattern: Pattern<'a>, out: &mut Vec<BindingId>) {
+        match pattern {
+            Pattern::Value(value) => {
+                if value.segments().count() == 1
+                    && let Some(Resolution::Local(binding) | Resolution::Upvar(binding)) =
+                        self.resolved.resolution(value.syntax().id())
+                {
+                    out.push(binding);
+                }
+            }
+            Pattern::Array(array) => {
+                for element in array.elements() {
+                    self.collect_pattern_refs(element, out);
+                }
+            }
+            Pattern::Object(object) => {
+                for field in object.fields() {
+                    if let Some(inner) = field.pattern() {
+                        self.collect_pattern_refs(inner, out);
+                    }
+                }
+            }
+            Pattern::Alias(alias) => {
+                if let Some(inner) = alias.pattern() {
+                    self.collect_pattern_refs(inner, out);
+                }
+            }
+            Pattern::Or(or) => {
+                let mut shared: Option<Vec<BindingId>> = None;
+                for alt in or.alternatives() {
+                    let mut branch = Vec::new();
+                    self.collect_pattern_refs(alt, &mut branch);
+                    shared = Some(match shared {
+                        None => branch,
+                        Some(prev) => prev.into_iter().filter(|id| branch.contains(id)).collect(),
+                    });
+                }
+                if let Some(shared) = shared {
+                    out.extend(shared);
+                }
+            }
+            Pattern::Name(_)
+            | Pattern::Wildcard(_)
+            | Pattern::Literal(_)
+            | Pattern::Atom(_)
+            | Pattern::Type(_)
+            | Pattern::BitString(_) => {}
+        }
+    }
+
+    fn collect_guard_refs(&self, expr: Expr<'a>, arm_scope: ScopeId, out: &mut Vec<BindingId>) {
+        match expr {
+            Expr::Paren(paren) => {
+                if let Some(inner) = paren.expr() {
+                    self.collect_guard_refs(inner, arm_scope, out);
+                }
+            }
+            Expr::Binary(binary) => match binary.op() {
+                Some(BinaryOp::And) => {
+                    if let Some(lhs) = binary.lhs() {
+                        self.collect_guard_refs(lhs, arm_scope, out);
+                    }
+                    if let Some(rhs) = binary.rhs() {
+                        self.collect_guard_refs(rhs, arm_scope, out);
+                    }
+                }
+                Some(BinaryOp::EqEq) => {
+                    if let (Some(Expr::Atom(lhs)), Some(Expr::Atom(rhs))) =
+                        (binary.lhs(), binary.rhs())
+                    {
+                        let left = self.resolved.resolution(lhs.syntax().id());
+                        let right = self.resolved.resolution(rhs.syntax().id());
+                        if let (
+                            Some(Resolution::Local(a) | Resolution::Upvar(a)),
+                            Some(Resolution::Local(b) | Resolution::Upvar(b)),
+                        ) = (left, right)
+                        {
+                            let a_local = self.resolved.binding(a).scope == arm_scope;
+                            let b_local = self.resolved.binding(b).scope == arm_scope;
+                            if a_local && !b_local {
+                                out.push(b);
+                            } else if b_local && !a_local {
+                                out.push(a);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
     }
 
     fn match_arm_body(
@@ -2326,6 +2547,8 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
             hole,
             plans: Vec::new(),
             fail_message,
+            fail_target: None,
+            before_arm: None,
             result,
             tail,
             use_selection: false,
@@ -2925,10 +3148,10 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
             .segments()
             .map(|token| self.function.b.name(token.text().as_bytes()))
             .collect();
-        if names.len() < 2 {
+        if names.is_empty() {
             return self
                 .function
-                .err_node(node, "runtime value pattern needs a path");
+                .err_node(node, "runtime value pattern needs a name");
         }
         if let Some(id) = self.value_ids.get(&names) {
             return Ok(*id);
@@ -3215,8 +3438,12 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
         self.function.b.bind(label);
         match self.nodes[node as usize] {
             MatchNode::Fail => {
-                self.function.b.load_constant(self.fail_message);
-                self.function.b.throw();
+                if let Some(target) = self.fail_target {
+                    self.function.b.jump(target);
+                } else {
+                    self.function.b.load_constant(self.fail_message);
+                    self.function.b.throw();
+                }
             }
             MatchNode::Test { test, yes, no } => {
                 let no_label = self.label_for(no);
@@ -3520,6 +3747,9 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
         }
         let arm = self.plans[plan].arm;
         if let Some(arm) = arm {
+            if let Some(native) = self.before_arm {
+                self.function.b.call_native_staged(native, &[]);
+            }
             let Some(result) = self.result else {
                 return Err(self
                     .function

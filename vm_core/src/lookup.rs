@@ -83,7 +83,7 @@ impl<'s> LoadFeedback<'s> {
         key: Name<'_>,
         hit: &Hit<'_>,
     ) -> Self {
-        let recv_obj = receiver.get_as::<Object>(heap);
+        let recv_obj = receiver.cast::<Object>(heap);
         let is_own = |h: HeapRef<'_, Object>| recv_obj.is_some_and(|r| h.ptr_eq(r));
         let cacheable = |h: HeapRef<'_, Object>| h.map(heap).kind().is_receiver();
         match *hit {
@@ -265,7 +265,7 @@ fn find_in_parent_list<'h>(
         {
             continue;
         }
-        if let Some(nested) = next_parent.get_as::<FixedArray>(heap) {
+        if let Some(nested) = next_parent.cast::<FixedArray>(heap) {
             stack.push(Cursor::List {
                 pairs: nested,
                 next: 1,
@@ -281,7 +281,7 @@ fn find_in_parent_list<'h>(
             let Some(next) = next_prototype(heap, current, realm) else {
                 break;
             };
-            if let Some(pairs) = next.get_as::<FixedArray>(heap) {
+            if let Some(pairs) = next.cast::<FixedArray>(heap) {
                 if !on_path(&stack, pairs.erase()) {
                     stack.push(Cursor::List { pairs, next: 1 });
                 }
@@ -342,7 +342,7 @@ fn probe_holder<'h>(heap: &'h Heap, at: Value<'h>, key: &Key<'h>) -> Option<Hit<
                 let kind = if flags.is_accessor() {
                     PropertyKind::Accessor(
                         dict.value_at(heap, entry)
-                            .get_as::<AccessorPair>(heap)
+                            .cast::<AccessorPair>(heap)
                             .expect("accessor dictionary entry holds a pair"),
                     )
                 } else {
@@ -380,7 +380,7 @@ fn probe_holder<'h>(heap: &'h Heap, at: Value<'h>, key: &Key<'h>) -> Option<Hit<
                     let kind = if flags.is_accessor() {
                         PropertyKind::Accessor(
                             dict.value_at(heap, entry)
-                                .get_as::<AccessorPair>(heap)
+                                .cast::<AccessorPair>(heap)
                                 .expect("accessor dictionary entry holds a pair"),
                         )
                     } else {
@@ -405,12 +405,12 @@ fn probe_holder<'h>(heap: &'h Heap, at: Value<'h>, key: &Key<'h>) -> Option<Hit<
                 }
                 let (offset, kind) = if d.flags().is_accessor() {
                     let value = d.value.get(heap);
-                    let kind = if let Some(pair) = value.get_as::<AccessorPair>(heap) {
+                    let kind = if let Some(pair) = value.cast::<AccessorPair>(heap) {
                         PropertyKind::Accessor(pair)
                     } else {
                         PropertyKind::Native(
                             value
-                                .get_as::<AccessorInfo>(heap)
+                                .cast::<AccessorInfo>(heap)
                                 .expect("accessor descriptor holds a pair or accessor info"),
                         )
                     };

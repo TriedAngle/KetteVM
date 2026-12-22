@@ -1307,6 +1307,7 @@ name = "vm"
 version = "0.1.0"
 dependencies = [
  "bytecode",
+ "gc_derive",
  "heap_api",
  "interpreter",
  "js_runtime",

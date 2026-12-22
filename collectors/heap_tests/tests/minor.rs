@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 use vm::{
-    AllocSpace, AtomicHandle, DenseString, FixedArray, FixedArrayInit, Handle, HandleScope, Heap,
+    AllocSpace, DenseString, FixedArray, FixedArrayInit, GlobalHandle, Handle, HandleScope, Heap,
     Smi, VM, WeakHandle,
 };
 
@@ -82,7 +82,7 @@ fn write_barrier_keeps_old_to_young_target_alive() {
         let value = holder.get(heap).at(heap, 0);
         assert!(value.raw().is_strong_ptr());
         let young = value
-            .get_as::<DenseString>(heap)
+            .cast::<DenseString>(heap)
             .expect("the slot holds the young string");
         assert!(heap_tests::matches_ascii(young.data(heap), b"young-target"));
     });
@@ -109,13 +109,13 @@ fn weak_young_refs_settle_after_minor() {
 }
 
 #[test]
-fn atomic_handle_follows_minor_relocation() {
+fn global_handle_follows_minor_relocation() {
     let vm = test_vm();
     let mut thread = vm.attach();
     let handle = thread.handle_scope(|vm, heap, _, scope| {
-        let value = string(heap, &scope, "atomic-survivor");
+        let value = string(heap, &scope, "global-survivor");
         assert!(vm.heap().is_young(value.get(heap).raw()));
-        AtomicHandle::new(vm, value.get(heap))
+        GlobalHandle::new(vm, value.get(heap))
     });
 
     thread.heap().collect_minor();
@@ -126,7 +126,7 @@ fn atomic_handle_follows_minor_relocation() {
     assert!(heap_tests::contains(vm.heap(), value.raw_addr()));
     assert!(heap_tests::matches_ascii(
         value.data(heap),
-        b"atomic-survivor"
+        b"global-survivor"
     ));
 }
 
@@ -195,7 +195,7 @@ fn alloc_in_old_records_young_child_at_init() {
         let child = holder
             .get(heap)
             .at(heap, 0)
-            .get_as::<DenseString>(heap)
+            .cast::<DenseString>(heap)
             .expect("slot holds the promoted string");
         assert!(heap_tests::matches_ascii(
             child.data(heap),

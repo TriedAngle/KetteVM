@@ -87,7 +87,7 @@ pub fn iterator<'a>(
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let Some(range) = call.receiver.get(heap).get_as::<Range>(heap) else {
+    let Some(range) = call.receiver.get(heap).cast::<Range>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let (start, end, inclusive) = {
@@ -103,7 +103,7 @@ pub fn has_next<'a>(
     _args: Args,
 ) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(range) = call.receiver.get(heap).get_as::<Range>(heap) else {
+    let Some(range) = call.receiver.get(heap).cast::<Range>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     Ok(boolean(heap, range.as_ref().has_next()))
@@ -111,7 +111,7 @@ pub fn has_next<'a>(
 
 pub fn next<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(range) = call.receiver.get(heap).get_as::<Range>(heap) else {
+    let Some(range) = call.receiver.get(heap).cast::<Range>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     Ok(Smi::new(range.as_ref().next_value(heap)).into_value())
@@ -119,7 +119,7 @@ pub fn next<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> vm_core::R
 
 pub fn size<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(range) = call.receiver.get(heap).get_as::<Range>(heap) else {
+    let Some(range) = call.receiver.get(heap).cast::<Range>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     Ok(Smi::new(range.as_ref().count()).into_value())
@@ -131,7 +131,7 @@ pub fn is_empty<'a>(
     _args: Args,
 ) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(range) = call.receiver.get(heap).get_as::<Range>(heap) else {
+    let Some(range) = call.receiver.get(heap).cast::<Range>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     Ok(boolean(heap, !range.as_ref().has_next()))
@@ -139,7 +139,7 @@ pub fn is_empty<'a>(
 
 pub fn get<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(range) = call.receiver.get(heap).get_as::<Range>(heap) else {
+    let Some(range) = call.receiver.get(heap).cast::<Range>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let Some(index) = range_arg(heap, args, 0) else {
@@ -159,7 +159,7 @@ pub fn contains<'a>(
     args: Args,
 ) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(range) = call.receiver.get(heap).get_as::<Range>(heap) else {
+    let Some(range) = call.receiver.get(heap).cast::<Range>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let Some(value) = range_arg(heap, args, 0) else {
@@ -170,7 +170,7 @@ pub fn contains<'a>(
 
 pub fn start<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(range) = call.receiver.get(heap).get_as::<Range>(heap) else {
+    let Some(range) = call.receiver.get(heap).cast::<Range>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     Ok(Smi::new(range.as_ref().start()).into_value())
@@ -178,7 +178,7 @@ pub fn start<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> vm_core::
 
 pub fn end<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(range) = call.receiver.get(heap).get_as::<Range>(heap) else {
+    let Some(range) = call.receiver.get(heap).cast::<Range>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     Ok(Smi::new(range.as_ref().end()).into_value())
@@ -191,7 +191,7 @@ pub fn to_string<'a>(
 ) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
     state.handle_scope(|scope| {
-        let Some(range) = call.receiver.get(heap).get_as::<Range>(heap) else {
+        let Some(range) = call.receiver.get(heap).cast::<Range>(heap) else {
             bail!(heap, state, VmError::InvalidOperandType)
         };
         let range = range.as_ref();

@@ -143,7 +143,7 @@ impl Map {
         if !self.is_multi_parent() {
             return;
         }
-        let Some(pairs) = self.prototype.get_acquire(heap).get_as::<FixedArray>(heap) else {
+        let Some(pairs) = self.prototype.get_acquire(heap).cast::<FixedArray>(heap) else {
             return;
         };
         self.mark_flags(list_parent_flags(heap, pairs), heap);
@@ -205,7 +205,7 @@ fn list_parent_flags(heap: &Heap, pairs: HeapRef<'_, FixedArray>) -> MapKind {
     while i < pairs.len() {
         let value = pairs.at(heap, i);
         if value.is_strong_ptr() {
-            if let Some(nested) = value.get_as::<FixedArray>(heap) {
+            if let Some(nested) = value.cast::<FixedArray>(heap) {
                 flags = flags.union(list_parent_flags(heap, nested));
             } else if let Some(parent) = value.as_heap_object() {
                 let map = parent.map(heap);
@@ -262,6 +262,15 @@ impl<'a, M: RefTypes> MapInit<'a, M> {
         }
     }
 
+    /// Map for a `Send + Sync` GC type that may be passed by reference across threads.
+    pub fn for_shared_type<T: GcAlloc + Send + Sync>(
+        kind: MapKind,
+        descriptors: &'a [(M::Ref<SlotName>, SlotFlags, M::Ref<Dynamic>)],
+        prototype: M::Ref<Dynamic>,
+    ) -> Self {
+        Self::for_type::<T>(kind.union(MapKind::BY_REF), descriptors, prototype)
+    }
+
     pub fn with_internal_slots(mut self, internal_slots: usize) -> Self {
         self.internal_slots = internal_slots;
         self
@@ -299,7 +308,7 @@ impl<M: RefTypes> GcInit<M> for MapInit<'_, M> {
         };
         let prototype = M::get(self.prototype, heap);
         debug_assert_eq!(
-            prototype.get_as::<FixedArray>(heap).is_some(),
+            prototype.cast::<FixedArray>(heap).is_some(),
             self.kind.contains(MapKind::MULTI_PARENT),
             "MULTI_PARENT must match the prototype storage"
         );
@@ -444,6 +453,8 @@ bitflags! {
         const CALLABLE_PARENT = 1 << 31;
         /// Normal keyed access `[]` is overridden.
         const INDEXABLE = 1 << 32;
+        /// Value may be sent across threads by reference without cloning.
+        const BY_REF = 1 << 33;
 
         /// Flags indicating hidden VM internal slots stored in `Object::slots[0..k]`.
         const INTERNAL_SLOTS = Self::CALLABLE.bits()
@@ -619,6 +630,11 @@ impl MapKind {
     #[inline(always)]
     pub const fn is_arguments(self) -> bool {
         self.contains(Self::ARGUMENTS)
+    }
+
+    #[inline(always)]
+    pub const fn is_by_ref(self) -> bool {
+        self.contains(Self::BY_REF)
     }
 }
 

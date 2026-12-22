@@ -81,6 +81,8 @@ ast_node!(PatternField, PatternField);
 ast_node!(PatternType, PatternType);
 ast_node!(MatchExpr, MatchExpr);
 ast_node!(MatchArm, MatchArm);
+ast_node!(ReceiveExpr, ReceiveExpr);
+ast_node!(ReceiveAfter, ReceiveAfter);
 ast_node!(Object, Object);
 ast_node!(Slot, Slot);
 ast_node!(ParamList, ParamList);
@@ -125,6 +127,7 @@ ast_enum!(Expr {
     Send(SendExpr),
     Call(CallExpr),
     Match(MatchExpr),
+    Receive(ReceiveExpr),
     AtomLiteral(AtomLiteral),
     BitString(BitString),
 });
@@ -297,6 +300,28 @@ impl<'a> MatchExpr<'a> {
 
     pub fn arms(self) -> AstChildren<'a, MatchArm<'a>> {
         self.syntax.children_as()
+    }
+}
+
+impl<'a> ReceiveExpr<'a> {
+    pub fn arms(self) -> AstChildren<'a, MatchArm<'a>> {
+        self.syntax.children_as()
+    }
+
+    pub fn after(self) -> Option<ReceiveAfter<'a>> {
+        self.syntax.child_as()
+    }
+}
+
+impl<'a> ReceiveAfter<'a> {
+    pub fn timeout(self) -> Option<Expr<'a>> {
+        self.syntax.children_as::<Expr<'a>>().next()
+    }
+
+    pub fn body(self) -> Option<Expr<'a>> {
+        let mut exprs = self.syntax.children_as::<Expr<'a>>();
+        let _timeout = exprs.next()?;
+        exprs.next()
     }
 }
 

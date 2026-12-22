@@ -117,12 +117,12 @@ fn jit_install_batch<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> V
     let mut installs = Vec::new();
     let mut results = Vec::new();
 
-    if let Some(batch) = args.get_handle(heap, 0).get(heap).get_as::<Object>(heap) {
+    if let Some(batch) = args.get_handle(heap, 0).get(heap).cast::<Object>(heap) {
         for index in 0..batch.length() {
             let Some(record) = batch.element_value(heap, index) else {
                 continue;
             };
-            let Some(record) = record.get_as::<Object>(heap) else {
+            let Some(record) = record.cast::<Object>(heap) else {
                 continue;
             };
             let token = record
@@ -133,7 +133,7 @@ fn jit_install_batch<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> V
             };
             let Some(code) = record
                 .element_value(heap, 1)
-                .and_then(|value| value.get_as::<FixedByteArray>(heap))
+                .and_then(|value| value.cast::<FixedByteArray>(heap))
             else {
                 vm.jit()
                     .fail(token, "jit.installBatch expects a byte array");
@@ -229,10 +229,10 @@ fn jit_describe<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResu
     } = ctx;
     state.handle_scope(|scope| {
         let value = args.get_handle(heap, 0).get(heap);
-        let info = if let Some(object) = value.get_as::<Object>(heap) {
+        let info = if let Some(object) = value.cast::<Object>(heap) {
             object.callable_info(heap)
         } else {
-            value.get_as::<CallableInfoObject>(heap)
+            value.cast::<CallableInfoObject>(heap)
         };
         let Some(info) = info else {
             return Err(Errors::throw_with(

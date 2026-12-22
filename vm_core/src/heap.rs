@@ -529,6 +529,7 @@ impl EdgeVisitable for Cell<u8> {
 pub struct Heap {
     local: Option<Box<dyn LocalHeap>>,
     tlab: Tlab,
+    gc_epoch: u64,
     barrier: WriteBarrier,
     known: *const WellKnown,
     stub_cache: Arc<Mutex<StubCache>>,
@@ -542,6 +543,11 @@ impl Heap {
     #[inline(always)]
     fn local(&self) -> &dyn LocalHeap {
         self.local.as_deref().expect("heap used while detached")
+    }
+
+    #[inline(always)]
+    pub fn gc_epoch(&self) -> u64 {
+        self.gc_epoch
     }
 
     pub fn known(&self) -> &'static WellKnown {
@@ -594,6 +600,7 @@ impl Heap {
         }
 
         self.tlab.invalidate();
+        self.gc_epoch = self.gc_epoch.wrapping_add(1);
         let local = self.local();
         let _cancelled = local.block();
         let guard = Unblock(local);
@@ -604,6 +611,7 @@ impl Heap {
 
     pub fn cancel_executions(&mut self, protocol: &dyn Fn()) {
         self.tlab.invalidate();
+        self.gc_epoch = self.gc_epoch.wrapping_add(1);
         self.local().cancel_executions(protocol)
     }
 
@@ -611,6 +619,7 @@ impl Heap {
     pub fn safepoint_poll(&mut self) -> bool {
         if self.collection_requested() {
             self.tlab.invalidate();
+            self.gc_epoch = self.gc_epoch.wrapping_add(1);
             self.local().park_for_collection() && self.take_cancel()
         } else {
             false
@@ -619,16 +628,19 @@ impl Heap {
 
     pub fn collect(&mut self) {
         self.tlab.invalidate();
+        self.gc_epoch = self.gc_epoch.wrapping_add(1);
         self.local().force_collect();
     }
 
     pub fn collect_minor(&mut self) {
         self.tlab.invalidate();
+        self.gc_epoch = self.gc_epoch.wrapping_add(1);
         self.local().collect_minor();
     }
 
     pub fn exclusive(&mut self, work: impl FnOnce(&Heap)) {
         self.tlab.invalidate();
+        self.gc_epoch = self.gc_epoch.wrapping_add(1);
         let local = self.local();
         let heap: &Heap = self;
         let mut work = Some(work);
@@ -714,6 +726,7 @@ impl Heap {
         init: I,
     ) -> HeapRef<'h, I::Target> {
         self.tlab.invalidate();
+        self.gc_epoch = self.gc_epoch.wrapping_add(1);
         let tlab = self
             .local()
             .allocate_slow(size)
@@ -743,6 +756,7 @@ impl Heap {
             self.collect_minor();
         }
         self.tlab.invalidate();
+        self.gc_epoch = self.gc_epoch.wrapping_add(1);
         let tlab = self
             .local()
             .allocate_old(size)
@@ -891,6 +905,7 @@ impl GlobalHeap {
         Heap {
             local: Some(local),
             tlab: Tlab::empty(),
+            gc_epoch: 0,
             barrier,
             known: known as *const WellKnown,
             stub_cache: Arc::clone(&self.stub_cache),

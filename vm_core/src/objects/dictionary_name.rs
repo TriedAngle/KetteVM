@@ -59,7 +59,7 @@ impl NameDictionary {
         self.next_order.to_smi_unchecked().value() as usize
     }
 
-    fn key_slot(&self, entry: usize) -> &GcSlot<Dynamic> {
+    pub fn key_slot(&self, entry: usize) -> &GcSlot<Dynamic> {
         &self.entries.at(entry).key
     }
 
@@ -67,11 +67,11 @@ impl NameDictionary {
         &self.entries.at(entry).value
     }
 
-    fn details_slot(&self, entry: usize) -> &GcSlot<Dynamic> {
+    pub fn details_slot(&self, entry: usize) -> &GcSlot<Dynamic> {
         &self.entries.at(entry).details
     }
 
-    fn order_slot(&self, entry: usize) -> &GcSlot<Dynamic> {
+    pub fn order_slot(&self, entry: usize) -> &GcSlot<Dynamic> {
         &self.entries.at(entry).order
     }
 
@@ -120,7 +120,7 @@ impl NameDictionary {
             };
             return Self::mix(hash as u64);
         }
-        if let Some(atom) = word.get_as::<Atom>(heap) {
+        if let Some(atom) = word.cast::<Atom>(heap) {
             return Self::mix(atom.name(heap).hash(heap) as u64);
         }
         0
@@ -256,38 +256,6 @@ impl NameDictionary {
                 self.order_at(heap, entry),
             );
         }
-    }
-
-    pub fn clone_shallow<'s>(
-        heap: &mut Heap,
-        scope: &'s HandleScope<'_>,
-        original: &Handle<'s, NameDictionary>,
-    ) -> Handle<'s, NameDictionary> {
-        let source = scope.handle(original.get(heap));
-        let capacity = source.get(heap).capacity();
-        let clone = heap.alloc_handle(scope, NameDictionaryInit { capacity });
-        let target = clone.get(heap);
-        let src = source.get(heap);
-        target.nof.set_smi(Smi::new(src.nof() as i64));
-        target.nod.set_smi(Smi::new(src.nod() as i64));
-        target.next_order.set_smi(Smi::new(src.next_order() as i64));
-        for entry in 0..capacity {
-            target
-                .key_slot(entry)
-                .set(heap, target, src.key_slot(entry).get(heap));
-            target
-                .value_slot(entry)
-                .set(heap, target, src.value_at(heap, entry));
-            target.details_slot(entry).set(
-                heap,
-                target,
-                Smi::new(src.details_at(heap, entry).bits() as i64).into_value(),
-            );
-            target
-                .order_slot(entry)
-                .set(heap, target, src.order_slot(entry).get(heap));
-        }
-        clone
     }
 
     fn rehash_into(&self, heap: &Heap, new: HeapRef<'_, NameDictionary>) {

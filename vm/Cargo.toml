@@ -13,6 +13,7 @@ path = "examples/abi.rs"
 required-features = ["fast"]
 
 [dependencies]
+gc_derive = { path = "../gc_derive" }
 vm_core = { path = "../vm_core" }
 vm_ffi = { path = "../vm_ffi" }
 vm_std = { path = "../vm_std" }

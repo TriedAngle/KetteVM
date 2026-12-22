@@ -53,7 +53,7 @@ pub fn from_text<'a>(
 
 pub fn size<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(bytes) = call.receiver.get(heap).get_as::<FixedByteArray>(heap) else {
+    let Some(bytes) = call.receiver.get(heap).cast::<FixedByteArray>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     Ok(Smi::new(bytes.as_ref().len() as i64).into_value())
@@ -61,7 +61,7 @@ pub fn size<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> vm_core::R
 
 pub fn get<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(bytes) = call.receiver.get(heap).get_as::<FixedByteArray>(heap) else {
+    let Some(bytes) = call.receiver.get(heap).cast::<FixedByteArray>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let Some(index) = offset_arg(heap, args, 0) else {
@@ -75,7 +75,7 @@ pub fn get<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Res
 
 pub fn set<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(bytes) = call.receiver.get(heap).get_as::<FixedByteArray>(heap) else {
+    let Some(bytes) = call.receiver.get(heap).cast::<FixedByteArray>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let (Some(index), Some(value)) = (offset_arg(heap, args, 0), byte_arg(heap, args, 1)) else {
@@ -90,7 +90,7 @@ pub fn set<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Res
 
 pub fn slice<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(bytes) = call.receiver.get(heap).get_as::<FixedByteArray>(heap) else {
+    let Some(bytes) = call.receiver.get(heap).cast::<FixedByteArray>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let (Some(start), Some(end)) = (offset_arg(heap, args, 0), offset_arg(heap, args, 1)) else {
@@ -109,7 +109,7 @@ pub fn slice<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::R
 
 pub fn text<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(bytes) = call.receiver.get(heap).get_as::<FixedByteArray>(heap) else {
+    let Some(bytes) = call.receiver.get(heap).cast::<FixedByteArray>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let (Some(start), Some(end)) = (offset_arg(heap, args, 0), offset_arg(heap, args, 1)) else {
@@ -133,10 +133,10 @@ pub fn copy_from<'a>(
     args: Args,
 ) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(target) = call.receiver.get(heap).get_as::<FixedByteArray>(heap) else {
+    let Some(target) = call.receiver.get(heap).cast::<FixedByteArray>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
-    let Some(source) = args.get(heap, 1).get_as::<FixedByteArray>(heap) else {
+    let Some(source) = args.get(heap, 1).cast::<FixedByteArray>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let (Some(target_offset), Some(source_offset), Some(len)) = (
@@ -178,7 +178,7 @@ pub fn copy_within<'a>(
     args: Args,
 ) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(bytes) = call.receiver.get(heap).get_as::<FixedByteArray>(heap) else {
+    let Some(bytes) = call.receiver.get(heap).cast::<FixedByteArray>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let (Some(target_offset), Some(source_offset), Some(len)) = (
@@ -216,7 +216,7 @@ pub fn write_text<'a>(
     args: Args,
 ) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(target) = call.receiver.get(heap).get_as::<FixedByteArray>(heap) else {
+    let Some(target) = call.receiver.get(heap).cast::<FixedByteArray>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let Some(offset) = offset_arg(heap, args, 0) else {
@@ -240,7 +240,7 @@ pub fn write_text<'a>(
 
 pub fn fill<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(bytes) = call.receiver.get(heap).get_as::<FixedByteArray>(heap) else {
+    let Some(bytes) = call.receiver.get(heap).cast::<FixedByteArray>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let Some(value) = byte_arg(heap, args, 0) else {

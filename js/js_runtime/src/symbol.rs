@@ -134,8 +134,7 @@ fn symbol_for<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core:
             .expect("ToString returns a String");
         let table = vm.known().global_symbol_registry.get(heap);
         for index in (0..table.len()).step_by(2) {
-            let Some(registered) = table.as_ref().at(heap, index).get_as::<DenseString>(heap)
-            else {
+            let Some(registered) = table.as_ref().at(heap, index).cast::<DenseString>(heap) else {
                 continue;
             };
             if registered.as_ref().content_eq(heap, key.get(heap)) {
@@ -167,7 +166,7 @@ fn symbol_key_for<'a>(
     } = ctx;
     state.handle_scope(|scope| {
         let symbol = scope.handle(args.get(heap, 0));
-        let Some(symbol) = symbol.get(heap).get_as::<Symbol>(heap) else {
+        let Some(symbol) = symbol.get(heap).cast::<Symbol>(heap) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         let table = vm.known().global_symbol_registry.get(heap);
@@ -195,7 +194,7 @@ pub fn descriptive_string<'s>(
         description
     };
     let text = description
-        .get_as::<DenseString>(heap)
+        .cast::<DenseString>(heap)
         .expect("[[Description]] is a String");
     let mut units: Vec<u16> = Vec::with_capacity(text.as_ref().len() + 8);
     units.extend("Symbol(".encode_utf16());
@@ -212,14 +211,14 @@ fn this_symbol_value<'s>(
     scope: &'s HandleScope<'_>,
     value: Value<'_>,
 ) -> Option<Handle<'s, Symbol>> {
-    if let Some(symbol) = value.get_as::<Symbol>(heap) {
+    if let Some(symbol) = value.cast::<Symbol>(heap) {
         return Some(scope.handle(symbol));
     }
     let object = value.as_object(heap)?;
     if !object.map(heap).kind().contains(MapKind::PRIMITIVE_WRAPPER) {
         return None;
     }
-    let symbol = object.slots(heap).at(heap, 0).get_as::<Symbol>(heap)?;
+    let symbol = object.slots(heap).at(heap, 0).cast::<Symbol>(heap)?;
     Some(scope.handle(symbol))
 }
 

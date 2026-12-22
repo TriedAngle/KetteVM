@@ -66,7 +66,7 @@ fn number_from_string<'a>(
     let input = args.get_handle(heap, 0);
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let text = scope.handle(Object::to_string(vm, heap, state, input)?);
-        let Some(dense) = text.get(heap).get_as::<DenseString>(heap) else {
+        let Some(dense) = text.get(heap).cast::<DenseString>(heap) else {
             return Ok(heap.known().null.get(heap).erase());
         };
         let text = dense.to_rust_string(heap);

@@ -119,15 +119,15 @@ impl NumberDictionary {
         }
     }
 
-    fn key_slot(&self, entry: usize) -> &GcSlot<Dynamic> {
+    pub fn key_slot(&self, entry: usize) -> &GcSlot<Dynamic> {
         &self.entries.at(entry).key
     }
 
-    fn value_slot(&self, entry: usize) -> &GcSlot<Dynamic> {
+    pub fn value_slot(&self, entry: usize) -> &GcSlot<Dynamic> {
         &self.entries.at(entry).value
     }
 
-    fn details_slot(&self, entry: usize) -> &GcSlot<Dynamic> {
+    pub fn details_slot(&self, entry: usize) -> &GcSlot<Dynamic> {
         &self.entries.at(entry).details
     }
 
@@ -237,35 +237,6 @@ impl NumberDictionary {
         self.value_slot(entry).set(heap, self, value);
         self.details_slot(entry)
             .set(heap, self, Smi::new(details.bits() as i64).into_value());
-    }
-
-    pub fn clone_shallow<'s>(
-        heap: &mut Heap,
-        scope: &'s HandleScope<'_>,
-        original: &Handle<'s, NumberDictionary>,
-    ) -> Handle<'s, NumberDictionary> {
-        let source = scope.handle(original.get(heap));
-        let capacity = source.get(heap).capacity();
-        let clone = heap.alloc_handle(scope, NumberDictionaryInit { capacity });
-        let target = clone.get(heap);
-        let src = source.get(heap);
-        target.nof.set_smi(Smi::new(src.nof() as i64));
-        target.nod.set_smi(Smi::new(src.nod() as i64));
-        target.flags.set_smi(src.flags.to_smi_unchecked());
-        for entry in 0..capacity {
-            target
-                .key_slot(entry)
-                .set(heap, target, src.key_slot(entry).get(heap));
-            target
-                .value_slot(entry)
-                .set(heap, target, src.value_at(heap, entry));
-            target.details_slot(entry).set(
-                heap,
-                target,
-                Smi::new(src.details_at(heap, entry).bits() as i64).into_value(),
-            );
-        }
-        clone
     }
 
     fn rehash_into(&self, heap: &Heap, new: HeapRef<'_, NumberDictionary>) {

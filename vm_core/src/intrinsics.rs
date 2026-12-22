@@ -15,7 +15,7 @@ use crate::{
 
 fn array_length_get<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> Result<Value<'h>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(object) = call.receiver.get(heap).get_as::<Object>(heap) else {
+    let Some(object) = call.receiver.get(heap).cast::<Object>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
     if !object.is_array_exotic(heap) {
@@ -31,7 +31,7 @@ fn array_length_set<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> Res
     state.handle_scope(|scope| {
         let holder = call.receiver;
         let value = args.get(heap, 0);
-        let Some(obj) = holder.get(heap).get_as::<Object>(heap) else {
+        let Some(obj) = holder.get(heap).cast::<Object>(heap) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         if !obj.is_array_exotic(heap) {
@@ -189,7 +189,7 @@ impl Runtime for VmCore {
                 .descriptors()
                 .iter()
                 .find(|d| d.name(heap) == name.get(heap))
-                .and_then(|d| d.value.get(heap).get_as::<AccessorInfo>(heap))
+                .and_then(|d| d.value.get(heap).cast::<AccessorInfo>(heap))
             {
                 info.set_natives(heap, Some(getter), Some(setter));
             }

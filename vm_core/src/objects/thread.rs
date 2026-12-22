@@ -1,6 +1,6 @@
 use crate::{
-    Alloc, Dynamic, GcInit, GcSlot, Heap, Object, RefMode, RefTypes, RuntimeId, Smi, Value,
-    gc_object,
+    Alloc, Dynamic, GcInit, GcSlot, Heap, Object, RefMode, RefTypes, RuntimeId, Smi, ThreadId,
+    Value, gc_object,
 };
 use core::sync::atomic::{AtomicU16, Ordering};
 
@@ -55,7 +55,7 @@ impl ThreadStatus {
 pub struct ThreadObject {
     pub base: Object,
     /// Stable guest id; also the VM thread-state key.
-    pub tid: Smi,
+    pub tid: ThreadId,
     /// Platform or virtual.
     pub kind: Smi,
     pub target: GcSlot<Dynamic>,
@@ -72,7 +72,7 @@ pub struct ThreadObjectInit<M: RefTypes> {
     pub target: M::Ref<Dynamic>,
     pub name: M::Ref<Dynamic>,
     pub state: ThreadStatus,
-    pub tid: i64,
+    pub tid: ThreadId,
 }
 
 impl ThreadObject {
@@ -84,8 +84,8 @@ impl ThreadObject {
         self.name.get(heap)
     }
 
-    pub fn tid(&self, _heap: &Heap) -> i64 {
-        self.tid.value()
+    pub fn tid(&self) -> ThreadId {
+        self.tid
     }
 
     pub fn kind(&self, _heap: &Heap) -> ThreadKind {
@@ -151,7 +151,7 @@ impl<M: RefTypes> GcInit<M> for ThreadObjectInit<M> {
         let map = heap.known().thread_object_map.get(heap);
         let empty = heap.known().empty_fixed_array.get(heap);
         dst.base.init_fields::<YOUNG>(heap, map, empty, empty, 0);
-        dst.tid = Smi::new(self.tid);
+        dst.tid = self.tid;
         dst.kind = Smi::new(self.kind as i64);
         dst.target
             .write_init::<YOUNG>(heap, &*dst, M::get(self.target, heap));

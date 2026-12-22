@@ -133,7 +133,7 @@ pub fn op_test_type(frame: Frame) {
     } else if kind == TestTypeKind::String as usize {
         StringRef::try_from(heap, value).is_some()
     } else if kind == TestTypeKind::Number as usize {
-        Smi::decode(value.raw()).is_some() || value.get_as::<Float>(heap).is_some()
+        Smi::decode(value.raw()).is_some() || value.cast::<Float>(heap).is_some()
     } else if kind == TestTypeKind::Boolean as usize {
         value == roots.true_object.get_value(heap) || value == roots.false_object.get_value(heap)
     } else if kind == TestTypeKind::Null as usize {
@@ -1518,9 +1518,7 @@ pub fn op_switch_int(frame: Frame) {
     let value = frame.regs().get(frame.signed::<0>(), heap);
     let table_idx = frame.unsigned::<1>();
     let switch_table = frame.ctx().constants_ref(heap).at(heap, table_idx);
-    let switch_table = switch_table
-        .get_as::<FixedArray>(heap)
-        .expect("switch table");
+    let switch_table = switch_table.cast::<FixedArray>(heap).expect("switch table");
     let last = switch_table.len() - 1;
     let default = Smi::decode(switch_table.at(heap, last).raw())
         .expect("switch default")
@@ -1560,12 +1558,12 @@ pub fn op_switch_atom(frame: Frame) {
     let table_idx = frame.unsigned::<1>();
     let switch_table = frame.ctx().constants_ref(heap).at(heap, table_idx);
     let switch_table = switch_table
-        .get_as::<FixedArray>(heap)
+        .cast::<FixedArray>(heap)
         .expect("atom switch table");
     let header = Smi::decode(switch_table.at(heap, 0).raw())
         .expect("atom switch header")
         .value();
-    let atom = value.get_as::<Atom>(heap);
+    let atom = value.cast::<Atom>(heap);
     let offset = if header < 0 {
         let count = Smi::decode(switch_table.at(heap, 1).raw())
             .expect("atom switch count")
@@ -2048,7 +2046,7 @@ pub fn op_push_context(frame: Frame) {
     let header = frame.regs().frame_header();
     let old = header.context(heap).erase();
     frame.regs().set(r, old);
-    let Some(new_ctx) = frame.acc().get_as::<ContextObject>(heap) else {
+    let Some(new_ctx) = frame.acc().cast::<ContextObject>(heap) else {
         let _ = frame.ctx().throw(VmError::InvalidOperandType);
         tail!(throw_dispatch)
     };
@@ -2060,7 +2058,7 @@ pub fn op_push_context(frame: Frame) {
 pub fn op_pop_context(frame: Frame) {
     let r = frame.signed::<0>();
     let heap = frame.ctx().heap();
-    let Some(context) = frame.regs().get(r, heap).get_as::<ContextObject>(heap) else {
+    let Some(context) = frame.regs().get(r, heap).cast::<ContextObject>(heap) else {
         let _ = frame.ctx().throw(VmError::InvalidOperandType);
         tail!(throw_dispatch)
     };

@@ -923,7 +923,7 @@ impl Proxy {
                 },
             )?);
             if StringRef::try_from(heap, value.get(heap)).is_none()
-                && value.get(heap).get_as::<Symbol>(heap).is_none()
+                && value.get(heap).cast::<Symbol>(heap).is_none()
             {
                 bail!(heap, state, VmError::ProxyOwnKeysInvalidKey);
             }

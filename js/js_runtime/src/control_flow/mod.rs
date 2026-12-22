@@ -453,7 +453,7 @@ fn dynamic_lookup_frame<'s>(
     let Some(context) = state.current_context(heap) else {
         unreachable!("no active frame");
     };
-    let Some(mut context) = context.get_as::<ContextObject>(heap) else {
+    let Some(mut context) = context.cast::<ContextObject>(heap) else {
         unreachable!("frame context is not a context");
     };
     loop {
@@ -581,10 +581,10 @@ fn set_function_name<'a>(
             2 => b"set ".iter().map(|&b| b as u16).collect(),
             _ => Vec::new(),
         };
-        if let Some(symbol) = key.get(heap).get_as::<Symbol>(heap) {
+        if let Some(symbol) = key.get(heap).cast::<Symbol>(heap) {
             units.push('[' as u16);
             let description = scope.handle(symbol.as_ref().description(heap));
-            if let Some(description) = description.get(heap).get_as::<DenseString>(heap) {
+            if let Some(description) = description.get(heap).cast::<DenseString>(heap) {
                 description.as_ref().data(heap).write_units(&mut units);
             }
             units.push(']' as u16);
@@ -592,7 +592,7 @@ fn set_function_name<'a>(
             let text = scope.handle(Convert::to_string(vm, heap, state, &scope, key)?);
             let text = text
                 .get(heap)
-                .get_as::<DenseString>(heap)
+                .cast::<DenseString>(heap)
                 .expect("ToString yields a string");
             text.as_ref().data(heap).write_units(&mut units);
         }
@@ -1033,7 +1033,7 @@ fn store_dynamic_name<'a>(
         let Some(context) = state.current_context(heap) else {
             unreachable!("no active frame");
         };
-        let Some(mut context) = context.get_as::<ContextObject>(heap) else {
+        let Some(mut context) = context.cast::<ContextObject>(heap) else {
             unreachable!("frame context is not a context");
         };
         let target = loop {
@@ -1148,7 +1148,7 @@ fn resolve_direct_eval<'a>(
     let source = args.get_handle(heap, 1);
     let Some(text) = source
         .get(heap)
-        .get_as::<DenseString>(heap)
+        .cast::<DenseString>(heap)
         .map(|s| s.to_rust_string(heap))
     else {
         return Ok(callee.get(heap));
@@ -1205,7 +1205,7 @@ fn validate_eval_binding<'s>(
     let Some(context) = state.current_context(heap) else {
         unreachable!("no active frame");
     };
-    let Some(mut context) = context.get_as::<ContextObject>(heap) else {
+    let Some(mut context) = context.cast::<ContextObject>(heap) else {
         unreachable!("frame context is not a context");
     };
     loop {

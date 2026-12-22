@@ -125,7 +125,7 @@ impl<'a> HostCtx<'a> {
         new_target: Option<Handle<'_, Dynamic>>,
     ) -> Result<Value<'h>> {
         state.handle_scope(|scope| {
-            let Some(function) = bound.get(heap).get_as::<Object>(heap) else {
+            let Some(function) = bound.get(heap).cast::<Object>(heap) else {
                 bail!(heap, state, VmError::NotCallable);
             };
             let slots = function.slots(heap);
@@ -133,7 +133,7 @@ impl<'a> HostCtx<'a> {
             let bound_this = scope.handle(slots.at(heap, 1));
             let bound_args = scope.handle(slots.at(heap, 2));
             let mut combined: Vec<Handle<'_, Dynamic>> = Vec::new();
-            if let Some(arguments) = bound_args.get(heap).get_as::<Object>(heap) {
+            if let Some(arguments) = bound_args.get(heap).cast::<Object>(heap) {
                 for index in 0..arguments.length() {
                     if let Some(argument) = arguments.element_value(heap, index) {
                         combined.push(scope.handle(argument));

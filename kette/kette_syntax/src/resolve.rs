@@ -786,6 +786,33 @@ impl<'a> Resolver<'a> {
                     self.pop_scope();
                 }
             }
+            Expr::Receive(expr) => {
+                for arm in expr.arms() {
+                    let scope = self.push_scope(
+                        ScopeKind::Function { owns_self: false },
+                        arm.syntax().text_range().start,
+                    );
+                    self.node_scopes[arm.syntax().id().0 as usize] = Some(scope);
+                    if let Some(pattern) = arm.pattern() {
+                        self.declare_pattern(scope, pattern, BindingKind::Let);
+                    }
+                    if let Some(guard) = arm.guard() {
+                        self.collect_expr(guard, false);
+                    }
+                    if let Some(body) = arm.body() {
+                        self.collect_expr(body, false);
+                    }
+                    self.pop_scope();
+                }
+                if let Some(after) = expr.after() {
+                    if let Some(timeout) = after.timeout() {
+                        self.collect_expr(timeout, false);
+                    }
+                    if let Some(body) = after.body() {
+                        self.collect_expr(body, false);
+                    }
+                }
+            }
             Expr::Throw(expr) => {
                 if let Some(value) = expr.value() {
                     self.collect_expr(value, false);
@@ -1107,6 +1134,28 @@ impl<'a> Resolver<'a> {
                     }
                     if let Some(body) = arm.body() {
                         self.resolve_expr(body, arm_scope);
+                    }
+                }
+            }
+            Expr::Receive(expr) => {
+                for arm in expr.arms() {
+                    let arm_scope = self.scope_of_node(arm.syntax().id());
+                    if let Some(pattern) = arm.pattern() {
+                        self.resolve_pattern_types(pattern, scope);
+                    }
+                    if let Some(guard) = arm.guard() {
+                        self.resolve_expr(guard, arm_scope);
+                    }
+                    if let Some(body) = arm.body() {
+                        self.resolve_expr(body, arm_scope);
+                    }
+                }
+                if let Some(after) = expr.after() {
+                    if let Some(timeout) = after.timeout() {
+                        self.resolve_expr(timeout, scope);
+                    }
+                    if let Some(body) = after.body() {
+                        self.resolve_expr(body, scope);
                     }
                 }
             }

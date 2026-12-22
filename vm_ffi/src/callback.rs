@@ -99,7 +99,7 @@ impl FfiState {
         let result = info.result(heap).ok_or(FfiError::NotAFunction(info.id()))?;
         let callback = guest
             .get(heap)
-            .get_as::<Object>(heap)
+            .cast::<Object>(heap)
             .ok_or(FfiError::NotCallable)?;
         if callback.map(heap).kind().is_bound() {
             return Err(FfiError::InvalidArgument(

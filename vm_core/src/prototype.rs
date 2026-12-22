@@ -131,7 +131,7 @@ impl Prototype {
                 continue;
             }
             visited.push(id);
-            if let Some(pairs) = word.get_as::<FixedArray>(heap) {
+            if let Some(pairs) = word.cast::<FixedArray>(heap) {
                 let mut i = 1;
                 while i < pairs.len() {
                     stack.push(pairs.at(heap, i));
@@ -152,7 +152,7 @@ impl Prototype {
             if is_nullish_or_hole(heap, word) {
                 return true;
             }
-            if let Some(pairs) = word.get_as::<FixedArray>(heap) {
+            if let Some(pairs) = word.cast::<FixedArray>(heap) {
                 let mut i = 1;
                 while i < pairs.len() {
                     if !check(heap, pairs.at(heap, i), depth - 1) {
@@ -162,7 +162,7 @@ impl Prototype {
                 }
                 return true;
             }
-            let Some(obj) = word.get_as::<Object>(heap) else {
+            let Some(obj) = word.cast::<Object>(heap) else {
                 return false;
             };
             let map = obj.map(heap);
@@ -229,7 +229,7 @@ fn trackable_prototype<'h>(heap: &'h Heap, word: Value<'h>) -> Option<HeapRef<'h
     if is_nullish_or_hole(heap, word) {
         return None;
     }
-    let obj = word.get_as::<Object>(heap)?;
+    let obj = word.cast::<Object>(heap)?;
     obj.map(heap).kind().is_receiver().then_some(obj)
 }
 
@@ -313,7 +313,7 @@ fn collect_parent_maps<'s>(
     };
     let proto = map.prototype.get_acquire(heap);
     if map.is_multi_parent() {
-        let Some(pairs) = proto.get_as::<FixedArray>(heap) else {
+        let Some(pairs) = proto.cast::<FixedArray>(heap) else {
             return false;
         };
         let mut i = 1;

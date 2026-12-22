@@ -439,7 +439,7 @@ impl InlineCache {
         let obj = scope.handle(
             receiver
                 .get(heap)
-                .get_as::<Object>(heap)
+                .cast::<Object>(heap)
                 .expect("transition receiver is a Object"),
         );
         Transition::apply(
@@ -559,7 +559,7 @@ impl InlineCache {
             return;
         };
         let map = scope.handle(any.map(heap));
-        let handler = if let Some(s) = recv.get_as::<DenseString>(heap) {
+        let handler = if let Some(s) = recv.cast::<DenseString>(heap) {
             if index < s.len() && s.code_unit(heap, index) > 0xFF {
                 return;
             }
@@ -657,7 +657,7 @@ impl InlineCache {
         receiver: Handle<'_, Dynamic>,
         grew: bool,
     ) {
-        let Some(obj) = receiver.get(heap).get_as::<Object>(heap) else {
+        let Some(obj) = receiver.get(heap).cast::<Object>(heap) else {
             return;
         };
         if !obj.is_array_exotic(heap) || !obj.map(heap).kind().is_dense_elements() {
@@ -690,7 +690,7 @@ impl InlineCache {
         if !handler.is_ptr() || handler.is_weak_ptr() {
             return None;
         }
-        let dh = handler.as_strong()?.get_as::<DataHandler>(heap)?;
+        let dh = handler.as_strong()?.cast::<DataHandler>(heap)?;
         if !dh.is_cell_valid(heap) {
             return None;
         }
@@ -703,7 +703,7 @@ impl InlineCache {
         if kind != expected {
             return None;
         }
-        let holder = dh.data(heap, 0).as_strong()?.get_as::<Object>(heap)?;
+        let holder = dh.data(heap, 0).as_strong()?.cast::<Object>(heap)?;
         Some(holder.slot(heap, offset as usize).get(heap))
     }
 
@@ -751,7 +751,7 @@ impl InlineCache {
         if !snap.state.is_weak_ptr() {
             return None;
         }
-        let dh = snap.handler.as_strong()?.get_as::<DataHandler>(heap)?;
+        let dh = snap.handler.as_strong()?.cast::<DataHandler>(heap)?;
         match apply_data_handler(heap, dh) {
             LoadProbe::Value(v) | LoadProbe::Getter(v) => Some(v),
             _ => None,
@@ -841,7 +841,7 @@ fn try_store_transition<'h>(
     if !handler.is_weak_ptr() {
         return None;
     }
-    let target = handler.as_strong()?.get_as::<Map>(heap)?;
+    let target = handler.as_strong()?.cast::<Map>(heap)?;
     let (kind, keyed_name) = match op {
         StoreOp::Named(kind) => (kind, None),
         StoreOp::Keyed { kind, name } => (kind, Some(name)),
@@ -939,12 +939,12 @@ fn probe_store_cold<'h>(
     if handler.is_weak_ptr() {
         return handler
             .as_strong()
-            .and_then(|s| s.get_as::<AccessorPair>(heap))
+            .and_then(|s| s.cast::<AccessorPair>(heap))
             .map_or(StoreProbe::Miss, |pair| setter_probe(heap, pair, mode));
     }
     let Some(dh) = handler
         .as_strong()
-        .and_then(|v| v.get_as::<DataHandler>(heap))
+        .and_then(|v| v.cast::<DataHandler>(heap))
     else {
         return StoreProbe::Miss;
     };
@@ -955,7 +955,7 @@ fn probe_store_cold<'h>(
         Some((HandlerKind::Setter, _)) => dh
             .data(heap, 0)
             .as_strong()
-            .and_then(|v| v.get_as::<AccessorPair>(heap))
+            .and_then(|v| v.cast::<AccessorPair>(heap))
             .map_or(StoreProbe::Miss, |pair| setter_probe(heap, pair, mode)),
         Some((HandlerKind::NativeSetter, payload)) => {
             dh.data(heap, 0)
@@ -1007,14 +1007,14 @@ fn apply_data_handler<'h>(heap: &'h Heap, dh: HeapRef<'h, DataHandler>) -> LoadP
         HandlerKind::Field => dh
             .data(heap, 0)
             .as_strong()
-            .and_then(|v| v.get_as::<Object>(heap))
+            .and_then(|v| v.cast::<Object>(heap))
             .map_or(LoadProbe::Miss, |holder| {
                 LoadProbe::Value(holder.slot(heap, payload as usize).get(heap))
             }),
         HandlerKind::Accessor => dh
             .data(heap, 0)
             .as_strong()
-            .and_then(|v| v.get_as::<AccessorPair>(heap))
+            .and_then(|v| v.cast::<AccessorPair>(heap))
             .map_or(LoadProbe::Miss, |pair| accessor_load_probe(heap, pair)),
         HandlerKind::NativeGetter => dh
             .data(heap, 0)
@@ -1023,13 +1023,13 @@ fn apply_data_handler<'h>(heap: &'h Heap, dh: HeapRef<'h, DataHandler>) -> LoadP
         HandlerKind::Parent => dh
             .data(heap, 0)
             .as_strong()
-            .and_then(|v| v.get_as::<Object>(heap))
+            .and_then(|v| v.cast::<Object>(heap))
             .and_then(|holder| {
                 holder
                     .map(heap)
                     .prototype
                     .get(heap)
-                    .get_as::<FixedArray>(heap)
+                    .cast::<FixedArray>(heap)
             })
             .map_or(LoadProbe::Miss, |pairs| {
                 LoadProbe::Value(pairs.at(heap, payload as usize))
@@ -1065,12 +1065,12 @@ fn apply_load_handler<'h>(
     if handler.is_weak_ptr() {
         return handler
             .as_strong()
-            .and_then(|v| v.get_as::<AccessorPair>(heap))
+            .and_then(|v| v.cast::<AccessorPair>(heap))
             .map_or(LoadProbe::Miss, |pair| accessor_load_probe(heap, pair));
     }
     let Some(dh) = handler
         .as_strong()
-        .and_then(|v| v.get_as::<DataHandler>(heap))
+        .and_then(|v| v.cast::<DataHandler>(heap))
     else {
         return LoadProbe::Miss;
     };
@@ -1143,7 +1143,7 @@ fn update_site(
             if strong == heap.known().megamorphic_symbol.get(heap) {
                 return;
             }
-            if let Some(pairs) = strong.get_as::<WeakFixedArray>(heap) {
+            if let Some(pairs) = strong.cast::<WeakFixedArray>(heap) {
                 let pairs = scope.handle(pairs);
                 let pairs_t = pairs.get(heap);
                 let (mut found, mut live, mut i) = (false, 0usize, 0usize);

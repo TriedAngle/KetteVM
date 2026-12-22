@@ -365,7 +365,7 @@ impl WellKnown {
         let the_hole_map = heap.alloc_handle(
             &scope,
             MapInit::object(
-                MapKind::ODDBALL,
+                MapKind::ODDBALL.union(MapKind::BY_REF),
                 &[],
                 scope.handle(Smi::new(0).into_value()),
             ),
@@ -375,7 +375,7 @@ impl WellKnown {
         let null_map = heap.alloc_handle(
             &scope,
             MapInit::object(
-                MapKind::ODDBALL,
+                MapKind::ODDBALL.union(MapKind::BY_REF),
                 &[],
                 scope.handle(Smi::new(0).into_value()),
             ),
@@ -414,11 +414,13 @@ impl WellKnown {
         // builtin maps: every allocation init path looks these up, so they must
         // exist before any other object is created (incl. interned strings)
         let smi_map = alloc_map::<Object>(heap, &scope, MapKind::OBJECT);
-        let float_map = alloc_map::<Float>(heap, &scope, MapKind::NONE);
+        let float_map = alloc_map::<Float>(heap, &scope, MapKind::BY_REF);
         let thread_object_map = alloc_map::<ThreadObject>(
             heap,
             &scope,
-            MapKind::OBJECT_SUBTYPE.union(MapKind::EXTENDABLE),
+            MapKind::OBJECT_SUBTYPE
+                .union(MapKind::EXTENDABLE)
+                .union(MapKind::BY_REF),
         );
         known
             .thread_object_map
@@ -426,7 +428,9 @@ impl WellKnown {
         let atomic_i64_map = alloc_map::<AtomicI64Object>(
             heap,
             &scope,
-            MapKind::RECEIVER.with_elements(ElementsKind::None),
+            MapKind::RECEIVER
+                .with_elements(ElementsKind::None)
+                .union(MapKind::BY_REF),
         );
         known.atomic_i64_map.init_value(atomic_i64_map.get(heap));
         let atomic_ref_map = alloc_map::<AtomicRefObject>(
@@ -437,20 +441,22 @@ impl WellKnown {
         known.atomic_ref_map.init_value(atomic_ref_map.get(heap));
         let byte_array_map = alloc_map::<FixedByteArray>(heap, &scope, MapKind::NONE);
         let code_map = alloc_map::<Code>(heap, &scope, MapKind::NONE);
-        let dense_latin1_string_map = alloc_map::<DenseString>(heap, &scope, MapKind::LATIN1);
-        let dense_utf16_string_map = alloc_map::<DenseString>(heap, &scope, MapKind::NONE);
-        let utf8_string_map = alloc_map::<Utf8String>(heap, &scope, MapKind::UTF8);
+        let dense_latin1_string_map =
+            alloc_map::<DenseString>(heap, &scope, MapKind::LATIN1.union(MapKind::BY_REF));
+        let dense_utf16_string_map = alloc_map::<DenseString>(heap, &scope, MapKind::BY_REF);
+        let utf8_string_map =
+            alloc_map::<Utf8String>(heap, &scope, MapKind::UTF8.union(MapKind::BY_REF));
         let external_latin1_string_map = alloc_map::<ExternalString>(heap, &scope, MapKind::LATIN1);
         let external_utf16_string_map = alloc_map::<ExternalString>(heap, &scope, MapKind::NONE);
         let external_utf8_string_map = alloc_map::<ExternalString>(heap, &scope, MapKind::UTF8);
-        let symbol_map = alloc_map::<Symbol>(heap, &scope, MapKind::NONE);
-        let atom_map = alloc_map::<Atom>(heap, &scope, MapKind::NONE);
+        let symbol_map = alloc_map::<Symbol>(heap, &scope, MapKind::BY_REF);
+        let atom_map = alloc_map::<Atom>(heap, &scope, MapKind::BY_REF);
         let accessor_pair_map = alloc_map::<AccessorPair>(heap, &scope, MapKind::NONE);
         let accessor_info_map = alloc_map::<AccessorInfo>(heap, &scope, MapKind::NONE);
-        let callable_map = alloc_map::<CallableInfoObject>(heap, &scope, MapKind::NONE);
-        let handler_table_map = alloc_map::<HandlerTable>(heap, &scope, MapKind::NONE);
+        let callable_map = alloc_map::<CallableInfoObject>(heap, &scope, MapKind::BY_REF);
+        let handler_table_map = alloc_map::<HandlerTable>(heap, &scope, MapKind::BY_REF);
         let context_map = alloc_map::<ContextObject>(heap, &scope, MapKind::NONE);
-        let scope_info_map = alloc_map::<ScopeInfo>(heap, &scope, MapKind::NONE);
+        let scope_info_map = alloc_map::<ScopeInfo>(heap, &scope, MapKind::BY_REF);
         let script_context_table_map = alloc_map::<ScriptContextTable>(heap, &scope, MapKind::NONE);
         let name_index_table_map = alloc_map::<NameToIndexHashTable>(heap, &scope, MapKind::NONE);
         let feedback_vector_map = alloc_map::<FeedbackVector>(heap, &scope, MapKind::NONE);
@@ -593,8 +599,18 @@ impl WellKnown {
             .init_value(empty_slots.get(heap));
         known.atom_registry.init_value(empty_slots.get(heap));
         let object_prototype = alloc_object(heap, &scope, object_prototype_map);
-        let undefined_map = alloc_parent_map(heap, &scope, MapKind::ODDBALL, object_prototype);
-        let boolean_map = alloc_parent_map(heap, &scope, MapKind::ODDBALL, object_prototype);
+        let undefined_map = alloc_parent_map(
+            heap,
+            &scope,
+            MapKind::ODDBALL.union(MapKind::BY_REF),
+            object_prototype,
+        );
+        let boolean_map = alloc_parent_map(
+            heap,
+            &scope,
+            MapKind::ODDBALL.union(MapKind::BY_REF),
+            object_prototype,
+        );
         let undefined = alloc_object(heap, &scope, undefined_map);
         let false_object = alloc_object(heap, &scope, boolean_map);
         let true_object = alloc_object(heap, &scope, boolean_map);

@@ -1076,7 +1076,7 @@ pub fn slow_named_native_getter(frame: Frame) {
         let heap = frame.ctx().heap_mut();
         let Some(index) = accessor
             .get(heap)
-            .get_as::<AccessorInfo>(heap)
+            .cast::<AccessorInfo>(heap)
             .and_then(|info| info.getter())
         else {
             return Ok(heap.known().undefined.get(heap).erase());
@@ -1575,7 +1575,7 @@ fn define_descriptor<'s>(
     if flags & PropertyFlags::Accessor.bits() != 0 {
         let pair = value
             .get(heap)
-            .get_as::<AccessorPair>(heap)
+            .cast::<AccessorPair>(heap)
             .expect("accessor descriptor holds a pair");
         PartialDescriptor {
             value: None,

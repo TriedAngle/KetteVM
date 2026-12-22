@@ -29,7 +29,7 @@ pub struct CValueInit<M: RefTypes> {
 }
 
 /// Typed view over external or VM-backed C memory (`address` is absolute).
-#[gc_object(crate = vm_core, base = base, custom_callable)]
+#[gc_object(base = base, custom_callable)]
 pub struct CValue {
     pub base: Object,
 
@@ -159,7 +159,7 @@ pub struct ForeignLibraryInit<M: RefTypes> {
     pub path: M::Ref<DenseString>,
 }
 
-#[gc_object(crate = vm_core)]
+#[gc_object]
 pub struct ForeignLibrary {
     pub header: Header,
     pub handle: GcSlot<CValue>,
@@ -220,7 +220,7 @@ pub struct TypeInfoInit<M: RefTypes> {
     pub cif: usize,
 }
 
-#[gc_object(crate = vm_core)]
+#[gc_object]
 pub struct TypeInfo {
     pub header: Header,
     pub kind: Smi,
@@ -259,11 +259,8 @@ impl<'a> Iterator for TypeFields<'a> {
                 return None;
             }
             self.index = index + 3;
-            let name = fields.at(self.heap, index).get_as::<DenseString>(self.heap);
-            if let Some(ty) = fields
-                .at(self.heap, index + 1)
-                .get_as::<TypeInfo>(self.heap)
-            {
+            let name = fields.at(self.heap, index).cast::<DenseString>(self.heap);
+            if let Some(ty) = fields.at(self.heap, index + 1).cast::<TypeInfo>(self.heap) {
                 return Some((name, ty));
             }
         }
@@ -362,12 +359,12 @@ impl TypeInfo {
         while index + 2 < fields.len() {
             let matches = fields
                 .at(heap, index)
-                .get_as::<DenseString>(heap)
+                .cast::<DenseString>(heap)
                 .is_some_and(|field| name_matches(&field, heap, name));
             if matches {
                 let ty = fields
                     .at(heap, index + 1)
-                    .get_as::<TypeInfo>(heap)
+                    .cast::<TypeInfo>(heap)
                     .expect("field type slot");
                 let offset = fields.at(heap, index + 2).to_i64().unwrap_or(0) as usize;
                 return Some((ty, offset));

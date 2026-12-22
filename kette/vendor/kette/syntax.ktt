@@ -13,7 +13,7 @@ let KINDS = [
     :LBrace, :RBrace, :LBracket, :RBracket, :Comma, :Period, :DotDot, :DotDotEq, :Colon,
     :Semicolon, :Star, :Assign, :Pipe, :And, :Or, :EqEq, :NotEq, :Lt, :Gt,
     :LtEq, :GtEq, :Plus, :Minus, :Slash, :Percent, :Bang, :LtLt, :GtGt,
-    :LtLtLt, :GtGtGt, :AmpAmpAmp, :PipePipePipe, :CaretCaretCaret,
+    :LtLtLt, :GtGtGt, :AmpAmpAmp, :PipePipePipe, :Caret, :CaretCaretCaret,
     :TildeTildeTilde, :LtGt, :PipeGt,
     :Let, :If, :Else, :While, :For, :In, :SelfKw, :Null, :True,
     :False, :Return, :Break, :Continue, :As, :SelfContext, :Try, :Catch, :Throw,
@@ -25,7 +25,7 @@ let KINDS = [
     :Array, :PatternName, :PatternArray, :Get, :Index, :Send, :Call,
     :AssignExpr, :Unary, :Binary, :ReturnStmt, :BreakStmt, :ContinueStmt, :ThrowExpr,
     :TryExpr, :IfExpr, :WhileExpr, :ForExpr, :Paren, :Atom, :ErrorNode, :PatternAlias,
-    :MatchExpr, :MatchArm, :PatternLiteral, :PatternWildcard,
+    :MatchExpr, :MatchArm, :ReceiveExpr, :ReceiveAfter, :PatternLiteral, :PatternWildcard,
     :PatternObject, :PatternField, :PatternType, :PatternOr, :PatternValue,
     :PatternAtom, :AtomLiteral,
     :BitString, :BitStringSegment, :PatternBitString, :PatternBitStringSegment,
@@ -61,7 +61,7 @@ let isOperator = match |kind| {
     | :LtLt | :GtGt | :FatArrow | :Plus | :Minus | :Star | :Slash
     | :Percent | :Assign | :PlusEq | :MinusEq | :StarEq | :SlashEq
     | :PercentEq | :AndEq | :OrEq | :LtLtEq | :GtGtEq | :Bang | :Pipe
-    | :Ellipsis => true
+    | :Ellipsis | :Caret => true
     _ => false
 }
 

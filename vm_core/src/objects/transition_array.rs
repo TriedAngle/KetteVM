@@ -44,7 +44,7 @@ impl<'a> TransitionArray<'a> {
         self.array
             .element_slot(Self::HEADER + 2 * i + 1)
             .get_strong(heap)
-            .and_then(|target| target.get_as::<Map>(heap))
+            .and_then(|target| target.cast::<Map>(heap))
     }
 
     fn set_count(self, heap: &Heap, count: usize) {

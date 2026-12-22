@@ -30,7 +30,7 @@ fn string_constructor<'a>(
             heap.known().strings.empty.get_handle(heap, &scope).erase()
         };
         if call.new_target.is_none()
-            && let Some(sym) = arg.get(heap).get_as::<Symbol>(heap)
+            && let Some(sym) = arg.get(heap).cast::<Symbol>(heap)
         {
             let sym = scope.handle(sym);
             return Ok(descriptive_string(heap, &scope, sym).get(heap).erase());

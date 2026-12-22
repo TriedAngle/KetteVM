@@ -575,13 +575,25 @@ impl<'h> Value<'h> {
     }
 
     #[inline(always)]
-    pub fn get_as<T: GcObject>(self, heap: &Heap) -> Option<HeapRef<'h, T>> {
+    pub fn cast<T: GcObject>(self, heap: &Heap) -> Option<HeapRef<'h, T>> {
         self.as_heap_object()?.cast::<T>(heap)
+    }
+
+    /// # Safety
+    /// Caller guarantees `self` is a strong heap pointer whose runtime layout is valid for `T`.
+    #[inline(always)]
+    pub unsafe fn cast_unchecked<T: GcObject>(self) -> HeapRef<'h, T> {
+        debug_assert!(
+            self.raw.is_strong_ptr(),
+            "cast_unchecked on non-strong pointer"
+        );
+        let ptr = unsafe { NonNull::new_unchecked(self.raw.raw_addr() as *mut T) };
+        unsafe { HeapRef::from_non_null(ptr) }
     }
 
     #[inline(always)]
     pub fn as_object(self, heap: &Heap) -> Option<HeapRef<'h, Object>> {
-        self.get_as::<Object>(heap)
+        self.cast::<Object>(heap)
     }
 
     #[inline(always)]
@@ -749,8 +761,15 @@ impl<'h> Name<'h> {
     }
 
     #[inline(always)]
-    pub fn get_as<T: GcObject>(self, heap: &Heap) -> Option<HeapRef<'h, T>> {
-        self.erase().get_as::<T>(heap)
+    pub fn cast<T: GcObject>(self, heap: &Heap) -> Option<HeapRef<'h, T>> {
+        self.erase().cast::<T>(heap)
+    }
+
+    /// # Safety
+    /// Caller guarantees `self` is a strong heap pointer whose runtime layout is valid for `T`.
+    #[inline(always)]
+    pub unsafe fn cast_unchecked<T: GcObject>(self) -> HeapRef<'h, T> {
+        unsafe { self.erase().cast_unchecked::<T>() }
     }
 
     #[inline(always)]
@@ -975,7 +994,7 @@ pub trait StrongPayload: GcType {
     const IS_PTR_ONLY: bool = false;
 }
 
-/// Types allowed in strong roots (`Handle`, `AtomicHandle`). Not implemented
+/// Types allowed in strong roots (`Handle`, `GlobalHandle`). Not implemented
 /// for `MaybeWeak<T>` or `Option<T>`.
 pub trait Rootable: GcType {}
 

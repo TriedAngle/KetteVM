@@ -35,13 +35,13 @@ impl Compare {
     }
 
     pub fn strict_equal<'h>(heap: &'h Heap, x: Value<'h>, y: Value<'h>) -> bool {
-        let x_num = x.is_smi() || x.get_as::<Float>(heap).is_some();
-        let y_num = y.is_smi() || y.get_as::<Float>(heap).is_some();
+        let x_num = x.is_smi() || x.cast::<Float>(heap).is_some();
+        let y_num = y.is_smi() || y.cast::<Float>(heap).is_some();
         if x_num || y_num {
             if !x_num || !y_num {
                 return false;
             }
-            let number_value = |v: Value<'_>| match v.get_as::<Float>(heap) {
+            let number_value = |v: Value<'_>| match v.cast::<Float>(heap) {
                 Some(f) => f.value,
                 None => v.to_i64().unwrap() as f64,
             };
@@ -74,7 +74,7 @@ impl Compare {
         let is_bool =
             |v: Value<'_>| v == known.true_object.get(heap) || v == known.false_object.get(heap);
         let is_str = |v: Value<'_>| StringRef::try_from(heap, v).is_some();
-        let is_number = |v: Value<'_>| v.is_smi() || v.get_as::<Float>(heap).is_some();
+        let is_number = |v: Value<'_>| v.is_smi() || v.cast::<Float>(heap).is_some();
         if is_number(x) && is_str(y) {
             return x.to_number(heap).unwrap() == y.to_number(heap).unwrap();
         }
@@ -155,8 +155,8 @@ impl Compare {
 
     /// ES SameValue (Object.is): NaN equals NaN, +0 != -0.
     pub fn same_value<'h>(heap: &'h Heap, x: Value<'h>, y: Value<'h>) -> bool {
-        let x_num = x.is_smi() || x.get_as::<Float>(heap).is_some();
-        let y_num = y.is_smi() || y.get_as::<Float>(heap).is_some();
+        let x_num = x.is_smi() || x.cast::<Float>(heap).is_some();
+        let y_num = y.is_smi() || y.cast::<Float>(heap).is_some();
         if x_num && y_num {
             let a = x.as_number(heap).unwrap();
             let b = y.as_number(heap).unwrap();

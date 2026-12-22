@@ -72,7 +72,7 @@ impl NameToIndexHashTable {
     }
 
     pub fn lookup(&self, heap: &Heap, name: Value<'_>) -> Option<usize> {
-        let name = name.get_as::<DenseString>(heap)?;
+        let name = name.cast::<DenseString>(heap)?;
         let index = self.slot(heap, name)?;
         Some(self.entry(index).index.to_smi_unchecked().value() as usize)
     }
@@ -312,7 +312,7 @@ fn read_global_lexical_site<'h>(
     let context = vector
         .read_site(heap, slot)
         .as_strong()?
-        .get_as::<ContextObject>(heap)?;
+        .cast::<ContextObject>(heap)?;
     let encoded = vector.read_site(heap, slot + 1).to_i64()?;
     if (encoded & 0xff) != GLOBAL_LEXICAL_TAG {
         return None;

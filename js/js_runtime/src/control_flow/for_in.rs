@@ -82,7 +82,7 @@ fn for_in_level_keys<'s>(
     let mut keys: Vec<Handle<'s, Dynamic>> = Vec::with_capacity(own.len());
     for key in own {
         let key = key.get(heap);
-        if key.get_as::<Symbol>(heap).is_some() {
+        if key.cast::<Symbol>(heap).is_some() {
             continue;
         }
         let interned = match Smi::decode(key.raw()) {
@@ -91,7 +91,7 @@ fn for_in_level_keys<'s>(
                 .intern_str(heap, scope, &smi.value().to_string()),
             None => {
                 let string = scope.handle(
-                    key.get_as::<DenseString>(heap)
+                    key.cast::<DenseString>(heap)
                         .expect("an own key is a string or a symbol"),
                 );
                 vm.interner().intern_value(heap, scope, &string)
@@ -126,7 +126,7 @@ pub fn for_in_next<'a>(
                 .get(heap)
                 .slots(heap)
                 .at(heap, FOR_IN_KEYS)
-                .get_as::<FixedArray>(heap)
+                .cast::<FixedArray>(heap)
                 .expect("for-in keys slot");
             let index = Smi::decode(
                 enumerator
@@ -157,7 +157,7 @@ pub fn for_in_next<'a>(
                 .get(heap)
                 .slots(heap)
                 .at(heap, FOR_IN_VISITED)
-                .get_as::<FixedArray>(heap)
+                .cast::<FixedArray>(heap)
                 .expect("for-in visited slot");
             let raw = key.get(heap).raw();
             if visited
@@ -176,7 +176,7 @@ pub fn for_in_next<'a>(
                 .get(heap)
                 .slots(heap)
                 .at(heap, FOR_IN_VISITED)
-                .get_as::<FixedArray>(heap)
+                .cast::<FixedArray>(heap)
                 .expect("for-in visited slot");
             let mut registered: Vec<Value<'_>> = previous
                 .as_slice()
@@ -232,11 +232,7 @@ fn for_in_next_level<'a>(
     if level.get(heap).is_primitive(heap) {
         return Ok(level.get(heap).primitive_prototype(heap));
     }
-    if level
-        .get(heap)
-        .get_as::<vm_core::ProxyObject>(heap)
-        .is_some()
-    {
+    if level.get(heap).cast::<vm_core::ProxyObject>(heap).is_some() {
         return state.handle_scope(|scope| {
             let proxy = scope
                 .cast::<vm_core::ProxyObject>(heap, level.get(heap))
@@ -255,5 +251,5 @@ fn for_in_next_level<'a>(
     if proto == known.the_hole.get(heap) || proto == known.null.get(heap) {
         return Ok(None);
     }
-    Ok(proto.get_as::<FixedArray>(heap).is_none().then_some(proto))
+    Ok(proto.cast::<FixedArray>(heap).is_none().then_some(proto))
 }

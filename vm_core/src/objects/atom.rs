@@ -36,13 +36,13 @@ impl Atom {
     ) -> Handle<'s, Atom> {
         let registry = heap.known().atom_registry.get(heap);
         for index in (0..registry.len()).step_by(2) {
-            let Some(existing) = registry.at(heap, index).get_as::<DenseString>(heap) else {
+            let Some(existing) = registry.at(heap, index).cast::<DenseString>(heap) else {
                 continue;
             };
             if existing.content_eq(heap, name.get(heap)) {
                 return registry
                     .at(heap, index + 1)
-                    .get_as::<Atom>(heap)
+                    .cast::<Atom>(heap)
                     .map(|atom| scope.handle(atom))
                     .expect("atom registry pair");
             }

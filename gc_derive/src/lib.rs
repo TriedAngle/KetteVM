@@ -14,6 +14,7 @@ struct GcObjectArgs {
     custom_visit: bool,
     hash: bool,
     custom_callable: bool,
+    clone: bool,
 }
 
 impl Parse for GcObjectArgs {
@@ -26,6 +27,7 @@ impl Parse for GcObjectArgs {
             custom_visit: false,
             hash: false,
             custom_callable: false,
+            clone: false,
         };
         while !input.is_empty() {
             if input.peek(Token![crate]) {
@@ -50,6 +52,7 @@ impl Parse for GcObjectArgs {
                     "custom_visit" => args.custom_visit = true,
                     "hash" => args.hash = true,
                     "custom_callable" => args.custom_callable = true,
+                    "clone" => args.clone = true,
                     other => {
                         return Err(syn::Error::new(
                             key.span(),
@@ -113,6 +116,16 @@ fn classify_field(ty: &Type) -> SlotKind {
 /// Generates `#[repr(C)]`, `ObjectVtable`, `GcObject`, `GcAlloc`, `FixedLayout`, and `EdgeVisitable`.
 #[proc_macro_attribute]
 pub fn gc_object(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand_gc_object(attr, item, syn::parse_quote!(::vm_core))
+}
+
+/// Same as `#[gc_object]`, defaulting to `::vm`.
+#[proc_macro_attribute]
+pub fn vm_gc_object(attr: TokenStream, item: TokenStream) -> TokenStream {
+    expand_gc_object(attr, item, syn::parse_quote!(::vm))
+}
+
+fn expand_gc_object(attr: TokenStream, item: TokenStream, default_crate: Path) -> TokenStream {
     let args = parse_macro_input!(attr as GcObjectArgs);
     let mut input = parse_macro_input!(item as ItemStruct);
 
@@ -132,11 +145,13 @@ pub fn gc_object(attr: TokenStream, item: TokenStream) -> TokenStream {
             .into();
     };
 
+    let krate = args.crate_path.unwrap_or(default_crate);
+
     let mut visit_stmts = Vec::new();
     for field in &fields.named {
         let ident = field.ident.as_ref().unwrap();
         if args.base.as_ref().is_some_and(|b| b == ident) {
-            visit_stmts.push(quote!(self.#ident.visit_edges(visitor);));
+            visit_stmts.push(quote!(#krate::EdgeVisitable::visit_edges(&self.#ident, visitor);));
             continue;
         }
         match classify_field(&field.ty) {
@@ -147,20 +162,17 @@ pub fn gc_object(attr: TokenStream, item: TokenStream) -> TokenStream {
                 visit_stmts.push(quote!(visitor.visit(self.#ident.as_raw());));
             }
             SlotKind::InlineArray => {
-                visit_stmts.push(quote!(self.#ident.visit_edges(visitor);));
+                visit_stmts
+                    .push(quote!(#krate::EdgeVisitable::visit_edges(&self.#ident, visitor);));
             }
             SlotKind::None => {}
         }
     }
 
-    let krate = match &args.crate_path {
-        Some(path) => quote!(#path),
-        None => quote!(crate),
-    };
     let fixed_layout = if args.layout.is_some() {
         quote!(None)
     } else {
-        quote!(Some(core::alloc::Layout::new::<#name>()))
+        quote!(Some(::core::alloc::Layout::new::<#name>()))
     };
     let mut vtable_expr = quote!(#krate::ObjectVtable::new::<#name>(#vtable_name, #fixed_layout));
     if args.hash {
@@ -169,6 +181,9 @@ pub fn gc_object(attr: TokenStream, item: TokenStream) -> TokenStream {
     if args.custom_callable {
         vtable_expr = quote!(#vtable_expr.with_custom_callable::<#name>());
     }
+    if args.clone {
+        vtable_expr = quote!(#vtable_expr.with_clone::<#name>());
+    }
 
     let header_expr = match &args.base {
         Some(base) => quote!(&self.#base.header),
@@ -176,11 +191,11 @@ pub fn gc_object(attr: TokenStream, item: TokenStream) -> TokenStream {
     };
     let matches_body = match &args.custom_matches {
         Some(expr) => quote!(#expr),
-        None => quote!(core::ptr::eq(map.vtable(), &#vtable_ident)),
+        None => quote!(::core::ptr::eq(map.vtable(), &#vtable_ident)),
     };
     let layout_body = match &args.layout {
         Some(expr) => quote!(#expr),
-        None => quote!(core::alloc::Layout::new::<Self>()),
+        None => quote!(::core::alloc::Layout::new::<Self>()),
     };
 
     let fixed_layout_impl = if args.layout.is_some() {
@@ -222,10 +237,10 @@ pub fn gc_object(attr: TokenStream, item: TokenStream) -> TokenStream {
 
         impl #impl_generics #krate::GcAlloc for #name #ty_generics #where_clause {
             const VTABLE: &'static #krate::ObjectVtable = &#vtable_ident;
-            const FIXED_LAYOUT: Option<core::alloc::Layout> = #fixed_layout;
+            const FIXED_LAYOUT: Option<::core::alloc::Layout> = #fixed_layout;
 
             #[inline(always)]
-            fn layout(&self) -> core::alloc::Layout {
+            fn layout(&self) -> ::core::alloc::Layout {
                 #layout_body
             }
         }

@@ -870,7 +870,7 @@ fn try_new_construct_receiver<'h>(
     state: &ThreadState,
     callee: Value<'h>,
 ) -> Option<HeapRef<'h, Object>> {
-    let callee_obj = callee.get_as::<Object>(heap)?;
+    let callee_obj = callee.cast::<Object>(heap)?;
     let capacity = callee_obj
         .callable_info(heap)
         .map_or(0, |info| info.expected_slots());

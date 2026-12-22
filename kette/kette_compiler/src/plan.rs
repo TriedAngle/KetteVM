@@ -413,6 +413,47 @@ impl<'a> Planner<'a> {
                     }
                 }
             }
+            Expr::Receive(expr) => {
+                for arm in expr.arms() {
+                    let scope = self
+                        .resolved
+                        .scope_of(arm.syntax().id())
+                        .expect("receive arm scope");
+                    self.inline_scope(frame, scope);
+                    if let Some(guard) = arm.guard() {
+                        self.expr(guard, frame);
+                    }
+                    if let Some(body) = arm.body() {
+                        match body {
+                            Expr::Object(object)
+                                if object.params().is_none()
+                                    && !object.has_slots()
+                                    && object.statements().next().is_some() =>
+                            {
+                                self.control_object(object, frame);
+                            }
+                            other => self.expr(other, frame),
+                        }
+                    }
+                }
+                if let Some(after) = expr.after() {
+                    if let Some(timeout) = after.timeout() {
+                        self.expr(timeout, frame);
+                    }
+                    if let Some(body) = after.body() {
+                        match body {
+                            Expr::Object(object)
+                                if object.params().is_none()
+                                    && !object.has_slots()
+                                    && object.statements().next().is_some() =>
+                            {
+                                self.control_object(object, frame);
+                            }
+                            other => self.expr(other, frame),
+                        }
+                    }
+                }
+            }
         }
     }
 

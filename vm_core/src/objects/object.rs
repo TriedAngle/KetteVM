@@ -2,10 +2,9 @@ use crate::{
     Alloc, Atom, CallableInfoInit, CallableInfoObject, Code, ContextObject, Convert, DenseString,
     Dynamic, ExternalString, FixedArray, FixedArrayInit, Float, FunctionDataVal, FunctionKind,
     GcAlloc, GcInit, GcSlot, Handle, HandleScope, HandleSlice, Header, Heap, HeapObject, HeapRef,
-    Hint, HoleArrayInit, HostCtx, Key, LanguageMode, Map, MapInit, MapKind, Name, NameDictionary,
-    NativeIndex, NumberDictionary, PropertyDescriptor, RefMode, RefTypes, Result, SlotFlags,
-    SlotName, Smi, Symbol, ThreadState, Utf8String, VM, Value, VmError, WrapperKind, bail,
-    errors::Errors, gc_object,
+    Hint, HostCtx, Key, LanguageMode, Map, MapInit, MapKind, Name, NameDictionary, NativeIndex,
+    PropertyDescriptor, RefMode, RefTypes, Result, SlotFlags, SlotName, Smi, Symbol, ThreadState,
+    Utf8String, VM, Value, VmError, WrapperKind, bail, errors::Errors, gc_object,
 };
 use core::ptr::NonNull;
 
@@ -157,7 +156,7 @@ impl<'h> Value<'h> {
     }
 
     pub fn private_find(self, heap: &'h Heap, key: Value<'h>) -> Option<&'h GcSlot> {
-        let o = self.get_as::<Object>(heap)?;
+        let o = self.cast::<Object>(heap)?;
         if let Some(dict) = o.property_dictionary(heap) {
             let entry = dict.find(heap, key.as_name())?;
             if dict.is_accessor_at(heap, entry) {
@@ -175,7 +174,7 @@ impl<'h> Value<'h> {
     }
 
     pub fn private_set(self, heap: &'h Heap, key: Value<'h>, value: Value<'h>) -> bool {
-        let Some(o) = self.get_as::<Object>(heap) else {
+        let Some(o) = self.cast::<Object>(heap) else {
             return false;
         };
         if let Some(dict) = o.property_dictionary(heap) {
@@ -252,7 +251,7 @@ fn parent_list_callable<'h>(
     list: Value<'h>,
     visited: &mut Vec<usize>,
 ) -> Option<HeapRef<'h, HeapObject>> {
-    let pairs = list.get_as::<FixedArray>(heap)?;
+    let pairs = list.cast::<FixedArray>(heap)?;
     let mut i = 1;
     while i < pairs.len() {
         let value = pairs.at(heap, i);
@@ -272,7 +271,7 @@ fn callable_value<'h>(
     if !value.is_strong_ptr() {
         return None;
     }
-    if value.get_as::<FixedArray>(heap).is_some() {
+    if value.cast::<FixedArray>(heap).is_some() {
         return parent_list_callable(heap, value, visited);
     }
     let parent = value.as_heap_object()?;
@@ -310,22 +309,6 @@ impl<'h> HeapRef<'h, HeapObject> {
         }
         callable_value(heap, proto, visited)
     }
-}
-
-fn clone_fixed_array<'s>(
-    heap: &mut Heap,
-    scope: &'s HandleScope<'_>,
-    source: Handle<'s, FixedArray>,
-) -> Handle<'s, FixedArray> {
-    let len = source.get(heap).len();
-    if len == 0 {
-        return scope.handle(heap.known().empty_fixed_array.get(heap));
-    }
-    let clone = heap.alloc_handle(scope, HoleArrayInit { len });
-    for i in 0..len {
-        clone.get(heap).set(heap, i, source.get(heap).at(heap, i));
-    }
-    clone
 }
 
 pub struct ObjectInit<M: RefTypes> {
@@ -400,7 +383,7 @@ impl Object {
         }
         self.slots(heap)
             .at(heap, 0)
-            .get_as::<CallableInfoObject>(heap)
+            .cast::<CallableInfoObject>(heap)
     }
 
     pub fn constant_slot_name<'h>(&self, heap: &'h Heap, idx: usize) -> Name<'h> {
@@ -434,7 +417,7 @@ impl Object {
         if !self.is_slow_properties(heap) {
             return None;
         }
-        self.slots(heap).at(heap, 0).get_as::<NameDictionary>(heap)
+        self.slots(heap).at(heap, 0).cast::<NameDictionary>(heap)
     }
 
     #[inline(always)]
@@ -447,7 +430,7 @@ impl Object {
             .map(heap)
             .prototype
             .get(heap)
-            .get_as::<FixedArray>(heap)?;
+            .cast::<FixedArray>(heap)?;
         let name = name.erase();
         let mut i = 0;
         while i < pairs.len() {
@@ -474,57 +457,6 @@ impl Object {
             .write_init::<YOUNG>(heap, &*self, elements.erase());
         self.length.set_smi(Smi::new(length as i64));
         self.identity_hash.set_smi(Smi::new(0));
-    }
-
-    pub fn clone_shallow<'s>(
-        heap: &mut Heap,
-        scope: &'s HandleScope<'_>,
-        receiver: Handle<'_, Dynamic>,
-    ) -> Option<Handle<'s, Object>> {
-        let source = scope.handle(receiver.get(heap).get_as::<Object>(heap)?);
-        let kind = source.get(heap).map(heap).kind();
-        if kind.is_proxy()
-            || kind.is_bound()
-            || kind.is_arguments()
-            || !kind.is_plain_object_or_array()
-        {
-            return None;
-        }
-        let map = scope.handle(source.get(heap).map(heap));
-        let slots = clone_fixed_array(heap, scope, scope.handle(source.get(heap).slots(heap)));
-        let length = source.get(heap).length();
-        let clone = heap.alloc_handle(
-            scope,
-            ObjectInit {
-                map,
-                slots: Some(slots),
-                elements: None,
-                length,
-            },
-        );
-        if let Some(dictionary) = source.get(heap).property_dictionary(heap) {
-            let dictionary = scope.handle(dictionary);
-            let dictionary = NameDictionary::clone_shallow(heap, scope, &dictionary);
-            clone
-                .get(heap)
-                .slots(heap)
-                .set(heap, 0, dictionary.get(heap).erase());
-        }
-        if kind.is_dictionary_elements() {
-            if let Some(dictionary) = source.get(heap).element_dictionary(heap) {
-                let dictionary = scope.handle(dictionary);
-                let dictionary = NumberDictionary::clone_shallow(heap, scope, &dictionary);
-                let clone = clone.get(heap);
-                clone
-                    .elements
-                    .set(heap, clone, dictionary.get(heap).erase());
-            }
-        } else if let Some(elements) = source.get(heap).elements_array(heap) {
-            let elements = clone_fixed_array(heap, scope, scope.handle(elements));
-            let clone = clone.get(heap);
-            clone.elements.set(heap, clone, elements.get(heap).erase());
-        }
-        Some(clone)
     }
 
     #[inline(always)]
@@ -807,7 +739,7 @@ impl Object {
             } else {
                 scope.handle(Self::to_primitive(vm, heap, state, v, Hint::String)?)
             };
-            if primitive.get(heap).get_as::<Symbol>(heap).is_some() {
+            if primitive.get(heap).cast::<Symbol>(heap).is_some() {
                 return Ok(primitive.get(heap).as_name());
             }
             let stringified = Convert::to_string(vm, heap, state, &scope, primitive)?;
@@ -906,7 +838,7 @@ impl Object {
             return false;
         }
         if map.is_multi_parent()
-            && let Some(parents) = proto.get_as::<FixedArray>(heap)
+            && let Some(parents) = proto.cast::<FixedArray>(heap)
         {
             for i in 0..parents.len() {
                 if Self::has_proto_in_chain(heap, parents.at(heap, i), target) {
@@ -971,7 +903,7 @@ impl Object {
         state.handle_scope(|scope| {
             let derived = target
                 .get(heap)
-                .get_as::<Object>(heap)
+                .cast::<Object>(heap)
                 .filter(|obj| obj.map(heap).kind().is_class_constructor())
                 .and_then(|obj| obj.callable_info(heap))
                 .is_some_and(|info| info.function_kind().is_derived_class_constructor());

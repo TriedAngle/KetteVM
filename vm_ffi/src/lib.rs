@@ -292,11 +292,11 @@ impl FfiState {
         while index + 2 < fields.len() {
             let name = fields
                 .at(heap, index)
-                .get_as::<DenseString>(heap)
+                .cast::<DenseString>(heap)
                 .map(|name| scope.handle(name));
             let field_ty = fields
                 .at(heap, index + 1)
-                .get_as::<TypeInfo>(heap)
+                .cast::<TypeInfo>(heap)
                 .map(|ty| scope.handle(ty));
             let offset = fields.at(heap, index + 2).to_i64().unwrap_or(0) as usize;
             if let (Some(name), Some(field_ty)) = (name, field_ty) {
@@ -569,7 +569,7 @@ fn lower(heap: &Heap, ty: HeapRef<'_, TypeInfo>) -> FfiResult<Type> {
             while index + 2 < fields.len() {
                 let field = fields
                     .at(heap, index + 1)
-                    .get_as::<TypeInfo>(heap)
+                    .cast::<TypeInfo>(heap)
                     .ok_or(FfiError::UnsupportedType(ty.id()))?;
                 if field.size() > 0 {
                     elements.push(lower(heap, field)?);

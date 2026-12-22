@@ -9,6 +9,19 @@ use kette_syntax::validate::validate;
 use kette_syntax::{TextRange, Tree};
 use vm_core::NativeIndex;
 
+#[derive(Copy, Clone, Debug, Default)]
+pub struct KetteBuiltins {
+    pub declare_globals: NativeIndex,
+    pub install_accessor: NativeIndex,
+    pub mailbox_wait: NativeIndex,
+    pub mailbox_peek: NativeIndex,
+    pub mailbox_take: NativeIndex,
+    pub mailbox_skip: NativeIndex,
+    pub mailbox_reset: NativeIndex,
+    pub mailbox_seek_ref: NativeIndex,
+    pub mailbox_deadline: NativeIndex,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompileError {
     pub range: TextRange,
@@ -32,26 +45,17 @@ pub fn compile(
     resolved: &Resolved,
     mode: SourceMode,
     source_info: SourceInfo,
-    declare_globals: NativeIndex,
-    install_accessor: NativeIndex,
+    builtins: KetteBuiltins,
 ) -> Result<Program, CompileError> {
     let _pipeline = trace::info_span!("kette::compile_new");
-    emit::generate(
-        tree,
-        resolved,
-        mode,
-        source_info,
-        declare_globals,
-        install_accessor,
-    )
+    emit::generate(tree, resolved, mode, source_info, builtins)
 }
 
 pub fn compile_kette(
     source: &str,
     mode: SourceMode,
     source_info: SourceInfo,
-    declare_globals: NativeIndex,
-    install_accessor: NativeIndex,
+    builtins: KetteBuiltins,
 ) -> Result<Program, FrontendError> {
     let parsed = parse(source);
     if !parsed.errors.is_empty() {
@@ -81,13 +85,6 @@ pub fn compile_kette(
         return Err(FrontendError::compile_many(diagnostics));
     }
     let resolved = resolve(&parsed.tree);
-    compile(
-        &parsed.tree,
-        &resolved,
-        mode,
-        source_info,
-        declare_globals,
-        install_accessor,
-    )
-    .map_err(|error| FrontendError::compile(error.to_string()))
+    compile(&parsed.tree, &resolved, mode, source_info, builtins)
+        .map_err(|error| FrontendError::compile(error.to_string()))
 }

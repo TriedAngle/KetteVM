@@ -18,6 +18,12 @@
   cargo run -- kette/examples/user_scheduler.ktt
   ```
 
+- `mailbox.ktt`: Erlang-style virtual-thread actors communicating through per-thread mailboxes with pattern matching and selective receive.
+
+  ```sh
+  cargo run -- kette/examples/mailbox.ktt
+  ```
+
 - `modules_live.ktt`: demonstrates modules, extensions, and hot reload while preserving identity.
 
   ```sh

@@ -607,6 +607,13 @@ impl<'a> Parser<'a> {
     fn parse_primary(&mut self) -> Result<NodeId, ()> {
         let token = self.peek();
         match token.kind {
+            Ident
+                if &self.source[token.range.start as usize..token.range.end as usize]
+                    == "receive"
+                    && self.peek2().0.kind == LBrace =>
+            {
+                self.parse_receive()
+            }
             Number | String | Character | Ident | True | False | Null | SelfKw | SelfContext => {
                 self.start(Atom);
                 self.bump();
@@ -649,6 +656,63 @@ impl<'a> Parser<'a> {
         self.start(ThrowExpr);
         self.bump();
         self.parse_expression()?;
+        Ok(self.finish())
+    }
+
+    fn parse_receive(&mut self) -> Result<NodeId, ()> {
+        self.start(ReceiveExpr);
+        self.bump();
+        self.expect(LBrace)?;
+        let mut saw_after = false;
+        loop {
+            let token = self.peek();
+            if token.kind == RBrace || token.kind == SyntaxKind::Eof {
+                break;
+            }
+            if token.kind == Comma || token.kind == Semicolon {
+                self.bump();
+                continue;
+            }
+            let is_after = token.kind == Ident
+                && &self.source[token.range.start as usize..token.range.end as usize] == "after"
+                && !matches!(self.peek2().0.kind, FatArrow | If | Pipe | As);
+            if is_after {
+                if saw_after {
+                    self.record_error(token.range, "receive allows at most one `after` clause");
+                }
+                saw_after = true;
+                self.start(ReceiveAfter);
+                self.bump();
+                self.parse_expression()?;
+                self.expect(FatArrow)?;
+                self.parse_expression()?;
+                self.finish();
+            } else {
+                if saw_after {
+                    self.record_error(token.range, "`after` must be the last arm in `receive`");
+                }
+                self.start(MatchArm);
+                self.parse_pattern()?;
+                if self.peek().kind == If {
+                    self.bump();
+                    self.parse_expression()?;
+                }
+                self.expect(FatArrow)?;
+                self.parse_expression()?;
+                self.finish();
+            }
+            let next = self.peek();
+            if next.kind == RBrace {
+                break;
+            }
+            if next.kind == Comma || next.kind == Semicolon {
+                self.bump();
+            } else if !next.after_newline {
+                self.record_error(next.range, "expected a separator or `}`");
+                self.recover_entry();
+            }
+        }
+        self.expect(RBrace)?;
         Ok(self.finish())
     }
 
@@ -741,6 +805,16 @@ impl<'a> Parser<'a> {
             {
                 self.start(PatternLiteral);
                 self.bump();
+                self.finish()
+            }
+            Caret => {
+                self.start(PatternValue);
+                self.bump();
+                self.expect_name()?;
+                while self.peek().kind == Period {
+                    self.bump();
+                    self.expect_name()?;
+                }
                 self.finish()
             }
             kind if kind.is_name() && self.peek2().0.kind == Period => {

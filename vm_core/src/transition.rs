@@ -77,7 +77,7 @@ impl<'h> Row<Value<'h>> {
             Self::Accessor { get, set } => row
                 .value
                 .get(heap)
-                .get_as::<AccessorPair>(heap)
+                .cast::<AccessorPair>(heap)
                 .is_some_and(|p| p.get.get(heap).ptr_eq(get) && p.set.get(heap).ptr_eq(set)),
         }
     }
@@ -241,7 +241,7 @@ impl Transition {
             Edit::Prototype(proto) => {
                 prototype = proto;
                 kind = kind.difference(MapKind::CALLABLE_PARENT | MapKind::MULTI_PARENT);
-                if proto.get(heap).get_as::<FixedArray>(heap).is_some() {
+                if proto.get(heap).cast::<FixedArray>(heap).is_some() {
                     kind = kind.union(MapKind::MULTI_PARENT);
                 }
             }
@@ -521,7 +521,7 @@ fn find_in_table<'h>(
         let Some(target) = array
             .element_slot(slot + 1)
             .get_strong(heap)
-            .and_then(|v| v.get_as::<Map>(heap))
+            .and_then(|v| v.cast::<Map>(heap))
         else {
             continue;
         };

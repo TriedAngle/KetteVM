@@ -291,7 +291,7 @@ fn ffi_wstring<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResul
 
 fn value_address(heap: &Heap, value: Value<'_>) -> FfiResult<*mut u8> {
     let value = value
-        .get_as::<CValue>(heap)
+        .cast::<CValue>(heap)
         .ok_or(FfiError::InvalidArgument("expected a C value"))?;
     value.base(heap)
 }
@@ -300,7 +300,7 @@ fn value_address(heap: &Heap, value: Value<'_>) -> FfiResult<*mut u8> {
 fn ffi_is_null<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
     let HostCtx { heap, .. } = ctx;
     let value = args.get_handle(heap, 0).get(heap);
-    let is_null = match value.get_as::<CValue>(heap) {
+    let is_null = match value.cast::<CValue>(heap) {
         Some(value) => value.address().is_null(),
         None => value.is_nullish(heap),
     };
@@ -382,7 +382,7 @@ fn ffi_pointer<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResul
     } = ctx;
     let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
-        let Some(pointee) = args.get_handle(heap, 0).get(heap).get_as::<TypeInfo>(heap) else {
+        let Some(pointee) = args.get_handle(heap, 0).get(heap).cast::<TypeInfo>(heap) else {
             return raise_ffi(vm, heap, state, FfiError::NotATypeObject);
         };
         let pointee = scope.handle(pointee);
@@ -401,12 +401,12 @@ fn param_types<'s>(
         return Ok(params);
     }
     let array = value
-        .get_as::<Object>(heap)
+        .cast::<Object>(heap)
         .ok_or(FfiError::InvalidArgument("expected an array of C types"))?;
     for index in 0..array.length() {
         let ty = array
             .element_value(heap, index)
-            .and_then(|ty| ty.get_as::<TypeInfo>(heap))
+            .and_then(|ty| ty.cast::<TypeInfo>(heap))
             .ok_or(FfiError::NotATypeObject)?;
         params.push(scope.handle(ty));
     }
@@ -420,7 +420,7 @@ fn ffi_fn<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Val
     } = ctx;
     let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
-        let Some(result) = args.get_handle(heap, 1).get(heap).get_as::<TypeInfo>(heap) else {
+        let Some(result) = args.get_handle(heap, 1).get(heap).cast::<TypeInfo>(heap) else {
             return raise_ffi(
                 vm,
                 heap,
@@ -451,7 +451,7 @@ fn ffi_callback<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResu
             Ok(params) => params,
             Err(error) => return raise_ffi(vm, heap, state, error),
         };
-        let Some(result) = args.get_handle(heap, 1).get(heap).get_as::<TypeInfo>(heap) else {
+        let Some(result) = args.get_handle(heap, 1).get(heap).cast::<TypeInfo>(heap) else {
             return raise_ffi(
                 vm,
                 heap,
@@ -501,7 +501,7 @@ fn library_fn<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult<
     };
 
     state.handle_scope(|scope| {
-        let Some(result) = args.get_handle(heap, 2).get(heap).get_as::<TypeInfo>(heap) else {
+        let Some(result) = args.get_handle(heap, 2).get(heap).cast::<TypeInfo>(heap) else {
             return raise_ffi(
                 vm,
                 heap,
@@ -519,7 +519,7 @@ fn library_fn<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult<
             Ok(signature) => signature,
             Err(error) => return raise_ffi(vm, heap, state, error),
         };
-        let Some(library) = call.receiver.get(heap).get_as::<ForeignLibrary>(heap) else {
+        let Some(library) = call.receiver.get(heap).cast::<ForeignLibrary>(heap) else {
             return raise_ffi(vm, heap, state, FfiError::InvalidLibrary);
         };
         let library = scope.handle(library);
@@ -553,11 +553,11 @@ fn library_symbol<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmRes
         name
     };
     state.handle_scope(|scope| {
-        let Some(ty) = args.get_handle(heap, 1).get(heap).get_as::<TypeInfo>(heap) else {
+        let Some(ty) = args.get_handle(heap, 1).get(heap).cast::<TypeInfo>(heap) else {
             return raise_ffi(vm, heap, state, FfiError::NotATypeObject);
         };
         let ty = scope.handle(ty);
-        let Some(library) = call.receiver.get(heap).get_as::<ForeignLibrary>(heap) else {
+        let Some(library) = call.receiver.get(heap).cast::<ForeignLibrary>(heap) else {
             return raise_ffi(vm, heap, state, FfiError::InvalidLibrary);
         };
         let library = scope.handle(library);
@@ -575,7 +575,7 @@ fn library_close<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmRes
     } = ctx;
     let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
-        let Some(library) = call.receiver.get(heap).get_as::<ForeignLibrary>(heap) else {
+        let Some(library) = call.receiver.get(heap).cast::<ForeignLibrary>(heap) else {
             return raise_ffi(vm, heap, state, FfiError::InvalidLibrary);
         };
         let library = scope.handle(library);
@@ -592,7 +592,7 @@ fn library_path<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
-        let Some(library) = call.receiver.get(heap).get_as::<ForeignLibrary>(heap) else {
+        let Some(library) = call.receiver.get(heap).cast::<ForeignLibrary>(heap) else {
             return raise_ffi(vm, heap, state, FfiError::InvalidLibrary);
         };
         let library = scope.handle(library);
@@ -637,7 +637,7 @@ fn ffi_struct<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult
     } = ctx;
     let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
-        let Some(shape) = args.get_handle(heap, 0).get(heap).get_as::<Object>(heap) else {
+        let Some(shape) = args.get_handle(heap, 0).get(heap).cast::<Object>(heap) else {
             return raise_ffi(
                 vm,
                 heap,
@@ -660,7 +660,7 @@ fn ffi_struct<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult
                     FfiError::InvalidArgument("field names must be strings"),
                 );
             };
-            let Some(ty) = value.get_as::<TypeInfo>(heap) else {
+            let Some(ty) = value.cast::<TypeInfo>(heap) else {
                 return raise_ffi(vm, heap, state, FfiError::NotATypeObject);
             };
             names.push(name);
@@ -708,7 +708,7 @@ fn ffi_enum_value<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmRes
     } = ctx;
     state.handle_scope(|scope| {
         let atom = args.get_handle(heap, 0).get(heap);
-        if atom.get_as::<Atom>(heap).is_none() {
+        if atom.cast::<Atom>(heap).is_none() {
             return Err(Errors::throw_with(
                 heap,
                 state,
@@ -755,7 +755,7 @@ fn ffi_enum_from_value<'h>(
         let keys = Object::own_property_keys(vm, heap, state, &scope, receiver.erase())
             .unwrap_or_default();
         for key in keys {
-            if key.get(heap).get_as::<Atom>(heap).is_none() {
+            if key.get(heap).cast::<Atom>(heap).is_none() {
                 continue;
             }
             let value =
@@ -788,13 +788,13 @@ fn ffi_enum<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<V
                 args.get_handle(heap, 0).get(heap),
             )
         };
-        let Some(width_ty) = width.get_as::<TypeInfo>(heap) else {
+        let Some(width_ty) = width.cast::<TypeInfo>(heap) else {
             return raise_ffi(vm, heap, state, FfiError::NotATypeObject);
         };
         let Some((bits, signed)) = enum_underlying(width_ty.kind()) else {
             return raise_ffi(vm, heap, state, FfiError::UnsupportedType(width_ty.id()));
         };
-        let Some(shape) = variants.get_as::<Object>(heap) else {
+        let Some(shape) = variants.cast::<Object>(heap) else {
             return raise_ffi(
                 vm,
                 heap,
@@ -955,7 +955,7 @@ fn type_callback<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResu
     } = ctx;
     let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
-        let Some(ty) = call.receiver.get(heap).get_as::<TypeInfo>(heap) else {
+        let Some(ty) = call.receiver.get(heap).cast::<TypeInfo>(heap) else {
             return raise_ffi(vm, heap, state, FfiError::NotATypeObject);
         };
         if ty.kind() != TypeKind::Function {
@@ -975,7 +975,7 @@ fn c_type_size<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResul
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let Some(ty) = call.receiver.get(heap).get_as::<TypeInfo>(heap) else {
+    let Some(ty) = call.receiver.get(heap).cast::<TypeInfo>(heap) else {
         return raise_ffi(vm, heap, state, FfiError::NotATypeObject);
     };
     if !ty.is_object() {
@@ -988,7 +988,7 @@ fn c_type_align<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let Some(ty) = call.receiver.get(heap).get_as::<TypeInfo>(heap) else {
+    let Some(ty) = call.receiver.get(heap).cast::<TypeInfo>(heap) else {
         return raise_ffi(vm, heap, state, FfiError::NotATypeObject);
     };
     if !ty.is_object() {
@@ -1004,7 +1004,7 @@ fn c_type_new<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult<
     } = ctx;
     let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
-        let Some(ty) = call.receiver.get(heap).get_as::<TypeInfo>(heap) else {
+        let Some(ty) = call.receiver.get(heap).cast::<TypeInfo>(heap) else {
             return raise_ffi(vm, heap, state, FfiError::NotATypeObject);
         };
         let fields = match ty.kind() {
@@ -1052,7 +1052,7 @@ fn c_value_get<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult
         } else {
             None
         };
-        let Some(value) = call.receiver.get(heap).get_as::<CValue>(heap) else {
+        let Some(value) = call.receiver.get(heap).cast::<CValue>(heap) else {
             return raise_ffi(
                 vm,
                 heap,
@@ -1102,7 +1102,7 @@ fn c_value_set<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult
             None
         };
         let guest = args.get_handle(heap, 1).get(heap);
-        let Some(value) = call.receiver.get(heap).get_as::<CValue>(heap) else {
+        let Some(value) = call.receiver.get(heap).cast::<CValue>(heap) else {
             return raise_ffi(
                 vm,
                 heap,
@@ -1158,7 +1158,7 @@ fn ffi_array<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<
         );
     }
     state.handle_scope(|scope| {
-        let Some(element) = args.get_handle(heap, 0).get(heap).get_as::<TypeInfo>(heap) else {
+        let Some(element) = args.get_handle(heap, 0).get(heap).cast::<TypeInfo>(heap) else {
             return raise_ffi(vm, heap, state, FfiError::NotATypeObject);
         };
         let element = scope.handle(element);
@@ -1191,7 +1191,7 @@ fn ffi_trampoline<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmRes
         }
         let library = callee
             .get(heap)
-            .get_as::<CValue>(heap)
+            .cast::<CValue>(heap)
             .and_then(|function| function.library(heap))
             .map(|library| scope.handle(library));
         Ok(ffi.read_raw(heap, &scope, &raw, library.as_ref()))
@@ -1202,9 +1202,9 @@ fn accessor_field<'h>(
     heap: &'h Heap,
     accessor: HeapRef<'h, AccessorInfo>,
 ) -> Option<(HeapRef<'h, TypeInfo>, usize)> {
-    let data = accessor.data(heap)?.get_as::<FixedArray>(heap)?;
+    let data = accessor.data(heap)?.cast::<FixedArray>(heap)?;
     let offset = data.at(heap, 0).to_i64()? as usize;
-    let ty = data.at(heap, 1).get_as::<TypeInfo>(heap)?;
+    let ty = data.at(heap, 1).cast::<TypeInfo>(heap)?;
     Some((ty, offset))
 }
 
@@ -1217,7 +1217,7 @@ fn c_value_field_get<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> V
         let Some(accessor) = call
             .callee
             .as_ref()
-            .and_then(|callee| callee.get(heap).get_as::<AccessorInfo>(heap))
+            .and_then(|callee| callee.get(heap).cast::<AccessorInfo>(heap))
         else {
             return raise_ffi(
                 vm,
@@ -1235,7 +1235,7 @@ fn c_value_field_get<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> V
             );
         };
         let field_ty = scope.handle(field_ty);
-        let Some(value) = call.receiver.get(heap).get_as::<CValue>(heap) else {
+        let Some(value) = call.receiver.get(heap).cast::<CValue>(heap) else {
             return raise_ffi(
                 vm,
                 heap,
@@ -1261,7 +1261,7 @@ fn c_value_field_set<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> Vm
         let Some(accessor) = call
             .callee
             .as_ref()
-            .and_then(|callee| callee.get(heap).get_as::<AccessorInfo>(heap))
+            .and_then(|callee| callee.get(heap).cast::<AccessorInfo>(heap))
         else {
             return raise_ffi(
                 vm,
@@ -1278,7 +1278,7 @@ fn c_value_field_set<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> Vm
                 FfiError::InvalidArgument("malformed field accessor"),
             );
         };
-        let Some(value) = call.receiver.get(heap).get_as::<CValue>(heap) else {
+        let Some(value) = call.receiver.get(heap).cast::<CValue>(heap) else {
             return raise_ffi(
                 vm,
                 heap,
@@ -1300,7 +1300,7 @@ fn c_value_add<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult
     } = ctx;
     let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
-        let Some(value) = call.receiver.get(heap).get_as::<CValue>(heap) else {
+        let Some(value) = call.receiver.get(heap).cast::<CValue>(heap) else {
             return raise_ffi(
                 vm,
                 heap,
@@ -1330,10 +1330,10 @@ fn c_value_cast<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResul
     } = ctx;
     let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
-        let Some(ty) = args.get_handle(heap, 0).get(heap).get_as::<TypeInfo>(heap) else {
+        let Some(ty) = args.get_handle(heap, 0).get(heap).cast::<TypeInfo>(heap) else {
             return raise_ffi(vm, heap, state, FfiError::NotATypeObject);
         };
-        let Some(value) = call.receiver.get(heap).get_as::<CValue>(heap) else {
+        let Some(value) = call.receiver.get(heap).cast::<CValue>(heap) else {
             return raise_ffi(
                 vm,
                 heap,
@@ -1354,7 +1354,7 @@ fn c_value_copy<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
     } = ctx;
     let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
-        let Some(value) = call.receiver.get(heap).get_as::<CValue>(heap) else {
+        let Some(value) = call.receiver.get(heap).cast::<CValue>(heap) else {
             return raise_ffi(
                 vm,
                 heap,
@@ -1377,19 +1377,19 @@ fn c_type_wrap<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult
     } = ctx;
     let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
-        let Some(ty) = call.receiver.get(heap).get_as::<TypeInfo>(heap) else {
+        let Some(ty) = call.receiver.get(heap).cast::<TypeInfo>(heap) else {
             return raise_ffi(vm, heap, state, FfiError::NotATypeObject);
         };
         let ty = scope.handle(ty);
         let source = args.get_handle(heap, 0).get(heap);
-        if let Some(value) = source.get_as::<CValue>(heap) {
+        if let Some(value) = source.cast::<CValue>(heap) {
             let value = scope.handle(value);
             return match ffi.wrap_value(heap, &scope, &ty, &value) {
                 Ok(value) => Ok(value.get(heap).erase()),
                 Err(error) => raise_ffi(vm, heap, state, error),
             };
         }
-        if let Some(bytes) = source.get_as::<FixedByteArray>(heap) {
+        if let Some(bytes) = source.cast::<FixedByteArray>(heap) {
             let bytes = scope.handle(bytes);
             let value = ffi.wrap_bytes(heap, &scope, &ty, &bytes);
             return Ok(value.get(heap).erase());
@@ -1410,7 +1410,7 @@ fn c_value_free<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
     } = ctx;
     let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
-        let Some(value) = call.receiver.get(heap).get_as::<CValue>(heap) else {
+        let Some(value) = call.receiver.get(heap).cast::<CValue>(heap) else {
             return raise_ffi(
                 vm,
                 heap,
@@ -1430,7 +1430,7 @@ fn c_value_size<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let Some(value) = call.receiver.get(heap).get_as::<CValue>(heap) else {
+    let Some(value) = call.receiver.get(heap).cast::<CValue>(heap) else {
         return raise_ffi(
             vm,
             heap,
@@ -1447,7 +1447,7 @@ fn c_value_dispose<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmR
     } = ctx;
     let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
-        let Some(value) = call.receiver.get(heap).get_as::<CValue>(heap) else {
+        let Some(value) = call.receiver.get(heap).cast::<CValue>(heap) else {
             return raise_ffi(
                 vm,
                 heap,
@@ -1468,7 +1468,7 @@ fn c_value_dispose<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmR
 
 fn receiver_window(heap: &Heap, receiver: Value<'_>) -> FfiResult<(*mut u8, usize)> {
     let value = receiver
-        .get_as::<CValue>(heap)
+        .cast::<CValue>(heap)
         .ok_or(FfiError::InvalidArgument("expected a C value"))?;
     Ok((value.base(heap)?, value.remaining(heap)))
 }
@@ -1678,7 +1678,7 @@ fn c_write_bytes<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResu
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|_scope| {
-        let source = match args.get_handle(heap, 0).get(heap).get_as::<CValue>(heap) {
+        let source = match args.get_handle(heap, 0).get(heap).cast::<CValue>(heap) {
             Some(source) => source,
             None => {
                 return raise_ffi(

@@ -228,7 +228,7 @@ impl HandleData {
     /// Run `f` inside a LIFO handle scope; all handles allocated in `scope` are
     /// released when `f` returns.
     #[inline(always)]
-    pub fn scope<R>(&self, f: impl for<'s> FnOnce(&'s HandleScope<'_>) -> R) -> R {
+    pub fn scope<'a, R>(&'a self, f: impl for<'s> FnOnce(&'s HandleScope<'a>) -> R) -> R {
         let inner = self.inner();
         let depth = inner.depth + 1;
         inner.depth = depth;
@@ -356,7 +356,7 @@ impl<'d> HandleScope<'d> {
 
     #[inline(always)]
     pub fn cast<T: GcObject>(&self, heap: &Heap, value: Value<'_>) -> Option<Handle<'_, T>> {
-        Some(self.handle(value.get_as::<T>(heap)?))
+        Some(self.handle(value.cast::<T>(heap)?))
     }
 }
 
@@ -543,12 +543,12 @@ impl<T: GcObject + Sync> WeakHandle<T> {
 }
 
 /// Persistent strong handle.
-pub struct AtomicHandle<T: Rootable + Sync> {
+pub struct GlobalHandle<T: Rootable + Sync> {
     cell: Arc<RootCell>,
     _phantom: PhantomData<T>,
 }
 
-impl<T: Rootable + Sync> Clone for AtomicHandle<T> {
+impl<T: Rootable + Sync> Clone for GlobalHandle<T> {
     fn clone(&self) -> Self {
         Self {
             cell: Arc::clone(&self.cell),
@@ -557,11 +557,11 @@ impl<T: Rootable + Sync> Clone for AtomicHandle<T> {
     }
 }
 
-impl<T: Rootable + Sync> AtomicHandle<T> {
+impl<T: Rootable + Sync> GlobalHandle<T> {
     /// Roots `value` until all clones drop.
     pub fn new<V: IntoRoot<Marker = T>>(vm: &VM, value: V) -> Self {
         let raw = value.into_raw_root();
-        debug_assert!(!raw.is_weak_ptr(), "weak value stored in an atomic handle");
+        debug_assert!(!raw.is_weak_ptr(), "weak value stored in a global handle");
         Self {
             cell: vm.shared.roots.insert(raw.to_bits()),
             _phantom: PhantomData,
@@ -580,7 +580,7 @@ impl<T: Rootable + Sync> AtomicHandle<T> {
     /// Updates all clones.
     pub fn set<V: IntoRoot<Marker = T>>(&self, value: V) {
         let raw = value.into_raw_root();
-        debug_assert!(!raw.is_weak_ptr(), "weak value stored in an atomic handle");
+        debug_assert!(!raw.is_weak_ptr(), "weak value stored in a global handle");
         self.cell.0.store_atomic(raw.to_bits(), Ordering::Release);
     }
 }

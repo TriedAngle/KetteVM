@@ -232,10 +232,10 @@ fn inline<'a>(
 }
 
 fn source_of<'a>(heap: &'a vm_core::Heap, value: Value<'a>) -> Option<Source<'a>> {
-    if let Some(bits) = value.get_as::<BitArray>(heap) {
+    if let Some(bits) = value.cast::<BitArray>(heap) {
         return Some(Source::Bits(bits));
     }
-    value.get_as::<FixedByteArray>(heap).map(Source::Bytes)
+    value.cast::<FixedByteArray>(heap).map(Source::Bytes)
 }
 
 fn size_arg(args: Args, heap: &vm_core::Heap, index: &mut usize) -> Option<usize> {
@@ -256,7 +256,7 @@ pub fn bit_build<'a>(
     let program = match args
         .get_handle(heap, 0)
         .get(heap)
-        .get_as::<FixedByteArray>(heap)
+        .cast::<FixedByteArray>(heap)
     {
         Some(program) => program.as_ref().as_slice().to_vec(),
         None => bail!(heap, state, VmError::InvalidOperandType),
@@ -477,7 +477,7 @@ pub fn bit_match<'a>(
     let program = match args
         .get_handle(heap, 1)
         .get(heap)
-        .get_as::<FixedByteArray>(heap)
+        .cast::<FixedByteArray>(heap)
     {
         Some(program) => program.as_ref().as_slice().to_vec(),
         None => bail!(heap, state, VmError::InvalidOperandType),
@@ -489,7 +489,7 @@ pub fn bit_match<'a>(
     Ok(state.handle_scope(move |scope| {
         let heap = &mut *heap;
         let handle = args.get_handle(heap, 0);
-        let Some(subject) = handle.get(heap).get_as::<BitArray>(heap) else {
+        let Some(subject) = handle.get(heap).cast::<BitArray>(heap) else {
             return heap.known().null.get(heap).erase();
         };
         let subject = scope.handle(subject);
@@ -675,7 +675,7 @@ pub fn bit_size<'a>(
     _args: Args,
 ) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(bits) = call.receiver.get(heap).get_as::<BitArray>(heap) else {
+    let Some(bits) = call.receiver.get(heap).cast::<BitArray>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     Ok(Smi::new(bits.as_ref().bit_len() as i64).into_value())
@@ -687,7 +687,7 @@ pub fn byte_size<'a>(
     _args: Args,
 ) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(bits) = call.receiver.get(heap).get_as::<BitArray>(heap) else {
+    let Some(bits) = call.receiver.get(heap).cast::<BitArray>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     if !bits.as_ref().is_binary() {
@@ -703,7 +703,7 @@ pub fn to_string<'a>(
 ) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
     state.handle_scope(|scope| {
-        let Some(bits) = call.receiver.get(heap).get_as::<BitArray>(heap) else {
+        let Some(bits) = call.receiver.get(heap).cast::<BitArray>(heap) else {
             bail!(heap, state, VmError::InvalidOperandType)
         };
         let bit_len = bits.as_ref().bit_len();
@@ -740,7 +740,7 @@ pub fn is_binary<'a>(
     let binary = call
         .receiver
         .get(heap)
-        .get_as::<BitArray>(heap)
+        .cast::<BitArray>(heap)
         .is_some_and(|bits| bits.as_ref().is_binary());
     if binary {
         Ok(heap.known().true_object.get(heap).erase())
@@ -751,7 +751,7 @@ pub fn is_binary<'a>(
 
 pub fn bit_at<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(bits) = call.receiver.get(heap).get_as::<BitArray>(heap) else {
+    let Some(bits) = call.receiver.get(heap).cast::<BitArray>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let Some(index) = args.get(heap, 0).to_i64() else {
@@ -773,7 +773,7 @@ pub fn slice<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::R
     } = ctx;
     state.handle_scope(move |scope| {
         let heap = &mut *heap;
-        let Some(bits) = call.receiver.get(heap).get_as::<BitArray>(heap) else {
+        let Some(bits) = call.receiver.get(heap).cast::<BitArray>(heap) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         let bits = scope.handle(bits);
@@ -809,7 +809,7 @@ pub fn copy<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> vm_core::R
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let Some(bits) = call.receiver.get(heap).get_as::<BitArray>(heap) else {
+    let Some(bits) = call.receiver.get(heap).cast::<BitArray>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let bit_len = bits.as_ref().bit_len();
@@ -821,10 +821,10 @@ pub fn concat<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let Some(left) = call.receiver.get(heap).get_as::<BitArray>(heap) else {
+    let Some(left) = call.receiver.get(heap).cast::<BitArray>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
-    let Some(right) = args.get(heap, 0).get_as::<BitArray>(heap) else {
+    let Some(right) = args.get(heap, 0).cast::<BitArray>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let mut builder = BitBuilder::default();
@@ -837,10 +837,10 @@ pub fn xor<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Res
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let Some(left) = call.receiver.get(heap).get_as::<BitArray>(heap) else {
+    let Some(left) = call.receiver.get(heap).cast::<BitArray>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
-    let Some(right) = args.get(heap, 0).get_as::<BitArray>(heap) else {
+    let Some(right) = args.get(heap, 0).cast::<BitArray>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType)
     };
     let bit_len = left.as_ref().bit_len();

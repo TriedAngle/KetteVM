@@ -273,7 +273,7 @@ fn arguments_parameter_map<'h>(
     heap: &'h Heap,
     obj: HeapRef<'h, Object>,
 ) -> Option<HeapRef<'h, FixedArray>> {
-    obj.slots(heap).at(heap, 0).get_as::<FixedArray>(heap)
+    obj.slots(heap).at(heap, 0).cast::<FixedArray>(heap)
 }
 
 fn arguments_mapping<'h>(
@@ -285,7 +285,7 @@ fn arguments_mapping<'h>(
     if map.len() < 3 {
         return None;
     }
-    let context = map.at(heap, 0).get_as::<ContextObject>(heap)?;
+    let context = map.at(heap, 0).cast::<ContextObject>(heap)?;
     let mut i = 1;
     while i + 1 < map.len() {
         if map.at(heap, i).to_i64() == Some(index as i64) {
@@ -507,7 +507,7 @@ fn string_own_property_keys<'s>(
 // -- Proxy exotic object (ES 10.5) --
 
 fn proxy_probe_own<'h>(heap: &'h Heap, at: Value<'h>, _key: &Key<'h>) -> Option<Hit<'h>> {
-    at.get_as::<ProxyObject>(heap).map(Hit::Proxy)
+    at.cast::<ProxyObject>(heap).map(Hit::Proxy)
 }
 
 fn proxy_get_own_property<'s>(

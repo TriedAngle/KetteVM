@@ -90,7 +90,7 @@ impl<'h> Value<'h> {
         if self == known.true_object.get_value(heap) {
             return true;
         }
-        if let Some(f) = self.get_as::<Float>(heap) {
+        if let Some(f) = self.cast::<Float>(heap) {
             let x = f.value;
             return x != 0.0 && !x.is_nan();
         }
@@ -114,7 +114,7 @@ impl<'h> Value<'h> {
         if self == known.true_object.get_value(heap) {
             return Some(1.0);
         }
-        if let Some(f) = self.get_as::<Float>(heap) {
+        if let Some(f) = self.cast::<Float>(heap) {
             return Some(f.value);
         }
         if let Some(s) = StringRef::try_from(heap, self) {
@@ -137,9 +137,9 @@ impl<'h> Value<'h> {
             || self == known.null.get_value(heap)
             || self == known.true_object.get_value(heap)
             || self == known.false_object.get_value(heap)
-            || self.get_as::<Float>(heap).is_some()
+            || self.cast::<Float>(heap).is_some()
             || StringRef::try_from(heap, self).is_some()
-            || self.get_as::<Symbol>(heap).is_some()
+            || self.cast::<Symbol>(heap).is_some()
     }
 
     #[inline(always)]
@@ -158,14 +158,14 @@ impl<'h> Value<'h> {
     #[inline]
     pub fn primitive_prototype(self, heap: &'h Heap) -> Option<Value<'h>> {
         let known = heap.known();
-        if self.get_as::<Symbol>(heap).is_some() {
+        if self.cast::<Symbol>(heap).is_some() {
             return Some(known.symbol_prototype.get_value(heap));
         }
         Some(match WrapperKind::classify(heap, known, self)? {
             WrapperKind::Number => known.number_prototype.get_value(heap),
             WrapperKind::Boolean => known.boolean_prototype.get_value(heap),
             WrapperKind::String => {
-                if self.get_as::<Utf8String>(heap).is_some() {
+                if self.cast::<Utf8String>(heap).is_some() {
                     known.utf8_string_map.get(heap).prototype.get_acquire(heap)
                 } else {
                     known.string_prototype.get_value(heap)
@@ -183,7 +183,7 @@ impl<'h> Value<'h> {
         if WrapperKind::classify(heap, roots, self) == Some(kind) {
             return Some(self);
         }
-        let obj = self.get_as::<Object>(heap)?;
+        let obj = self.cast::<Object>(heap)?;
         let map = obj.map(heap);
         if !map.kind().contains(MapKind::PRIMITIVE_WRAPPER) {
             return None;
@@ -234,7 +234,7 @@ impl Convert {
         let known = vm.known();
         let map = if let Some(kind) = WrapperKind::classify(heap, known, value.get(heap)) {
             kind.wrapper_map(heap, known)
-        } else if value.get(heap).get_as::<Symbol>(heap).is_some() {
+        } else if value.get(heap).cast::<Symbol>(heap).is_some() {
             known.symbol_wrapper_map.get(heap)
         } else {
             // TODO: BigInt and any future primitive wrapper kinds.
@@ -389,7 +389,7 @@ impl Convert {
         }
 
         if StringRef::try_from(heap, v.get(heap)).is_some() {
-            if v.get(heap).get_as::<DenseString>(heap).is_some() {
+            if v.get(heap).cast::<DenseString>(heap).is_some() {
                 return Ok(v.get(heap));
             }
             let flat = DenseString::flatten(heap, scope, v).expect("string value flattens");
@@ -409,7 +409,7 @@ impl Convert {
         if val == known.false_object.get(heap) {
             return Ok(known.strings.false_.get(heap).erase());
         }
-        if let Some(f) = v.get(heap).get_as::<Float>(heap) {
+        if let Some(f) = v.get(heap).cast::<Float>(heap) {
             let text = Self::number_to_string(f.value);
             let s = DenseString::from_utf8(heap, scope, &text);
             return Ok(s.get(heap).erase());

@@ -1,8 +1,9 @@
 use vm_core::{
-    Alloc, GcInit, GcSlot, Header, Heap, IdentityHash, Map, RefMode, RefTypes, Smi, gc_object,
+    Alloc, CloneError, Cloner, CustomClone, Dynamic, GcInit, GcSlot, Handle, HandleScope, Header,
+    Heap, IdentityHash, Map, RefMode, RefTypes, Smi, gc_object,
 };
 
-#[gc_object(crate = vm_core, hash)]
+#[gc_object(hash, clone)]
 pub struct Range {
     pub header: Header,
     pub start: Smi,
@@ -86,6 +87,29 @@ impl IdentityHash for Range {
     #[inline]
     fn identity_hash_slot(&self) -> &GcSlot<Smi> {
         &self.identity_hash
+    }
+}
+
+impl CustomClone for Range {
+    fn clone_deep<'s>(
+        heap: &mut Heap,
+        scope: &'s HandleScope<'_>,
+        this: Handle<'_, Self>,
+        _cloner: &mut Cloner<'s>,
+    ) -> Result<Handle<'s, Dynamic>, CloneError> {
+        let range = this.get(heap);
+        let map = scope.handle(range.header.map(heap));
+        let cloned = heap.alloc_handle(
+            scope,
+            RangeInit {
+                map,
+                start: range.start(),
+                end: range.end(),
+                current: range.current(),
+                inclusive: range.inclusive(),
+            },
+        );
+        Ok(cloned.erase())
     }
 }
 

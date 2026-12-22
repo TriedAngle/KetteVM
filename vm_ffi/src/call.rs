@@ -93,7 +93,7 @@ impl FfiState {
         let (plan, address) = {
             let function = callee
                 .get(heap)
-                .get_as::<CValue>(heap)
+                .cast::<CValue>(heap)
                 .ok_or(FfiError::NotCallable)?;
             function.check_live(heap)?;
             let signature = function.c_type(heap);
@@ -127,7 +127,7 @@ impl FfiState {
             let pointer: *const u8 = match param.kind {
                 ParamKind::Aggregate(type_id) => {
                     let value = value
-                        .get_as::<CValue>(heap)
+                        .cast::<CValue>(heap)
                         .ok_or(FfiError::InvalidArgument("expected a C buffer"))?;
                     let found = value.c_type(heap);
                     if found.id() != type_id {
@@ -198,7 +198,7 @@ impl FfiState {
         let result_ty = {
             let function = callee
                 .get(heap)
-                .get_as::<CValue>(heap)
+                .cast::<CValue>(heap)
                 .ok_or(FfiError::NotCallable)?;
             let signature = function.c_type(heap);
             signature
@@ -673,7 +673,7 @@ fn encode_pointer(
             };
         }
         if expected == TypeId::CHAR
-            && let Some(bytes) = value.get_as::<FixedByteArray>(heap)
+            && let Some(bytes) = value.cast::<FixedByteArray>(heap)
         {
             return byte_array_argument(&bytes, scratch);
         }
@@ -692,7 +692,7 @@ fn encode_pointer_value(
         return Ok(core::ptr::null_mut());
     }
     let pointer = value
-        .get_as::<CValue>(heap)
+        .cast::<CValue>(heap)
         .ok_or(FfiError::InvalidArgument("expected a C pointer"))?;
     pointer.check_live(heap)?;
     let mut actual = pointer.c_type(heap);
@@ -774,7 +774,7 @@ impl CallPlan {
         match Self::param_kind(heap, ty)? {
             ParamKind::Aggregate { .. } => {
                 let buffer = guest
-                    .get_as::<CValue>(heap)
+                    .cast::<CValue>(heap)
                     .ok_or(FfiError::InvalidArgument("expected a C buffer"))?;
                 let found = buffer.c_type(heap);
                 if !found.ptr_eq(ty) {
@@ -795,14 +795,14 @@ impl CallPlan {
 }
 
 fn enum_to_int(heap: &Heap, ty: HeapRef<'_, TypeInfo>, value: Value<'_>) -> FfiResult<i64> {
-    if let Some(atom) = value.get_as::<Atom>(heap)
+    if let Some(atom) = value.cast::<Atom>(heap)
         && let Some(fields) = ty.fields(heap)
     {
         let mut index = 0;
         while index + 1 < fields.len() {
             if fields
                 .at(heap, index)
-                .get_as::<Atom>(heap)
+                .cast::<Atom>(heap)
                 .is_some_and(|candidate| candidate.ptr_eq(atom))
             {
                 return Ok(fields.at(heap, index + 1).to_i64().unwrap_or(0));
@@ -818,7 +818,7 @@ fn enum_from_int<'h>(heap: &'h Heap, ty: HeapRef<'h, TypeInfo>, raw: i64) -> Val
         let mut index = 0;
         while index + 1 < fields.len() {
             if fields.at(heap, index + 1).to_i64() == Some(raw)
-                && let Some(atom) = fields.at(heap, index).get_as::<Atom>(heap)
+                && let Some(atom) = fields.at(heap, index).cast::<Atom>(heap)
             {
                 return atom.erase();
             }
@@ -832,7 +832,7 @@ fn int_from(heap: &Heap, value: Value<'_>) -> FfiResult<i64> {
     if let Some(smi) = value.to_i64() {
         return Ok(smi);
     }
-    if let Some(float) = value.get_as::<Float>(heap) {
+    if let Some(float) = value.cast::<Float>(heap) {
         let number = float.value;
         if number.is_finite()
             && number.fract() == 0.0
@@ -849,7 +849,7 @@ fn float_from(heap: &Heap, value: Value<'_>) -> FfiResult<f64> {
     if let Some(smi) = value.to_i64() {
         return Ok(smi as f64);
     }
-    if let Some(float) = value.get_as::<Float>(heap) {
+    if let Some(float) = value.cast::<Float>(heap) {
         return Ok(float.value);
     }
     Err(FfiError::InvalidArgument("expected a number"))

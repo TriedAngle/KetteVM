@@ -63,7 +63,7 @@ let tightBefore = match |kind| {
 }
 
 let tightAfter = match |kind| {
-    :Period | :DotDot | :DotDotEq | :LParen | :LBracket => true
+    :Period | :DotDot | :DotDotEq | :LParen | :LBracket | :Caret => true
     _ => false
 }
 

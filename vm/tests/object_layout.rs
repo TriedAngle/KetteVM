@@ -10,7 +10,7 @@ use vm::{
     FloatInit, HandlerEntryInit, HandlerTableInit, HeapObject, HeapPtr, HeapRef, LanguageMode,
     MapInit, MapKind, MaybeWeakVal, NameToIndexHashTableInit, NativeIndex, NumberDictionaryInit,
     ObjectInit, PrototypeInfoInit, ProxyInit, RawCell, RuntimeId, ScopeInfoInit,
-    ScriptContextTableInit, Smi, SymbolInit, ThreadKind, ThreadObjectInit, ThreadStatus,
+    ScriptContextTableInit, Smi, SymbolInit, ThreadId, ThreadKind, ThreadObjectInit, ThreadStatus,
     TypedArrayInit, Utf8String, VM, Visitor, VmCore,
 };
 
@@ -77,7 +77,7 @@ fn every_object_kind_visits_its_entire_layout() {
                 target: undefined,
                 name: undefined,
                 state: ThreadStatus::New,
-                tid: 1,
+                tid: ThreadId(1),
             },
         );
         {

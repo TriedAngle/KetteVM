@@ -125,6 +125,7 @@ vm_errors! {
     JsonSyntaxError => Syntax, "JSON syntax error: %";
     JsonCircular => Type, "Converting circular structure to JSON";
     ThreadAlreadyStarted => Type, "thread has already been started";
+    NotTransferable => Type, "value cannot be transferred across threads";
     AtomicNonInteger => Type, "atomic operations require integer operands";
     ProxyBadTargetOrHandler => Type, "cannot create proxy with a non-object target or handler";
     ProxyConstructNotObject => Type, "proxy construct trap must return an object";

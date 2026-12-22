@@ -531,7 +531,7 @@ impl KetteTools {
                     ("unset", null)
                 } else if strong == heap.known().megamorphic_symbol.get(heap) {
                     ("megamorphic", null)
-                } else if let Some(pairs) = strong.get_as::<WeakFixedArray>(heap) {
+                } else if let Some(pairs) = strong.cast::<WeakFixedArray>(heap) {
                     let staged = {
                         let mut values = Vec::with_capacity(pairs.len());
                         for i in 0..pairs.len() {
@@ -593,7 +593,7 @@ impl KetteTools {
             ));
         }
         state.handle_scope(|scope| {
-            let Some(object) = args.get_handle(heap, 0).get(heap).get_as::<Object>(heap) else {
+            let Some(object) = args.get_handle(heap, 0).get(heap).cast::<Object>(heap) else {
                 return Err(Errors::throw_with(
                     heap,
                     state,
@@ -675,14 +675,14 @@ impl KetteTools {
         let tools_name = interner.intern_str(heap, scope, "KetteTools");
         let tools =
             Object::get_data_property(heap, global.get(heap).erase(), tools_name.get(heap).erase());
-        let tools = scope.handle(tools.get_as::<Object>(heap)?);
+        let tools = scope.handle(tools.cast::<Object>(heap)?);
         let primitives_name = interner.intern_str(heap, scope, "primitives");
         let primitives = Object::get_data_property(
             heap,
             tools.get(heap).erase(),
             primitives_name.get(heap).erase(),
         );
-        Some(scope.handle(primitives.get_as::<Object>(heap)?))
+        Some(scope.handle(primitives.cast::<Object>(heap)?))
     }
 }
 
@@ -749,12 +749,12 @@ fn query_send(
         return Some(result);
     }
     let value = unsafe { Value::from_raw_unchecked(RawValue::from_bits(word)) };
-    let Some(callables) = value.get_as::<FixedArray>(heap) else {
+    let Some(callables) = value.cast::<FixedArray>(heap) else {
         return Some(result);
     };
     let Some(info) = callables
         .at(heap, function_id)
-        .get_as::<CallableInfoObject>(heap)
+        .cast::<CallableInfoObject>(heap)
     else {
         return Some(result);
     };
@@ -798,7 +798,7 @@ fn query_send(
 }
 
 fn query_target(units: &[SourceUnit], heap: &Heap, value: Value<'_>) -> Option<QueryTarget> {
-    let object = value.get_as::<Object>(heap)?;
+    let object = value.cast::<Object>(heap)?;
     let info = object.callable_info(heap)?;
     let unit_id = info.source_unit();
     let start = info.source_start();

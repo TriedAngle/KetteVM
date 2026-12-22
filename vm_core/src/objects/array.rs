@@ -347,7 +347,7 @@ impl Object {
     #[inline(always)]
     fn dense_elements_unchecked<'h>(&self, heap: &'h Heap) -> HeapRef<'h, FixedArray> {
         let raw = self.elements.get(heap);
-        debug_assert!(raw.get_as::<FixedArray>(heap).is_some());
+        debug_assert!(raw.cast::<FixedArray>(heap).is_some());
         unsafe {
             raw.as_heap_object()
                 .unwrap_unchecked()
@@ -677,7 +677,7 @@ impl Object {
         if details.is_accessor() {
             let pair = dict
                 .value_at(heap, entry)
-                .get_as::<AccessorPair>(heap)
+                .cast::<AccessorPair>(heap)
                 .expect("accessor dictionary entry holds a pair");
             return Some(PropertyDescriptor::Accessor {
                 get: scope.handle(pair.get.get(heap)),
@@ -911,7 +911,7 @@ impl Object {
         scope: &HandleScope<'_>,
         obj: Handle<'_, Dynamic>,
     ) -> Result<u64> {
-        if let Some(o) = obj.get(heap).get_as::<Object>(heap)
+        if let Some(o) = obj.get(heap).cast::<Object>(heap)
             && o.is_array_exotic(heap)
         {
             return Ok(o.length() as u64);

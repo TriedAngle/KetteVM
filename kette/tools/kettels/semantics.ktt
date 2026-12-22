@@ -20,6 +20,10 @@ let NATIVE_DOCS = {
     swap: "Stores `value` and returns the previous value."
     compareExchange: "Stores `replacement` when the current value equals `expected`."
     add: "Adds `value` and returns the previous value."
+    send: "Sends `value` to the target thread's mailbox without blocking."
+    receive: "Receives the next message from the current thread's mailbox."
+    makeRef: "Creates a unique reference and records a mailbox receive mark."
+    mailboxLen: "Returns the number of unread messages in the current mailbox."
 }
 let bindingIsFunction = |source, map, declaration| {
     let index = kls.unitAt(map, declaration.end)
@@ -45,6 +49,12 @@ let tokenType = |tree, map, resolved, source, bindingKinds, token| {
     }
     if kind == :Ident {
         let parent = token.parent
+        if parent == :ReceiveExpr and token.text == "receive" {
+            return 0
+        }
+        if parent == :ReceiveAfter and token.text == "after" {
+            return 0
+        }
         if parent == :Send {
             return 5
         }

@@ -440,7 +440,7 @@ fn stringify_value<'s, 'd>(
     if let Some(smi) = raw.as_smi() {
         return Ok(Some(smi.value().to_string()));
     }
-    if let Some(float) = raw.get_as::<Float>(heap) {
+    if let Some(float) = raw.cast::<Float>(heap) {
         let number = float.value;
         if !number.is_finite() {
             return Ok(Some("null".to_string()));
@@ -450,7 +450,7 @@ fn stringify_value<'s, 'd>(
         }
         return Ok(Some(number.to_string()));
     }
-    if let Some(atom) = raw.get_as::<Atom>(heap) {
+    if let Some(atom) = raw.cast::<Atom>(heap) {
         let name = atom.name(heap);
         let text = StringRef::try_from(heap, name.erase())
             .map(|s| s.to_rust_string(heap))
@@ -466,7 +466,7 @@ fn stringify_value<'s, 'd>(
             return Err("circular structure".to_string());
         }
         stack.push(value);
-        let length = match raw.get_as::<Object>(heap) {
+        let length = match raw.cast::<Object>(heap) {
             Some(object) => object.length() as u64,
             None => Object::length_of_array_like(vm, heap, state, scope, value)
                 .map_err(|error| format!("cannot read array length: {error:?}"))?,
@@ -502,12 +502,12 @@ fn stringify_value<'s, 'd>(
         let mut members = Vec::new();
         for key in keys {
             let key_value = key.get(heap);
-            if key_value.get_as::<Symbol>(heap).is_some() {
+            if key_value.cast::<Symbol>(heap).is_some() {
                 continue;
             }
             let key_text = if let Some(smi) = key_value.as_smi() {
                 smi.value().to_string()
-            } else if let Some(atom) = key_value.get_as::<Atom>(heap) {
+            } else if let Some(atom) = key_value.cast::<Atom>(heap) {
                 StringRef::try_from(heap, atom.name(heap).erase())
                     .map(|s| s.to_rust_string(heap))
                     .unwrap_or_default()

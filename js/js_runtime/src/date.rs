@@ -461,7 +461,7 @@ fn date_parse<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core:
     } = ctx;
     let arg = args.get_handle(heap, 0);
     // Fast path: a primitive string needs no ToString coercion.
-    if let Some(text) = arg.get(heap).get_as::<DenseString>(heap) {
+    if let Some(text) = arg.get(heap).cast::<DenseString>(heap) {
         let text = text.to_rust_string(heap);
         return Ok(Float::from_f64(heap, parse_text(&text)));
     }
@@ -469,7 +469,7 @@ fn date_parse<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core:
         let s = scope.handle(Object::to_string(vm, heap, state, arg)?);
         let text = s
             .get(heap)
-            .get_as::<DenseString>(heap)
+            .cast::<DenseString>(heap)
             .map(|d| d.to_rust_string(heap))
             .unwrap_or_default();
         Ok(Float::from_f64(heap, parse_text(&text)))
@@ -491,7 +491,7 @@ fn date_from_value(
     if let Some(number) = tagged.as_number(heap) {
         return Ok(time_clip(number));
     }
-    if let Some(text) = tagged.get_as::<DenseString>(heap) {
+    if let Some(text) = tagged.cast::<DenseString>(heap) {
         return Ok(parse_text(&text.to_rust_string(heap)));
     }
     // A Date argument carries its instant in [[DateValue]]; ES reads that
@@ -507,7 +507,7 @@ fn date_from_value(
     }
     state.handle_scope(|scope| {
         let value = scope.handle(Object::to_primitive(vm, heap, state, value, Hint::Default)?);
-        if let Some(text) = value.get(heap).get_as::<DenseString>(heap) {
+        if let Some(text) = value.get(heap).cast::<DenseString>(heap) {
             let text = text.to_rust_string(heap);
             Ok(parse_text(&text))
         } else {

@@ -435,12 +435,12 @@ impl Scanner<'_> {
                     } else {
                         CaretCaretCaret
                     }
-                } else {
-                    if self.peek() == Some('=') {
-                        self.bump();
-                    }
+                } else if self.peek() == Some('=') {
+                    self.bump();
                     self.error(self.range(start), "bitwise operators are not supported");
                     Error
+                } else {
+                    Caret
                 }
             }
             '~' => {

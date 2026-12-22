@@ -75,7 +75,7 @@ impl Value<'_> {
         if self.is_smi() {
             return Some(PrimitiveKind::Smi);
         }
-        if self.get_as::<Float>(heap).is_some() {
+        if self.cast::<Float>(heap).is_some() {
             return Some(PrimitiveKind::Float);
         }
         if StringRef::try_from(heap, self).is_some() {

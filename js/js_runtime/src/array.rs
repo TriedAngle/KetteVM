@@ -199,7 +199,7 @@ fn array_constructor<'a>(
         let number = if let Some(smi) = Smi::decode(value.raw()) {
             Some(smi.value() as f64)
         } else {
-            value.get_as::<Float>(heap).map(|f| f.value)
+            value.cast::<Float>(heap).map(|f| f.value)
         };
         match number {
             Some(n) => {
@@ -911,7 +911,7 @@ fn join_impl<'a>(
             Some(h) if h.get(heap) != vm.known().undefined.get(heap) => {
                 let s = scope.handle(Object::to_string(vm, heap, state, h)?);
                 s.get(heap)
-                    .get_as::<DenseString>(heap)
+                    .cast::<DenseString>(heap)
                     .map(|d| d.to_rust_string(heap))
                     .unwrap_or_default()
             }
@@ -944,7 +944,7 @@ fn join_impl<'a>(
                 continue;
             }
             let s = scope.handle(Object::to_string(vm, heap, state, element)?);
-            if let Some(d) = s.get(heap).get_as::<DenseString>(heap) {
+            if let Some(d) = s.get(heap).cast::<DenseString>(heap) {
                 out.push_str(&d.to_rust_string(heap));
             }
         }
@@ -1159,7 +1159,7 @@ fn array_sort<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::
             None => {
                 let all_strings = elems
                     .iter()
-                    .all(|h| h.get(heap).get_as::<DenseString>(heap).is_some());
+                    .all(|h| h.get(heap).cast::<DenseString>(heap).is_some());
                 if all_strings {
                     elems.sort_by(|a, b| cmp_dense_strings(heap, a.get(heap), b.get(heap)));
                 } else {
@@ -1953,7 +1953,7 @@ fn index_key<'s>(
 /// this where both sides are known strings).
 #[inline]
 fn cmp_dense_strings(heap: &Heap, a: Value<'_>, b: Value<'_>) -> core::cmp::Ordering {
-    match (a.get_as::<DenseString>(heap), b.get_as::<DenseString>(heap)) {
+    match (a.cast::<DenseString>(heap), b.cast::<DenseString>(heap)) {
         (Some(x), Some(y)) => x.as_ref().data(heap).cmp(&y.as_ref().data(heap)),
         _ => core::cmp::Ordering::Equal,
     }

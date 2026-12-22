@@ -81,7 +81,7 @@ fn object_to_string<'a>(
         )?);
         let tag = tag
             .get(heap)
-            .get_as::<DenseString>(heap)
+            .cast::<DenseString>(heap)
             .map(|tag| tag.to_rust_string(heap))
             .unwrap_or_else(|| default_tag.to_string());
         Ok(tag_string(heap, &scope, &tag))
@@ -313,7 +313,7 @@ fn object_get_own_property_names<'a>(
         let mut names: Vec<Handle<'_, Dynamic>> = Vec::with_capacity(keys.len());
         for key in keys {
             let value = key.get(heap);
-            if value.get_as::<Symbol>(heap).is_some() {
+            if value.cast::<Symbol>(heap).is_some() {
                 continue;
             }
             // Internal element keys are Smis; [[OwnPropertyKeys]] yields the

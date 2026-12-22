@@ -160,7 +160,7 @@ impl<M: RefTypes> GcInit<M> for ScopeInfoInit<'_, M> {
         );
         for i in 0..count {
             let name = M::slice_at(self.names, heap, i)
-                .get_as::<DenseString>(heap)
+                .cast::<DenseString>(heap)
                 .unwrap();
             dst.bindings
                 .at(i)

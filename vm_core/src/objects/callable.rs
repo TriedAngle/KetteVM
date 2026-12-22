@@ -5,12 +5,9 @@ use crate::{
     HandlerTable, Header, Heap, HeapRef, LanguageMode, Name, NativeIndex, RawValue, RefMode,
     RefTypes, Smi, StrongPayload, Word, gc_object,
 };
-use core::cell::Cell;
+use core::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "jit")]
-use core::{
-    ptr::NonNull,
-    sync::atomic::{AtomicPtr, Ordering},
-};
+use core::{ptr::NonNull, sync::atomic::AtomicPtr};
 
 /// Packed frame facts and callable flags.
 ///
@@ -118,6 +115,11 @@ impl CallableFlags {
     pub fn raw(self) -> u64 {
         self.0
     }
+
+    #[inline(always)]
+    pub fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
 }
 
 /// `formal_length (16) | expected_slots (16) | source_unit (32)`.
@@ -162,6 +164,16 @@ impl CallableMetadata {
     pub fn source_unit(self) -> u32 {
         (self.0 >> Self::SOURCE_UNIT_SHIFT) as u32
     }
+
+    #[inline(always)]
+    pub fn raw(self) -> u64 {
+        self.0
+    }
+
+    #[inline(always)]
+    pub fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
 }
 
 /// `source_start (32) | source_end (32)`.
@@ -183,6 +195,16 @@ impl CallableSourceSpan {
     #[inline(always)]
     pub fn end(self) -> u32 {
         (self.0 >> 32) as u32
+    }
+
+    #[inline(always)]
+    pub fn raw(self) -> u64 {
+        self.0
+    }
+
+    #[inline(always)]
+    pub fn from_raw(raw: u64) -> Self {
+        Self(raw)
     }
 }
 
@@ -249,11 +271,11 @@ pub struct CallableInfoObject {
     pub jit_entry: AtomicPtr<JitEntry>,
     pub name: GcSlot<Option<DenseString>>,
     /// Frame facts, language mode, kind and tail-callability.
-    pub flags: Cell<CallableFlags>,
+    pub flags: AtomicU64,
     /// JS-visible `length`, constructor slot estimate and source unit.
-    pub metadata: Cell<CallableMetadata>,
+    pub metadata: AtomicU64,
     /// Definition range in the compile unit.
-    pub source_span: Cell<CallableSourceSpan>,
+    pub source_span: AtomicU64,
 }
 
 #[repr(i64)]
@@ -373,20 +395,26 @@ impl<M: RefTypes> GcInit<M> for CallableInfoInit<M> {
                 );
                 dst.constants
                     .write_init::<YOUNG>(heap, &*dst, M::get(constants, heap));
-                dst.flags.set(CallableFlags::new(
-                    register_count,
-                    1,
-                    FunctionKind::Normal,
-                    mode,
-                    tail_callable,
-                    needs_bind_this,
-                ));
-                dst.metadata
-                    .set(CallableMetadata::new(0, expected_slots, source_unit));
-                dst.source_span.set(CallableSourceSpan::new(
-                    source_span.start as u32,
-                    source_span.end as u32,
-                ));
+                dst.flags.store(
+                    CallableFlags::new(
+                        register_count,
+                        1,
+                        FunctionKind::Normal,
+                        mode,
+                        tail_callable,
+                        needs_bind_this,
+                    )
+                    .raw(),
+                    Ordering::Relaxed,
+                );
+                dst.metadata.store(
+                    CallableMetadata::new(0, expected_slots, source_unit).raw(),
+                    Ordering::Relaxed,
+                );
+                dst.source_span.store(
+                    CallableSourceSpan::new(source_span.start as u32, source_span.end as u32).raw(),
+                    Ordering::Relaxed,
+                );
                 dst.handlers
                     .write_init::<YOUNG>(heap, &*dst, handlers.map(|h| M::get(h, heap)));
             }
@@ -394,16 +422,14 @@ impl<M: RefTypes> GcInit<M> for CallableInfoInit<M> {
                 dst.function_data
                     .write_init::<YOUNG>(heap, &*dst, FunctionDataVal::Native(index));
                 dst.constants.write_init::<YOUNG>(heap, &*dst, empty);
-                dst.flags.set(CallableFlags::new(
-                    0,
-                    1,
-                    FunctionKind::Normal,
-                    mode,
-                    false,
-                    false,
-                ));
-                dst.metadata.set(CallableMetadata::new(0, 0, 0));
-                dst.source_span.set(CallableSourceSpan::new(0, 0));
+                dst.flags.store(
+                    CallableFlags::new(0, 1, FunctionKind::Normal, mode, false, false).raw(),
+                    Ordering::Relaxed,
+                );
+                dst.metadata
+                    .store(CallableMetadata::new(0, 0, 0).raw(), Ordering::Relaxed);
+                dst.source_span
+                    .store(CallableSourceSpan::new(0, 0).raw(), Ordering::Relaxed);
                 dst.handlers.clear(heap);
             }
         }
@@ -416,21 +442,36 @@ impl<M: RefTypes> GcInit<M> for CallableInfoInit<M> {
 }
 
 impl CallableInfoObject {
+    #[inline(always)]
+    fn load_flags(&self) -> CallableFlags {
+        CallableFlags::from_raw(self.flags.load(Ordering::Acquire))
+    }
+
+    #[inline(always)]
+    fn load_metadata(&self) -> CallableMetadata {
+        CallableMetadata::from_raw(self.metadata.load(Ordering::Acquire))
+    }
+
+    #[inline(always)]
+    fn load_source_span(&self) -> CallableSourceSpan {
+        CallableSourceSpan::from_raw(self.source_span.load(Ordering::Acquire))
+    }
+
     /// The packed frame facts and flags; the low 32 bits keep the old
     /// descriptor layout used by the inline cache.
     #[inline(always)]
     pub fn descriptor(&self) -> u64 {
-        self.flags.get().raw()
+        self.flags.load(Ordering::Acquire)
     }
 
     #[inline(always)]
     pub fn register_count(&self) -> usize {
-        self.flags.get().register_count()
+        self.load_flags().register_count()
     }
 
     #[inline(always)]
     pub fn formal_min(&self) -> usize {
-        self.flags.get().formal_min()
+        self.load_flags().formal_min()
     }
 
     #[inline(always)]
@@ -459,33 +500,33 @@ impl CallableInfoObject {
     /// The packed frame facts for a frame push.
     #[inline(always)]
     pub fn frame_facts(&self) -> (usize, usize) {
-        let flags = self.flags.get();
+        let flags = self.load_flags();
         (flags.register_count(), flags.formal_min())
     }
 
     #[inline(always)]
     pub fn mode(&self) -> LanguageMode {
-        self.flags.get().mode()
+        self.load_flags().mode()
     }
 
     #[inline(always)]
     pub fn tail_callable(&self) -> bool {
-        self.flags.get().tail_callable()
+        self.load_flags().tail_callable()
     }
 
     #[inline(always)]
     pub fn needs_bind_this(&self) -> bool {
-        self.flags.get().needs_bind_this()
+        self.load_flags().needs_bind_this()
     }
 
     #[inline(always)]
     pub fn function_kind(&self) -> FunctionKind {
-        self.flags.get().kind()
+        self.load_flags().kind()
     }
 
     #[inline(always)]
     pub fn is_class_constructor(&self) -> bool {
-        self.flags.get().is_class_constructor()
+        self.load_flags().is_class_constructor()
     }
 
     #[inline(always)]
@@ -495,27 +536,27 @@ impl CallableInfoObject {
 
     #[inline(always)]
     pub fn formal_length(&self) -> usize {
-        self.metadata.get().formal_length()
+        self.load_metadata().formal_length()
     }
 
     #[inline(always)]
     pub fn expected_slots(&self) -> usize {
-        self.metadata.get().expected_slots()
+        self.load_metadata().expected_slots()
     }
 
     #[inline(always)]
     pub fn source_unit(&self) -> u32 {
-        self.metadata.get().source_unit()
+        self.load_metadata().source_unit()
     }
 
     #[inline(always)]
     pub fn source_start(&self) -> u32 {
-        self.source_span.get().start()
+        self.load_source_span().start()
     }
 
     #[inline(always)]
     pub fn source_end(&self) -> u32 {
-        self.source_span.get().end()
+        self.load_source_span().end()
     }
 
     /// Bind a name without changing the function's `length`/`kind`.
@@ -533,14 +574,13 @@ impl CallableInfoObject {
         kind: FunctionKind,
     ) {
         self.name.set(heap, self, name);
-        self.flags.set(
-            self.flags
-                .get()
-                .with_formal_min(formal_parameter_count + 1)
-                .with_kind(kind),
-        );
-        self.metadata
-            .set(self.metadata.get().with_formal_length(formal_length));
+        let flags = self
+            .load_flags()
+            .with_formal_min(formal_parameter_count + 1)
+            .with_kind(kind);
+        self.flags.store(flags.raw(), Ordering::Release);
+        let metadata = self.load_metadata().with_formal_length(formal_length);
+        self.metadata.store(metadata.raw(), Ordering::Release);
     }
 
     /// Replace this callable's data and metadata with `other`'s.
@@ -551,9 +591,12 @@ impl CallableInfoObject {
         self.handlers.set(heap, self, other.handlers.get(heap));
         self.feedback.set(heap, self, other.feedback.get(heap));
         self.name.set(heap, self, other.name.get(heap));
-        self.flags.set(other.flags.get());
-        self.metadata.set(other.metadata.get());
-        self.source_span.set(other.source_span.get());
+        self.flags
+            .store(other.flags.load(Ordering::Acquire), Ordering::Release);
+        self.metadata
+            .store(other.metadata.load(Ordering::Acquire), Ordering::Release);
+        self.source_span
+            .store(other.source_span.load(Ordering::Acquire), Ordering::Release);
         #[cfg(feature = "jit")]
         self.jit_entry
             .store(core::ptr::null_mut(), Ordering::Relaxed);
@@ -578,7 +621,7 @@ impl CallableInfoObject {
     pub fn constant_slot_name<'a>(&self, heap: &'a Heap, idx: usize) -> Name<'a> {
         let v = self.constants.get(heap).at(heap, idx);
         let name = v
-            .get_as::<DenseString>(heap)
+            .cast::<DenseString>(heap)
             .expect("property name constant must be an interned string");
         name.into()
     }

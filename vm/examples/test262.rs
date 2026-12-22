@@ -155,7 +155,7 @@ fn exception_name(thread: &mut vm::Thread) -> String {
         // exception categorization must not run getters
         let value = vm::Object::get_data_property(heap, o.erase(), name_key.get(heap).erase());
         value
-            .get_as::<vm::DenseString>(heap)
+            .cast::<vm::DenseString>(heap)
             .map(|s| s.to_rust_string(heap))
             .unwrap_or_else(|| "exception".into())
     })

@@ -6,7 +6,7 @@ use vm_core::{
 
 /// Immutable bit string: inline bytes or a view into an inline root.
 /// Bits are MSB-first.
-#[gc_object(crate = vm_core, hash, layout = Self::layout_for(self.values.len()))]
+#[gc_object(hash, layout = Self::layout_for(self.values.len()))]
 pub struct BitArray {
     pub header: Header,
     pub bit_offset: u32,

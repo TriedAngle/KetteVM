@@ -1,14 +1,14 @@
 use std::io::Write;
 
 use vm_core::{
-    Args, Array, Atom, CallInfo, CallableInfoObject, Convert, DefineRequest, DenseString, Dynamic,
-    EdgeVisitable, Edit, ElementsKind, Errors, FixedArrayInit, Float, GetRequest, Handle,
+    Args, Array, Atom, CallInfo, CallableInfoObject, Cloner, Convert, DefineRequest, DenseString,
+    Dynamic, EdgeVisitable, Edit, ElementsKind, Errors, FixedArrayInit, Float, GetRequest, Handle,
     HandleScope, Hash, Heap, HeapRef, Hit, HoleArrayInit, HostCtx, Key, LanguageMode, Lookup,
     LookupMode, Map, MapInit, MapKind, NameToIndexHashTableInit, NativeIndex, Object, ObjectInit,
     ParentMode, PartialDescriptor, PropertyDescriptor, PropertyHit, PropertyLocation, Prototype,
     Runtime, RuntimeId, ScriptContextTableInit, SetRequest, SetupError, SlotFlags, Smi,
     StoreSemantics, StringRef, Symbol, ThreadState, Transition, VM, Value, Visitor, VmCore,
-    VmError, bail, tools::KetteTools,
+    VmError, bail, threading, tools::KetteTools,
 };
 
 pub mod bit_array;
@@ -30,10 +30,7 @@ vm_core::define_roots! {
 /// The Kette runtime: its state is the runtime itself (one instance per VM).
 #[derive(Default)]
 pub struct KetteRuntime {
-    /// Id of the native that installs the top-level declarations.
-    pub declare_globals: NativeIndex,
-    /// Id of the native that installs one accessor half.
-    pub install_accessor: NativeIndex,
+    pub builtins: kette_compiler::KetteBuiltins,
     /// Id of the native that shallow-clones an object.
     pub clone: NativeIndex,
     pub add_parent_uncached: NativeIndex,
@@ -62,7 +59,7 @@ impl Runtime for KetteRuntime {
 
     fn range_bounds(&self, heap: &Heap, value: Value<'_>) -> Option<(i64, i64, bool)> {
         value
-            .get_as::<range::Range>(heap)
+            .cast::<range::Range>(heap)
             .map(|r| (r.start(), r.end(), r.inclusive()))
     }
 
@@ -76,14 +73,22 @@ impl Runtime for KetteRuntime {
             source,
             mode,
             source_info,
-            self.declare_globals,
-            self.install_accessor,
+            self.builtins,
         ))
     }
 
     fn setup(vm: &mut VM, state: &mut Self) -> Result<(), SetupError> {
-        state.declare_globals = vm.register_native(VmCore::declare_globals);
-        state.install_accessor = vm.register_native(install_accessor);
+        state.builtins = kette_compiler::KetteBuiltins {
+            declare_globals: vm.register_native(VmCore::declare_globals),
+            install_accessor: vm.register_native(install_accessor),
+            mailbox_wait: vm.register_leaf_native(threading::thread_mailbox_wait_deadline),
+            mailbox_peek: vm.register_leaf_native(threading::thread_mailbox_peek),
+            mailbox_take: vm.register_leaf_native(threading::thread_mailbox_take),
+            mailbox_skip: vm.register_leaf_native(threading::thread_mailbox_skip),
+            mailbox_reset: vm.register_leaf_native(threading::thread_mailbox_reset),
+            mailbox_seek_ref: vm.register_leaf_native(threading::thread_mailbox_seek_ref),
+            mailbox_deadline: vm.register_leaf_native(threading::thread_mailbox_deadline),
+        };
         state.clone = vm.register_native(object_clone);
         let clone_with = vm.register_native(object_clone_with);
         state.add_parent_uncached = vm.register_native(object_add_parent_uncached);
@@ -711,7 +716,11 @@ impl Runtime for KetteRuntime {
             let bit_prototype = heap.alloc_handle(&scope, ObjectInit::new(proto_map));
             let bit_array_map = heap.alloc_handle(
                 &scope,
-                MapInit::for_type::<bit_array::BitArray>(MapKind::NONE, &[], bit_prototype.erase()),
+                MapInit::for_shared_type::<bit_array::BitArray>(
+                    MapKind::NONE,
+                    &[],
+                    bit_prototype.erase(),
+                ),
             );
             state
                 .known
@@ -1226,7 +1235,7 @@ fn array_constructor<'a>(
             let number = if let Some(smi) = Smi::decode(value.raw()) {
                 Some(smi.value() as f64)
             } else {
-                value.get_as::<Float>(heap).map(|f| f.value)
+                value.cast::<Float>(heap).map(|f| f.value)
             };
             match number {
                 Some(number) => {
@@ -1309,7 +1318,7 @@ fn object_clone<'a>(
     let HostCtx { heap, state, .. } = ctx;
     state.handle_scope(|scope| {
         let receiver = scope.handle(call.receiver.get(heap));
-        let Some(clone) = Object::clone_shallow(heap, &scope, receiver) else {
+        let Some(clone) = Cloner::shallow(heap, &scope, receiver) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         Ok(clone.get(heap).erase())
@@ -1329,7 +1338,7 @@ fn object_clone_with<'a>(
     state.handle_scope(|scope| {
         let receiver = scope.handle(call.receiver.get(heap));
         let fields = args.get_handle(heap, 0);
-        let Some(clone) = Object::clone_shallow(heap, &scope, receiver) else {
+        let Some(clone) = Cloner::shallow(heap, &scope, receiver) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         if fields.get(heap).is_nullish(heap) {
@@ -1812,7 +1821,7 @@ fn tools_publish_flat_module<'a>(
         let staging_object = scope.handle(staging_object);
         let entry_object = scope.handle(entry_object);
 
-        let Some(storage) = Object::clone_shallow(heap, &scope, staging_object.erase()) else {
+        let Some(storage) = Cloner::shallow(heap, &scope, staging_object.erase()) else {
             return heap.known().false_object.get(heap).erase();
         };
         let prototype = module_object
@@ -1908,8 +1917,8 @@ fn tools_publish_flat_module<'a>(
             {
                 continue;
             }
-            if key.get(heap).get_as::<Symbol>(heap).is_none()
-                && key.get(heap).get_as::<Atom>(heap).is_none()
+            if key.get(heap).cast::<Symbol>(heap).is_none()
+                && key.get(heap).cast::<Atom>(heap).is_none()
                 && (!preserve_extras
                     || Object::get_own_property_ordinary(heap, &scope, old_owners, key).is_some())
             {
@@ -2009,7 +2018,7 @@ fn plan_define_in_place<'s>(
         return Some(old);
     }
 
-    let storage = Object::clone_shallow(heap, scope, new_object.erase())?;
+    let storage = Cloner::shallow(heap, scope, new_object.erase())?;
     plan.objects.push((old_object, storage));
 
     let old_callable = old_object.get(heap).erase().is_callable(heap);
@@ -2268,7 +2277,7 @@ fn atom_to_string<'a>(
 ) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
     let value = args.get_handle(heap, 0).get(heap);
-    if let Some(atom) = value.get_as::<Atom>(heap) {
+    if let Some(atom) = value.cast::<Atom>(heap) {
         return Ok(atom.as_ref().name(heap).erase());
     }
     Err(Errors::throw_with(
@@ -2297,11 +2306,7 @@ fn atom_from_existing_string<'a>(
     let text = string.to_rust_string(heap);
     let registry = heap.known().atom_registry.get(heap);
     for index in (0..registry.as_ref().len()).step_by(2) {
-        let Some(name) = registry
-            .as_ref()
-            .at(heap, index)
-            .get_as::<DenseString>(heap)
-        else {
+        let Some(name) = registry.as_ref().at(heap, index).cast::<DenseString>(heap) else {
             continue;
         };
         if StringRef::try_from(heap, name.erase())
@@ -2320,7 +2325,7 @@ fn atom_is_atom<'a>(
 ) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, .. } = ctx;
     let value = args.get_handle(heap, 0).get(heap);
-    if value.get_as::<Atom>(heap).is_some() {
+    if value.cast::<Atom>(heap).is_some() {
         Ok(heap.known().true_object.get(heap).erase())
     } else {
         Ok(heap.known().false_object.get(heap).erase())
@@ -2361,7 +2366,7 @@ fn console_write<'a>(
         let t = scope.handle(Object::to_string(vm, heap, state, v)?);
         let text = t
             .get(heap)
-            .get_as::<DenseString>(heap)
+            .cast::<DenseString>(heap)
             .map(|s| s.to_rust_string(heap))
             .unwrap_or_default();
         print!("{text}");
@@ -2387,7 +2392,7 @@ fn console_print<'a>(
         let t = scope.handle(Object::to_string(vm, heap, state, v)?);
         let text = t
             .get(heap)
-            .get_as::<DenseString>(heap)
+            .cast::<DenseString>(heap)
             .map(|s| s.to_rust_string(heap))
             .unwrap_or_default();
         println!("{text}");
