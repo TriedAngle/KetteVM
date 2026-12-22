@@ -346,8 +346,8 @@ pub extern "rust-preserve-none" fn throw_dispatch<'h, const STRIDE: usize>(
     roots: RootsArg<'h>,
     float: FloatReg,
 ) -> Acc {
-    ctx.reload_code();
     let mut pc = ip as usize - ctx.code_ptr() as usize;
+    ctx.reload_code();
     loop {
         let base = ctx.frame_base();
         let handled = if ctx.state().termination().is_some() {

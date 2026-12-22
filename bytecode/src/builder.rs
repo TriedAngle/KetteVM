@@ -286,20 +286,35 @@ fn fused_compare_kind(op: Opcode, jump_if_falsy: bool) -> u32 {
 
 /// Write one operand's narrow/wide stream bytes (the shared encoding of
 /// [`emit`], for jump patching in `layout`).
-fn push_operand_bytes(out: &mut Vec<u8>, kind: Operand, v: u32, wide: bool) {
-    let size = kind.size_in_stream(if wide { Scale::Byte2 } else { Scale::Byte1 });
+fn push_operand_bytes(out: &mut Vec<u8>, kind: Operand, v: u32, scale: Scale) {
     if kind.is_signed() {
         let x = v as i32;
-        match size {
-            1 => out.push(x as i8 as u8),
-            2 => out.extend_from_slice(&(x as i16).to_le_bytes()),
-            _ => unreachable!("signed operands are at most 2 bytes"),
+        match scale {
+            Scale::Byte1 => {
+                assert!(
+                    (i8::MIN as i32..=i8::MAX as i32).contains(&x),
+                    "signed operand {x} does not fit in 1 byte"
+                );
+                out.push(x as i8 as u8);
+            }
+            Scale::Byte2 => {
+                assert!(
+                    (i16::MIN as i32..=i16::MAX as i32).contains(&x),
+                    "signed operand {x} does not fit in 2 bytes"
+                );
+                out.extend_from_slice(&(x as i16).to_le_bytes());
+            }
         }
     } else {
-        match size {
-            1 => out.push(v as u8),
-            2 => out.extend_from_slice(&(v as u16).to_le_bytes()),
-            _ => unreachable!(),
+        match scale {
+            Scale::Byte1 => {
+                assert!(v <= u8::MAX as u32, "operand {v} does not fit in 1 byte");
+                out.push(v as u8);
+            }
+            Scale::Byte2 => {
+                assert!(v <= u16::MAX as u32, "operand {v} does not fit in 2 bytes");
+                out.extend_from_slice(&(v as u16).to_le_bytes());
+            }
         }
     }
 }
@@ -1264,7 +1279,30 @@ impl FnBuilder {
         // there: they resolve to the jump instruction's start
         events.sort_by_key(|&(pos, is_jump, _)| (pos, is_jump));
 
-        let mut extra = vec![0usize; self.jumps.len()];
+        let mut extra: Vec<usize> = self
+            .jumps
+            .iter()
+            .map(|jump| {
+                let needs_wide = jump
+                    .op
+                    .operands()
+                    .iter()
+                    .zip(&jump.prefix)
+                    .take(jump.prefix_len as usize)
+                    .any(|(kind, &operand)| {
+                        if kind.is_signed() {
+                            !(i8::MIN as i32..=i8::MAX as i32).contains(&(operand as i32))
+                        } else {
+                            operand > u8::MAX as u32
+                        }
+                    });
+                if needs_wide {
+                    jump.op.size(Scale::Byte2) + 1 - jump.op.size(Scale::Byte1)
+                } else {
+                    0
+                }
+            })
+            .collect();
         let mut label_out = vec![usize::MAX; self.labels.len()];
         let mut jump_out = vec![usize::MAX; self.jumps.len()];
         let mut handler_out = vec![[usize::MAX; 3]; self.handlers.len()];
@@ -1308,8 +1346,8 @@ impl FnBuilder {
         }
 
         // Phase 2: single copy with final scales and offsets.
-        let widened: usize = extra.iter().filter(|&&e| e != 0).count();
-        let mut out = Vec::with_capacity(self.code.len() + widened * 2);
+        let extra_total: usize = extra.iter().sum();
+        let mut out = Vec::with_capacity(self.code.len() + extra_total);
         let mut pos = 0usize;
         for &(epos, _, ev) in &events {
             out.extend_from_slice(&self.code[pos..epos]);
@@ -1317,23 +1355,26 @@ impl FnBuilder {
                 let jump = &self.jumps[i as usize];
                 let offset = label_out[jump.target as usize] as i64 - out.len() as i64;
                 let kinds = jump.op.operands();
-                let wide = extra[i as usize] != 0;
-                if wide {
+                let scale = if extra[i as usize] != 0 {
                     out.push(Opcode::Wide as u8);
-                }
+                    Scale::Byte2
+                } else {
+                    Scale::Byte1
+                };
                 out.push(jump.op as u8);
                 for (&kind, &operand) in kinds
                     .iter()
                     .zip(&jump.prefix)
                     .take(jump.prefix_len as usize)
                 {
-                    push_operand_bytes(&mut out, kind, operand, wide);
+                    push_operand_bytes(&mut out, kind, operand, scale);
                 }
-                if wide {
-                    let off = i16::try_from(offset).map_err(|_| BuildError::JumpOutOfRange)?;
-                    out.extend_from_slice(&off.to_le_bytes());
-                } else {
-                    out.push(offset as i8 as u8);
+                match scale {
+                    Scale::Byte2 => {
+                        let off = i16::try_from(offset).map_err(|_| BuildError::JumpOutOfRange)?;
+                        out.extend_from_slice(&off.to_le_bytes());
+                    }
+                    Scale::Byte1 => out.push(offset as i8 as u8),
                 }
                 pos = epos + jump.op.size(Scale::Byte1); // skip the placeholder
             } else {
@@ -1443,10 +1484,7 @@ impl FnBuilder {
         );
         let at = self.code.len();
         self.code.push(op as u8);
-        for (i, v) in prefix.iter().enumerate() {
-            push_operand_bytes(&mut self.code, kinds[i], *v, false);
-        }
-        self.code.push(0); // narrow imm placeholder, patched at finish
+        self.code.resize(at + op.size(Scale::Byte1), 0); // narrow placeholder, patched at finish
         self.jumps.push(JumpRec {
             at,
             op,
