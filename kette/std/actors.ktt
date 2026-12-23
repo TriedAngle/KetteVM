@@ -1,3 +1,5 @@
+use std.atomic { AtomicRef }
+use std.sync { Mutex }
 use std.threads { Thread }
 
 let STOP_TAG = :__actor_stop__
@@ -125,61 +127,80 @@ let Task = {
 }
 
 let SupervisorHandleTraits = {
-    child: |name, timeout| { self.thread.call([:child, name], timeout) }
-    restarts: |name, timeout| { self.thread.call([:restarts, name], timeout) }
-    awaitRestart: |name, previous, timeout| { self.thread.call([:awaitRestart, name, previous], timeout) }
+    spawn: |actor, init, timeout| {
+        self.spawnLock.withLock({
+            self.pending.store([actor, init])
+            try {
+                self.thread.call(:spawn, timeout)
+            } catch (e) {
+                self.pending.store(null)
+                throw e
+            }
+        })
+    }
+    restarts: |child, timeout| { self.thread.call([:restarts, child], timeout) }
+    awaitRestart: |child, timeout| { self.thread.call([:awaitRestart, child], timeout) }
     stop: |timeout| { self.thread.stop(timeout) }
 }
 
 let SupervisorHandle = {
     traits*: SupervisorHandleTraits
     thread: null,
+    spawnLock: null,
+    pending: null,
 }
 
 let SupervisorTraits = {
     actor*: ActorTraits
     actorName: "supervisor"
     maxRestarts: 5
-    spawnSpec: |spec| {
-        if spec.start != null { spec.start(self.pool) } else { spec.spawn(self.pool) }
+    startChild: |actor, init| {
+        if actor.spawn != null { actor.spawn(self.pool, init) } else { actor(self.pool) }
     }
-    findEntry: |name| {
+    addChild: |actor, init| {
+        let thread = self.startChild(actor, init)
+        self.entries.push({
+            actor: actor
+            init: init
+            thread: thread
+            ref: thread.monitor()
+            restarts: 0
+            old: []
+            waiters: []
+        })
+        thread
+    }
+    findEntry: |child| {
         let found = null
         self.entries.forEach(|entry| {
-            if entry.name == name { found = entry }
+            if entry.thread == child {
+                found = entry
+            } else {
+                entry.old.forEach(|prev| {
+                    if prev == child { found = entry }
+                })
+            }
         })
         found
     }
     onStart: {
         self.entries = []
-        self.specs.forEach(|spec| {
-            let name = if spec.name != null { spec.name } else { spec.actorName }
-            let thread = self.spawnSpec(spec)
-            self.entries.push({
-                name: name
-                spec: spec
-                thread: thread
-                ref: thread.monitor()
-                restarts: 0
-                waiters: []
-            })
-        })
     }
     onCall: |request, reply| {
         match request {
-            [:child, name] => {
-                let entry = self.findEntry(name)
-                if entry != null { entry.thread } else { null }
+            :spawn => {
+                let pair = self.pending.swap(null)
+                if pair != null { self.addChild(pair[0], pair[1]) } else { null }
             }
-            [:restarts, name] => {
-                let entry = self.findEntry(name)
+            [:restarts, child] => {
+                let entry = self.findEntry(child)
                 if entry != null { entry.restarts } else { 0 }
             }
-            [:awaitRestart, name, previous] => {
-                let entry = self.findEntry(name)
+            [:awaitRestart, child] => {
+                let entry = self.findEntry(child)
                 if entry == null {
                     null
-                } else if entry.thread != previous {
+                } else if entry.thread != child {
                     entry.thread
                 } else {
                     entry.waiters.push(reply)
@@ -197,7 +218,8 @@ let SupervisorTraits = {
             if entry.ref == ref {
                 entry.restarts = entry.restarts + 1
                 if entry.restarts <= self.maxRestarts {
-                    let thread = self.spawnSpec(entry.spec)
+                    let thread = self.startChild(entry.actor, entry.init)
+                    entry.old.push(entry.thread)
                     entry.thread = thread
                     entry.ref = thread.monitor()
                     let waiters = entry.waiters
@@ -225,11 +247,14 @@ let SupervisorTraits = {
             i = i - 1
         }
     }
-    start: |pool, specs, maxRestarts| {
+    start: |pool, maxRestarts| {
+        let pending = AtomicRef.new(null)
         let handle = SupervisorHandle.clone()
+        handle.spawnLock = Mutex.new()
+        handle.pending = pending
         handle.thread = self.spawn(pool, |sup| {
             sup.pool = pool
-            sup.specs = specs
+            sup.pending = pending
             if maxRestarts != null {
                 sup.maxRestarts = maxRestarts
             }
@@ -241,7 +266,7 @@ let SupervisorTraits = {
 let Supervisor = {
     traits*: SupervisorTraits
     pool: null,
-    specs: null,
+    pending: null,
     entries: null,
 }
 

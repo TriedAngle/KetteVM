@@ -779,22 +779,17 @@ fn actor_traits_supervisor_and_task() {
         let stopped = AtomicI64.new(0)
         let Ticker = {
             actor*: ActorTraits
-            actorName: "ticker"
             idleTimeout: 5.ms
             total: 0
             ticks: 0
-            onMessage: |msg| {
-                match msg {
-                    [:add, n] => { self.total = self.total + n }
-                    _ => null
-                }
+            onMessage: match |msg| {
+                [:add, n] => { self.total = self.total + n }
+                _ => null
             }
-            onCall: |req, reply| {
-                match req {
-                    :state => [self.total, self.ticks]
-                    :crash => throw "boom"
-                    _ => throw ([:unknown, req])
-                }
+            onCall: match |req| {
+                :state => [self.total, self.ticks]
+                :crash => throw "boom"
+                _ => throw ([:unknown, req])
             }
             onIdle: {
                 self.ticks = self.ticks + 1
@@ -817,18 +812,18 @@ fn actor_traits_supervisor_and_task() {
         }
 
         // 2. Supervisor restarts crashed actor, wakes awaitRestart, and tears down on stop().
-        let sup = Supervisor.start(pool, [Ticker])
-        let w1 = sup.child("ticker")
+        let sup = Supervisor.start(pool)
+        let w1 = sup.spawn(Ticker)
         let caught = 0
         try {
             w1.call(:crash)
         } catch (err) {
             if err == "boom" { caught = 1 }
         }
-        let w2 = sup.awaitRestart("ticker", w1, 1.s)
+        let w2 = sup.awaitRestart(w1, 1.s)
         w2.send([:add, 99])
         let w2_state = w2.call(:state)
-        let restarts = sup.restarts("ticker")
+        let restarts = sup.restarts(w2)
         sup.stop()
         if caught == 1 and w2 != w1 and w2_state[0] == 99 and restarts == 1 and !w2.isAlive() {
             score = score + 10
