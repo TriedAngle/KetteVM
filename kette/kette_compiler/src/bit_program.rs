@@ -135,7 +135,9 @@ impl<'a> Decoder<'a> {
         self.pos += 1;
         let kind = SegmentKind::from_u8(kind_flags & 0x07)?;
         let flags = SegmentFlags::from_bits_truncate(kind_flags & !0x07);
-        let size_form = SizeForm::from_u8(self.varint()? as u8)?;
+        let size_form = u8::try_from(self.varint()?)
+            .ok()
+            .and_then(SizeForm::from_u8)?;
         let size = self.varint()?;
         let unit = self.varint()?;
         let mut literal = 0;
@@ -160,14 +162,14 @@ impl<'a> Decoder<'a> {
         loop {
             let byte = *self.bytes.get(self.pos)?;
             self.pos += 1;
+            if shift == 28 && byte & 0xf0 != 0 {
+                return None;
+            }
             value |= ((byte & 0x7f) as u32) << shift;
             if byte & 0x80 == 0 {
                 return Some(value);
             }
             shift += 7;
-            if shift >= 35 {
-                return None;
-            }
         }
     }
 }

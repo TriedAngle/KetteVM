@@ -224,31 +224,25 @@ pub struct AtomSwitchTable {
     pub targets: Box<[i32]>,
 }
 
-impl Constant {
-    /// Key identity for pool deduplication: bit-exact for floats.
-    fn key(&self) -> ConstantKey<'_> {
-        match self {
-            Self::String(bytes) => ConstantKey::String(bytes),
-            Self::Utf8String(bytes) => ConstantKey::Utf8String(bytes),
-            Self::Bytes(bytes) => ConstantKey::Bytes(bytes),
-            Self::Atom(bytes) => ConstantKey::Atom(bytes),
-            Self::Float(f) => ConstantKey::Float(f.to_bits()),
-            Self::Smi(v) => ConstantKey::Smi(*v),
-            Self::Callable(id) => ConstantKey::Callable(*id),
-            Self::ScopeInfo(layout) => ConstantKey::ScopeInfo(layout),
-            Self::GlobalDeclarations(decls) => ConstantKey::GlobalDeclarations(decls),
-            Self::ObjectPrototype => ConstantKey::ObjectPrototype,
-            Self::FunctionPrototype => ConstantKey::FunctionPrototype,
-            Self::GlobalObject => ConstantKey::GlobalObject,
-            Self::SwitchTable(table) => ConstantKey::SwitchTable(table),
-            Self::AtomSwitchTable(table) => ConstantKey::AtomSwitchTable(table),
-        }
-    }
-}
-
 impl PartialEq for Constant {
     fn eq(&self, other: &Self) -> bool {
-        self.key() == other.key()
+        match (self, other) {
+            (Self::String(a), Self::String(b))
+            | (Self::Utf8String(a), Self::Utf8String(b))
+            | (Self::Bytes(a), Self::Bytes(b))
+            | (Self::Atom(a), Self::Atom(b)) => a == b,
+            (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
+            (Self::Smi(a), Self::Smi(b)) => a == b,
+            (Self::Callable(a), Self::Callable(b)) => a == b,
+            (Self::ScopeInfo(a), Self::ScopeInfo(b)) => a == b,
+            (Self::GlobalDeclarations(a), Self::GlobalDeclarations(b)) => a == b,
+            (Self::ObjectPrototype, Self::ObjectPrototype)
+            | (Self::FunctionPrototype, Self::FunctionPrototype)
+            | (Self::GlobalObject, Self::GlobalObject) => true,
+            (Self::SwitchTable(a), Self::SwitchTable(b)) => a == b,
+            (Self::AtomSwitchTable(a), Self::AtomSwitchTable(b)) => a == b,
+            _ => false,
+        }
     }
 }
 
@@ -256,27 +250,22 @@ impl Eq for Constant {}
 
 impl core::hash::Hash for Constant {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        self.key().hash(state)
+        core::mem::discriminant(self).hash(state);
+        match self {
+            Self::String(bytes)
+            | Self::Utf8String(bytes)
+            | Self::Bytes(bytes)
+            | Self::Atom(bytes) => bytes.hash(state),
+            Self::Float(f) => f.to_bits().hash(state),
+            Self::Smi(v) => v.hash(state),
+            Self::Callable(id) => id.hash(state),
+            Self::ScopeInfo(layout) => layout.hash(state),
+            Self::GlobalDeclarations(decls) => decls.hash(state),
+            Self::ObjectPrototype | Self::FunctionPrototype | Self::GlobalObject => {}
+            Self::SwitchTable(table) => table.hash(state),
+            Self::AtomSwitchTable(table) => table.hash(state),
+        }
     }
-}
-
-/// Borrowed, hashable view of a [`Constant`] (floats by bits).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ConstantKey<'a> {
-    String(&'a [u8]),
-    Utf8String(&'a [u8]),
-    Bytes(&'a [u8]),
-    Atom(&'a [u8]),
-    Float(u64),
-    Smi(i64),
-    Callable(FunctionId),
-    ScopeInfo(&'a ScopeLayout),
-    GlobalDeclarations(&'a GlobalDeclarations),
-    ObjectPrototype,
-    FunctionPrototype,
-    GlobalObject,
-    SwitchTable(&'a SwitchTable),
-    AtomSwitchTable(&'a AtomSwitchTable),
 }
 
 /// `layout [try_start, try_end, handler_pc]`: a half-open bytecode region.

@@ -1,8 +1,8 @@
 use std::fmt::Write;
 
 use crate::{
-    AtomSwitchTable, Constant, Function, FunctionId, Opcode, Operand, Operands, Program,
-    SwitchTable, opcodes::IndexKind, try_decode,
+    Constant, Function, FunctionId, Opcode, Operand, Operands, Program, opcodes::IndexKind,
+    try_decode,
 };
 
 /// Render a whole program as human-readable bytecode.
@@ -45,7 +45,7 @@ fn write_function(out: &mut String, program: &Program, id: FunctionId) {
     if !function.constants.is_empty() {
         writeln!(out, "  constants:").expect("write to string");
         for (index, constant) in function.constants.iter().enumerate() {
-            writeln!(out, "    c{index} = {}", constant_summary(constant))
+            writeln!(out, "    c{index} = {}", format_constant(constant, true))
                 .expect("write to string");
         }
     }
@@ -105,7 +105,7 @@ fn write_operand(
                     let summary = function
                         .constants
                         .get(value)
-                        .map(short_constant)
+                        .map(|c| format_constant(c, false))
                         .unwrap_or_else(|| "?".to_string());
                     write!(out, "c{value}({summary})").expect("write to string")
                 }
@@ -116,91 +116,115 @@ fn write_operand(
     }
 }
 
-fn short_constant(constant: &Constant) -> String {
+fn format_constant(constant: &Constant, verbose: bool) -> String {
     match constant {
         Constant::String(bytes) => {
-            format!("{:?}", String::from_utf8_lossy(bytes))
+            let text = String::from_utf8_lossy(bytes);
+            if verbose {
+                format!("String({text:?})")
+            } else {
+                format!("{text:?}")
+            }
         }
-        Constant::Utf8String(bytes) => format!("utf8{:?}", String::from_utf8_lossy(bytes)),
-        Constant::Bytes(bytes) => format!("bytes[{}]", bytes.len()),
+        Constant::Utf8String(bytes) => {
+            let text = String::from_utf8_lossy(bytes);
+            if verbose {
+                format!("Utf8String({text:?})")
+            } else {
+                format!("utf8{text:?}")
+            }
+        }
+        Constant::Bytes(bytes) => {
+            if verbose {
+                format!("Bytes({} bytes)", bytes.len())
+            } else {
+                format!("bytes[{}]", bytes.len())
+            }
+        }
         Constant::Atom(bytes) => {
-            format!(":{}", String::from_utf8_lossy(bytes))
+            let text = String::from_utf8_lossy(bytes);
+            if verbose {
+                format!("Atom(:{text})")
+            } else {
+                format!(":{text}")
+            }
         }
-        Constant::Float(value) => format!("{value:?}"),
-        Constant::Smi(value) => value.to_string(),
-        Constant::Callable(id) => format!("fn{}", id.0),
-        Constant::ScopeInfo(layout) => format!("scope({} locals)", layout.locals.len()),
+        Constant::Float(value) => {
+            if verbose {
+                format!("Float({value:?})")
+            } else {
+                format!("{value:?}")
+            }
+        }
+        Constant::Smi(value) => {
+            if verbose {
+                format!("Smi({value})")
+            } else {
+                value.to_string()
+            }
+        }
+        Constant::Callable(id) => {
+            if verbose {
+                format!("Callable({})", id.0)
+            } else {
+                format!("fn{}", id.0)
+            }
+        }
+        Constant::ScopeInfo(layout) => {
+            if verbose {
+                format!(
+                    "ScopeInfo({:?})",
+                    layout
+                        .locals
+                        .iter()
+                        .map(|local| String::from_utf8_lossy(&local.name).into_owned())
+                        .collect::<Vec<_>>()
+                )
+            } else {
+                format!("scope({} locals)", layout.locals.len())
+            }
+        }
         Constant::GlobalDeclarations(declarations) => {
-            format!("globals({} vars)", declarations.vars.len())
+            if verbose {
+                format!(
+                    "GlobalDeclarations(vars={:?}, funcs={:?})",
+                    declarations
+                        .vars
+                        .iter()
+                        .map(|name| String::from_utf8_lossy(name).into_owned())
+                        .collect::<Vec<_>>(),
+                    declarations
+                        .funcs
+                        .iter()
+                        .map(|function| (
+                            String::from_utf8_lossy(&function.name).into_owned(),
+                            function.function.0,
+                        ))
+                        .collect::<Vec<_>>()
+                )
+            } else {
+                format!("globals({} vars)", declarations.vars.len())
+            }
         }
         Constant::ObjectPrototype => "ObjectPrototype".to_string(),
         Constant::FunctionPrototype => "FunctionPrototype".to_string(),
         Constant::GlobalObject => "GlobalObject".to_string(),
-        Constant::SwitchTable(table) => switch_summary(table),
-        Constant::AtomSwitchTable(table) => atom_switch_summary(table),
-    }
-}
-
-fn constant_summary(constant: &Constant) -> String {
-    match constant {
-        Constant::String(bytes) => {
-            format!("String({:?})", String::from_utf8_lossy(bytes))
+        Constant::SwitchTable(table) => {
+            format!(
+                "SwitchTable(min={}, targets={:?})",
+                table.min, table.targets
+            )
         }
-        Constant::Utf8String(bytes) => format!("Utf8String({:?})", String::from_utf8_lossy(bytes)),
-        Constant::Bytes(bytes) => format!("Bytes({} bytes)", bytes.len()),
-        Constant::Atom(bytes) => {
-            format!("Atom(:{})", String::from_utf8_lossy(bytes))
+        Constant::AtomSwitchTable(table) => {
+            let atoms: Vec<String> = table
+                .atoms
+                .iter()
+                .map(|atom| format!(":{}", String::from_utf8_lossy(atom)))
+                .collect();
+            format!(
+                "AtomSwitchTable(atoms={atoms:?}, targets={:?})",
+                table.targets
+            )
         }
-        Constant::Float(value) => format!("Float({value:?})"),
-        Constant::Smi(value) => format!("Smi({value})"),
-        Constant::Callable(id) => format!("Callable({})", id.0),
-        Constant::ScopeInfo(layout) => format!(
-            "ScopeInfo({:?})",
-            layout
-                .locals
-                .iter()
-                .map(|local| String::from_utf8_lossy(&local.name).into_owned())
-                .collect::<Vec<_>>()
-        ),
-        Constant::GlobalDeclarations(declarations) => format!(
-            "GlobalDeclarations(vars={:?}, funcs={:?})",
-            declarations
-                .vars
-                .iter()
-                .map(|name| String::from_utf8_lossy(name).into_owned())
-                .collect::<Vec<_>>(),
-            declarations
-                .funcs
-                .iter()
-                .map(|function| (
-                    String::from_utf8_lossy(&function.name).into_owned(),
-                    function.function.0,
-                ))
-                .collect::<Vec<_>>()
-        ),
-        Constant::ObjectPrototype => "ObjectPrototype".to_string(),
-        Constant::FunctionPrototype => "FunctionPrototype".to_string(),
-        Constant::GlobalObject => "GlobalObject".to_string(),
-        Constant::SwitchTable(table) => switch_summary(table),
-        Constant::AtomSwitchTable(table) => atom_switch_summary(table),
     }
-}
-
-fn switch_summary(table: &SwitchTable) -> String {
-    format!(
-        "SwitchTable(min={}, targets={:?})",
-        table.min, table.targets
-    )
-}
-
-fn atom_switch_summary(table: &AtomSwitchTable) -> String {
-    let atoms: Vec<String> = table
-        .atoms
-        .iter()
-        .map(|atom| format!(":{}", String::from_utf8_lossy(atom)))
-        .collect();
-    format!(
-        "AtomSwitchTable(atoms={atoms:?}, targets={:?})",
-        table.targets
-    )
 }

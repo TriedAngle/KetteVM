@@ -1,10 +1,14 @@
 use bytecode::Reg;
 use kette_syntax::ast::{
-    AstNode, Expr, ForExpr, IfExpr, LetStmt, Object, ObjectEntry, Pattern, Script, Stmt, TryExpr,
-    WhileExpr,
+    AstNode, Expr, ForExpr, IfExpr, LetStmt, Object, ObjectEntry, ParamList, Pattern, Script,
+    SlotEntry, Stmt, TryExpr, WhileExpr,
 };
 use kette_syntax::resolve::{BindingId, BindingKind, Resolved, ScopeId};
-use kette_syntax::{NodeId, Tree};
+use kette_syntax::{AstChildren, NodeId, SyntaxNode, Tree};
+
+pub fn is_inline_block(object: Object<'_>) -> bool {
+    object.params().is_none() && !object.has_slots() && object.statements().next().is_some()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FrameId(pub u32);
@@ -119,11 +123,13 @@ impl Plan {
                 .copied()
                 .filter(|binding| matches!(resolved.binding(*binding).kind, BindingKind::Param))
                 .collect();
-            frame.rest = scope
-                .bindings
-                .iter()
-                .copied()
-                .find(|binding| matches!(resolved.binding(*binding).kind, BindingKind::Rest));
+            frame.rest = match frame.kind {
+                FrameKind::Object(node) => Object::cast(SyntaxNode::new(tree, node))
+                    .and_then(Object::params)
+                    .and_then(ParamList::rest)
+                    .and_then(|token| resolved.binding_of_token(token.id())),
+                FrameKind::Script => None,
+            };
             frame.self_binding =
                 scope.bindings.iter().copied().find(|binding| {
                     matches!(resolved.binding(*binding).kind, BindingKind::SelfParam)
@@ -158,16 +164,24 @@ impl Plan {
         }
         let mut hops = 0u32;
         let mut current = self.frame(use_frame).parent;
+        let mut found = false;
         while let Some(frame) = current {
             if self.frame(frame).creates_context {
                 hops += 1;
             }
             if frame == binding_frame {
+                found = true;
                 break;
             }
             current = self.frame(frame).parent;
         }
-        hops - u32::from(!self.frame(use_frame).creates_context)
+        assert!(
+            found,
+            "binding frame {:?} is not an ancestor of {:?}",
+            binding_frame, use_frame
+        );
+        hops.checked_sub(u32::from(!self.frame(use_frame).creates_context))
+            .expect("binding frame must create a context")
     }
 }
 
@@ -261,7 +275,7 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn statements(&mut self, statements: kette_syntax::AstChildren<'a, Stmt<'a>>, frame: FrameId) {
+    fn statements(&mut self, statements: AstChildren<'a, Stmt<'a>>, frame: FrameId) {
         for statement in statements {
             self.statement(statement, frame);
         }
@@ -400,16 +414,7 @@ impl<'a> Planner<'a> {
                         self.expr(guard, frame);
                     }
                     if let Some(body) = arm.body() {
-                        match body {
-                            Expr::Object(object)
-                                if object.params().is_none()
-                                    && !object.has_slots()
-                                    && object.statements().next().is_some() =>
-                            {
-                                self.control_object(object, frame);
-                            }
-                            other => self.expr(other, frame),
-                        }
+                        self.branch_body(body, frame);
                     }
                 }
             }
@@ -424,16 +429,7 @@ impl<'a> Planner<'a> {
                         self.expr(guard, frame);
                     }
                     if let Some(body) = arm.body() {
-                        match body {
-                            Expr::Object(object)
-                                if object.params().is_none()
-                                    && !object.has_slots()
-                                    && object.statements().next().is_some() =>
-                            {
-                                self.control_object(object, frame);
-                            }
-                            other => self.expr(other, frame),
-                        }
+                        self.branch_body(body, frame);
                     }
                 }
                 if let Some(after) = expr.after() {
@@ -441,19 +437,17 @@ impl<'a> Planner<'a> {
                         self.expr(timeout, frame);
                     }
                     if let Some(body) = after.body() {
-                        match body {
-                            Expr::Object(object)
-                                if object.params().is_none()
-                                    && !object.has_slots()
-                                    && object.statements().next().is_some() =>
-                            {
-                                self.control_object(object, frame);
-                            }
-                            other => self.expr(other, frame),
-                        }
+                        self.branch_body(body, frame);
                     }
                 }
             }
+        }
+    }
+
+    fn branch_body(&mut self, body: Expr<'a>, frame: FrameId) {
+        match body {
+            Expr::Object(object) if is_inline_block(object) => self.object(object, frame, true),
+            other => self.expr(other, frame),
         }
     }
 
@@ -467,8 +461,7 @@ impl<'a> Planner<'a> {
         }
 
         for entry in object.entries() {
-            if let ObjectEntry::Slot(slot) = entry
-                && let kette_syntax::ast::SlotEntry::Slot(slot) = slot
+            if let ObjectEntry::Slot(SlotEntry::Slot(slot)) = entry
                 && let Some(value) = slot.value()
             {
                 self.expr(value, frame);
@@ -505,20 +498,16 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn control_object(&mut self, object: Object<'a>, frame: FrameId) {
-        self.object(object, frame, true);
-    }
-
     fn if_expr(&mut self, expr: IfExpr<'a>, frame: FrameId) {
         if let Some(condition) = expr.condition() {
             self.expr(condition, frame);
         }
         if let Some(then_branch) = expr.then_branch() {
-            self.control_object(then_branch, frame);
+            self.object(then_branch, frame, true);
         }
         if let Some(else_branch) = expr.else_branch() {
             match else_branch {
-                Expr::Object(object) => self.control_object(object, frame),
+                Expr::Object(object) => self.object(object, frame, true),
                 other => self.expr(other, frame),
             }
         }
@@ -529,7 +518,7 @@ impl<'a> Planner<'a> {
             self.expr(condition, frame);
         }
         if let Some(body) = expr.body() {
-            self.control_object(body, frame);
+            self.object(body, frame, true);
         }
     }
 
@@ -538,16 +527,16 @@ impl<'a> Planner<'a> {
             self.expr(iterable, frame);
         }
         if let Some(body) = expr.body() {
-            self.control_object(body, frame);
+            self.object(body, frame, true);
         }
     }
 
     fn try_expr(&mut self, expr: TryExpr<'a>, frame: FrameId) {
         if let Some(body) = expr.body() {
-            self.control_object(body, frame);
+            self.object(body, frame, true);
         }
         if let Some(handler) = expr.catch() {
-            self.control_object(handler, frame);
+            self.object(handler, frame, true);
         }
     }
 }
