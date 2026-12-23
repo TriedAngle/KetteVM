@@ -1,0 +1,261 @@
+use std.threads { Thread }
+
+let STOP_TAG = :__actor_stop__
+let DEFERRED = :__actor_deferred__
+
+let spawnThread = |pool, name, body| {
+    if pool == null {
+        let thread = Thread.newPlatform(name, body)
+        thread.start()
+        thread
+    } else {
+        pool.spawnNamed(name, body)
+    }
+}
+
+let ActorClientTraits = {
+    stop: |timeout| {
+        let res = self.call(STOP_TAG, timeout)
+        self.join()
+        res
+    }
+}
+
+Object.addParent(Thread.parent, "actors", ActorClientTraits)
+
+let ActorTraits = {
+    actorName: "actor"
+    idleTimeout: null
+    onStart: { null }
+    onCall: |request, reply| {
+        throw ([:unhandledCall, request])
+    }
+    onMessage: |message| { null }
+    onDown: |ref, peer, reason| { null }
+    onIdle: { null }
+    onStop: |reason| { null }
+    stop: |reason| {
+        self._stopping = true
+        self._stopReason = if reason == null { :normal } else { reason }
+    }
+    runLoop: {
+        self._stopping = false
+        self._stopReason = :normal
+        let stopReply = null
+        while !self._stopping and !Thread.current().isCancelled() {
+            receive {
+                [:call, reply, ^STOP_TAG] => {
+                    self._stopping = true
+                    self._stopReason = :normal
+                    stopReply = reply
+                }
+                [:call, reply, request] => {
+                    let result = self.onCall(request, reply)
+                    if result != DEFERRED {
+                        reply.send(result)
+                    }
+                }
+                [:down, ref, peer, reason] => {
+                    self.onDown(ref, peer, reason)
+                }
+                message => {
+                    self.onMessage(message)
+                }
+                after self.idleTimeout => {
+                    if !Thread.current().isCancelled() {
+                        self.onIdle()
+                    }
+                }
+            }
+        }
+        self.onStop(self._stopReason)
+        if stopReply != null {
+            stopReply.send(:ok)
+        }
+    }
+    spawn: |pool, init| {
+        let proto = self
+        let name = if proto.actorName != null { proto.actorName } else { "actor" }
+        spawnThread(pool, name, {
+            let instance = proto.clone()
+            if init != null {
+                init(instance)
+            }
+            instance.onStart()
+            instance.runLoop()
+        })
+    }
+}
+
+let Actor = {
+    traits*: ActorTraits
+}
+
+let TaskTraits = {
+    async: |pool, block| {
+        let thread = spawnThread(pool, "task", block)
+        let task = self.clone()
+        task.thread = thread
+        task.ref = thread.monitor()
+        task
+    }
+    await: |timeout| {
+        let ref = self.ref
+        receive {
+            [:down, ^ref, _, :normal] => self.thread.result()
+            [:down, ^ref, _, [:exception, err]] => throw err
+            [:down, ^ref, _, reason] => throw reason
+            after timeout => {
+                self.thread.demonitor(ref)
+                self.thread.cancel()
+                throw (:timeout)
+            }
+        }
+    }
+    cancel: {
+        self.thread.demonitor(self.ref)
+        self.thread.cancel()
+    }
+}
+
+let Task = {
+    traits*: TaskTraits
+    thread: null,
+    ref: null,
+}
+
+let SupervisorHandleTraits = {
+    child: |name, timeout| { self.thread.call([:child, name], timeout) }
+    restarts: |name, timeout| { self.thread.call([:restarts, name], timeout) }
+    awaitRestart: |name, previous, timeout| { self.thread.call([:awaitRestart, name, previous], timeout) }
+    stop: |timeout| { self.thread.stop(timeout) }
+}
+
+let SupervisorHandle = {
+    traits*: SupervisorHandleTraits
+    thread: null,
+}
+
+let SupervisorTraits = {
+    actor*: ActorTraits
+    actorName: "supervisor"
+    maxRestarts: 5
+    spawnSpec: |spec| {
+        if spec.start != null { spec.start(self.pool) } else { spec.spawn(self.pool) }
+    }
+    findEntry: |name| {
+        let found = null
+        self.entries.forEach(|entry| {
+            if entry.name == name { found = entry }
+        })
+        found
+    }
+    onStart: {
+        self.entries = []
+        self.specs.forEach(|spec| {
+            let name = if spec.name != null { spec.name } else { spec.actorName }
+            let thread = self.spawnSpec(spec)
+            self.entries.push({
+                name: name
+                spec: spec
+                thread: thread
+                ref: thread.monitor()
+                restarts: 0
+                waiters: []
+            })
+        })
+    }
+    onCall: |request, reply| {
+        match request {
+            [:child, name] => {
+                let entry = self.findEntry(name)
+                if entry != null { entry.thread } else { null }
+            }
+            [:restarts, name] => {
+                let entry = self.findEntry(name)
+                if entry != null { entry.restarts } else { 0 }
+            }
+            [:awaitRestart, name, previous] => {
+                let entry = self.findEntry(name)
+                if entry == null {
+                    null
+                } else if entry.thread != previous {
+                    entry.thread
+                } else {
+                    entry.waiters.push(reply)
+                    DEFERRED
+                }
+            }
+            _ => throw ([:unhandledCall, request])
+        }
+    }
+    onDown: |ref, peer, reason| {
+        if self._stopping or reason == :normal or reason == :cancelled {
+            return null
+        }
+        self.entries.forEach(|entry| {
+            if entry.ref == ref {
+                entry.restarts = entry.restarts + 1
+                if entry.restarts <= self.maxRestarts {
+                    let thread = self.spawnSpec(entry.spec)
+                    entry.thread = thread
+                    entry.ref = thread.monitor()
+                    let waiters = entry.waiters
+                    entry.waiters = []
+                    waiters.forEach(|w| { w.send(thread) })
+                } else {
+                    self.stop(:maxRestarts)
+                }
+            }
+        })
+    }
+    onStop: |reason| {
+        let i = self.entries.length - 1
+        while i >= 0 {
+            let entry = self.entries[i]
+            entry.thread.demonitor(entry.ref)
+            if entry.thread.isAlive() {
+                try {
+                    entry.thread.stop(1.s)
+                } catch (_) {
+                    entry.thread.cancel()
+                    entry.thread.join()
+                }
+            }
+            i = i - 1
+        }
+    }
+    start: |pool, specs, maxRestarts| {
+        let handle = SupervisorHandle.clone()
+        handle.thread = self.spawn(pool, |sup| {
+            sup.pool = pool
+            sup.specs = specs
+            if maxRestarts != null {
+                sup.maxRestarts = maxRestarts
+            }
+        })
+        handle
+    }
+}
+
+let Supervisor = {
+    traits*: SupervisorTraits
+    pool: null,
+    specs: null,
+    entries: null,
+}
+
+
+
+{
+    Actor,
+    ActorTraits,
+    ActorClientTraits,
+    DEFERRED,
+    Task,
+    TaskTraits,
+    Supervisor,
+    SupervisorTraits,
+    SupervisorHandle,
+    SupervisorHandleTraits,
+}

@@ -1,27 +1,17 @@
 use crate::{
-    CloneError, Cloner, Dynamic, EdgeVisitable, GcObject, Handle, HandleScope, Heap, HeapRef, Name,
-    RawCell, RawValue, Register, Rootable, Smi, SyncState, ThreadId, ThreadObject, ThreadRoot,
-    ThreadState, VM, Value, Visitor,
+    CloneError, Cloner, Dynamic, EdgeVisitable, FixedArray, GcObject, Handle, HandleScope, Heap,
+    HeapRef, Name, Object, RawCell, RawValue, Register, RegisterOutcome, Rootable, Smi, SyncState,
+    ThreadId, ThreadObject, ThreadState, VM, Value, Visitor, WaitKind, WaitResult, WaitSource,
+    WakeClaim, WakePortState, sync,
 };
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Condvar, Mutex, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering, fence},
     },
     time::{Duration, Instant},
 };
-
-/// Outcome of waiting for a message in the current thread's mailbox.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum WaitOutcome {
-    Ready,
-    /// Virtual thread parked and will retry the wait instruction on resume.
-    Parked,
-    TimedOut,
-    Interrupted,
-    Closed,
-}
 
 struct OuterEntry {
     value: RawCell,
@@ -30,15 +20,13 @@ struct OuterEntry {
 
 struct OuterQueue {
     messages: VecDeque<OuterEntry>,
-    waiting_virtual: Option<ThreadRoot>,
-    platform_waiting: bool,
+    waiter: Option<Arc<SyncState>>,
     closed: bool,
 }
 
 /// Shared MPSC outer queue lazily allocated on `SyncState`.
 pub struct OuterMailbox {
     queue: Mutex<OuterQueue>,
-    available: Condvar,
     total_len: AtomicUsize,
     next_seq: AtomicU64,
 }
@@ -48,11 +36,9 @@ impl OuterMailbox {
         Self {
             queue: Mutex::new(OuterQueue {
                 messages: VecDeque::new(),
-                waiting_virtual: None,
-                platform_waiting: false,
+                waiter: None,
                 closed: false,
             }),
-            available: Condvar::new(),
             total_len: AtomicUsize::new(0),
             next_seq: AtomicU64::new(0),
         }
@@ -68,45 +54,66 @@ impl OuterMailbox {
 
     /// # Safety
     /// `value` must be safe to transfer across threads.
-    pub unsafe fn push(&self, sync: &SyncState, value: Value<'_>) -> (bool, Option<ThreadRoot>) {
+    pub unsafe fn push_no_wake(
+        &self,
+        sync: &SyncState,
+        value: Value<'_>,
+    ) -> (bool, Option<(Arc<SyncState>, Arc<WakePortState>)>) {
         debug_assert!(!value.raw().is_weak_ptr(), "weak value sent to mailbox");
         let word = value.raw().to_bits();
-        let (queued, wake_virtual, notify_platform) = {
-            let mut q = self.queue.lock().unwrap();
-            if q.closed || sync.is_finished() {
-                q.closed = true;
-                (false, None, false)
-            } else {
-                let seq = self.next_seq.load(Ordering::Relaxed);
-                self.next_seq.store(seq + 1, Ordering::Release);
-                // Safety: `OuterMailbox` lives on `SyncState` in `ThreadRegistry`,
-                // which visits every entry on STW GC.
-                let cell = unsafe { RawCell::from_word(word) };
-                q.messages.push_back(OuterEntry { value: cell, seq });
-                self.total_len.fetch_add(1, Ordering::Release);
-                (true, q.waiting_virtual.take(), q.platform_waiting)
-            }
-        };
-        if notify_platform {
-            self.available.notify_one();
+        let mut q = self.queue.lock().unwrap();
+        if q.closed || sync.is_finished() {
+            q.closed = true;
+            return (false, None);
         }
-        (queued, wake_virtual)
+        let seq = self.next_seq.load(Ordering::Relaxed);
+        self.next_seq.store(seq + 1, Ordering::Release);
+        // Safety: `OuterMailbox` lives on `SyncState` in `ThreadRegistry`,
+        // which visits every entry on STW GC.
+        let cell = unsafe { RawCell::from_word(word) };
+        q.messages.push_back(OuterEntry { value: cell, seq });
+        self.total_len.fetch_add(1, Ordering::Release);
+        let wake_target = q
+            .waiter
+            .take()
+            .and_then(|waiter| match waiter.try_claim_wake() {
+                WakeClaim::PushVirtual(port) => Some((waiter, port)),
+                WakeClaim::Ignored | WakeClaim::WokenBlocked => None,
+            });
+        (true, wake_target)
     }
 
-    pub fn notify_all(&self) {
-        let _guard = self.queue.lock().unwrap();
-        self.available.notify_all();
+    /// # Safety
+    /// `value` must be safe to transfer across threads.
+    pub unsafe fn push(&self, sync: &SyncState, value: Value<'_>) -> bool {
+        // Safety: caller guarantees `value` is transfer-safe.
+        let (queued, wake_target) = unsafe { self.push_no_wake(sync, value) };
+        if let Some((waiter, port)) = wake_target {
+            port.push_sync(waiter);
+        }
+        queued
+    }
+
+    pub fn clear_waiter(&self) {
+        self.queue.lock().unwrap().waiter = None;
     }
 
     pub fn close(&self) {
-        {
+        let wake_target = {
             let mut q = self.queue.lock().unwrap();
             q.closed = true;
             q.messages.clear();
-            q.waiting_virtual = None;
             self.total_len.store(0, Ordering::Release);
+            q.waiter
+                .take()
+                .and_then(|waiter| match waiter.try_claim_wake() {
+                    WakeClaim::PushVirtual(port) => Some((waiter, port)),
+                    WakeClaim::Ignored | WakeClaim::WokenBlocked => None,
+                })
+        };
+        if let Some((waiter, port)) = wake_target {
+            port.push_sync(waiter);
         }
-        self.available.notify_all();
     }
 
     fn dec_len(&self) {
@@ -117,9 +124,6 @@ impl OuterMailbox {
         let q = self.queue.lock().unwrap();
         for entry in &q.messages {
             visitor.visit(&entry.value);
-        }
-        if let Some(waiter) = &q.waiting_virtual {
-            visitor.visit(waiter.as_raw());
         }
     }
 }
@@ -219,6 +223,41 @@ impl LocalMailbox {
             false
         }
     }
+
+    pub fn flush_down(&mut self, heap: &Heap, reference: Value<'_>) -> bool {
+        let down = heap.known().atom_down.get(heap).erase();
+        let start = self
+            .marks
+            .iter()
+            .rev()
+            .find(|entry| entry.reference.get(heap) == reference)
+            .map_or(0, |mark| {
+                self.inner.partition_point(|entry| entry.seq < mark.seq)
+            });
+        let Some(offset) = self.inner.iter().skip(start).position(|entry| {
+            let Some(obj) = entry.value.get(heap).cast::<Object>(heap) else {
+                return false;
+            };
+            let Some(elems) = obj.elements.get(heap).cast::<FixedArray>(heap) else {
+                return false;
+            };
+            obj.map(heap).kind().is_array()
+                && obj.length() >= 2
+                && elems.len() >= 2
+                && elems.at(heap, 0) == down
+                && elems.at(heap, 1) == reference
+        }) else {
+            return false;
+        };
+        let pos = start + offset;
+        self.inner.remove(pos);
+        if pos < self.save {
+            self.save -= 1;
+        } else if self.save > self.inner.len() {
+            self.save = 0;
+        }
+        true
+    }
 }
 
 impl EdgeVisitable for LocalMailbox {
@@ -232,18 +271,67 @@ impl EdgeVisitable for LocalMailbox {
     }
 }
 
+struct MailboxWait;
+
+impl WaitSource for MailboxWait {
+    fn cleanup(
+        &mut self,
+        _vm: &VM,
+        _heap: &Heap,
+        state: &ThreadState,
+        sync: &Arc<SyncState>,
+    ) -> bool {
+        if let Some(outer) = sync.mailbox() {
+            outer.clear_waiter();
+        }
+        state.drain_mailbox();
+        state.mailbox_has_at_save()
+    }
+
+    fn try_register(
+        &mut self,
+        vm: &VM,
+        _heap: &Heap,
+        state: &ThreadState,
+        sync: &Arc<SyncState>,
+    ) -> RegisterOutcome {
+        let outer = sync.mailbox_or_init();
+        loop {
+            if state.mailbox_has_at_save() {
+                return RegisterOutcome::Ready;
+            }
+            let drained = {
+                let mut q = outer.queue.lock().unwrap();
+                if !q.messages.is_empty() {
+                    Some(core::mem::take(&mut q.messages))
+                } else if q.closed || vm.is_shutdown() {
+                    return RegisterOutcome::Closed;
+                } else {
+                    q.waiter = Some(Arc::clone(sync));
+                    return RegisterOutcome::Registered;
+                }
+            };
+            if let Some(messages) = drained {
+                state.append_outer_messages(messages);
+            }
+        }
+    }
+
+    fn wait_kind(&self) -> WaitKind {
+        WaitKind::Mailbox
+    }
+}
+
 /// Non-owning send handle to a VM thread's mailbox.
 #[derive(Clone)]
 pub struct Mailbox {
-    vm: VM,
     id: ThreadId,
     sync: Weak<SyncState>,
 }
 
 impl Mailbox {
-    pub fn from_sync(vm: VM, sync: &Arc<SyncState>) -> Self {
+    pub fn from_sync(sync: &Arc<SyncState>) -> Self {
         Self {
-            vm,
             id: sync.id(),
             sync: Arc::downgrade(sync),
         }
@@ -274,16 +362,16 @@ impl Mailbox {
         let Some(sync) = self.sync.upgrade() else {
             return false;
         };
-        Self::send_ref_to_sync(&self.vm, heap, &sync, value)
+        Self::send_ref_to_sync(heap, &sync, value)
     }
 
     /// # Safety
     /// Reachable mutable objects must be `Send`, uniquely owned, and unused after this call.
-    pub unsafe fn send_moved(&self, heap: &Heap, value: Value<'_>) -> bool {
+    pub unsafe fn send_moved(&self, value: Value<'_>) -> bool {
         let Some(sync) = self.sync.upgrade() else {
             return false;
         };
-        unsafe { Self::send_moved_to_sync(&self.vm, heap, &sync, value) }
+        unsafe { Self::send_moved_to_sync(&sync, value) }
     }
 
     /// Sends `value` by ref if `Smi`/`MapKind::BY_REF`, otherwise deep-clones it.
@@ -296,47 +384,30 @@ impl Mailbox {
         let Some(sync) = mailbox.sync.upgrade() else {
             return Ok(false);
         };
-        Self::send_to_sync(heap, scope, &mailbox.vm, &sync, value)
+        Self::send_to_sync(heap, scope, &sync, value)
     }
 
-    pub fn send_ref_to_sync(
-        vm: &VM,
-        heap: &Heap,
-        sync: &SyncState,
-        value: impl IntoSharedValue,
-    ) -> bool {
+    pub fn send_ref_to_sync(heap: &Heap, sync: &SyncState, value: impl IntoSharedValue) -> bool {
         let value = value.into_shared_value(heap);
         // Safety: `IntoSharedValue` requires `Send + Sync`.
-        unsafe { Self::send_moved_to_sync(vm, heap, sync, value) }
+        unsafe { Self::send_moved_to_sync(sync, value) }
     }
 
     /// # Safety
     /// `value` must be safe to publish across threads without cloning.
-    pub unsafe fn send_moved_to_sync(
-        vm: &VM,
-        heap: &Heap,
-        sync: &SyncState,
-        value: Value<'_>,
-    ) -> bool {
+    pub unsafe fn send_moved_to_sync(sync: &SyncState, value: Value<'_>) -> bool {
         if sync.is_finished() {
             return false;
         }
         let outer = sync.mailbox_or_init();
         // Pair with `SyncState::finish` so a lazily created mailbox cannot stay open on a dead thread.
         fence(Ordering::SeqCst);
-        let (queued, wake_virtual) = unsafe { outer.push(sync, value) };
-        if let Some(waiter) = wake_virtual
-            && let Some(thread) = waiter.load(heap)
-        {
-            vm.push_wake_thread(heap, thread);
-        }
-        queued
+        unsafe { outer.push(sync, value) }
     }
 
     pub fn send_to_sync(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
-        vm: &VM,
         sync: &SyncState,
         value: Handle<'_, Dynamic>,
     ) -> Result<bool, CloneError> {
@@ -345,158 +416,28 @@ impl Mailbox {
         }
         let raw = value.get(heap);
         if Cloner::is_by_ref(heap, raw) {
-            return Ok(unsafe { Self::send_moved_to_sync(vm, heap, sync, raw) });
+            return Ok(unsafe { Self::send_moved_to_sync(sync, raw) });
         }
         let cloned = Cloner::deep(heap, scope, value)?;
-        Ok(unsafe { Self::send_moved_to_sync(vm, heap, sync, cloned.get(heap)) })
+        Ok(unsafe { Self::send_moved_to_sync(sync, cloned.get(heap)) })
     }
 
-    /// Waits until a message is available at the `save` cursor.
     pub fn wait(
         heap: &mut Heap,
         vm: &VM,
         state: &ThreadState,
         timeout: Option<Duration>,
-    ) -> WaitOutcome {
-        if state.mailbox_has_at_save() {
-            return WaitOutcome::Ready;
-        }
-        state.drain_mailbox();
-        if state.mailbox_has_at_save() {
-            return WaitOutcome::Ready;
-        }
-        if timeout == Some(Duration::ZERO) {
-            return WaitOutcome::TimedOut;
-        }
-
-        let current_virtual = state
-            .thread_object(heap)
-            .is_some_and(|thread| thread.is_virtual(heap));
-        if timeout.is_none()
-            && current_virtual
-            && state.execute_depth() <= 1
-            && state.is_frame_active()
-        {
-            return Self::wait_virtual(heap, vm, state);
-        }
-
-        Self::wait_platform(heap, vm, state, timeout)
-    }
-
-    fn wait_virtual(heap: &mut Heap, vm: &VM, state: &ThreadState) -> WaitOutcome {
-        let sync = state.sync();
-        let outer = sync.mailbox_or_init();
-        loop {
-            if vm.is_shutdown() || heap.safepoint_poll() {
-                outer.queue.lock().unwrap().waiting_virtual = None;
-                return WaitOutcome::Closed;
-            }
-            let Some(current) = state.thread_object(heap) else {
-                outer.queue.lock().unwrap().waiting_virtual = None;
-                return WaitOutcome::Closed;
-            };
-            if sync.is_interrupted() {
-                outer.queue.lock().unwrap().waiting_virtual = None;
-                return WaitOutcome::Interrupted;
-            }
-            let drained = {
-                let mut q = outer.queue.lock().unwrap();
-                q.waiting_virtual = None;
-                if !q.messages.is_empty() {
-                    Some(core::mem::take(&mut q.messages))
-                } else if q.closed {
-                    return WaitOutcome::Closed;
-                } else {
-                    q.waiting_virtual = Some(ThreadRoot::new(heap, current));
-                    if state.park_for_retry(heap) {
-                        return WaitOutcome::Parked;
-                    }
-                    q.waiting_virtual = None;
-                    None
-                }
-            };
-            if let Some(messages) = drained {
-                state.append_outer_messages(messages);
-                if state.mailbox_has_at_save() {
-                    return WaitOutcome::Ready;
-                }
-            }
-        }
-    }
-
-    fn wait_platform(
-        heap: &mut Heap,
-        vm: &VM,
-        state: &ThreadState,
-        timeout: Option<Duration>,
-    ) -> WaitOutcome {
-        enum BlockStep {
-            Message,
-            TimedOut,
-            Closed,
-            Interrupted,
-        }
-
-        let sync = state.sync();
-        let outer = sync.mailbox_or_init();
-        let deadline = timeout.map(|duration| Instant::now() + duration);
-        loop {
-            if vm.is_shutdown() || heap.safepoint_poll() {
-                return WaitOutcome::Closed;
-            }
-            if sync.is_interrupted() {
-                return WaitOutcome::Interrupted;
+    ) -> WaitResult {
+        if !state.has_active_wait() {
+            if state.mailbox_has_at_save() {
+                return WaitResult::Ready;
             }
             state.drain_mailbox();
             if state.mailbox_has_at_save() {
-                return WaitOutcome::Ready;
-            }
-
-            let step = heap.enter_syscall(|| {
-                let mut q = outer.queue.lock().unwrap();
-                let outcome = loop {
-                    if !q.messages.is_empty() {
-                        break BlockStep::Message;
-                    }
-                    if q.closed || vm.is_shutdown() {
-                        break BlockStep::Closed;
-                    }
-                    if sync.is_interrupted() {
-                        break BlockStep::Interrupted;
-                    }
-                    q.platform_waiting = true;
-                    match deadline {
-                        Some(deadline) => {
-                            let now = Instant::now();
-                            if now >= deadline {
-                                break BlockStep::TimedOut;
-                            }
-                            let (next, _) =
-                                outer.available.wait_timeout(q, deadline - now).unwrap();
-                            q = next;
-                        }
-                        None => {
-                            q = outer.available.wait(q).unwrap();
-                        }
-                    }
-                };
-                q.platform_waiting = false;
-                outcome
-            });
-
-            match step {
-                BlockStep::Message => continue,
-                BlockStep::TimedOut => {
-                    state.drain_mailbox();
-                    if state.mailbox_has_at_save() {
-                        return WaitOutcome::Ready;
-                    }
-                    return WaitOutcome::TimedOut;
-                }
-                BlockStep::Closed => return WaitOutcome::Closed,
-                BlockStep::Interrupted => return WaitOutcome::Interrupted,
+                return WaitResult::Ready;
             }
         }
+        sync::wait_on(vm, heap, state, timeout, &mut MailboxWait)
     }
 
     /// FIFO blocking receive on the current thread.
@@ -508,7 +449,7 @@ impl Mailbox {
     ) -> Option<Value<'h>> {
         state.mailbox_reset();
         match Self::wait(heap, vm, state, timeout) {
-            WaitOutcome::Ready => state.mailbox_take(heap),
+            WaitResult::Ready => state.mailbox_take(heap),
             _ => None,
         }
     }
@@ -525,7 +466,7 @@ impl Mailbox {
         loop {
             let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
             match Self::wait(heap, vm, state, remaining) {
-                WaitOutcome::Ready => {
+                WaitResult::Ready => {
                     let matched = {
                         let heap_ref = &*heap;
                         let value = state
@@ -538,10 +479,11 @@ impl Mailbox {
                     }
                     state.mailbox_skip();
                 }
-                WaitOutcome::TimedOut
-                | WaitOutcome::Interrupted
-                | WaitOutcome::Closed
-                | WaitOutcome::Parked => {
+                WaitResult::TimedOut
+                | WaitResult::Cancelled
+                | WaitResult::Closed
+                | WaitResult::Shutdown
+                | WaitResult::Parked => {
                     state.mailbox_reset();
                     return None;
                 }
@@ -552,7 +494,8 @@ impl Mailbox {
 
 impl ThreadState {
     pub fn drain_mailbox(&self) -> bool {
-        let Some(outer) = self.sync().mailbox() else {
+        let sync = self.sync_arc();
+        let Some(outer) = sync.mailbox() else {
             return false;
         };
         let drained = {
@@ -580,7 +523,7 @@ impl ThreadState {
     }
 
     pub fn mailbox_len(&self) -> usize {
-        self.sync().mailbox().map_or(0, OuterMailbox::len)
+        self.sync_arc().mailbox().map_or(0, OuterMailbox::len)
     }
 
     pub fn try_recv<'h>(&self, heap: &'h Heap) -> Option<Value<'h>> {
@@ -594,7 +537,6 @@ impl ThreadState {
         None
     }
 
-    /// Peeks the message at the current `save` cursor (draining `outer` if needed).
     pub fn mailbox_peek<'h>(&self, heap: &'h Heap) -> Option<Value<'h>> {
         if let Some(value) = self
             .mailbox_cell()
@@ -614,14 +556,13 @@ impl ThreadState {
         None
     }
 
-    /// Removes and returns the message at `save`, resetting `save` to 0.
     pub fn mailbox_take<'h>(&self, heap: &'h Heap) -> Option<Value<'h>> {
         let value = self
             .mailbox_cell()
             .borrow_mut()
             .as_deref_mut()?
             .take_at_save(heap)?;
-        if let Some(outer) = self.sync().mailbox() {
+        if let Some(outer) = self.sync_arc().mailbox() {
             outer.dec_len();
         }
         Some(value)
@@ -639,15 +580,13 @@ impl ThreadState {
         }
     }
 
-    /// Binds `reference` to the current mailbox tail sequence for auto-marked `receive`.
     pub fn mailbox_record_mark(&self, reference: Value<'_>) {
-        let seq = self.sync().mailbox().map_or(0, OuterMailbox::next_seq);
+        let seq = self.sync_arc().mailbox().map_or(0, OuterMailbox::next_seq);
         let mut slot = self.mailbox_cell().borrow_mut();
         let local = slot.get_or_insert_with(|| Box::new(LocalMailbox::new()));
         local.record_mark(reference, seq);
     }
 
-    /// Seeks `save` to the mark recorded for `reference`, or resets `save` to 0 if unknown.
     pub fn mailbox_seek_ref(&self, heap: &Heap, reference: Value<'_>) -> bool {
         self.drain_mailbox();
         if let Some(local) = self.mailbox_cell().borrow_mut().as_deref_mut() {
@@ -655,6 +594,19 @@ impl ThreadState {
         } else {
             false
         }
+    }
+
+    pub fn mailbox_flush_down(&self, heap: &Heap, reference: Value<'_>) -> bool {
+        self.drain_mailbox();
+        let flushed = self
+            .mailbox_cell()
+            .borrow_mut()
+            .as_deref_mut()
+            .is_some_and(|local| local.flush_down(heap, reference));
+        if flushed && let Some(outer) = self.sync_arc().mailbox() {
+            outer.dec_len();
+        }
+        flushed
     }
 }
 

@@ -6,7 +6,8 @@ use crate::{
     MapInit, MapKind, MaybeWeakVal, NameDictionary, NameToIndexHashTable, NameToIndexHashTableInit,
     NumberDictionary, Object, ObjectInit, PropertyDescriptor, PrototypeInfo, ProxyObject,
     ScopeInfo, ScopeInfoInit, ScriptContextTable, ScriptContextTableInit, SlotFlags, SlotName, Smi,
-    StringInterner, Symbol, SymbolInit, ThreadObject, Transition, Utf8String, WeakFixedArray,
+    StringInterner, Symbol, SymbolInit, ThreadObject, Transition, Utf8String, WakePortObject,
+    WeakFixedArray,
 };
 
 /// Define a GC-rooted table of `GcSlot<T>` fields (plus optional nested
@@ -165,6 +166,7 @@ define_roots! {
         pub script_context_table_map: Map,
         pub name_index_table_map: Map,
         pub thread_object_map: Map,
+        pub wake_port_map: Map,
         pub atomic_i64_map: Map,
         pub atomic_ref_map: Map,
         pub feedback_vector_map: Map,
@@ -231,6 +233,18 @@ define_roots! {
         pub proxy_constructor_map: Map,
         /// Pre-allocated single-char Latin-1 strings `[0..256]`.
         pub latin1_chars: FixedArray,
+        /// Canonical threading and synchronization atoms.
+        pub atom_yielded: Atom,
+        pub atom_parked: Atom,
+        pub atom_terminated: Atom,
+        pub atom_busy: Atom,
+        pub atom_down: Atom,
+        pub atom_normal: Atom,
+        pub atom_exception: Atom,
+        pub atom_cancelled: Atom,
+        pub atom_ok: Atom,
+        pub atom_not_equal: Atom,
+        pub atom_timed_out: Atom,
     } nested {
         pub strings: WellKnownStrings,
     }
@@ -425,6 +439,14 @@ impl WellKnown {
         known
             .thread_object_map
             .init_value(thread_object_map.get(heap));
+        let wake_port_map = alloc_map::<WakePortObject>(
+            heap,
+            &scope,
+            MapKind::RECEIVER
+                .with_elements(ElementsKind::None)
+                .union(MapKind::BY_REF),
+        );
+        known.wake_port_map.init_value(wake_port_map.get(heap));
         let atomic_i64_map = alloc_map::<AtomicI64Object>(
             heap,
             &scope,
@@ -794,5 +816,30 @@ impl WellKnown {
         let empty_fixed_array = known.empty_fixed_array.get(heap);
         null.slots.set(heap, null, empty_fixed_array);
         null.elements.set(heap, null, empty_fixed_array.erase());
+
+        // Intern threading/sync atoms single-threaded during bootstrap.
+        let intern_atom = |heap: &mut Heap, text: &str| Atom::intern_str(heap, scope, text);
+        let yielded = intern_atom(heap, "yielded");
+        let parked = intern_atom(heap, "parked");
+        let terminated = intern_atom(heap, "terminated");
+        let busy = intern_atom(heap, "busy");
+        let down = intern_atom(heap, "down");
+        let normal = intern_atom(heap, "normal");
+        let exception = intern_atom(heap, "exception");
+        let cancelled = intern_atom(heap, "cancelled");
+        let ok = intern_atom(heap, "ok");
+        let not_equal = intern_atom(heap, "notEqual");
+        let timed_out = intern_atom(heap, "timedOut");
+        known.atom_yielded.init_value(yielded.get(heap));
+        known.atom_parked.init_value(parked.get(heap));
+        known.atom_terminated.init_value(terminated.get(heap));
+        known.atom_busy.init_value(busy.get(heap));
+        known.atom_down.init_value(down.get(heap));
+        known.atom_normal.init_value(normal.get(heap));
+        known.atom_exception.init_value(exception.get(heap));
+        known.atom_cancelled.init_value(cancelled.get(heap));
+        known.atom_ok.init_value(ok.get(heap));
+        known.atom_not_equal.init_value(not_equal.get(heap));
+        known.atom_timed_out.init_value(timed_out.get(heap));
     }
 }

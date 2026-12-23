@@ -534,6 +534,14 @@ impl Runtime for KetteRuntime {
                 "prototype",
                 number_traits.erase(),
             );
+            define_value(
+                thread_vm,
+                heap,
+                &scope,
+                number_module,
+                "parent",
+                number_traits.erase(),
+            );
             define_global(
                 thread_vm,
                 heap,

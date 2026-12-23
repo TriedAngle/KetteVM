@@ -24,6 +24,12 @@
   cargo run -- kette/examples/mailbox.ktt
   ```
 
+- `actor.ktt`: trait-based actors (`ActorTraits`), crash supervision (`Supervisor`), and `Task.async`/`await`.
+
+  ```sh
+  cargo run -- kette/examples/actor.ktt
+  ```
+
 - `modules_live.ktt`: demonstrates modules, extensions, and hot reload while preserving identity.
 
   ```sh

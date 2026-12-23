@@ -114,7 +114,7 @@ let TcpStreamTraits = {
         }
         buffer.ensure(buffer.length + max)
         while true {
-            if Thread.current().isInterrupted() {
+            if Thread.current().isCancelled() {
                 return null
             }
             let count = raw.read(self.readFd, buffer.data.add(buffer.length), max)

@@ -10,8 +10,8 @@ use vm::{
     FloatInit, HandlerEntryInit, HandlerTableInit, HeapObject, HeapPtr, HeapRef, LanguageMode,
     MapInit, MapKind, MaybeWeakVal, NameToIndexHashTableInit, NativeIndex, NumberDictionaryInit,
     ObjectInit, PrototypeInfoInit, ProxyInit, RawCell, RuntimeId, ScopeInfoInit,
-    ScriptContextTableInit, Smi, SymbolInit, ThreadId, ThreadKind, ThreadObjectInit, ThreadStatus,
-    TypedArrayInit, Utf8String, VM, Visitor, VmCore,
+    ScriptContextTableInit, Smi, SymbolInit, ThreadId, ThreadKind, ThreadLifecycle,
+    ThreadObjectInit, TypedArrayInit, Utf8String, VM, Visitor, VmCore, WakePortObjectInit,
 };
 
 struct Visited(Vec<usize>);
@@ -70,13 +70,20 @@ fn every_object_kind_visits_its_entire_layout() {
             [atomic.get(heap).header.map,]
         );
 
+        let wake_port = heap.alloc_handle(&scope, WakePortObjectInit { slot: 0 });
+        assert_edges!(
+            "WakePortObject",
+            wake_port.get(heap).as_ref(),
+            [wake_port.get(heap).header.map,]
+        );
+
         let thread_object = heap.alloc_handle(
             &scope,
             ThreadObjectInit {
                 kind: ThreadKind::Platform,
                 target: undefined,
                 name: undefined,
-                state: ThreadStatus::New,
+                lifecycle: ThreadLifecycle::New,
                 tid: ThreadId(1),
             },
         );
@@ -91,7 +98,8 @@ fn every_object_kind_visits_its_entire_layout() {
                     raw.base.elements,
                     raw.target,
                     raw.name,
-                    raw.exception,
+                    raw.outcome,
+                    raw.wake_port,
                 ]
             );
         }

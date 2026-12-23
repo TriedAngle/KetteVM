@@ -556,30 +556,11 @@ impl<'s> Ctx<'s> {
                 Acc::from_result(f(nctx, CallInfo::new(callee, receiver, None), args))
             })
         };
-        if state.execute_depth() > 1 && state.park_requested() {
-            return self.park_after_native(acc);
-        }
         if acc.is_exception() {
             Err(Thrown)
         } else {
             Ok(acc.get(self.heap))
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn park_after_native(&mut self, acc: Acc) -> Result<Value<'_>> {
-        let state = self.state;
-        state.handle_scope(|scope| {
-            let rooted = (!acc.is_exception()).then(|| scope.handle(acc.get(self.heap)));
-            if let Some(request) = state.take_park_request() {
-                state.pin_park(self.heap, request);
-            }
-            match rooted {
-                Some(r) => Ok(r.get(self.heap)),
-                None => Err(Thrown),
-            }
-        })
     }
 
     #[inline(always)]

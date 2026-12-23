@@ -5,6 +5,7 @@ KetteTools.evalFile("kette/tools/kettels/boot.ktt")
 
 use std { sys }
 use std.sys.socket { TcpListener, TcpStream }
+use std.threads { Thread }
 use tool { kettels as kls }
 
 kls.hooks.onSave = |uri, text| {
@@ -49,7 +50,7 @@ if tcpPort > 0 {
                 break
             }
             if stream == null {
-                kls.pool.sleep(10000000)
+                Thread.sleep(10.ms)
             } else {
                 kls.inbox.push({
                     accept: stream

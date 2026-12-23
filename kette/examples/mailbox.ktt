@@ -1,4 +1,4 @@
-// Erlang-style virtual-thread actors using native `receive` and per-thread mailboxes.
+// Actor mailbox example with `receive`, `thread.call()`, and `monitor()`.
 // Run: cargo run -- kette/examples/mailbox.ktt
 
 KetteTools.evalFile("kette/std/startup.ktt")
@@ -12,11 +12,11 @@ let counter = pool.spawnNamed("counter", {
         receive {
             [:add, n] if n > 0 => loop(total + n)
             [:sub, n] if n > 0 => loop(total - n)
-            { op: :get, ref: ref, from: from } => {
-                from.send([:reply, ref, total])
+            [:call, from, :get] => {
+                from.send(total)
                 loop(total)
             }
-            [:stop, from] => from.send([:stopped, total])
+            [:call, from, :stop] => from.send(total)
         }
     }
     loop(0)
@@ -25,7 +25,7 @@ let counter = pool.spawnNamed("counter", {
 let client = pool.spawnNamed("client", {
     let me = Thread.current()
 
-    // Queue unrelated notices ahead of our RPC reply to test selective receive.
+    // Queue unrelated notices first to exercise selective receive.
     me.send([:notice, "background-1"])
     me.send([:notice, "background-2"])
 
@@ -33,29 +33,26 @@ let client = pool.spawnNamed("client", {
     counter.send([:add, 5])
     counter.send([:sub, 3])
 
-    // `makeRef()` records a receive mark; `^ref` lets the compiler skip older messages automatically.
-    let ref = Thread.makeRef()
-    counter.send({ op: :get, ref: ref, from: me })
-
-    let value = receive {
-        [:reply, ^ref, v] => v
-    }
+    let value = counter.call(:get, 1.s)
     print("counter value: " + value)
 
-    // Earlier notices are still preserved in arrival order.
     let n1 = receive { [:notice, text] => text }
     let n2 = receive { [:notice, text] => text }
     print("preserved notices: " + n1 + ", " + n2)
 
-    counter.send([:stop, me])
-    let final = receive {
-        [:stopped, v] => v
+    let stopRef = counter.monitor()
+    let final = counter.call(:stop, 1.s)
+    let exitLabel = receive {
+        [:down, ^stopRef, _, :normal] => "normal"
+        [:down, ^stopRef, _, :cancelled] => "cancelled"
+        [:down, ^stopRef, _, [:exception, e]] => "exception: " + e
+        after 1.s => "timeout"
     }
-    print("counter stopped at: " + final)
+    print("counter stopped at: " + final + " (" + exitLabel + ")")
 
     let idle = receive {
         [:never] => "received"
-        after 10 => "timeout"
+        after 10.ms => "timeout"
     }
     print("idle check: " + idle)
 })

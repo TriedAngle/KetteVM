@@ -1,62 +1,93 @@
-use KetteTools.primitives { thread as Thread }
-use Thread { sleep as platformSleep, parkNanos as platformParkNanos }
+use std.atomic { AtomicI64 }
+use std.duration { Duration }
+use KetteTools.primitives { thread as Thread, wakePort as WakePort }
 
-let wake = |thread| { 
-    if thread.unpark() {
-        let scheduler = thread.scheduler
-        if scheduler != null {
-            scheduler.enqueue(thread)
+// One-shot reply handle; late replies after timeout or cancel are dropped at the sender.
+let ReplyTraits = {
+    send: |value| {
+        if self.active.compareExchange(1, 0) == 1 {
+            self.owner.send([:reply, self.ref, value])
+        } else {
+            false
+        }
+    }
+    cancel: {
+        self.active.store(0)
+    }
+}
+
+let Reply = {
+    traits*: ReplyTraits
+    owner: null,
+    ref: null,
+    active: null,
+}
+
+let ThreadTraits = {
+    call: |request, timeout| {
+        let me = Thread.current()
+        if self == me {
+            throw (:callingSelf)
+        }
+        let timeoutNanos = null
+        if timeout != null {
+            let nanos = Duration.toNanos(timeout)
+            if nanos == null or !(nanos >= 0) or nanos == 1 / 0 {
+                throw "invalid timeout"
+            }
+            timeoutNanos = nanos
+        }
+        let ref = self.monitor()
+        let reply = Reply.clone()
+        reply.owner = me
+        reply.ref = ref
+        reply.active = AtomicI64.new(1)
+        self.send([:call, reply, request])
+
+        receive {
+            [:reply, ^ref, value] => {
+                self.demonitor(ref)
+                value
+            }
+            [:down, ^ref, _, [:exception, err]] => {
+                reply.cancel()
+                throw err
+            }
+            [:down, ^ref, _, reason] => {
+                reply.cancel()
+                throw reason
+            }
+            after timeoutNanos => {
+                let err = if me.isCancelled() { :cancelled } else { :timeout }
+                if reply.active.swap(0) == 0 {
+                    let result = receive {
+                        [:reply, ^ref, value] => {
+                            self.demonitor(ref)
+                            [:ok, value]
+                        }
+                        [:down, ^ref, _, _] => [:err]
+                    }
+                    match result {
+                        [:ok, value] => value
+                        _ => throw (err)
+                    }
+                } else {
+                    self.demonitor(ref)
+                    throw (err)
+                }
+            }
         }
     }
 }
 
-let parkNanos = |nanos| { 
-    let me = Thread.current()
-    let scheduler = me.scheduler
-    if scheduler != null {
-        scheduler.parkNanos(nanos)
-    } else {
-        platformParkNanos(nanos)
-    }
-}
-
-let sleep = |millis| {
-    let scheduler = Thread.current().scheduler
-    if scheduler != null {
-        scheduler.sleep(millis * 1000000)
-    } else {
-        platformSleep(millis)
-    }
-}
-
-let interrupt = |thread| {
-    let woke = thread.interruptNow()
-    let scheduler = thread.scheduler
-    if woke and scheduler != null {
-        scheduler.enqueue(thread)
-    }
-}
-
-// Suspend through the owning scheduler so a waiting virtual thread frees its
-// carrier. Platform threads and unscheduled threads keep the native path.
-Thread.parent.sleep = sleep
-Thread.parent.parkNanos = parkNanos
-
-let waker = Thread.newPlatform("kette-waker", {
-    while true {
-        let threads = Thread.drainWake()
-        threads.forEach(|thread| {
-            wake(thread)
-        })
-    }
-})
-waker.start()
+Object.addParent(Thread.parent, "threads", ThreadTraits)
 
 
 
 {
     Thread,
-    wake,
-    interrupt,
-    parkNanos,
+    ThreadTraits,
+    WakePort,
+    Reply,
+    ReplyTraits,
 }

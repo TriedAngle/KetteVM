@@ -7,7 +7,7 @@ use std.sys.file { File }
 use std.sys.socket { Bytes, TcpListener, TcpStream }
 use std.atomic { AtomicI64 }
 use vendor.kette { syntax }
-use std.threads { Thread, interrupt }
+use std.threads { Thread }
 use tool { kettels as kls }
 use std.collections.hash_map { HashMap }
 let pool = ThreadPool.newInline()
@@ -31,7 +31,7 @@ let pause = |connection| {
         delay = 5000000
     }
     connection.io.idlePolls = idle + 1
-    pool.sleep(delay)
+    Thread.sleep(delay)
 }
 let activity = |connection| {
     connection.io.idlePolls = 0
@@ -62,7 +62,7 @@ let writeAll = |connection, text| {
 }
 let readOne = |connection| {
     while true {
-        if Thread.current().isInterrupted() {
+        if Thread.current().isCancelled() {
             return null
         }
         connection.io.readBuffer.clear()
@@ -86,7 +86,7 @@ let readExact = |connection, count| {
     let buffer = Bytes.new(count)
     let offset = 0
     while offset < count {
-        if Thread.current().isInterrupted() {
+        if Thread.current().isCancelled() {
             buffer.free()
             return null
         }
@@ -237,7 +237,7 @@ let ConnectionTraits = {
         self.io.outbox.close()
         let reader = self.io.reader
         if reader != null {
-            interrupt(reader)
+            reader.cancel()
         }
         self
     }
@@ -270,7 +270,7 @@ let startConnection = |connection| {
             try {
                 writeAll(connection, payload)
             } catch (error) {
-                if !Thread.current().isInterrupted() {
+                if !Thread.current().isCancelled() {
                     log("kettels: write failed: " + errorText(error))
                 }
                 failed = true
@@ -289,7 +289,7 @@ let startConnection = |connection| {
             try {
                 message = readMessage(connection)
             } catch (error) {
-                if !Thread.current().isInterrupted() {
+                if !Thread.current().isCancelled() {
                     log("kettels: " + errorText(error))
                 }
                 break
@@ -316,14 +316,17 @@ let scheduleDiagnostics = |connection, uri| {
         connection.diagnosticsTask.cancel()
     }
     let text = connection.documents[uri]
-    connection.diagnosticsTask = pool.scheduler.schedule(120000000, {
-        inbox.push({
-            diagnostics: {
-                connection,
-                uri,
-                text,
-            }
-        })
+    connection.diagnosticsTask = pool.spawnNamed("kettels-diagnostics", {
+        Thread.sleep(120.ms)
+        if !Thread.current().isCancelled() {
+            inbox.push({
+                diagnostics: {
+                    connection,
+                    uri,
+                    text,
+                }
+            })
+        }
     })
 }
 let evaluations = 0
@@ -976,8 +979,11 @@ let serve = |connection| {
     if connection != null {
         connection.close()
         let { reader, writer, ... } = connection.io
-        while (reader != null and reader.isAlive()) or (writer != null and writer.isAlive()) {
-            Thread.sleep(1)
+        if reader != null {
+            try { reader.join() } catch (_) {}
+        }
+        if writer != null {
+            try { writer.join() } catch (_) {}
         }
     }
     inbox.close()

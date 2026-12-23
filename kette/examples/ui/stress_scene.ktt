@@ -208,7 +208,7 @@ let launchWorker = |state, index, win, motion, control| {
             if pending.compareExchange(0, 1) == 0 {
                 MainThread.run(apply)
             }
-            Thread.sleep(TICK_MS)
+            Thread.sleep(TICK_MS.ms)
         }
     })
     state.workers.push(worker)
