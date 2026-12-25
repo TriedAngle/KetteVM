@@ -3,11 +3,11 @@
 
 KetteTools.evalFile("kette/std/startup.ktt")
 use std.threads { Thread }
-use std.collections.pool { ThreadPool }
+use std.pool { ThreadPool }
 
-let pool = ThreadPool.newWithSize(2)
+let pool = ThreadPool.new(2)
 
-let counter = pool.spawnNamed("counter", {
+let counter = pool.spawn({
     let* loop = |total| {
         receive {
             (:add, n) if n > 0 => loop(total + n)
@@ -20,9 +20,9 @@ let counter = pool.spawnNamed("counter", {
         }
     }
     loop(0)
-})
+}, "counter")
 
-let client = pool.spawnNamed("client", {
+let client = pool.spawn({
     let me = Thread.current()
 
     // Queue unrelated notices first to exercise selective receive.
@@ -55,7 +55,7 @@ let client = pool.spawnNamed("client", {
         after 10.ms => "timeout"
     }
     print("idle check: " + idle)
-})
+}, "client")
 
 client.join()
 counter.join()

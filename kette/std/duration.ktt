@@ -8,7 +8,16 @@ let DurationTraits = {
     ms: |n| { self.ns(n * NS_PER_MS) }
     s: |n| { self.ns(n * NS_PER_S) }
     toNanos: |value| {
-        if value.nanos != null { value.nanos } else { value }
+        if value != null and Object.isType(value, Duration) { value.nanos } else { value }
+    }
+    check: |value| {
+        if value != null {
+            let nanos = self.toNanos(value)
+            if !(try (nanos != null and (nanos + 0) >= 0 and nanos != 1 / 0) catch { _ => false }) {
+                return (signal "invalid timeout")
+            }
+        }
+        value
     }
     asNanos>>: { self.nanos }
     asMicros>>: { self.nanos / NS_PER_US }

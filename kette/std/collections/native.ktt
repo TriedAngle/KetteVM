@@ -88,8 +88,25 @@ let stringCollection = {
     copy: { self }
 }
 
+let rangeCollection = {
+    parent*: Indexable
+    drive: |sink| {
+        let count = self.size()
+        let* visit = |index| {
+            if index < count {
+                if sink(self.get(index), index) {
+                    visit(index + 1)
+                }
+            }
+        }
+        visit(0)
+    }
+    emptyCopy: { [] }
+}
+
 Object.addParent(Array.parent, "collection", arrayCollection)
 Object.addParent(String.parent, "collection", stringCollection)
+Object.addParent(Range.parent, "collection", rangeCollection)
 
 Object.addParent(String.parent, "text", {
     toInt: {

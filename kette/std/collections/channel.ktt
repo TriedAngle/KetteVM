@@ -19,7 +19,10 @@ let ChannelTraits = {
         items[capacity - 1] = null
         self.clone({
             items,
+            head: 0,
+            count: 0,
             limit: capacity,
+            closed: false,
             lock: Mutex.new(),
             notEmpty: Condition.new(),
             notFull: Condition.new(),
@@ -46,7 +49,7 @@ let ChannelTraits = {
                 self.notEmpty.await(self.lock)
             }
             if self.count == 0 {
-                signal ChannelClosed.new("receive from closed channel")
+                return (signal ChannelClosed.new("receive from closed channel"))
             }
             let value = self.items[self.head]
             self.items[self.head] = null
@@ -99,7 +102,7 @@ let ChannelTraits = {
     isFull: { self.lock.withLock({ self.count == self.limit }) }
 }
 
-let Channel = {
+let Channel = Object.shared({
     traits*: ChannelTraits
     items: null,
     head: 0,
@@ -109,7 +112,7 @@ let Channel = {
     lock: null,
     notEmpty: null,
     notFull: null,
-}
+})
 
 
 

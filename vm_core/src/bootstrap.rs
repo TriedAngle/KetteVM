@@ -1,13 +1,13 @@
 use crate::{
-    AccessorInfo, AccessorInfoInit, AccessorPair, Atom, AtomInit, AtomicI64Object, AtomicRefObject,
+    AccessorInfo, AccessorInfoInit, AccessorPair, Atom, AtomicI64Object, AtomicRefObject,
     CallableInfoObject, Cell, CellInit, Code, ContextInit, ContextObject, DataHandler, DenseString,
     Dynamic, Edit, ElementsKind, ExternalString, FeedbackVector, FixedArray, FixedArrayInit,
     FixedByteArray, Float, GcAlloc, Handle, HandleScope, HandleSlice, HandlerTable, Heap, Map,
     MapInit, MapKind, MaybeWeakVal, NameDictionary, NameToIndexHashTable, NameToIndexHashTableInit,
-    NumberDictionary, Object, ObjectInit, PropertyDescriptor, PrototypeInfo, ProxyObject, Rooted,
-    ScopeInfo, ScopeInfoInit, ScriptContextTable, ScriptContextTableInit, SlotFlags, SlotName, Smi,
-    StringInterner, Symbol, SymbolInit, ThreadObject, Transition, Tuple, TupleInit, Utf8String,
-    WakePortObject, WeakFixedArray,
+    NumberDictionary, Object, ObjectInit, PropertyDescriptor, PrototypeInfo, ProxyObject, Ref,
+    RefInit, ScopeInfo, ScopeInfoInit, ScriptContextTable, ScriptContextTableInit, SlotFlags,
+    SlotName, Smi, StringInterner, Symbol, SymbolInit, ThreadObject, Transition, Tuple, TupleInit,
+    Utf8String, WakePortObject, WeakFixedArray,
 };
 
 /// Define a GC-rooted table of `GcSlot<T>` fields (plus optional nested
@@ -157,6 +157,7 @@ define_roots! {
         pub external_utf8_string_map: Map,
         pub symbol_map: Map,
         pub atom_map: Map,
+        pub ref_map: Map,
         pub accessor_pair_map: Map,
         pub accessor_info_map: Map,
         pub callable_map: Map,
@@ -228,7 +229,7 @@ define_roots! {
         pub class_constructor_map: Map,
         pub to_primitive_symbol: Symbol,
         /// IC megamorphic sentinel (never user-visible).
-        pub megamorphic_symbol: Atom,
+        pub megamorphic_symbol: Ref,
         pub number_dictionary_map: Map,
         pub name_dictionary_map: Map,
         pub proxy_map: Map,
@@ -461,7 +462,9 @@ impl WellKnown {
         let atomic_ref_map = alloc_map::<AtomicRefObject>(
             heap,
             &scope,
-            MapKind::RECEIVER.with_elements(ElementsKind::None),
+            MapKind::RECEIVER
+                .with_elements(ElementsKind::None)
+                .union(MapKind::BY_REF),
         );
         known.atomic_ref_map.init_value(atomic_ref_map.get(heap));
         let byte_array_map = alloc_map::<FixedByteArray>(heap, &scope, MapKind::NONE);
@@ -476,6 +479,7 @@ impl WellKnown {
         let external_utf8_string_map = alloc_map::<ExternalString>(heap, &scope, MapKind::UTF8);
         let symbol_map = alloc_map::<Symbol>(heap, &scope, MapKind::BY_REF);
         let atom_map = alloc_map::<Atom>(heap, &scope, MapKind::BY_REF);
+        let ref_map = alloc_map::<Ref>(heap, &scope, MapKind::BY_REF);
         let accessor_pair_map = alloc_map::<AccessorPair>(heap, &scope, MapKind::NONE);
         let accessor_info_map = alloc_map::<AccessorInfo>(heap, &scope, MapKind::NONE);
         let callable_map = alloc_map::<CallableInfoObject>(heap, &scope, MapKind::BY_REF);
@@ -559,6 +563,7 @@ impl WellKnown {
             .init_value(external_utf8_string_map.get(heap));
         known.symbol_map.init_value(symbol_map.get(heap));
         known.atom_map.init_value(atom_map.get(heap));
+        known.ref_map.init_value(ref_map.get(heap));
         known
             .accessor_pair_map
             .init_value(accessor_pair_map.get(heap));
@@ -744,9 +749,7 @@ impl WellKnown {
             .init_value(alloc_symbol(heap, &scope, "Symbol.toPrimitive").get(heap));
         // IC state sentinel (never user-visible): a feedback slot holding it
         // permanently takes the slow path
-        known
-            .megamorphic_symbol
-            .init_value(heap.alloc(AtomInit::<Rooted<'_>>::unique()));
+        known.megamorphic_symbol.init_value(heap.alloc(RefInit));
 
         let empty_scope_info = heap.alloc_handle(
             &scope,

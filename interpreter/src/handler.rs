@@ -1587,7 +1587,7 @@ pub fn op_switch_atom(frame: Frame) {
     let header = Smi::decode(switch_table.at(heap, 0).raw())
         .expect("atom switch header")
         .value();
-    let atom_id = value.cast::<Atom>(heap).as_deref().and_then(Atom::id);
+    let atom_id = value.cast::<Atom>(heap).map(|atom| atom.id());
     let offset = if header < 0 {
         let count = Smi::decode(switch_table.at(heap, 1).raw())
             .expect("atom switch count")

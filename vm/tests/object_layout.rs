@@ -5,12 +5,12 @@ use vm::vm_ffi::{
     TypeKind,
 };
 use vm::{
-    AccessorInfoInit, AccessorPairInit, AtomInit, AtomicI64ObjectInit, CallableInfoInit, CellInit,
+    AccessorInfoInit, AccessorPairInit, Atom, AtomicI64ObjectInit, CallableInfoInit, CellInit,
     ClearedWeakArrayInit, CodeInit, ContextInit, DataHandlerInit, DefaultInterpreter, DenseString,
     Dynamic, Encoding, ExternalStringInit, FeedbackVectorInit, FixedArrayInit, FixedByteArrayInit,
     FloatInit, HandlerEntryInit, HandlerTableInit, HeapObject, HeapPtr, HeapRef, LanguageMode,
     MapInit, MapKind, MaybeWeakVal, NameToIndexHashTableInit, NativeIndex, NumberDictionaryInit,
-    ObjectInit, PrototypeInfoInit, ProxyInit, RawCell, RuntimeId, ScopeInfoInit,
+    ObjectInit, PrototypeInfoInit, ProxyInit, RawCell, RefInit, RuntimeId, ScopeInfoInit,
     ScriptContextTableInit, Smi, SymbolInit, ThreadId, ThreadKind, ThreadLifecycle,
     ThreadObjectInit, TupleInit, TypedArrayInit, Utf8String, VM, Visitor, VmCore,
     WakePortObjectInit,
@@ -214,10 +214,16 @@ fn every_object_kind_visits_its_entire_layout() {
             assert_edges!("Symbol", raw, [raw.header.map, raw.description]);
         }
 
-        let atom = heap.alloc_handle(&scope, AtomInit::unique());
+        let atom = Atom::intern_str(heap, &scope, "atom");
         {
             let raw = atom.get(heap).as_ref();
             assert_edges!("Atom", raw, [raw.header.map, raw.name]);
+        }
+
+        let reference = heap.alloc_handle(&scope, RefInit);
+        {
+            let raw = reference.get(heap).as_ref();
+            assert_edges!("Ref", raw, [raw.header.map]);
         }
 
         let cell = heap.alloc_handle(

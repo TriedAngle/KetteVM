@@ -18,6 +18,7 @@ pub mod map;
 pub mod object;
 pub mod prototype_info;
 pub mod proxy;
+pub mod reference;
 pub mod script_context;
 pub mod string;
 pub mod symbol;
@@ -56,6 +57,7 @@ pub use map::{
 pub use object::{ArgumentsCreate, CallTarget, Object, ObjectInit};
 pub use prototype_info::{PrototypeInfo, PrototypeInfoInit};
 pub use proxy::{ProxyInit, ProxyObject};
+pub use reference::{Ref, RefInit};
 pub use script_context::{
     GlobalLexicalBinding, GlobalLexicalProbe, NameToIndexHashTable, NameToIndexHashTableInit,
     ScriptContextTable, ScriptContextTableInit,

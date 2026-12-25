@@ -1,18 +1,13 @@
-use std.atomic { AtomicI64 }
 use std.duration { Duration }
 use KetteTools.primitives { thread as Thread, wakePort as WakePort }
 
-// One-shot reply handle; late replies after timeout or down are dropped at the sender.
+// One-shot reply handle backed by a VM monitor alias; late replies are dropped atomically.
 let ReplyTraits = {
     new: |owner, ref| {
-        self.clone({ owner, ref, active: AtomicI64.new(1) })
+        self.clone({ owner, ref })
     }
     send: |value| {
-        if self.active.swap(0) == 1 {
-            self.owner.send((:reply, self.ref, value))
-        } else {
-            false
-        }
+        self.owner.sendAlias(self.ref, (:reply, self.ref, value))
     }
 }
 
@@ -20,52 +15,47 @@ let Reply = Object.freeze({
     traits*: ReplyTraits
     owner: null,
     ref: null,
-    active: null,
 })
 
 let ThreadTraits = {
     call: |request, timeout| {
         let me = Thread.current()
         if self == me {
-            signal :callingSelf
+            return (signal :callingSelf)
         }
-        let timeoutNanos = if timeout != null {
-            let nanos = Duration.toNanos(timeout)
-            if !(nanos >= 0) or nanos == 1 / 0 {
-                signal "invalid timeout"
-            }
-            nanos
+        if me.isCancelled() {
+            return (signal :cancelled)
         }
-        let ref = self.monitor()
+        Duration.check(timeout)
+        let ref = self.monitorAlias()
         let reply = Reply.new(me, ref)
-        self.send((:call, reply, request))
+        try self.send((:call, reply, request)) catch { err => {
+            self.demonitor(ref)
+            signal err
+        } }
 
         receive {
             (:reply, ^ref, value) => {
                 self.demonitor(ref)
                 value
             }
-            (:down, ^ref, _, (:exception, err)) => {
-                reply.active.store(0)
-                signal err
-            }
             (:down, ^ref, _, reason) => {
-                reply.active.store(0)
-                signal reason
-            }
-            after timeoutNanos => {
-                let err = if me.isCancelled() { :cancelled } else { :timeout }
-                if reply.active.swap(0) == 0 {
-                    receive {
-                        (:reply, ^ref, value) => {
-                            self.demonitor(ref)
-                            return value
-                        }
-                        (:down, ^ref, _, _) => signal err
-                    }
-                }
                 self.demonitor(ref)
-                signal err
+                receive {
+                    (:reply, ^ref, _) => null
+                    after 0 => null
+                }
+                signal (match reason {
+                    (:exception, err) => err
+                    r => r
+                })
+            }
+            after timeout => {
+                self.demonitor(ref)
+                receive {
+                    (:reply, ^ref, value) => if me.isCancelled() { signal :cancelled } else { value }
+                    after 0 => signal (if me.isCancelled() { :cancelled } else { :timeout })
+                }
             }
         }
     }

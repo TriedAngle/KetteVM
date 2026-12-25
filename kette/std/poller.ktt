@@ -23,27 +23,37 @@ let PollWaiterTraits = {
 
     signal: |mask| {
         if (mask &&& READABLE) != 0 {
-            if self.readReady.swap(1) == 0 {
+            if self.readReady.compareExchange(0, 1) == 0 {
                 Thread.wakeAll(self.readReady)
             }
         }
         if (mask &&& WRITABLE) != 0 {
-            if self.writeReady.swap(1) == 0 {
+            if self.writeReady.compareExchange(0, 1) == 0 {
                 Thread.wakeAll(self.writeReady)
             }
         }
     }
 
+    close: {
+        self.readReady.store(2)
+        Thread.wakeAll(self.readReady)
+        self.writeReady.store(2)
+        Thread.wakeAll(self.writeReady)
+    }
+
     waitFlag: |flag| {
-        while self.released.load() == 0 {
-            if flag.compareExchange(1, 0) == 1 {
+        while true {
+            let state = flag.load()
+            if state == 2 {
+                return false
+            }
+            if state == 1 and flag.compareExchange(1, 0) == 1 {
                 return true
             }
             if Thread.wait(flag, 0) == :cancelled {
                 return false
             }
         }
-        false
     }
 
     waitRead: { self.waitFlag(self.readReady) }
@@ -55,7 +65,7 @@ let PollWaiterTraits = {
     }
 }
 
-let PollWaiter = {
+let PollWaiter = Object.freeze({
     traits*: PollWaiterTraits
     id: null,
     generation: null,
@@ -65,12 +75,12 @@ let PollWaiter = {
     readReady: null,
     writeReady: null,
     released: null,
-}
+})
 
 let PollerTraits = {
-    setup: {
+    new: {
         let created = native.create()
-        self.clone({
+        let poller = self.clone({
             fd: created[0]
             wakeFd: created[1]
             blocks: AtomicRef.new([])
@@ -81,19 +91,11 @@ let PollerTraits = {
             closed: AtomicI64.new(0)
             failed: AtomicI64.new(0)
         })
-    }
-
-    new: {
-        let poller = self.setup()
         poller.thread = Thread.newPlatform("kette-poller", {
             poller.run()
         })
         poller.thread.start()
         poller
-    }
-
-    newInline: {
-        self.setup()
     }
 
     blockFor: |id| {
@@ -106,9 +108,9 @@ let PollerTraits = {
     }
 
     open: |fd, events| {
-        let (block, offset, id, tag, waiter) = self.openLock.withLock({
+        self.openLock.withLock({
             if self.closed.load() != 0 or self.failed.load() != 0 {
-                signal "poller is closed"
+                return (signal "poller is closed")
             }
             let id = if self.free.length > 0 {
                 self.free.pop()
@@ -131,7 +133,7 @@ let PollerTraits = {
                     }
                     let index = 0
                     while index < SLOT_BLOCK {
-                        block.slots.push(AtomicRef.new(0))
+                        block.slots.push(AtomicRef.new(null))
                         index = index + 1
                     }
                     grown.push(block)
@@ -145,17 +147,36 @@ let PollerTraits = {
             let tag = generation * TAG_BASE + id
             let waiter = PollWaiter.new(id, generation, tag, fd, events)
             block.slots[offset].store(waiter)
-            (block, offset, id, tag, waiter)
+            try {
+                if native.ctl(self.fd, native.add, fd, events, tag) != 0 {
+                    return (signal "poller: cannot register fd " + fd)
+                }
+            } catch { err => {
+                block.slots[offset].store(null)
+                self.free.push(id)
+                signal err
+            } }
+            native.wake(self.fd, self.wakeFd)
+            waiter
         })
+    }
 
-        let status = native.ctl(self.fd, native.add, fd, events, tag)
-        if status != 0 {
-            block.slots[offset].store(0)
-            self.openLock.withLock({ self.free.push(id) })
-            signal "poller: cannot register fd " + fd
+    closeWaiters: {
+        let blocks = self.blocks.load()
+        let blockIndex = 0
+        while blockIndex < blocks.length {
+            let block = blocks[blockIndex]
+            let offset = 0
+            while offset < SLOT_BLOCK {
+                let waiter = block.slots[offset].swap(null)
+                if waiter != null {
+                    waiter.released.store(1)
+                    waiter.close()
+                }
+                offset = offset + 1
+            }
+            blockIndex = blockIndex + 1
         }
-        native.wake(self.fd, self.wakeFd)
-        waiter
     }
 
     release: |waiter| {
@@ -165,27 +186,32 @@ let PollerTraits = {
         if waiter.released.compareExchange(0, 1) != 0 {
             return 0
         }
-        let block = self.blockFor(waiter.id)
-        if block != null {
-            block.slots[waiter.id - block.base].store(0)
-        }
-        native.ctl(self.fd, native.del, waiter.fd, 0, waiter.tag)
-        waiter.signal(READABLE ||| WRITABLE)
-        self.openLock.withLock({ self.free.push(waiter.id) })
+        self.openLock.withLock({
+            let block = self.blockFor(waiter.id)
+            if block != null {
+                block.slots[waiter.id - block.base].store(null)
+            }
+            if self.closed.load() == 0 {
+                native.ctl(self.fd, native.del, waiter.fd, 0, waiter.tag)
+            }
+            self.free.push(waiter.id)
+        })
+        waiter.close()
         0
     }
 
     fail: |error| {
         if self.failed.compareExchange(0, 1) == 0 {
+            self.openLock.withLock({ self.closeWaiters() })
             if std.sys != null and std.sys.writeStderr != null {
-                let message = if error.message != null { error.message } else { error }
+                let message = if error != null and error.message != null { error.message } else { error }
                 std.sys.writeStderr("poller: " + message + "\n")
             }
         }
     }
 
     poll: |timeout| {
-        if self.failed.load() != 0 {
+        if self.closed.load() != 0 or self.failed.load() != 0 {
             return 0
         }
         let events = try native.wait(self.fd, self.wakeFd, timeout) catch { error => {
@@ -225,29 +251,18 @@ let PollerTraits = {
         if self.closed.compareExchange(0, 1) == 0 {
             native.wake(self.fd, self.wakeFd)
             if self.thread != null {
-                self.thread.join()
+                try self.thread.join() catch { _ => null }
                 self.thread = null
             }
-            let blocks = self.blocks.load()
-            let blockIndex = 0
-            while blockIndex < blocks.length {
-                let block = blocks[blockIndex]
-                let offset = 0
-                while offset < SLOT_BLOCK {
-                    let waiter = block.slots[offset].swap(0)
-                    if waiter != null and waiter != 0 {
-                        waiter.signal(READABLE ||| WRITABLE)
-                    }
-                    offset = offset + 1
-                }
-                blockIndex = blockIndex + 1
-            }
-            native.close(self.fd, self.wakeFd)
+            self.openLock.withLock({
+                self.closeWaiters()
+                native.close(self.fd, self.wakeFd)
+            })
         }
     }
 }
 
-let Poller = {
+let Poller = Object.shared({
     traits*: PollerTraits
     fd: null,
     wakeFd: null,
@@ -259,20 +274,29 @@ let Poller = {
     closed: null,
     failed: null,
     thread: null,
-}
+})
 
-let sharedPoller = null
+let sharedPoller = AtomicRef.new(null)
+let sharedLock = Mutex.new()
 let shared = {
-    if sharedPoller == null {
-        sharedPoller = Poller.new()
+    let poller = sharedPoller.load()
+    if poller != null and poller.closed.load() == 0 and poller.failed.load() == 0 {
+        return poller
     }
-    sharedPoller
+    sharedLock.withLock({
+        let existing = sharedPoller.load()
+        if existing == null or existing.closed.load() != 0 or existing.failed.load() != 0 {
+            existing = Poller.new()
+            sharedPoller.store(existing)
+        }
+        existing
+    })
 }
 
 let current = {
     let scheduler = Thread.current().scheduler
-    if scheduler != null and scheduler.ensurePoller != null {
-        scheduler.ensurePoller()
+    if scheduler != null and scheduler.poller != null {
+        scheduler.poller()
     } else {
         shared()
     }

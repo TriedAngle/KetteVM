@@ -1,8 +1,8 @@
 use crate::bit_array::BitArray;
 use crate::bitops;
 use vm_core::{
-    Args, Atom, CallInfo, Dynamic, Float, Handle, HandleScope, Heap, HostCtx, Object, Result, Smi,
-    StringRef, ThreadState, Tuple, Utf8String, VM, Value, VmError, bail,
+    Args, Atom, CallInfo, Dynamic, Float, Handle, HandleScope, Heap, HostCtx, Object, Ref, Result,
+    Smi, StringRef, ThreadState, Tuple, Utf8String, VM, Value, VmError, bail,
 };
 
 fn string_bytes(heap: &vm_core::Heap, value: Value<'_>) -> Option<Vec<u8>> {
@@ -340,11 +340,11 @@ pub fn value_to_bytes(
         return Ok(bytes);
     }
     if let Some(atom) = value.get(heap).cast::<Atom>(heap) {
-        if let Some(name) = atom.name(heap) {
-            let mut out = b":".to_vec();
-            out.extend_from_slice(name.to_rust_string(heap).as_bytes());
-            return Ok(out);
-        }
+        let mut out = b":".to_vec();
+        out.extend_from_slice(atom.name(heap).to_rust_string(heap).as_bytes());
+        return Ok(out);
+    }
+    if value.get(heap).cast::<Ref>(heap).is_some() {
         return Ok(b"<ref>".to_vec());
     }
     if let Some(tuple) = value.get(heap).cast::<Tuple>(heap) {

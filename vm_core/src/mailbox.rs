@@ -1,8 +1,8 @@
 use crate::{
-    CloneError, Cloner, Dynamic, EdgeVisitable, GcObject, Handle, HandleScope, Heap, HeapRef, Name,
-    RawCell, RawValue, Register, RegisterOutcome, Rootable, Smi, SyncState, ThreadId, ThreadObject,
-    ThreadState, Tuple, VM, Value, Visitor, WaitKind, WaitResult, WaitSource, WakeClaim,
-    WakePortState, sync,
+    CloneError, Cloner, Dynamic, EdgeVisitable, GcObject, GcSlot, Handle, HandleScope, Heap,
+    HeapRef, Name, RawCell, RawValue, Ref, Register, RegisterOutcome, Rootable, Smi, SyncState,
+    ThreadId, ThreadObject, ThreadState, Tuple, VM, Value, Visitor, WaitKind, WaitResult,
+    WaitSource, WakeClaim, WakePortState, sync,
 };
 use std::{
     collections::VecDeque,
@@ -20,14 +20,19 @@ struct OuterEntry {
 
 struct OuterQueue {
     messages: VecDeque<OuterEntry>,
+    aliases: Vec<GcSlot<Ref>>,
     waiter: Option<Arc<SyncState>>,
     closed: bool,
 }
+
+// Safety: `GcSlot<Ref>` entries are visited on STW GC via `OuterMailbox::visit_edges`.
+unsafe impl Send for OuterQueue {}
 
 /// Shared MPSC outer queue lazily allocated on `SyncState`.
 pub struct OuterMailbox {
     queue: Mutex<OuterQueue>,
     has_outer: AtomicBool,
+    has_aliases: AtomicBool,
     total_len: AtomicUsize,
     next_seq: AtomicU64,
 }
@@ -37,10 +42,12 @@ impl OuterMailbox {
         Self {
             queue: Mutex::new(OuterQueue {
                 messages: VecDeque::new(),
+                aliases: Vec::new(),
                 waiter: None,
                 closed: false,
             }),
             has_outer: AtomicBool::new(false),
+            has_aliases: AtomicBool::new(false),
             total_len: AtomicUsize::new(0),
             next_seq: AtomicU64::new(0),
         }
@@ -59,25 +66,83 @@ impl OuterMailbox {
         self.next_seq.load(Ordering::Acquire)
     }
 
+    pub fn add_alias(&self, reference: HeapRef<'_, Ref>) {
+        let mut q = self.queue.lock().unwrap();
+        if q.closed {
+            return;
+        }
+        // Safety: `OuterMailbox` lives on `SyncState` in `ThreadRegistry`,
+        // which visits every alias slot on STW GC.
+        q.aliases.push(unsafe { GcSlot::from_raw(reference.raw()) });
+        self.has_aliases.store(true, Ordering::Release);
+    }
+
+    pub fn remove_alias(&self, heap: &Heap, reference: Value<'_>) -> bool {
+        if !self.has_aliases.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut q = self.queue.lock().unwrap();
+        let Some(pos) = q
+            .aliases
+            .iter()
+            .position(|entry| entry.get_acquire(heap).erase() == reference)
+        else {
+            return false;
+        };
+        q.aliases.swap_remove(pos);
+        self.has_aliases
+            .store(!q.aliases.is_empty(), Ordering::Release);
+        true
+    }
+
+    pub fn has_alias(&self, heap: &Heap, reference: Value<'_>) -> bool {
+        self.has_aliases.load(Ordering::Acquire) && {
+            let q = self.queue.lock().unwrap();
+            !q.closed
+                && q.aliases
+                    .iter()
+                    .any(|entry| entry.get_acquire(heap).erase() == reference)
+        }
+    }
+
     /// # Safety
     /// `value` must be safe to transfer across threads.
     pub unsafe fn push_no_wake(
         &self,
         sync: &SyncState,
         value: Value<'_>,
+        alias: Option<(&Heap, Value<'_>)>,
     ) -> (bool, Option<(Arc<SyncState>, Arc<WakePortState>)>) {
         debug_assert!(!value.raw().is_weak_ptr(), "weak value sent to mailbox");
-        let word = value.raw().to_bits();
+        if alias.is_some() && !self.has_aliases.load(Ordering::Acquire) {
+            return (false, None);
+        }
         let mut q = self.queue.lock().unwrap();
+        // Pair with `SyncState::finish` so a fast-path `mailbox_or_init` cannot miss termination.
+        std::sync::atomic::fence(Ordering::SeqCst);
         if q.closed || sync.is_finished() {
             q.closed = true;
+            q.aliases.clear();
+            self.has_aliases.store(false, Ordering::Release);
             return (false, None);
+        }
+        if let Some((heap, reference)) = alias {
+            let Some(pos) = q
+                .aliases
+                .iter()
+                .position(|entry| entry.get_acquire(heap).erase() == reference)
+            else {
+                return (false, None);
+            };
+            q.aliases.swap_remove(pos);
+            self.has_aliases
+                .store(!q.aliases.is_empty(), Ordering::Release);
         }
         let seq = self.next_seq.load(Ordering::Relaxed);
         self.next_seq.store(seq + 1, Ordering::Release);
         // Safety: `OuterMailbox` lives on `SyncState` in `ThreadRegistry`,
         // which visits every entry on STW GC.
-        let cell = unsafe { RawCell::from_word(word) };
+        let cell = unsafe { RawCell::from_word(value.raw().to_bits()) };
         q.messages.push_back(OuterEntry { value: cell, seq });
         self.has_outer.store(true, Ordering::Release);
         self.total_len.fetch_add(1, Ordering::Release);
@@ -93,9 +158,14 @@ impl OuterMailbox {
 
     /// # Safety
     /// `value` must be safe to transfer across threads.
-    pub unsafe fn push(&self, sync: &SyncState, value: Value<'_>) -> bool {
+    pub unsafe fn push(
+        &self,
+        sync: &SyncState,
+        value: Value<'_>,
+        alias: Option<(&Heap, Value<'_>)>,
+    ) -> bool {
         // Safety: caller guarantees `value` is transfer-safe.
-        let (queued, wake_target) = unsafe { self.push_no_wake(sync, value) };
+        let (queued, wake_target) = unsafe { self.push_no_wake(sync, value, alias) };
         if let Some((waiter, port)) = wake_target {
             port.push_sync(waiter);
         }
@@ -111,7 +181,9 @@ impl OuterMailbox {
             let mut q = self.queue.lock().unwrap();
             q.closed = true;
             q.messages.clear();
+            q.aliases.clear();
             self.has_outer.store(false, Ordering::Release);
+            self.has_aliases.store(false, Ordering::Release);
             self.total_len.store(0, Ordering::Release);
             q.waiter
                 .take()
@@ -133,6 +205,9 @@ impl OuterMailbox {
         let q = self.queue.lock().unwrap();
         for entry in &q.messages {
             visitor.visit(&entry.value);
+        }
+        for alias in &q.aliases {
+            visitor.visit(alias.as_raw());
         }
     }
 }
@@ -220,14 +295,18 @@ impl LocalMailbox {
         self.next_mark = self.next_mark.wrapping_add(1);
     }
 
-    pub fn seek_ref(&mut self, heap: &Heap, reference: Value<'_>) -> bool {
-        if let Some(mark) = self
+    fn mark_start(&self, heap: &Heap, reference: Value<'_>) -> Option<usize> {
+        let mark = self
             .marks
             .iter()
             .rev()
-            .find(|entry| entry.reference.get(heap) == reference)
-        {
-            self.save = self.inner.partition_point(|entry| entry.seq < mark.seq);
+            .find(|entry| entry.reference.get(heap) == reference)?;
+        Some(self.inner.partition_point(|entry| entry.seq < mark.seq))
+    }
+
+    pub fn seek_ref(&mut self, heap: &Heap, reference: Value<'_>) -> bool {
+        if let Some(pos) = self.mark_start(heap, reference) {
+            self.save = pos;
             true
         } else {
             self.save = 0;
@@ -235,21 +314,17 @@ impl LocalMailbox {
         }
     }
 
-    pub fn flush_down(&mut self, heap: &Heap, reference: Value<'_>) -> bool {
+    pub fn flush_down(&mut self, heap: &Heap, target: Value<'_>, reference: Value<'_>) -> bool {
         let down = heap.known().atom_down.get(heap).erase();
-        let start = self
-            .marks
-            .iter()
-            .rev()
-            .find(|entry| entry.reference.get(heap) == reference)
-            .map_or(0, |mark| {
-                self.inner.partition_point(|entry| entry.seq < mark.seq)
-            });
+        let start = self.mark_start(heap, reference).unwrap_or(0);
         let Some(offset) = self.inner.iter().skip(start).position(|entry| {
             let Some(tuple) = entry.value.get(heap).cast::<Tuple>(heap) else {
                 return false;
             };
-            tuple.len() >= 2 && tuple.at(heap, 0) == down && tuple.at(heap, 1) == reference
+            tuple.len() == 4
+                && tuple.at(heap, 0) == down
+                && tuple.at(heap, 1) == reference
+                && tuple.at(heap, 2) == target
         }) else {
             return false;
         };
@@ -305,28 +380,9 @@ impl WaitSource for MailboxWait {
             if state.mailbox_has_at_save() {
                 return RegisterOutcome::Ready;
             }
-            let drained = {
-                let mut q = outer.queue.lock().unwrap();
-                if !q.messages.is_empty() {
-                    let mut slot = state.mailbox_cell().borrow_mut();
-                    let local = slot.get_or_insert_with(|| Box::new(LocalMailbox::new()));
-                    core::mem::swap(&mut q.messages, &mut local.scratch);
-                    outer.has_outer.store(false, Ordering::Release);
-                    true
-                } else if q.closed || vm.is_shutdown() {
-                    return RegisterOutcome::Closed;
-                } else {
-                    q.waiter = Some(Arc::clone(sync));
-                    return RegisterOutcome::Registered;
-                }
-            };
-            if drained {
-                state
-                    .mailbox_cell()
-                    .borrow_mut()
-                    .as_deref_mut()
-                    .expect("local mailbox initialized")
-                    .drain_scratch();
+            match state.drain_outer(outer, Some((sync, vm.is_shutdown()))) {
+                RegisterOutcome::Ready => continue,
+                other => return other,
             }
         }
     }
@@ -356,51 +412,6 @@ impl Mailbox {
         self.id
     }
 
-    pub fn is_open(&self) -> bool {
-        self.sync.upgrade().is_some_and(|sync| !sync.is_finished())
-    }
-
-    pub fn len(&self) -> usize {
-        self.sync
-            .upgrade()
-            .and_then(|sync| sync.mailbox().map(OuterMailbox::len))
-            .unwrap_or(0)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Zero-copy send for `Send + Sync` values.
-    pub fn send_ref(&self, heap: &Heap, value: impl IntoSharedValue) -> bool {
-        let Some(sync) = self.sync.upgrade() else {
-            return false;
-        };
-        Self::send_ref_to_sync(heap, &sync, value)
-    }
-
-    /// # Safety
-    /// Reachable mutable objects must be `Send`, uniquely owned, and unused after this call.
-    pub unsafe fn send_moved(&self, value: Value<'_>) -> bool {
-        let Some(sync) = self.sync.upgrade() else {
-            return false;
-        };
-        unsafe { Self::send_moved_to_sync(&sync, value) }
-    }
-
-    /// Sends `value` by ref if `Smi`/`MapKind::BY_REF`, otherwise deep-clones it.
-    pub fn send(
-        heap: &mut Heap,
-        scope: &HandleScope<'_>,
-        mailbox: &Mailbox,
-        value: Handle<'_, Dynamic>,
-    ) -> Result<bool, CloneError> {
-        let Some(sync) = mailbox.sync.upgrade() else {
-            return Ok(false);
-        };
-        Self::send_to_sync(heap, scope, &sync, value)
-    }
-
     pub fn send_ref_to_sync(heap: &Heap, sync: &SyncState, value: impl IntoSharedValue) -> bool {
         let value = value.into_shared_value(heap);
         // Safety: `IntoSharedValue` requires `Send + Sync`.
@@ -413,8 +424,7 @@ impl Mailbox {
         if sync.is_finished() {
             return false;
         }
-        let outer = sync.mailbox_or_init();
-        unsafe { outer.push(sync, value) }
+        unsafe { sync.mailbox_or_init().push(sync, value, None) }
     }
 
     pub fn send_to_sync(
@@ -422,16 +432,26 @@ impl Mailbox {
         scope: &HandleScope<'_>,
         sync: &SyncState,
         value: Handle<'_, Dynamic>,
+        alias: Option<Handle<'_, Ref>>,
     ) -> Result<bool, CloneError> {
         if sync.is_finished() {
             return Ok(false);
         }
-        let raw = value.get(heap);
-        if Cloner::is_by_ref(heap, raw) {
-            return Ok(unsafe { Self::send_moved_to_sync(sync, raw) });
+        if let Some(reference) = alias
+            && !sync
+                .mailbox()
+                .is_some_and(|outer| outer.has_alias(heap, reference.get(heap).erase()))
+        {
+            return Ok(false);
         }
-        let cloned = Cloner::deep(heap, scope, value)?;
-        Ok(unsafe { Self::send_moved_to_sync(sync, cloned.get(heap)) })
+        let raw = value.get(heap);
+        let msg = if Cloner::is_by_ref(heap, raw) {
+            raw
+        } else {
+            Cloner::deep(heap, scope, value)?.get(heap)
+        };
+        let target_alias = alias.map(|r| (&*heap, r.get(heap).erase()));
+        Ok(unsafe { sync.mailbox_or_init().push(sync, msg, target_alias) })
     }
 
     pub fn wait(
@@ -505,26 +525,42 @@ impl Mailbox {
 }
 
 impl ThreadState {
-    pub fn drain_mailbox(&self) -> bool {
-        let Some(outer) = self.outer_mailbox() else {
-            return false;
-        };
-        if !outer.has_pending() {
-            return false;
-        }
+    fn drain_outer(
+        &self,
+        outer: &OuterMailbox,
+        register: Option<(&Arc<SyncState>, bool)>,
+    ) -> RegisterOutcome {
         let mut slot = self.mailbox_cell().borrow_mut();
-        let local = slot.get_or_insert_with(|| Box::new(LocalMailbox::new()));
-        {
+        let outcome = {
             let mut q = outer.queue.lock().unwrap();
-            if q.messages.is_empty() {
+            if !q.messages.is_empty() {
+                let local = slot.get_or_insert_with(|| Box::new(LocalMailbox::new()));
+                core::mem::swap(&mut q.messages, &mut local.scratch);
                 outer.has_outer.store(false, Ordering::Release);
-                return false;
+                RegisterOutcome::Ready
+            } else {
+                outer.has_outer.store(false, Ordering::Release);
+                match register {
+                    Some((waiter, shutdown)) if !q.closed && !shutdown => {
+                        q.waiter = Some(Arc::clone(waiter));
+                        RegisterOutcome::Registered
+                    }
+                    _ => RegisterOutcome::Closed,
+                }
             }
-            core::mem::swap(&mut q.messages, &mut local.scratch);
-            outer.has_outer.store(false, Ordering::Release);
+        };
+        if matches!(outcome, RegisterOutcome::Ready) {
+            slot.as_deref_mut()
+                .expect("local mailbox initialized")
+                .drain_scratch();
         }
-        local.drain_scratch();
-        true
+        outcome
+    }
+
+    pub fn drain_mailbox(&self) -> bool {
+        self.outer_mailbox()
+            .filter(|outer| outer.has_pending())
+            .is_some_and(|outer| matches!(self.drain_outer(outer, None), RegisterOutcome::Ready))
     }
 
     pub fn mailbox_has_at_save(&self) -> bool {
@@ -608,13 +644,13 @@ impl ThreadState {
         }
     }
 
-    pub fn mailbox_flush_down(&self, heap: &Heap, reference: Value<'_>) -> bool {
+    pub fn mailbox_flush_down(&self, heap: &Heap, target: Value<'_>, reference: Value<'_>) -> bool {
         self.drain_mailbox();
         let flushed = self
             .mailbox_cell()
             .borrow_mut()
             .as_deref_mut()
-            .is_some_and(|local| local.flush_down(heap, reference));
+            .is_some_and(|local| local.flush_down(heap, target, reference));
         if flushed && let Some(outer) = self.outer_mailbox() {
             outer.dec_len();
         }

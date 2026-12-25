@@ -6,7 +6,7 @@ use vm_core::{
     Handle, HandleScope, Hash, Heap, HeapRef, Hit, HoleArrayInit, HostCtx, Key, LanguageMode,
     Lookup, LookupMode, Map, MapInit, MapKind, NameToIndexHashTableInit, NativeIndex, Object,
     ObjectInit, ParentMode, PartialDescriptor, PropertyDescriptor, PropertyHit, PropertyLocation,
-    Prototype, Realm, Runtime, RuntimeId, ScriptContextTableInit, SetApplied, SetRequest,
+    Prototype, Realm, Ref, Runtime, RuntimeId, ScriptContextTableInit, SetApplied, SetRequest,
     SetupError, SlotFlags, Smi, StoreSemantics, StringData, StringRef, ThreadState, Transition,
     Tuple, VM, Value, Visitor, VmCore, VmError, bail, threading, tools::KetteTools,
 };
@@ -2042,7 +2042,10 @@ fn object_is_frozen<'a>(
     let frozen = if let Some(obj) = value.cast::<Object>(heap) {
         obj.map(heap).kind().is_frozen()
     } else {
-        value.is_primitive(heap) || value.cast::<Tuple>(heap).is_some()
+        value.is_primitive(heap)
+            || value.cast::<Tuple>(heap).is_some()
+            || value.cast::<Atom>(heap).is_some()
+            || value.cast::<Ref>(heap).is_some()
     };
     Ok(Convert::boolean(heap, frozen))
 }
@@ -2838,19 +2841,8 @@ fn atom_to_string<'a>(
     args: Args,
 ) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let value = args.get_handle(heap, 0);
-    if value
-        .get(heap)
-        .cast::<Atom>(heap)
-        .is_some_and(|atom| atom.is_interned() && atom.name(heap).is_some())
-    {
-        return Ok(value
-            .get(heap)
-            .cast::<Atom>(heap)
-            .unwrap()
-            .name(heap)
-            .unwrap()
-            .erase());
+    if let Some(atom) = args.get(heap, 0).cast::<Atom>(heap) {
+        return Ok(atom.name(heap).erase());
     }
     Err(Errors::throw_with(
         heap,
@@ -2896,16 +2888,10 @@ fn atom_is_atom<'a>(
     args: Args,
 ) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, .. } = ctx;
-    let value = args.get_handle(heap, 0).get(heap);
-    if value
-        .cast::<Atom>(heap)
-        .as_deref()
-        .is_some_and(Atom::is_interned)
-    {
-        Ok(heap.known().true_object.get(heap).erase())
-    } else {
-        Ok(heap.known().false_object.get(heap).erase())
-    }
+    Ok(Convert::boolean(
+        heap,
+        args.get(heap, 0).cast::<Atom>(heap).is_some(),
+    ))
 }
 
 fn is_tail_callable<'a>(

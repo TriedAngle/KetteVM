@@ -5,14 +5,19 @@ let QueueTraits = {
         self.newWithCapacity(16)
     }
     newWithCapacity: |capacity| {
-        if capacity < 1 {
+        if !(capacity >= 1) or capacity == 1 / 0 {
             capacity = 1
+        } else {
+            capacity = capacity.floor()
         }
         let items = []
         items[capacity - 1] = null
         self.clone({
             items,
+            head: 0,
+            count: 0,
             capacity,
+            closed: false,
             lock: Mutex.new(),
             notEmpty: Condition.new(),
         })
@@ -86,7 +91,7 @@ let QueueTraits = {
     isEmpty: { self.lock.withLock({ self.count == 0 }) }
 }
 
-let Queue = {
+let Queue = Object.shared({
     traits*: QueueTraits
     items: null,
     head: 0,
@@ -95,7 +100,7 @@ let Queue = {
     lock: null,
     notEmpty: null,
     closed: false,
-}
+})
 
 
 

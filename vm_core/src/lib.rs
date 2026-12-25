@@ -1,7 +1,7 @@
 extern crate self as vm_core;
 
 use conditions::{ConditionState, UnwindMode};
-use core::cell::{Cell as StdCell, OnceCell, Ref, RefCell};
+use core::cell::{Cell as StdCell, OnceCell, Ref as StdRef, RefCell};
 use handle::{HandleData, RootRegistry};
 use mailbox::{LocalMailbox, OuterMailbox};
 use std::collections::HashMap;
@@ -123,10 +123,10 @@ pub use objects::{
     IdentityHash, InlineArray, InlineLen, Key, Map, MapInit, MapKind, NameDictionary,
     NameDictionaryInit, NameToIndexHashTable, NameToIndexHashTableInit, NumberDictionary,
     NumberDictionaryInit, Object, ObjectInit, ObjectVtable, PrototypeInfo, PrototypeInfoInit,
-    ProxyInit, ProxyObject, RefMode, RefTypes, Rooted, ScopeFlags, ScopeInfo, ScopeInfoInit,
-    ScriptContextTable, ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags, StringData,
-    StringOwn, StringRef, Symbol, SymbolInit, ThreadKind, ThreadLifecycle, ThreadObject,
-    ThreadObjectInit, TransitionArray, Tuple, TupleInit, TypedArrayInit, Utf8String,
+    ProxyInit, ProxyObject, Ref, RefInit, RefMode, RefTypes, Rooted, ScopeFlags, ScopeInfo,
+    ScopeInfoInit, ScriptContextTable, ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags,
+    StringData, StringOwn, StringRef, Symbol, SymbolInit, ThreadKind, ThreadLifecycle,
+    ThreadObject, ThreadObjectInit, TransitionArray, Tuple, TupleInit, TypedArrayInit, Utf8String,
     Utf8StringInit, WakePortObject, WakePortObjectInit, WeakFixedArray, gc_object,
 };
 pub use prototype::{ChainGuard, Prototype};
@@ -522,7 +522,7 @@ impl ThreadState {
     }
 
     /// Cleans up any registered wait source and timer when a task is torn down.
-    pub fn cancel_active_wait(&self, vm: &VM) {
+    pub fn cancel_active_wait(&self, vm: &VM, heap: &Heap) {
         let Some(active) = self.take_active_wait() else {
             return;
         };
@@ -531,8 +531,8 @@ impl ThreadState {
             vm.timers().cancel(&sync);
         }
         match active.kind {
-            WaitKind::Futex => {
-                vm.futex().remove_waiter(&sync);
+            WaitKind::Futex(bucket) => {
+                vm.futex().remove_waiter(heap, bucket, &sync);
             }
             WaitKind::Mailbox => {
                 if let Some(outer) = sync.mailbox() {
@@ -788,7 +788,7 @@ impl ThreadState {
         self.host_pc.set(pc);
     }
 
-    pub fn conditions(&self) -> Ref<'_, ConditionState> {
+    pub fn conditions(&self) -> StdRef<'_, ConditionState> {
         self.conditions.borrow()
     }
 
@@ -1226,10 +1226,10 @@ impl<'a, 's> ThreadScope<'a, 's> {
     }
 
     /// Allocates a unique reference and records a receive mark at the current mailbox tail.
-    pub fn make_ref(&mut self) -> Handle<'s, Atom> {
-        let atom = self.heap.alloc(AtomInit::<Rooted<'_>>::unique());
-        self.state.mailbox_record_mark(atom.erase());
-        self.scope.handle(atom)
+    pub fn make_ref(&mut self) -> Handle<'s, Ref> {
+        let reference = self.heap.alloc(RefInit);
+        self.state.mailbox_record_mark(reference.erase());
+        self.scope.handle(reference)
     }
 
     /// Compiles and evaluates `src` under runtime `R`, rooting the result in this scope.
@@ -1304,7 +1304,7 @@ impl<'a, 's> ThreadScope<'a, 's> {
         let Some(sync) = target.resolve_sync(self.vm, self.heap) else {
             return Ok(false);
         };
-        Mailbox::send_to_sync(self.heap, self.scope, &sync, value.erase())
+        Mailbox::send_to_sync(self.heap, self.scope, &sync, value.erase(), None)
     }
 
     /// Zero-copy send for `Send + Sync` values.
@@ -1672,17 +1672,26 @@ impl VM {
         heap: &Heap,
         object: HeapRef<'_, ThreadObject>,
         initial_state: ExecState,
-    ) -> Arc<SyncState> {
+        wake_port: Option<Arc<WakePortState>>,
+    ) -> (Arc<SyncState>, bool) {
         let id = object.tid();
         let sync = SyncState::new_for_heap(heap, id, initial_state);
-        sync.set_thread_object(object);
+        let port_attached = match wake_port {
+            Some(port) => sync.set_wake_port(Some(port)),
+            None => true,
+        };
         self.shared
             .threads
             .states
             .lock()
             .unwrap()
             .insert(id, Arc::clone(&sync));
-        sync
+        sync.set_thread_object(object);
+        // Dekker pair with `thread_cancel`: check `cancelled` after publishing `object.sync`.
+        if object.is_cancelled() {
+            sync.cancel(false);
+        }
+        (sync, port_attached)
     }
 
     pub fn sync_for(&self, id: ThreadId) -> Option<Arc<SyncState>> {
@@ -1704,7 +1713,7 @@ impl VM {
         let Some(sync) = self.sync_for(id) else {
             return Ok(false);
         };
-        Mailbox::send_to_sync(heap, scope, &sync, value)
+        Mailbox::send_to_sync(heap, scope, &sync, value, None)
     }
 
     pub fn send_ref(&self, heap: &Heap, id: ThreadId, value: impl IntoSharedValue) -> bool {
@@ -1731,9 +1740,10 @@ impl VM {
     ) -> Handle<'s, Dynamic> {
         let known = heap.known();
         match lifecycle {
-            ThreadLifecycle::Normal | ThreadLifecycle::New | ThreadLifecycle::Started => {
-                known.atom_normal.get_handle(heap, scope).erase()
-            }
+            ThreadLifecycle::Normal
+            | ThreadLifecycle::New
+            | ThreadLifecycle::Starting
+            | ThreadLifecycle::Started => known.atom_normal.get_handle(heap, scope).erase(),
             ThreadLifecycle::Cancelled => known.atom_cancelled.get_handle(heap, scope).erase(),
             ThreadLifecycle::Exception => {
                 let tag = known.atom_exception.get_handle(heap, scope).erase();
@@ -1787,10 +1797,13 @@ impl VM {
     }
 
     fn finish_mounted(&self, heap: &mut Heap, task: MountedTask, lifecycle: ThreadLifecycle) {
-        task.cancel_active_wait(self);
+        task.cancel_active_wait(self, heap);
         task.handle_scope(|scope| {
             let target = task.thread_object(heap).map(|obj| scope.handle(obj));
             if let Some(target) = target {
+                if task.sync().is_cancelled() || lifecycle == ThreadLifecycle::Cancelled {
+                    target.get(heap).set_cancelled();
+                }
                 target.get(heap).set_lifecycle(lifecycle);
             }
             let rooted = task.sync().snapshot_monitors_for_finish(heap, scope);
@@ -1815,7 +1828,7 @@ impl VM {
                     }
                 }
             }
-            task.sync().finish();
+            task.sync().finish(heap);
             if let Some(target) = target {
                 target.get(heap).clear_sync_ptr();
             }

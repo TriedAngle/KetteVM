@@ -3,7 +3,7 @@ use crate::{
     Smi, SyncState, ThreadId, Value, WakePortState, gc_object,
 };
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, Ordering};
 use std::sync::Arc;
 
 #[repr(i64)]
@@ -32,6 +32,7 @@ pub enum ThreadLifecycle {
     Normal = 2,
     Exception = 3,
     Cancelled = 4,
+    Starting = 5,
 }
 
 impl ThreadLifecycle {
@@ -42,12 +43,17 @@ impl ThreadLifecycle {
             2 => Self::Normal,
             3 => Self::Exception,
             4 => Self::Cancelled,
+            5 => Self::Starting,
             _ => unreachable!("invalid thread lifecycle {value}"),
         }
     }
 
     pub fn is_terminated(self) -> bool {
         matches!(self, Self::Normal | Self::Exception | Self::Cancelled)
+    }
+
+    pub fn is_unstarted(self) -> bool {
+        matches!(self, Self::New | Self::Starting)
     }
 }
 
@@ -118,6 +124,7 @@ pub struct ThreadObject {
     pub name: GcSlot<Dynamic>,
     pub lifecycle: GcSlot<Smi>,
     runtime: AtomicU16,
+    cancelled: AtomicBool,
     /// Non-owning pointer to `SyncState`, kept alive until STW after finish.
     sync: AtomicPtr<SyncState>,
     /// Return value when `lifecycle == Normal`, or thrown value when `Exception`.
@@ -173,6 +180,14 @@ impl ThreadObject {
         self.runtime.store(runtime.0, Ordering::Release);
     }
 
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn set_cancelled(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
     #[inline(always)]
     pub fn sync<'h>(&self, _heap: &'h Heap) -> Option<&'h SyncState> {
         let ptr = self.sync.load(Ordering::Acquire);
@@ -187,7 +202,7 @@ impl ThreadObject {
 
     #[inline(always)]
     pub fn sync_arc(&self, _heap: &Heap) -> Option<Arc<SyncState>> {
-        let ptr = self.sync.load(Ordering::Acquire);
+        let ptr = self.sync.load(Ordering::SeqCst);
         if ptr.is_null() {
             return None;
         }
@@ -200,7 +215,7 @@ impl ThreadObject {
 
     pub fn set_sync_ptr(&self, sync: &Arc<SyncState>) {
         self.sync
-            .store(Arc::as_ptr(sync).cast_mut(), Ordering::Release);
+            .store(Arc::as_ptr(sync).cast_mut(), Ordering::SeqCst);
     }
 
     pub fn clear_sync_ptr(&self) {
@@ -253,6 +268,7 @@ impl<M: RefTypes> GcInit<M> for ThreadObjectInit<M> {
             .write_init::<YOUNG>(heap, &*dst, M::get(self.name, heap));
         dst.lifecycle.set_smi(Smi::new(self.lifecycle as i64));
         dst.runtime = AtomicU16::new(u16::MAX);
+        dst.cancelled = AtomicBool::new(false);
         dst.sync = AtomicPtr::new(ptr::null_mut());
         dst.outcome.clear(heap);
         dst.wake_port.clear(heap);

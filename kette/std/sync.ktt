@@ -26,6 +26,7 @@ let MutexTraits = {
         0
     }
     tryLock: |timeout| {
+        Duration.check(timeout)
         if self.state.compareExchange(0, 1) == 0 {
             return true
         }
@@ -33,7 +34,7 @@ let MutexTraits = {
             return false
         }
         let nanos = Duration.toNanos(timeout)
-        if nanos <= 0 {
+        if nanos == 0 {
             return false
         }
         let deadline = Thread.nanoTime() + nanos
@@ -47,7 +48,10 @@ let MutexTraits = {
             }
             let outcome = Thread.wait(self.state, 2, remaining)
             if outcome == :timedOut or outcome == :cancelled {
-                return self.state.swap(2) == 0
+                if self.state.compareExchange(1, 2) == 0 {
+                    Thread.wakeOne(self.state)
+                }
+                return false
             }
         }
     }
@@ -66,88 +70,89 @@ let MutexTraits = {
         1
     }
     acquireForAwait: |depth| {
-        let i = 0
-        while i < depth {
-            self.lock()
-            i = i + 1
-        }
+        self.lock()
     }
 }
 
-let Mutex = {
+let Mutex = Object.freeze({
     traits*: MutexTraits
     state: null,
-}
+})
 
 let RecursiveMutexTraits = {
     new: {
         self.clone({
             inner: Mutex.new()
             owner: AtomicI64.new(-1)
-            recursions: 0
+            recursions: AtomicI64.new(0)
         })
     }
     lock: {
         let me_id = Thread.current().threadId()
         if self.owner.load() == me_id {
-            self.recursions = self.recursions + 1
+            self.recursions.add(1)
             return 0
         }
         self.inner.lock()
         self.owner.store(me_id)
-        self.recursions = 1
+        self.recursions.store(1)
         0
     }
     tryLock: |timeout| {
+        Duration.check(timeout)
         let me_id = Thread.current().threadId()
         if self.owner.load() == me_id {
-            self.recursions = self.recursions + 1
+            self.recursions.add(1)
             return true
         }
         if !self.inner.tryLock(timeout) {
             return false
         }
         self.owner.store(me_id)
-        self.recursions = 1
+        self.recursions.store(1)
         true
     }
     unlock: {
         let me_id = Thread.current().threadId()
         if self.owner.load() != me_id {
-            signal IllegalLockState("unlock by non-owner")
+            return (signal IllegalLockState("unlock by non-owner"))
         }
-        if self.recursions > 1 {
-            self.recursions = self.recursions - 1
+        if self.recursions.load() > 1 {
+            self.recursions.add(-1)
             return 0
         }
         self.owner.store(-1)
-        self.recursions = 0
+        self.recursions.store(0)
         self.inner.unlock()
+    }
+    withLock: |block| {
+        self.lock()
+        try block() finally { self.unlock() }
     }
     releaseAllForAwait: {
         let me_id = Thread.current().threadId()
         if self.owner.load() != me_id {
-            signal IllegalLockState("await without lock")
+            return (signal IllegalLockState("await without lock"))
         }
-        let depth = self.recursions
+        let depth = self.recursions.load()
         self.owner.store(-1)
-        self.recursions = 0
+        self.recursions.store(0)
         self.inner.unlock()
         depth
     }
     acquireForAwait: |depth| {
         self.inner.lock()
         self.owner.store(Thread.current().threadId())
-        self.recursions = depth
+        self.recursions.store(depth)
     }
 }
 
-let RecursiveMutex = {
+let RecursiveMutex = Object.freeze({
     traits*: RecursiveMutexTraits
     inner: null,
     owner: null,
     recursions: null,
-}
+})
 
 let ConditionTraits = {
     new: {
@@ -162,19 +167,24 @@ let ConditionTraits = {
         Thread.wakeAll(self.seq)
     }
     await: |mutex, timeout| {
+        Duration.check(timeout)
         let seq = self.seq.load()
         let depth = mutex.releaseAllForAwait()
         let outcome = try Thread.wait(self.seq, seq, timeout) finally {
             mutex.acquireForAwait(depth)
         }
-        outcome != :timedOut and outcome != :cancelled
+        if outcome == :cancelled {
+            Thread.wakeOne(self.seq)
+            return (signal :cancelled)
+        }
+        outcome != :timedOut
     }
 }
 
-let Condition = {
+let Condition = Object.freeze({
     traits*: ConditionTraits
     seq: null,
-}
+})
 
 
 

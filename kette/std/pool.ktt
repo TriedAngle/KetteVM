@@ -1,0 +1,96 @@
+use std.atomic { AtomicRef }
+use std.poller { Poller }
+use std.sync { Mutex }
+use std.threads { Thread, WakePort }
+
+let runWorker = |port| {
+    while !port.isClosed() {
+        let thread = port.take()
+        if thread != null and thread.mount() == :yielded {
+            port.push(thread)
+        }
+    }
+}
+
+let ThreadPoolTraits = {
+    disposable*: Disposable
+    new: |workers| {
+        let count = if workers == null {
+            Thread.availableProcessors()
+        } else if workers >= 1 and workers != 1 / 0 {
+            workers.floor()
+        } else {
+            1
+        }
+        let port = WakePort.new()
+        let threads = (0..count).map(|i| {
+            let worker = Thread.newPlatform("pool-worker-" + i, { runWorker(port) })
+            worker.start()
+            worker
+        }).collect()
+        self.clone({
+            port,
+            threads: Object.freeze(threads),
+            ioPoller: AtomicRef.new(null),
+            pollerLock: Mutex.new(),
+        })
+    }
+    size>>: { self.threads.length }
+    spawn: |target, name| {
+        let thread = Thread.newVirtual(if name != null { name } else { "task" }, target, self.port)
+        thread.scheduler = self
+        thread.start()
+        self.port.push(thread)
+        thread
+    }
+    poller: {
+        let existing = self.ioPoller.load()
+        if existing != null {
+            return existing
+        }
+        self.pollerLock.withLock({
+            if self.port.isClosed() {
+                return (signal "pool is closed")
+            }
+            let current = self.ioPoller.load()
+            if current == null {
+                current = Poller.new()
+                self.ioPoller.store(current)
+            }
+            current
+        })
+    }
+    isClosed: { self.port.isClosed() }
+    shutdown: {
+        self.port.close()
+        let me = Thread.current()
+        self.threads.forEach(|worker| {
+            if worker != me {
+                try worker.join() catch { _ => null }
+            }
+        })
+        self.pollerLock.withLock({
+            let current = self.ioPoller.swap(null)
+            if current != null {
+                current.close()
+            }
+        })
+        self
+    }
+    dispose: { self.shutdown() }
+}
+
+let ThreadPool = Object.freeze({
+    traits*: ThreadPoolTraits
+    port: null,
+    threads: null,
+    ioPoller: null,
+    pollerLock: null,
+})
+
+
+
+{
+    ThreadPool,
+    ThreadPoolTraits,
+}

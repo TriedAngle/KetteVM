@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     sync::{
         Arc, Condvar, Mutex, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -61,7 +61,7 @@ pub enum WakeClaim {
 }
 
 pub enum WaitKind {
-    Futex,
+    Futex(usize),
     Mailbox,
     Join(Arc<SyncState>),
     Sleep,
@@ -352,6 +352,15 @@ impl SyncState {
         }
         let previous = {
             let mut inner = self.inner.lock().unwrap();
+            if matches!(inner.state, ExecState::Closing | ExecState::Terminated)
+                || port.as_ref().is_some_and(|p| p.is_closed())
+            {
+                drop(inner);
+                if let Some(p) = port {
+                    p.detach(self);
+                }
+                return false;
+            }
             core::mem::replace(&mut inner.wake_port, port)
         };
         if let Some(old_port) = previous {
@@ -530,13 +539,17 @@ impl SyncState {
         true
     }
 
-    pub fn remove_monitor(&self, heap: &Heap, reference: Value<'_>) -> bool {
+    pub fn remove_monitor(
+        &self,
+        heap: &Heap,
+        watcher: &Arc<SyncState>,
+        reference: Value<'_>,
+    ) -> bool {
+        let watcher_ptr = Arc::as_ptr(watcher);
         let mut watchers = self.watchers.lock().unwrap();
-        if let Some(pos) = watchers
-            .monitors
-            .iter()
-            .position(|entry| entry.reference.get_acquire(heap) == reference)
-        {
+        if let Some(pos) = watchers.monitors.iter().position(|entry| {
+            entry.watcher.as_ptr() == watcher_ptr && entry.reference.get_acquire(heap) == reference
+        }) {
             watchers.monitors.swap_remove(pos);
             true
         } else {
@@ -586,14 +599,20 @@ impl SyncState {
             };
             watchers.monitors.swap_remove(pos);
             // Safety: `message` is transfer-safe; lock order `watchers -> OuterMailbox -> inner`.
-            unsafe { watcher.mailbox_or_init().push_no_wake(watcher, message) }.1
+            unsafe {
+                watcher
+                    .mailbox_or_init()
+                    .push_no_wake(watcher, message, None)
+            }
+            .1
         };
         if let Some((waiter, port)) = wake_target {
             port.push_sync(waiter);
         }
     }
 
-    pub fn finish(&self) {
+    pub fn finish(&self, heap: &Heap) {
+        self.thread_object.clear_release(heap);
         {
             let mut inner = self.inner.lock().unwrap();
             inner.state = ExecState::Terminated;
@@ -737,7 +756,6 @@ struct WakePortInner {
     ready: VecDeque<Arc<SyncState>>,
     closed: bool,
     attached: Vec<Weak<SyncState>>,
-    wake_fd: Option<(i32, i32)>,
 }
 
 impl WakePortInner {
@@ -765,7 +783,6 @@ impl WakePortState {
                 ready: VecDeque::new(),
                 closed: false,
                 attached: Vec::new(),
-                wake_fd: None,
             }),
             available: Condvar::new(),
             closed_flag: AtomicBool::new(false),
@@ -793,18 +810,12 @@ impl WakePortState {
     }
 
     pub fn push_sync(&self, sync: Arc<SyncState>) -> bool {
-        let wake_fd = {
-            let mut inner = self.inner.lock().unwrap();
-            if inner.closed {
-                return false;
-            }
-            inner.ready.push_back(sync);
-            self.available.notify_one();
-            inner.wake_fd
-        };
-        if let Some((poller_fd, wake_fd)) = wake_fd {
-            let _ = syscalls::poller::wake(poller_fd, wake_fd);
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return false;
         }
+        inner.ready.push_back(sync);
+        self.available.notify_one();
         true
     }
 
@@ -844,32 +855,20 @@ impl WakePortState {
         })
     }
 
-    pub fn set_wake_fd(&self, poller_fd: i32, wake_fd: i32) {
-        self.inner.lock().unwrap().wake_fd = Some((poller_fd, wake_fd));
-    }
-
-    pub fn clear_wake_fd(&self) {
-        self.inner.lock().unwrap().wake_fd = None;
-    }
-
     pub fn is_closed(&self) -> bool {
         self.closed_flag.load(Ordering::SeqCst)
     }
 
     pub fn close_and_take_attached(&self) -> Vec<Arc<SyncState>> {
-        let (attached, wake_fd) = {
+        let attached = {
             let mut inner = self.inner.lock().unwrap();
             inner.closed = true;
             self.closed_flag.store(true, Ordering::SeqCst);
             inner.ready.clear();
             let attached = core::mem::take(&mut inner.attached);
-            let wake_fd = inner.wake_fd;
             self.available.notify_all();
-            (attached, wake_fd)
+            attached
         };
-        if let Some((poller_fd, wake_fd)) = wake_fd {
-            let _ = syscalls::poller::wake(poller_fd, wake_fd);
-        }
         attached.into_iter().filter_map(|w| w.upgrade()).collect()
     }
 }
@@ -1067,22 +1066,38 @@ struct FutexWaiter {
 // Safety: `target` is only read atomically and visited on every STW GC.
 unsafe impl Send for FutexWaiter {}
 
-/// Moving-GC-safe wait table backing `Thread.wait` / `wakeOne` / `wakeAll`.
-#[derive(Default)]
+const FUTEX_BUCKETS: usize = 64;
+
+/// Sharded, moving-GC-safe wait table backing `Thread.wait` / `wakeOne` / `wakeAll`.
 pub struct FutexTable {
-    waiters: Mutex<Vec<FutexWaiter>>,
-    count: AtomicUsize,
+    buckets: [Mutex<Vec<FutexWaiter>>; FUTEX_BUCKETS],
+}
+
+impl Default for FutexTable {
+    fn default() -> Self {
+        Self {
+            buckets: core::array::from_fn(|_| Mutex::new(Vec::new())),
+        }
+    }
 }
 
 impl FutexTable {
+    #[inline(always)]
+    pub fn bucket_index(target: HeapRef<'_, AtomicI64Object>) -> usize {
+        (target.bucket as usize) & (FUTEX_BUCKETS - 1)
+    }
+
     pub fn register_if_equal(
         &self,
         target: HeapRef<'_, AtomicI64Object>,
         expected: i64,
         sync: Arc<SyncState>,
     ) -> bool {
-        let mut list = self.waiters.lock().unwrap();
+        let mut list = self.buckets[Self::bucket_index(target)].lock().unwrap();
+        // Dekker ordering with `wake()`: publish waiter before loading `target.value`.
+        target.waiters.fetch_add(1, Ordering::SeqCst);
         if target.value.load(Ordering::SeqCst) != expected {
+            target.waiters.fetch_sub(1, Ordering::SeqCst);
             return false;
         }
         list.push(FutexWaiter {
@@ -1090,16 +1105,19 @@ impl FutexTable {
             target: unsafe { GcSlot::from_raw(target.raw()) },
             sync,
         });
-        self.count.fetch_add(1, Ordering::SeqCst);
         true
     }
 
     /// Returns `true` if `sync` was still queued, `false` if already woken.
-    pub fn remove_waiter(&self, sync: &Arc<SyncState>) -> bool {
-        let mut list = self.waiters.lock().unwrap();
+    pub fn remove_waiter(&self, heap: &Heap, bucket: usize, sync: &Arc<SyncState>) -> bool {
+        let mut list = self.buckets[bucket].lock().unwrap();
         if let Some(pos) = list.iter().position(|w| Arc::ptr_eq(&w.sync, sync)) {
-            list.remove(pos);
-            self.count.fetch_sub(1, Ordering::SeqCst);
+            let waiter = list.remove(pos);
+            waiter
+                .target
+                .get_acquire(heap)
+                .waiters
+                .fetch_sub(1, Ordering::SeqCst);
             true
         } else {
             false
@@ -1112,18 +1130,18 @@ impl FutexTable {
         target: HeapRef<'_, AtomicI64Object>,
         max_count: usize,
     ) -> usize {
-        if max_count == 0 || self.count.load(Ordering::SeqCst) == 0 {
+        if max_count == 0 || target.waiters.load(Ordering::SeqCst) == 0 {
             return 0;
         }
         let (woken, to_push) = {
-            let mut list = self.waiters.lock().unwrap();
+            let mut list = self.buckets[Self::bucket_index(target)].lock().unwrap();
             let mut woken = 0usize;
             let mut pushes = Vec::new();
             let mut idx = 0usize;
             while idx < list.len() && woken < max_count {
                 if list[idx].target.get_acquire(heap) == target {
                     let waiter = list.remove(idx);
-                    self.count.fetch_sub(1, Ordering::SeqCst);
+                    target.waiters.fetch_sub(1, Ordering::SeqCst);
                     match waiter.sync.try_claim_wake() {
                         WakeClaim::Ignored => {}
                         WakeClaim::WokenBlocked => woken += 1,
@@ -1145,9 +1163,11 @@ impl FutexTable {
     }
 
     pub fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        let list = self.waiters.lock().unwrap();
-        for waiter in list.iter() {
-            visitor.visit(waiter.target.as_raw());
+        for bucket in &self.buckets {
+            let list = bucket.lock().unwrap();
+            for waiter in list.iter() {
+                visitor.visit(waiter.target.as_raw());
+            }
         }
     }
 }

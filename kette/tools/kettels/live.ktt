@@ -14,7 +14,7 @@ std.packages.addRoot(app, "kette/examples/ui", "app")
 std.packages.ensure("app")
 use app.ui_app { run }
 
-let connection = kls.Connection.new(TcpStream.fromFds(0, 1, false, kls.pool.ensurePoller()), "stdio", true)
+let connection = kls.Connection.new(TcpStream.fromFds(0, 1, false, kls.pool.poller()), "stdio", true)
 kls.startConnection(connection)
 
 let lsp = null

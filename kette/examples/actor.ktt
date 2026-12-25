@@ -4,9 +4,9 @@
 KetteTools.evalFile("kette/std/startup.ktt")
 
 use std.actors { ActorTraits, Supervisor, Task }
-use std.collections.pool { ThreadPool }
+use std.pool { ThreadPool }
 
-let pool = ThreadPool.newWithSize(2)
+let pool = ThreadPool.new(2)
 
 // Actor blueprint: cloned inside its own virtual thread
 let Counter = {

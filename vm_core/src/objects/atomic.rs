@@ -1,13 +1,17 @@
 use crate::{
     Alloc, Dynamic, GcInit, GcSlot, Header, Heap, RefMode, RefTypes, Value, WriteHost, gc_object,
 };
-use core::sync::atomic::{AtomicI64, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+
+static NEXT_FUTEX_BUCKET: AtomicU32 = AtomicU32::new(0);
 
 /// A shared 64-bit integer cell.
 #[gc_object]
 pub struct AtomicI64Object {
     pub header: Header,
     pub value: AtomicI64,
+    pub waiters: AtomicU32,
+    pub bucket: u32,
 }
 
 pub struct AtomicI64ObjectInit {
@@ -32,6 +36,8 @@ impl<M> GcInit<M> for AtomicI64ObjectInit {
             .map
             .init_value(heap.known().atomic_i64_map.get(heap));
         dst.value.store(self.value, Ordering::SeqCst);
+        dst.waiters = AtomicU32::new(0);
+        dst.bucket = NEXT_FUTEX_BUCKET.fetch_add(1, Ordering::Relaxed);
     }
 }
 

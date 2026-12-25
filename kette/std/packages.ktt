@@ -1,9 +1,3 @@
-// Filesystem package loader.
-//
-// A package is a directory containing package.ktt. The manifest returns an
-// object with requires, units, init and optional target. Unit files return an
-// object that is merged into the unit target.
-
 let splitPath = |name| {
     let parts = []
     let start = 0

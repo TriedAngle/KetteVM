@@ -3,47 +3,30 @@ use crate::{
     HoleArrayInit, RefMode, RefTypes, Smi, gc_object,
 };
 
-/// Symbolic identity: either a globally interned atom (`id >= 0`, `name = Some`)
-/// or a unique anonymous atom (`id = -1`, `name = None`).
+/// Globally interned symbolic atom (`id >= 0`, always compared by pointer identity).
 #[gc_object(hash)]
 pub struct Atom {
     pub header: Header,
-    /// Canonical interned name (without `:`), or `None` for unique atoms.
-    pub name: GcSlot<Option<DenseString>>,
-    /// Stable intern order (`>= 0`) for interned atoms; `-1` for unique atoms.
+    /// Canonical interned name (without `:`).
+    pub name: GcSlot<DenseString>,
+    /// Stable intern order (`>= 0`).
     pub id: Smi,
     pub identity_hash: GcSlot<Smi>,
 }
 
 pub struct AtomInit<M: RefTypes> {
-    pub name: Option<M::Ref<DenseString>>,
+    pub name: M::Ref<DenseString>,
     pub id: i64,
 }
 
-impl<M: RefTypes> AtomInit<M> {
-    pub fn unique() -> Self {
-        Self {
-            name: None,
-            id: Atom::UNINTERNED_ID,
-        }
-    }
-}
-
 impl Atom {
-    pub const UNINTERNED_ID: i64 = -1;
-
     #[inline(always)]
-    pub fn is_interned(&self) -> bool {
-        self.id.value() >= 0
+    pub fn id(&self) -> u32 {
+        self.id.value() as u32
     }
 
     #[inline(always)]
-    pub fn id(&self) -> Option<u32> {
-        let value = self.id.value();
-        (value >= 0).then_some(value as u32)
-    }
-
-    pub fn name<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, DenseString>> {
+    pub fn name<'a>(&self, heap: &'a Heap) -> HeapRef<'a, DenseString> {
         self.name.get_acquire(heap)
     }
 
@@ -67,13 +50,7 @@ impl Atom {
             }
         }
         let id = (registry.len() / 2) as i64;
-        let atom = heap.alloc_handle(
-            scope,
-            AtomInit {
-                name: Some(name),
-                id,
-            },
-        );
+        let atom = heap.alloc_handle(scope, AtomInit { name, id });
         register_atom(heap, scope, name, atom);
         atom
     }
@@ -96,7 +73,7 @@ impl<M: RefTypes> GcInit<M> for AtomInit<M> {
     where
         M: RefMode<'h>,
     {
-        let name = self.name.map(|text| M::get(text, heap));
+        let name = M::get(self.name, heap);
         dst.header.map.init_value(heap.known().atom_map.get(heap));
         dst.name.write_init::<YOUNG>(heap, &*dst, name);
         dst.id = Smi::new(self.id);

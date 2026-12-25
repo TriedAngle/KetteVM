@@ -16,6 +16,7 @@ kls.hooks.onSave = |uri, text| {
     }
 }
 
+
 let arguments = sys.env.arguments
 let tcpPort = 0
 let argumentIndex = 0
@@ -31,14 +32,14 @@ while argumentIndex < arguments.length {
 }
 
 let connection = if tcpPort > 0 {
-    let listener = try TcpListener.bind("127.0.0.1", tcpPort, kls.pool.ensurePoller()) catch {
+    let listener = try TcpListener.bind("127.0.0.1", tcpPort, kls.pool.poller()) catch {
         error => {
             kls.log("kettels: " + kls.errorText(error))
             sys.exit(1)
         }
     }
     kls.log("kettels: listening on 127.0.0.1:" + tcpPort)
-    kls.pool.spawnNamed("kettels-acceptor", {
+    kls.pool.spawn({
         try {
             while true {
                 let stream = try listener.tryAccept() catch {
@@ -59,10 +60,10 @@ let connection = if tcpPort > 0 {
         } finally {
             listener.dispose()
         }
-    })
+    }, "kettels-acceptor")
     null
 } else {
-    let conn = kls.Connection.new(TcpStream.fromFds(0, 1, false, kls.pool.ensurePoller()), "stdio", true)
+    let conn = kls.Connection.new(TcpStream.fromFds(0, 1, false, kls.pool.poller()), "stdio", true)
     kls.startConnection(conn)
     conn
 }
