@@ -244,6 +244,19 @@ impl NameDictionary {
         true
     }
 
+    pub fn freeze_entries(&self, heap: &Heap) {
+        for entry in 0..self.capacity() {
+            if self.key_at(heap, entry).is_none() {
+                continue;
+            }
+            let frozen = self
+                .details_at(heap, entry)
+                .difference(SlotFlags::WRITABLE | SlotFlags::CONFIGURABLE);
+            self.details_slot(entry)
+                .set(heap, self, Smi::new(frozen.bits() as i64).into_value());
+        }
+    }
+
     pub fn for_each_entry<'a>(
         &self,
         heap: &'a Heap,

@@ -2,11 +2,11 @@ use std::io::Write;
 
 use vm_core::{
     Args, Array, Atom, CallInfo, CallableInfoObject, Cloner, Convert, DefineRequest, DenseString,
-    Dynamic, EdgeVisitable, Edit, ElementsKind, Errors, FixedArray, FixedArrayInit, Float,
-    GetRequest, Handle, HandleScope, Hash, Heap, HeapRef, Hit, HoleArrayInit, HostCtx, Key,
-    LanguageMode, Lookup, LookupMode, Map, MapInit, MapKind, NameToIndexHashTableInit, NativeIndex,
-    Object, ObjectInit, ParentMode, PartialDescriptor, PropertyDescriptor, PropertyHit,
-    PropertyLocation, Prototype, Runtime, RuntimeId, ScriptContextTableInit, SetRequest,
+    Dynamic, EdgeVisitable, Edit, ElementsKind, Errors, FixedArray, FixedArrayInit, GetRequest,
+    Handle, HandleScope, Hash, Heap, HeapRef, Hit, HoleArrayInit, HostCtx, Key, LanguageMode,
+    Lookup, LookupMode, Map, MapInit, MapKind, NameToIndexHashTableInit, NativeIndex, Object,
+    ObjectInit, ParentMode, PartialDescriptor, PropertyDescriptor, PropertyHit, PropertyLocation,
+    Prototype, Realm, Runtime, RuntimeId, ScriptContextTableInit, SetApplied, SetRequest,
     SetupError, SlotFlags, Smi, StoreSemantics, StringData, StringRef, ThreadState, Transition,
     Tuple, VM, Value, Visitor, VmCore, VmError, bail, threading, tools::KetteTools,
 };
@@ -121,6 +121,11 @@ impl Runtime for KetteRuntime {
         let obj_eq = vm.register_leaf_native(object_eq);
         let obj_to_string = vm.register_native(object_to_string);
         let set_indexable = vm.register_native(object_set_indexable);
+        let object_shared_fn = vm.register_native(object_shared);
+        let object_freeze_fn = vm.register_native(object_freeze);
+        let object_is_frozen_fn = vm.register_leaf_native(object_is_frozen);
+        let object_is_shared_fn = vm.register_leaf_native(object_is_shared);
+        let array_shared_fn = vm.register_native(array_shared);
         let get_property = vm.register_native(object_get_property);
         let set_property = vm.register_native(object_set_property);
         let key_hash = vm.register_native(object_key_hash);
@@ -258,6 +263,14 @@ impl Runtime for KetteRuntime {
                 MapKind::OBJECT.union(MapKind::EXTENDABLE),
                 object_prototype.erase(),
             );
+            let shared_object_initial_map = realm_map(
+                heap,
+                &scope,
+                MapKind::OBJECT
+                    .union(MapKind::EXTENDABLE)
+                    .union(MapKind::BY_REF),
+                object_prototype.erase(),
+            );
             let callable_traits = realm_object(heap, &scope, object_initial_map);
             let callable_map = heap.alloc_handle(
                 &scope,
@@ -280,6 +293,16 @@ impl Runtime for KetteRuntime {
                 &scope,
                 MapInit::object(
                     MapKind::ARRAY.union(MapKind::EXTENDABLE),
+                    &length_descriptors,
+                    array_prototype.erase(),
+                ),
+            );
+            let shared_array_map = heap.alloc_handle(
+                &scope,
+                MapInit::object(
+                    MapKind::ARRAY
+                        .union(MapKind::EXTENDABLE)
+                        .union(MapKind::BY_REF),
                     &length_descriptors,
                     array_prototype.erase(),
                 ),
@@ -379,7 +402,15 @@ impl Runtime for KetteRuntime {
                 .realm
                 .object_initial_map
                 .init_value(object_initial_map.get(heap));
+            state
+                .realm
+                .shared_object_initial_map
+                .init_value(shared_object_initial_map.get(heap));
             state.realm.array_map.init_value(array_map.get(heap));
+            state
+                .realm
+                .shared_array_map
+                .init_value(shared_array_map.get(heap));
             state
                 .realm
                 .holey_array_map
@@ -453,7 +484,7 @@ impl Runtime for KetteRuntime {
                 "parent",
                 object_prototype.erase(),
             );
-            define_global(
+            define_value(
                 thread_vm,
                 heap,
                 &scope,
@@ -469,7 +500,7 @@ impl Runtime for KetteRuntime {
                 callable_map,
                 &[("apply", callable_apply_fn, 2)],
             );
-            define_global(
+            define_value(
                 thread_vm,
                 heap,
                 &scope,
@@ -493,6 +524,14 @@ impl Runtime for KetteRuntime {
             {
                 define_value(thread_vm, heap, &scope, array_module, "isArray", is_array);
             }
+            install_methods(
+                thread_vm,
+                heap,
+                &scope,
+                array_module,
+                callable_map,
+                &[("shared", array_shared_fn, 1)],
+            );
             define_value(
                 thread_vm,
                 heap,
@@ -509,7 +548,7 @@ impl Runtime for KetteRuntime {
                 "parent",
                 array_prototype.erase(),
             );
-            define_global(
+            define_value(
                 thread_vm,
                 heap,
                 &scope,
@@ -535,7 +574,7 @@ impl Runtime for KetteRuntime {
                 "parent",
                 string_traits.erase(),
             );
-            define_global(
+            define_value(
                 thread_vm,
                 heap,
                 &scope,
@@ -574,7 +613,7 @@ impl Runtime for KetteRuntime {
                 "parent",
                 number_traits.erase(),
             );
-            define_global(
+            define_value(
                 thread_vm,
                 heap,
                 &scope,
@@ -586,7 +625,7 @@ impl Runtime for KetteRuntime {
             for name in ["Math", "JSON", "KetteTools"] {
                 if let Some(value) = shared_global_get(thread_vm, heap, thread_state, &scope, name)
                 {
-                    define_global(thread_vm, heap, &scope, global, name, value);
+                    define_value(thread_vm, heap, &scope, global, name, value);
                 }
             }
             define_value(
@@ -1152,6 +1191,10 @@ impl Runtime for KetteRuntime {
                             ("deleteProperty", delete_property, 2),
                             ("defineInPlace", define_in_place, 2),
                             ("defineInPlaceFrom", define_in_place_from, 2),
+                            ("shared", object_shared_fn, 1),
+                            ("freeze", object_freeze_fn, 1),
+                            ("isFrozen", object_is_frozen_fn, 1),
+                            ("isShared", object_is_shared_fn, 1),
                         ],
                     );
                 }
@@ -1359,17 +1402,6 @@ fn define_value(
     Object::install_data(vm, heap, scope, object, name, value, SlotFlags::METHOD);
 }
 
-fn define_global(
-    vm: &VM,
-    heap: &mut Heap,
-    scope: &HandleScope<'_>,
-    global: Handle<'_, Object>,
-    name: &str,
-    value: Handle<'_, Dynamic>,
-) {
-    Object::install_data(vm, heap, scope, global, name, value, SlotFlags::METHOD);
-}
-
 fn realm_map<'s>(
     heap: &mut Heap,
     scope: &'s HandleScope<'_>,
@@ -1387,8 +1419,39 @@ fn realm_object<'s>(
     heap.alloc_handle(scope, ObjectInit::new(map))
 }
 
-/// `Array ( ...values )` for the Kette realm.
+fn alloc_realm_array<'h>(
+    heap: &'h mut Heap,
+    state: &ThreadState,
+    scope: &HandleScope<'_>,
+    map: Handle<'_, Map>,
+    args: Args,
+) -> vm_core::Result<Value<'h>> {
+    let array = match Array::parse_length_arg(heap, state, args)? {
+        Some(len) => {
+            let array = if len > 0 && len <= Array::MAX_PREALLOCATE {
+                let elements = heap.alloc_handle(scope, HoleArrayInit { len });
+                heap.alloc_handle(scope, ObjectInit::new(map).with_elements(elements, 0))
+            } else {
+                heap.alloc_handle(scope, ObjectInit::new(map))
+            };
+            Object::set_array_length(heap, scope, &array, len);
+            array
+        }
+        None => {
+            let values: Vec<Value<'_>> = args.iter(heap).collect();
+            let staged = scope.stage(&values);
+            let mut init = ObjectInit::new(map);
+            if !staged.is_empty() {
+                let elements = heap.alloc_handle(scope, FixedArrayInit::new(staged));
+                init = init.with_elements(elements, staged.len());
+            }
+            heap.alloc_handle(scope, init)
+        }
+    };
+    Ok(array.get(heap).erase())
+}
 
+/// `Array ( ...values )` for the Kette realm.
 fn array_constructor<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
@@ -1400,47 +1463,8 @@ fn array_constructor<'a>(
         bail!(heap, state, VmError::InvalidOperandType);
     };
     state.handle_scope(|scope| {
-        let single_len = if args.len() == 1 {
-            let value = args.get(heap, 0);
-            let number = if let Some(smi) = Smi::decode(value.raw()) {
-                Some(smi.value() as f64)
-            } else {
-                value.cast::<Float>(heap).map(|f| f.value)
-            };
-            match number {
-                Some(number) => {
-                    let len = Convert::number_to_uint32(number);
-                    if len as f64 != number {
-                        bail!(heap, state, VmError::IndexOutOfBounds);
-                    }
-                    Some(len as usize)
-                }
-                None => None,
-            }
-        } else {
-            None
-        };
         let map = realm.array_map.get_handle(heap, &scope);
-        let array = match single_len {
-            Some(len) => {
-                let elements = heap.alloc_handle(&scope, HoleArrayInit { len });
-                let array =
-                    heap.alloc_handle(&scope, ObjectInit::new(map).with_elements(elements, 0));
-                Object::set_array_length(heap, &scope, &array, len);
-                array
-            }
-            None => {
-                let values: Vec<Value<'_>> = args.iter(heap).collect();
-                let staged = scope.stage(&values);
-                let mut init = ObjectInit::new(map);
-                if !staged.is_empty() {
-                    let elements = heap.alloc_handle(&scope, FixedArrayInit::new(staged));
-                    init = init.with_elements(elements, staged.len());
-                }
-                heap.alloc_handle(&scope, init)
-            }
-        };
-        Ok(array.get(heap).erase())
+        alloc_realm_array(heap, state, &scope, map, args)
     })
 }
 
@@ -1449,7 +1473,7 @@ fn string_arg(heap: &Heap, args: Args, index: usize) -> Option<String> {
         .map(|text| text.to_rust_string(heap))
 }
 
-/// `os.setCwd(path)` — changes the process directory and returns the new
+/// `os.setCwd(path)` - changes the process directory and returns the new
 /// path.
 fn os_set_cwd<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
@@ -1470,7 +1494,7 @@ fn os_set_cwd<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core:
     }))
 }
 
-/// `os.exit(code)` — stops the VM and records the process exit status.
+/// `os.exit(code)` - stops the VM and records the process exit status.
 fn os_exit<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx {
         vm, heap, state, ..
@@ -1547,7 +1571,7 @@ fn object_clone_with<'a>(
                     mode: LanguageMode::Strict,
                 },
             )?;
-            if let vm_core::SetApplied::Rejected = applied {
+            if let SetApplied::Rejected = applied {
                 return Err(Errors::throw_with(
                     heap,
                     state,
@@ -1571,7 +1595,7 @@ fn object_key_hash<'a>(
     Ok(Smi::new(Hash::key(heap, value) as i64).into_value())
 }
 
-/// `Object.isPlain(value)` — true for ordinary objects with the object parent.
+/// `Object.isPlain(value)` - true for ordinary objects with the object parent.
 fn object_is_plain<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
@@ -1603,7 +1627,7 @@ fn object_is_plain<'a>(
     }
 }
 
-/// `Object.isIndexable(value)` — whether `[]` owns index syntax for this value.
+/// `Object.isIndexable(value)` - whether `[]` owns index syntax for this value.
 fn object_is_indexable<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
@@ -1653,7 +1677,7 @@ fn object_to_string<'a>(
     state.handle_scope(|scope| Ok(DenseString::from_utf8(heap, scope, text).get(heap).erase()))
 }
 
-/// `Object.isCallable(value)` — whether the value has a call target.
+/// `Object.isCallable(value)` - whether the value has a call target.
 fn object_is_callable<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
@@ -1802,7 +1826,7 @@ fn call_spread<'a>(
     })
 }
 
-/// `Object.setIndexable(value, enabled)` — mark a value as using `[]`/`[]=`.
+/// `Object.setIndexable(value, enabled)` - mark a value as using `[]`/`[]=`.
 fn object_set_indexable<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
@@ -1812,7 +1836,7 @@ fn object_set_indexable<'a>(
     let value = args.get(heap, 0);
     let enabled = args.get(heap, 1).is_truthy(heap);
     let changed = value.as_heap_object().is_some_and(|object| {
-        if enabled {
+        if enabled && !object.map(heap).kind().is_frozen() {
             object.map(heap).mark_flags(MapKind::INDEXABLE, heap);
         }
         object.map(heap).is_indexable()
@@ -1825,7 +1849,174 @@ fn object_set_indexable<'a>(
     }
 }
 
-/// `Object.getProperty(object, name)` — data-property lookup, bypassing the
+/// `Object.shared([template])` - births a mutable `MapKind::BY_REF` object
+/// rooted in `realm.shared_object_initial_map`, optionally copying `template`'s
+/// prototype/parents and own properties shallowly.
+fn object_shared<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Value<'a>> {
+    let realm = ctx.realm();
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
+    let Some(realm) = realm else {
+        bail!(heap, state, VmError::InvalidOperandType);
+    };
+    state.handle_scope(|scope| {
+        if args.is_empty() || args.get(heap, 0).is_nullish(heap) {
+            let map = realm.shared_object_initial_map.get_handle(heap, &scope);
+            return Ok(heap.alloc(ObjectInit::new(map)).erase());
+        }
+        let template_val = args.get_handle(heap, 0);
+        let Some(src) = scope.cast::<Object>(heap, template_val.get(heap)) else {
+            bail!(heap, state, VmError::InvalidOperandType);
+        };
+        let kind = src.get(heap).map(heap).kind();
+        if kind.is_array() {
+            return copy_array_to_shared(heap, &scope, realm, src);
+        }
+        if !kind.is_plain_object_or_array() || kind.intersects(MapKind::INTERNAL_SLOTS) {
+            bail!(heap, state, VmError::InvalidOperandType);
+        }
+        let map = realm.shared_object_initial_map.get_handle(heap, &scope);
+        let shared = heap.alloc_handle(&scope, ObjectInit::new(map));
+        let default_proto = realm.object_prototype.get(heap).erase();
+        let src_proto = src.get(heap).prototype(heap);
+        if !src_proto.ptr_eq(default_proto) {
+            let proto = if src.get(heap).map(heap).is_multi_parent()
+                && let Some(pairs) = src_proto.cast::<FixedArray>(heap)
+            {
+                let pairs = scope.handle(pairs);
+                let len = pairs.get(heap).len();
+                let mut copied = Vec::with_capacity(len);
+                for i in 0..len {
+                    copied.push(scope.handle(pairs.get(heap).at(heap, i)));
+                }
+                let staged = scope.stage_handles(&copied);
+                heap.alloc_handle(&scope, FixedArrayInit::new(staged))
+                    .erase()
+            } else {
+                scope.handle(src_proto)
+            };
+            if let Err(err) = Object::set_prototype_ordinary(heap, &scope, shared, proto) {
+                bail!(heap, state, err);
+            }
+        }
+        let keys = Object::own_property_keys(vm, heap, state, &scope, src.erase())?;
+        for key in keys {
+            if let Some(desc) = Object::get_own_property_ordinary(heap, &scope, src.erase(), key) {
+                if let Some(Key::Element(i)) = key.get(heap).classify_key(heap) {
+                    Object::define_element(heap, &scope, shared, i, desc, None);
+                } else {
+                    let name = scope.handle(key.get(heap).as_name());
+                    Object::define_own_property_ordinary(heap, &scope, shared, name, desc);
+                }
+            }
+        }
+        Ok(shared.get(heap).erase())
+    })
+}
+
+fn copy_array_to_shared<'h>(
+    heap: &'h mut Heap,
+    scope: &HandleScope<'_>,
+    realm: &Realm,
+    src: Handle<'_, Object>,
+) -> vm_core::Result<Value<'h>> {
+    let len = src.get(heap).length();
+    let map = realm.shared_array_map.get_handle(heap, scope);
+    if len == 0 {
+        return Ok(heap.alloc(ObjectInit::new(map)).erase());
+    }
+    let hole = heap.known().the_hole.get(heap);
+    let mut has_hole = false;
+    let mut handles = Vec::with_capacity(len);
+    for i in 0..len {
+        match src.get(heap).element_value(heap, i) {
+            Some(v) => handles.push(scope.handle(v)),
+            None => {
+                has_hole = true;
+                handles.push(scope.handle(hole.erase()));
+            }
+        }
+    }
+    let staged = scope.stage_handles(&handles);
+    let copied = heap.alloc_handle(scope, FixedArrayInit::new(staged));
+    let arr = heap.alloc_handle(scope, ObjectInit::new(map).with_elements(copied, len));
+    if has_hole {
+        Object::promote_holey(heap, scope, &arr);
+    }
+    Ok(arr.get(heap).erase())
+}
+
+/// `Array.shared([array | length | ...values])` - births a mutable
+/// `MapKind::BY_REF` array rooted in `realm.shared_array_map`.
+fn array_shared<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Value<'a>> {
+    let realm = ctx.realm();
+    let HostCtx { heap, state, .. } = ctx;
+    let Some(realm) = realm else {
+        bail!(heap, state, VmError::InvalidOperandType);
+    };
+    state.handle_scope(|scope| {
+        if args.len() == 1
+            && let Some(src) = scope.cast::<Object>(heap, args.get(heap, 0))
+            && src.get(heap).is_array_exotic(heap)
+        {
+            return copy_array_to_shared(heap, &scope, realm, src);
+        }
+        let map = realm.shared_array_map.get_handle(heap, &scope);
+        alloc_realm_array(heap, state, &scope, map, args)
+    })
+}
+
+/// `Object.freeze(value)` - deep-freezes objects, arrays, and tuples, promoting
+/// deeply immutable subgraphs to `MapKind::BY_REF`.
+fn object_freeze<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Value<'a>> {
+    let HostCtx { heap, state, .. } = ctx;
+    let value = args.get_handle(heap, 0);
+    state.handle_scope(|scope| Ok(Cloner::freeze(heap, &scope, value).get(heap)))
+}
+
+/// `Object.isFrozen(value)` - whether `value` is immutable (`FROZEN` or primitive/tuple).
+fn object_is_frozen<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Value<'a>> {
+    let HostCtx { heap, .. } = ctx;
+    let value = args.get(heap, 0);
+    let frozen = if let Some(obj) = value.cast::<Object>(heap) {
+        obj.map(heap).kind().is_frozen()
+    } else {
+        value.is_primitive(heap) || value.cast::<Tuple>(heap).is_some()
+    };
+    Ok(Convert::boolean(heap, frozen))
+}
+
+/// `Object.isShared(value)` - whether `value` is passed by reference across threads.
+fn object_is_shared<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Value<'a>> {
+    let HostCtx { heap, .. } = ctx;
+    Ok(Convert::boolean(
+        heap,
+        Cloner::is_by_ref(heap, args.get(heap, 0)),
+    ))
+}
+
+/// `Object.getProperty(object, name)` - data-property lookup, bypassing the
 /// `[]` index protocol.
 fn object_get_property<'a>(
     ctx: HostCtx<'a>,
@@ -1845,7 +2036,7 @@ fn object_get_property<'a>(
     })
 }
 
-/// `Object.setProperty(object, name, value)` — ordinary property write,
+/// `Object.setProperty(object, name, value)` - ordinary property write,
 /// bypassing the `[]=` index protocol.
 fn object_set_property<'a>(
     ctx: HostCtx<'a>,
@@ -1877,15 +2068,13 @@ fn object_set_property<'a>(
             Err(_) => return Err(Errors::throw(heap, state, VmError::InvalidOperandType)),
         };
         match applied {
-            vm_core::SetApplied::Rejected => {
-                Err(Errors::throw(heap, state, VmError::InvalidOperandType))
-            }
+            SetApplied::Rejected => Err(Errors::throw(heap, state, VmError::InvalidOperandType)),
             _ => Ok(value.get(heap)),
         }
     })
 }
 
-/// `Object.isType(object, type)` — map identity, the VM's notion of type.
+/// `Object.isType(object, type)` - map identity, the VM's notion of type.
 fn object_is_type<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
@@ -1906,7 +2095,7 @@ fn object_is_type<'a>(
     }
 }
 
-/// `Object.addParent(object, name, parent)` — append or replace one
+/// `Object.addParent(object, name, parent)` - append or replace one
 /// Self-style parent on an existing object.
 fn object_add_parent<'a>(
     ctx: HostCtx<'a>,

@@ -2,8 +2,8 @@
 //! `ToPropertyDescriptor` / `FromPropertyDescriptor`).
 
 use crate::{
-    Convert, Dynamic, Handle, HandleScope, Heap, Object, ObjectInit, Result, SlotFlags, SlotName,
-    ThreadState, VM, VmError, bail,
+    Convert, Dynamic, GetRequest, Handle, HandleScope, Heap, Object, ObjectInit, Result, SlotFlags,
+    SlotName, ThreadState, VM, VmError, bail,
 };
 
 #[derive(Debug, Copy, Clone)]
@@ -257,7 +257,7 @@ fn descriptor_field<'s>(
         vm,
         heap,
         state,
-        crate::GetRequest::new(attrs, name),
+        GetRequest::new(attrs, name),
     )?);
     Ok(Some(value))
 }

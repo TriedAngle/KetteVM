@@ -367,7 +367,11 @@ fn probe_holder<'h>(heap: &'h Heap, at: Value<'h>, key: &Key<'h>) -> Option<Hit<
                 holder: o,
                 location: PropertyLocation::Element(i),
                 kind: PropertyKind::Data(value),
-                flags: SlotFlags::DATA,
+                flags: if o.map(heap).kind().is_frozen() {
+                    SlotFlags::ENUMERABLE
+                } else {
+                    SlotFlags::DATA
+                },
             }))
         }
         Key::Name(name) => {

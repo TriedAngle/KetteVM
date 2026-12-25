@@ -1,5 +1,5 @@
 use crate::{
-    DenseString, Dynamic, GcSlot, Handle, HandleSlice, Heap, Map, Object, ObjectInit,
+    DenseString, Dynamic, GcSlot, GetRequest, Handle, HandleSlice, Heap, Map, Object, ObjectInit,
     PropertyDescriptor, Result, ThreadState, Thrown, VM, Value,
 };
 use std::borrow::Cow;
@@ -210,7 +210,7 @@ impl Errors {
                         vm,
                         heap,
                         state,
-                        crate::GetRequest::new(options, cause_key.erase()),
+                        GetRequest::new(options, cause_key.erase()),
                     )?;
                     let cause = scope.handle(cause);
                     Object::define_own_property_ordinary(

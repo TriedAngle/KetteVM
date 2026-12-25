@@ -455,6 +455,8 @@ bitflags! {
         const INDEXABLE = 1 << 32;
         /// Value may be sent across threads by reference without cloning.
         const BY_REF = 1 << 33;
+        /// Frozen object or array: elements, array length, and parent slots are immutable.
+        const FROZEN = 1 << 34;
 
         /// Flags indicating hidden VM internal slots stored in `Object::slots[0..k]`.
         const INTERNAL_SLOTS = Self::CALLABLE.bits()
@@ -635,6 +637,11 @@ impl MapKind {
     #[inline(always)]
     pub const fn is_by_ref(self) -> bool {
         self.contains(Self::BY_REF)
+    }
+
+    #[inline(always)]
+    pub const fn is_frozen(self) -> bool {
+        self.contains(Self::FROZEN)
     }
 }
 

@@ -1,10 +1,11 @@
 use crate::{
     Alloc, Atom, CallableInfoInit, CallableInfoObject, Code, ContextObject, Convert, DenseString,
     Dynamic, ExternalString, FixedArray, FixedArrayInit, Float, FunctionDataVal, FunctionKind,
-    GcAlloc, GcInit, GcSlot, Handle, HandleScope, HandleSlice, Header, Heap, HeapObject, HeapRef,
-    Hint, HostCtx, Key, LanguageMode, Map, MapInit, MapKind, Name, NameDictionary, NativeIndex,
-    PropertyDescriptor, RefMode, RefTypes, Result, SlotFlags, SlotName, Smi, Symbol, ThreadState,
-    Utf8String, VM, Value, VmError, WrapperKind, bail, errors::Errors, gc_object,
+    GcAlloc, GcInit, GcSlot, GetRequest, Handle, HandleScope, HandleSlice, Header, Heap,
+    HeapObject, HeapRef, Hint, HostCtx, Key, LanguageMode, Map, MapInit, MapKind, Name,
+    NameDictionary, NativeIndex, PropertyDescriptor, RefMode, RefTypes, Result, SlotFlags,
+    SlotName, Smi, Symbol, ThreadState, Utf8String, VM, Value, VmError, WrapperKind, bail,
+    errors::Errors, gc_object,
 };
 use core::ptr::NonNull;
 
@@ -155,46 +156,38 @@ impl<'h> Value<'h> {
         obj.map(heap).kind().is_callable()
     }
 
-    pub fn private_find(self, heap: &'h Heap, key: Value<'h>) -> Option<&'h GcSlot> {
+    fn private_slot(
+        self,
+        heap: &'h Heap,
+        key: Value<'h>,
+    ) -> Option<(&'h GcSlot, HeapRef<'h, HeapObject>)> {
         let o = self.cast::<Object>(heap)?;
         if let Some(dict) = o.property_dictionary(heap) {
             let entry = dict.find(heap, key.as_name())?;
             if dict.is_accessor_at(heap, entry) {
                 return None;
             }
-            return Some(dict.as_ref().value_slot(entry));
+            return Some((dict.as_ref().value_slot(entry), dict.upcast()));
         }
-        let map = o.map(heap);
-        for d in map.descriptors() {
+        for d in o.map(heap).descriptors() {
             if d.name(heap) == key.as_name() && !d.flags().is_accessor() {
-                return Some(o.slot(heap, d.offset()));
+                let slots = o.slots(heap);
+                return Some((slots.as_ref().element_slot(d.offset()), slots.upcast()));
             }
         }
         None
     }
 
+    pub fn private_find(self, heap: &'h Heap, key: Value<'h>) -> Option<&'h GcSlot> {
+        self.private_slot(heap, key).map(|(slot, _)| slot)
+    }
+
     pub fn private_set(self, heap: &'h Heap, key: Value<'h>, value: Value<'h>) -> bool {
-        let Some(o) = self.cast::<Object>(heap) else {
+        let Some((slot, host)) = self.private_slot(heap, key) else {
             return false;
         };
-        if let Some(dict) = o.property_dictionary(heap) {
-            let Some(entry) = dict.find(heap, key.as_name()) else {
-                return false;
-            };
-            if dict.is_accessor_at(heap, entry) {
-                return false;
-            }
-            dict.value_slot(entry).set(heap, dict, value);
-            return true;
-        }
-        let map = o.map(heap);
-        for d in map.descriptors() {
-            if d.name(heap) == key.as_name() && !d.flags().is_accessor() {
-                o.slots(heap).set(heap, d.offset(), value);
-                return true;
-            }
-        }
-        false
+        slot.set(heap, host, value);
+        true
     }
 
     #[inline(always)]
@@ -596,7 +589,7 @@ impl Object {
                 vm,
                 heap,
                 state,
-                crate::GetRequest::new(value, sym),
+                GetRequest::new(value, sym),
             )?);
             if exotic.get(heap) != heap.known().undefined.get(heap)
                 && exotic.get(heap) != heap.known().null.get(heap)
@@ -640,7 +633,7 @@ impl Object {
                     vm,
                     heap,
                     state,
-                    crate::GetRequest::new(value, name),
+                    GetRequest::new(value, name),
                 )?);
                 if !method.get(heap).is_callable(heap) {
                     continue;
@@ -806,7 +799,7 @@ impl Object {
                 vm,
                 heap,
                 state,
-                crate::GetRequest::new(callable, proto_key),
+                GetRequest::new(callable, proto_key),
             )?);
             if proto.get(heap).is_primitive(heap) {
                 bail!(heap, state, VmError::FunctionPrototypeNotObject);
@@ -863,7 +856,7 @@ impl Object {
             vm,
             heap,
             state,
-            crate::GetRequest::new(new_target, proto_name),
+            GetRequest::new(new_target, proto_name),
         )?);
         let mut init = ObjectInit::new(map);
         if !slots.is_empty() {

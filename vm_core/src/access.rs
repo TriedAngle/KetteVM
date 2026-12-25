@@ -380,16 +380,20 @@ impl Object {
             },
             Hit::Parent { holder, slot, .. } => {
                 if holder.erase().ptr_eq(req.receiver.get(heap)) {
-                    let pairs = holder
-                        .map(heap)
-                        .prototype
-                        .get(heap)
-                        .cast::<FixedArray>(heap)
-                        .expect("parent hit implies a parent list");
-                    pairs
-                        .element_slot(slot)
-                        .set(heap, pairs, req.value.get(heap));
-                    slow(SetApplied::Done)
+                    if holder.map(heap).kind().is_frozen() {
+                        slow(SetApplied::Rejected)
+                    } else {
+                        let pairs = holder
+                            .map(heap)
+                            .prototype
+                            .get(heap)
+                            .cast::<FixedArray>(heap)
+                            .expect("parent hit implies a parent list");
+                        pairs
+                            .element_slot(slot)
+                            .set(heap, pairs, req.value.get(heap));
+                        slow(SetApplied::Done)
+                    }
                 } else if receiver_is_object {
                     define_missing(vm, heap, state, scope, req, same_origin)?
                 } else {
@@ -687,6 +691,9 @@ impl Object {
                     && i < elements.len()
                     && elements.at(heap, i) != heap.known().the_hole.get(heap)
                 {
+                    if obj.map(heap).kind().is_frozen() {
+                        return Ok(false);
+                    }
                     elements.set(heap, i, heap.known().the_hole.get(heap).erase());
                     Self::promote_elements(heap, scope, receiver, ElementsKind::Holey);
                     Prototype::invalidate(heap, receiver.get(heap).map(heap), MapKind::NONE);
@@ -982,15 +989,18 @@ fn own_property_located<'s>(
                 }
             }
         }
-        Hit::Parent { value, .. } => (
-            PropertyDescriptor::Data {
-                value: scope.handle(value),
-                writable: true,
-                enumerable: true,
-                configurable: true,
-            },
-            Some(OwnPropertyLocation::Parent),
-        ),
+        Hit::Parent { holder, value, .. } => {
+            let frozen = holder.map(heap).kind().is_frozen();
+            (
+                PropertyDescriptor::Data {
+                    value: scope.handle(value),
+                    writable: !frozen,
+                    enumerable: true,
+                    configurable: !frozen,
+                },
+                Some(OwnPropertyLocation::Parent),
+            )
+        }
         Hit::StringOwn { holder, own } => {
             let holder = scope.handle(holder);
             (StringOwn::descriptor(heap, scope, holder, own), None)

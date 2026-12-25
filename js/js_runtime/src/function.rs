@@ -3,9 +3,10 @@
 
 use crate::JSRuntime;
 use vm_core::{
-    Args, Array, CallInfo, ContextObject, DenseString, Dynamic, FixedArrayInit, Float, Handle,
-    HandleScope, HandleSlice, Heap, HostCtx, Object, ObjectInit, PropertyDescriptor, Result,
-    Runtime, Smi, ThreadState, VM, Value, VmError, bail, extend_lifetime, materialize::Materialize,
+    Args, Array, CallInfo, ContextObject, DenseString, Dynamic, FixedArrayInit, Float, GetRequest,
+    Handle, HandleScope, HandleSlice, Heap, HostCtx, Object, ObjectInit, PropertyDescriptor,
+    Result, Runtime, Smi, ThreadState, VM, Value, VmError, bail, extend_lifetime,
+    materialize::Materialize,
 };
 
 use crate::register_natives;
@@ -231,7 +232,7 @@ fn create_list_from_array_like<'s>(
             vm,
             heap,
             state,
-            vm_core::GetRequest::new(object, key.erase()),
+            GetRequest::new(object, key.erase()),
         )?);
         elements.push(element);
     }
@@ -326,7 +327,7 @@ fn copy_bound_name_and_length<'a>(
             vm,
             heap,
             state,
-            vm_core::GetRequest::new(target, length_key.erase()),
+            GetRequest::new(target, length_key.erase()),
         ) {
             Ok(value) => scope.handle(value),
             Err(err) => return Err(err),
@@ -348,15 +349,11 @@ fn copy_bound_name_and_length<'a>(
         PropertyDescriptor::non_enumerable(length_value.erase()),
     );
     let name_key = vm.known().strings.name.get_handle(heap, scope);
-    let target_name = match Object::get_property(
-        vm,
-        heap,
-        state,
-        vm_core::GetRequest::new(target, name_key.erase()),
-    ) {
-        Ok(value) => scope.handle(value),
-        Err(err) => return Err(err),
-    };
+    let target_name =
+        match Object::get_property(vm, heap, state, GetRequest::new(target, name_key.erase())) {
+            Ok(value) => scope.handle(value),
+            Err(err) => return Err(err),
+        };
     // SetFunctionName(F, targetName, "bound"); a non-string name adds nothing
     let name = match target_name.get(heap).cast::<DenseString>(heap) {
         Some(name) => format!("bound {}", name.to_rust_string(heap)),

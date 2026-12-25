@@ -1419,6 +1419,9 @@ fn keyed_store_body<'a>(
         && let Some(obj) = recv.get(heap).as_object(heap)
         && obj.is_array_exotic(heap)
         && obj.map(heap).kind().is_dense_elements()
+        && !obj.map(heap).kind().is_frozen()
+        && (i < obj.length()
+            || (obj.map(heap).kind().is_extendable() && obj.map(heap).length_writable(heap)))
     {
         let grew = i >= obj.length();
         let obj = scope.handle(obj);
@@ -1448,7 +1451,7 @@ fn keyed_store_body<'a>(
             mode,
         },
     )?;
-    if !matches!(applied, SetApplied::CallSetter)
+    if matches!(applied, SetApplied::Done | SetApplied::Transition)
         && element.is_some()
         && recv
             .get(heap)

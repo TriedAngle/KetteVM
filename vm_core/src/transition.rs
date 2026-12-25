@@ -15,6 +15,8 @@ enum SpecialKey {
     Prototype = -1,
     Elements = -2,
     PreventExtensions = -3,
+    Freeze = -4,
+    FreezeByRef = -5,
 }
 
 #[derive(Clone, Copy)]
@@ -42,6 +44,9 @@ pub enum Edit<N, V> {
     Prototype(V),
     Elements(ElementsKind),
     PreventExtensions,
+    Freeze {
+        by_ref: bool,
+    },
 }
 
 impl<N, V> Edit<N, V> {
@@ -109,6 +114,7 @@ impl<'s> Edit<Handle<'s, SlotName>, Handle<'s, Dynamic>> {
             Self::Prototype(proto) => Edit::Prototype(proto.get(heap)),
             Self::Elements(kind) => Edit::Elements(kind),
             Self::PreventExtensions => Edit::PreventExtensions,
+            Self::Freeze { by_ref } => Edit::Freeze { by_ref },
         }
     }
 }
@@ -205,6 +211,10 @@ impl Transition {
         };
 
         let source_ref = source.get(heap);
+        debug_assert!(
+            !source_ref.kind().is_frozen(),
+            "frozen maps cannot transition"
+        );
         let vtable = source_ref.vtable();
         let mut kind = source_ref.kind();
         let mut prototype = scope.handle(source_ref.prototype.get_acquire(heap));
@@ -215,7 +225,7 @@ impl Transition {
             if matches!(edit, Edit::Remove { index: removed } if removed == index) {
                 continue;
             }
-            let (flags, value) = match edit {
+            let (mut flags, value) = match edit {
                 Edit::Replace {
                     index: replaced, ..
                 } if replaced == index => property_row.unwrap(),
@@ -231,6 +241,9 @@ impl Transition {
                     (row.flags(), value)
                 }
             };
+            if matches!(edit, Edit::Freeze { .. }) {
+                flags = flags.difference(SlotFlags::WRITABLE | SlotFlags::CONFIGURABLE);
+            }
             rows.push((scope.handle(row.name(heap)), flags, value));
         }
         match edit {
@@ -247,6 +260,12 @@ impl Transition {
             }
             Edit::Elements(elements) => kind = kind.with_elements(elements),
             Edit::PreventExtensions => kind = kind.difference(MapKind::EXTENDABLE),
+            Edit::Freeze { by_ref } => {
+                kind = kind.difference(MapKind::EXTENDABLE).union(MapKind::FROZEN);
+                if by_ref {
+                    kind = kind.union(MapKind::BY_REF);
+                }
+            }
             Edit::Replace { .. } | Edit::Remove { .. } => {}
         }
         let target = heap.alloc_handle(
@@ -499,6 +518,8 @@ fn edge_key<'h>(
         Edit::Prototype(_) => Smi::new(SpecialKey::Prototype as i64).into_value(),
         Edit::Elements(_) => Smi::new(SpecialKey::Elements as i64).into_value(),
         Edit::PreventExtensions => Smi::new(SpecialKey::PreventExtensions as i64).into_value(),
+        Edit::Freeze { by_ref: false } => Smi::new(SpecialKey::Freeze as i64).into_value(),
+        Edit::Freeze { by_ref: true } => Smi::new(SpecialKey::FreezeByRef as i64).into_value(),
     }
 }
 
@@ -538,6 +559,9 @@ fn find_in_table<'h>(
             Edit::Prototype(proto) => target.prototype.get_acquire(heap).ptr_eq(proto),
             Edit::Elements(kind) => target.kind().elements() == kind,
             Edit::PreventExtensions => !target.kind().is_extendable(),
+            Edit::Freeze { by_ref } => {
+                target.kind().is_frozen() && (!by_ref || target.kind().is_by_ref())
+            }
         };
         if matches {
             return Some(target);

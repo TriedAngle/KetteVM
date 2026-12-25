@@ -12,7 +12,9 @@ define_roots! {
         pub callable_traits: Object,
         pub callable_map: Map,
         pub object_initial_map: Map,
+        pub shared_object_initial_map: Map,
         pub array_map: Map,
+        pub shared_array_map: Map,
         pub holey_array_map: Map,
         pub script_context_table: ScriptContextTable,
 

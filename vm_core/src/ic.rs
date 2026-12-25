@@ -660,7 +660,10 @@ impl InlineCache {
         let Some(obj) = receiver.get(heap).cast::<Object>(heap) else {
             return;
         };
-        if !obj.is_array_exotic(heap) || !obj.map(heap).kind().is_dense_elements() {
+        if !obj.is_array_exotic(heap)
+            || !obj.map(heap).kind().is_dense_elements()
+            || obj.map(heap).kind().is_frozen()
+        {
             return;
         }
         let map = scope.handle(obj.map(heap));

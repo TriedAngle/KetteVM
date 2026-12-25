@@ -3,11 +3,11 @@ use crate::JSRuntime;
 use js_compiler::native::NativeIds;
 use vm_core::{
     Args, ArgumentsCreate, BindingMode, CallInfo, ContextObject, Convert, DenseString, Dynamic,
-    Errors, FixedArray, FixedArrayInit, Handle, HandleScope, Heap, HeapRef, Hit, HostCtx, Key,
-    LanguageMode, Lookup, LookupMode, Name, Object, ObjectInit, PartialDescriptor,
-    PropertyDescriptor, Result, Runtime, SlotName, Smi, StoreSemantics, StringData, StringOwn,
-    Symbol, SymbolInit, ThreadState, VM, Value, VmCore, VmError, bail, extend_lifetime,
-    materialize::Materialize,
+    Errors, FixedArray, FixedArrayInit, GetRequest, Handle, HandleScope, Heap, HeapRef, Hit,
+    HostCtx, Key, LanguageMode, Lookup, LookupMode, Name, Object, ObjectInit, PartialDescriptor,
+    PropertyDescriptor, PropertyHit, PropertyKind, Result, Runtime, SlotName, Smi, StoreSemantics,
+    StringData, StringOwn, Symbol, SymbolInit, ThreadState, VM, Value, VmCore, VmError, bail,
+    extend_lifetime, materialize::Materialize,
 };
 
 mod for_in;
@@ -243,7 +243,7 @@ fn copy_data_properties<'a>(
                 vm,
                 heap,
                 state,
-                vm_core::GetRequest::new(source, key),
+                GetRequest::new(source, key),
             )?);
             // CreateDataPropertyOrThrow
             let target_value = scope.handle(target.get(heap).erase());
@@ -504,18 +504,13 @@ fn extension_property<'s>(
     extension: HeapRef<'_, Object>,
     name: Handle<'_, Dynamic>,
 ) -> Option<Handle<'s, Dynamic>> {
-    match vm_core::Lookup::find_value(
-        heap,
-        extension.erase(),
-        name.get(heap),
-        vm_core::LookupMode::Own,
-    ) {
-        vm_core::Hit::Miss => None,
-        vm_core::Hit::Property(vm_core::PropertyHit {
-            kind: vm_core::PropertyKind::Data(value),
+    match Lookup::find_value(heap, extension.erase(), name.get(heap), LookupMode::Own) {
+        Hit::Miss => None,
+        Hit::Property(PropertyHit {
+            kind: PropertyKind::Data(value),
             ..
         })
-        | vm_core::Hit::Parent { value, .. } => Some(scope.handle(value)),
+        | Hit::Parent { value, .. } => Some(scope.handle(value)),
         _ => Some(heap.known().undefined.get_handle(heap, scope).erase()),
     }
 }
@@ -544,7 +539,7 @@ fn get_property_lenient<'a>(
     } = ctx;
     Ok(extend_lifetime!(
         heap,
-        Object::get_property(vm, heap, state, vm_core::GetRequest::new(receiver, name))?
+        Object::get_property(vm, heap, state, GetRequest::new(receiver, name))?
     ))
 }
 
@@ -1517,7 +1512,7 @@ fn super_get_property<'a>(
             state,
             vm_core::GetRequest {
                 receiver: recv,
-                ..vm_core::GetRequest::new(start, key)
+                ..GetRequest::new(start, key)
             },
         )?);
         Ok(result.get(heap))

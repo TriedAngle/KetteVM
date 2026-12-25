@@ -1,15 +1,46 @@
 use crate::{
-    AccessorPair, AccessorPairInit, Alloc, Convert, Dynamic, ElementsKind, GcInit, GcObject,
-    GcSlot, GcType, GetRequest, Handle, HandleScope, HandleSlice, Header, Heap, HeapObject,
-    HeapRef, InlineArray, MapKind, MaybeWeak, MaybeWeakVal, NumberDictionary, NumberDictionaryInit,
-    Object, ObjectInit, PropertyDescriptor, Prototype, ProxyObject, RefMode, RefTypes, Result,
-    SlotFlags, Smi, StringRef, StrongPayload, ThreadState, VM, Value, VmError, bail, gc_object,
+    AccessorPair, AccessorPairInit, Alloc, Args, Convert, Dynamic, ElementsKind, Float, GcInit,
+    GcObject, GcSlot, GcType, GetRequest, Handle, HandleScope, HandleSlice, Header, Heap,
+    HeapObject, HeapRef, InlineArray, MapKind, MaybeWeak, MaybeWeakVal, NumberDictionary,
+    NumberDictionaryInit, Object, ObjectInit, PropertyDescriptor, Prototype, ProxyObject, RefMode,
+    RefTypes, Result, SlotFlags, Smi, StringRef, StrongPayload, ThreadState, VM, Value, VmError,
+    bail, gc_object,
 };
 use core::{alloc::Layout, marker::PhantomData};
 
 pub struct Array;
 
 impl Array {
+    /// Largest `Array(n)` length whose hole backing store is preallocated eagerly.
+    pub const MAX_PREALLOCATE: usize = 32 * 1024;
+
+    /// Parses the single numeric length argument of `Array(n)` / `Array.shared(n)`.
+    pub fn parse_length_arg(
+        heap: &mut Heap,
+        state: &ThreadState,
+        args: Args,
+    ) -> Result<Option<usize>> {
+        if args.len() != 1 {
+            return Ok(None);
+        }
+        let value = args.get(heap, 0);
+        let number = if let Some(smi) = Smi::decode(value.raw()) {
+            Some(smi.value() as f64)
+        } else {
+            value.cast::<Float>(heap).map(|f| f.value)
+        };
+        match number {
+            Some(n) => {
+                let len = Convert::number_to_uint32(n);
+                if len as f64 != n {
+                    bail!(heap, state, VmError::IndexOutOfBounds);
+                }
+                Ok(Some(len as usize))
+            }
+            None => Ok(None),
+        }
+    }
+
     pub fn from_values<'h>(
         heap: &'h mut Heap,
         scope: &HandleScope<'_>,
@@ -307,7 +338,7 @@ impl<'h> Value<'h> {
             return false;
         };
         let kind = any.map(heap).kind();
-        if !kind.is_array() || !kind.is_dense_elements() {
+        if !kind.is_array() || !kind.is_dense_elements() || kind.is_frozen() {
             return false;
         }
         // Safety: `MapKind::ARRAY` is exclusively used by `Object`.
@@ -664,11 +695,12 @@ impl Object {
         i: usize,
     ) -> Option<PropertyDescriptor<'s>> {
         if let Some(v) = receiver.element_value_dense(heap, i) {
+            let frozen = receiver.map(heap).kind().is_frozen();
             return Some(PropertyDescriptor::Data {
                 value: scope.handle(v),
-                writable: true,
+                writable: !frozen,
                 enumerable: true,
-                configurable: true,
+                configurable: !frozen,
             });
         }
         let dict = receiver.element_dictionary(heap)?;
@@ -761,7 +793,9 @@ impl Object {
         receiver: &Handle<'_, Object>,
         new_len: usize,
     ) -> bool {
-        if !receiver.get(heap).is_array_exotic(heap) {
+        if !receiver.get(heap).is_array_exotic(heap)
+            || receiver.get(heap).map(heap).kind().is_frozen()
+        {
             return false;
         }
         if new_len > 32 * 1024 * 1024 && receiver.get(heap).map(heap).kind().is_dense_elements() {

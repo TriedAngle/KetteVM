@@ -1,9 +1,9 @@
 use crate::JSRuntime;
 use vm_core::{
-    Args, Array, CallInfo, Compare, Convert, DenseString, Dynamic, FixedArrayInit, Float, Handle,
-    HandleScope, Heap, HeapRef, HoleArrayInit, HostCtx, LanguageMode, Object, ObjectInit,
-    Prototype, Result, SlotName, Smi, StoreSemantics, ThreadState, Thrown, VM, Value, VmError,
-    bail, extend_lifetime,
+    Args, Array, CallInfo, Compare, Convert, DenseString, Dynamic, FixedArrayInit, Float,
+    GetRequest, Handle, HandleScope, Heap, HeapRef, HoleArrayInit, HostCtx, LanguageMode, Object,
+    ObjectInit, PartialDescriptor, Prototype, Result, SlotName, Smi, StoreSemantics, ThreadState,
+    Thrown, VM, Value, VmError, bail, extend_lifetime,
 };
 
 use crate::register_natives;
@@ -36,9 +36,6 @@ register_natives! {
 
 /// Element slots reserved by `new Array()`.
 const ARRAY_PREALLOCATE: usize = 4;
-
-/// Largest `new Array(n)` length whose hole store we preallocate.
-const ARRAY_MAX_PREALLOCATE: usize = 32 * 1024;
 
 const ARRAY_ITERATOR_KIND_KEY: i64 = 0;
 const ARRAY_ITERATOR_KIND_VALUE: i64 = 1;
@@ -74,7 +71,7 @@ fn get_indexed_value<'s>(
     if !present {
         return Ok(IndexedValue::Absent);
     }
-    let value = Object::get_property(vm, heap, state, vm_core::GetRequest::new(obj, key.erase()))?;
+    let value = Object::get_property(vm, heap, state, GetRequest::new(obj, key.erase()))?;
     Ok(IndexedValue::Present(scope.handle(value)))
 }
 
@@ -99,8 +96,7 @@ fn array_constructor_slow<'a>(
                     .get_handle(heap, &scope)
                     .erase();
                 Some(
-                    match Object::get_property(vm, heap, state, vm_core::GetRequest::new(nt, name))
-                    {
+                    match Object::get_property(vm, heap, state, GetRequest::new(nt, name)) {
                         Ok(v) => scope.handle(v),
                         Err(err) => return Err(err),
                     },
@@ -113,7 +109,7 @@ fn array_constructor_slow<'a>(
         let array = match single_len {
             Some(n) => {
                 let map = vm.known().js_array_map.get_handle(heap, &scope);
-                let array = if n > 0 && n <= ARRAY_MAX_PREALLOCATE {
+                let array = if n > 0 && n <= Array::MAX_PREALLOCATE {
                     let elements = heap.alloc_handle(&scope, HoleArrayInit { len: n });
                     heap.alloc_handle(&scope, ObjectInit::new(map).with_elements(elements, 0))
                 } else {
@@ -194,30 +190,11 @@ fn array_constructor<'a>(
         None => true,
     };
 
-    let single_len = if args.len() == 1 {
-        let value = args.get(heap, 0);
-        let number = if let Some(smi) = Smi::decode(value.raw()) {
-            Some(smi.value() as f64)
-        } else {
-            value.cast::<Float>(heap).map(|f| f.value)
-        };
-        match number {
-            Some(n) => {
-                let len = Convert::number_to_uint32(n);
-                if len as f64 != n {
-                    bail!(heap, state, VmError::IndexOutOfBounds);
-                }
-                Some(len as usize)
-            }
-            None => None,
-        }
-    } else {
-        None
-    };
+    let single_len = Array::parse_length_arg(heap, state, args)?;
 
     let direct = match (args.len(), single_len) {
         (0, _) => Some((ARRAY_PREALLOCATE, 0)),
-        (1, Some(len)) if len > 0 && len <= ARRAY_MAX_PREALLOCATE => Some((len, len)),
+        (1, Some(len)) if len > 0 && len <= Array::MAX_PREALLOCATE => Some((len, len)),
         _ => None,
     };
     if plain && let Some((capacity, length)) = direct {
@@ -430,7 +407,7 @@ fn array_pop<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> vm_core::
             vm,
             heap,
             state,
-            vm_core::GetRequest::new(obj, index),
+            GetRequest::new(obj, index),
         )?);
         if !Object::delete_property(vm, heap, state, obj, index)? {
             bail!(heap, state, VmError::InvalidOperandType);
@@ -591,7 +568,7 @@ fn array_iterator_next<'a>(
                             vm,
                             heap,
                             state,
-                            vm_core::GetRequest::new(array, index_key),
+                            GetRequest::new(array, index_key),
                         ) {
                             Ok(v) => scope.handle(v),
                             Err(err) => return Err(err),
@@ -866,11 +843,10 @@ fn array_to_string<'a>(
             Err(err) => return Err(err),
         };
         let join_key = known.strings.join.get_handle(heap, &scope).erase();
-        let join =
-            match Object::get_property(vm, heap, state, vm_core::GetRequest::new(obj, join_key)) {
-                Ok(v) => scope.handle(v),
-                Err(err) => return Err(err),
-            };
+        let join = match Object::get_property(vm, heap, state, GetRequest::new(obj, join_key)) {
+            Ok(v) => scope.handle(v),
+            Err(err) => return Err(err),
+        };
         let func = if join.get(heap).is_callable(heap) {
             join
         } else {
@@ -932,11 +908,10 @@ fn join_impl<'a>(
                 )?
                 .erase(),
             );
-            let element =
-                match Object::get_property(vm, heap, state, vm_core::GetRequest::new(obj, index)) {
-                    Ok(v) => scope.handle(v),
-                    Err(err) => return Err(err),
-                };
+            let element = match Object::get_property(vm, heap, state, GetRequest::new(obj, index)) {
+                Ok(v) => scope.handle(v),
+                Err(err) => return Err(err),
+            };
             let element_value = element.get(heap);
             if element_value == vm.known().undefined.get(heap)
                 || element_value == vm.known().null.get(heap)
@@ -1055,15 +1030,12 @@ fn array_slice<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core:
             if !present {
                 continue;
             }
-            let value = match Object::get_property(
-                vm,
-                heap,
-                state,
-                vm_core::GetRequest::new(obj, from_key.erase()),
-            ) {
-                Ok(v) => scope.handle(v),
-                Err(err) => return Err(err),
-            };
+            let value =
+                match Object::get_property(vm, heap, state, GetRequest::new(obj, from_key.erase()))
+                {
+                    Ok(v) => scope.handle(v),
+                    Err(err) => return Err(err),
+                };
             let to_key = scope.handle(Object::to_property_key(
                 vm,
                 heap,
@@ -1080,7 +1052,7 @@ fn array_slice<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core:
                 vm_core::DefineRequest {
                     target: result_value,
                     key: key_value,
-                    descriptor: vm_core::PartialDescriptor::data(value),
+                    descriptor: PartialDescriptor::data(value),
                 },
             ) {
                 Ok(()) => {}
@@ -1139,15 +1111,11 @@ fn array_sort<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::
             if !present {
                 continue;
             }
-            let value = match Object::get_property(
-                vm,
-                heap,
-                state,
-                vm_core::GetRequest::new(obj, key.erase()),
-            ) {
-                Ok(v) => scope.handle(v),
-                Err(err) => return Err(err),
-            };
+            let value =
+                match Object::get_property(vm, heap, state, GetRequest::new(obj, key.erase())) {
+                    Ok(v) => scope.handle(v),
+                    Err(err) => return Err(err),
+                };
             if value.get(heap) == undefined.get(heap) {
                 undefined_count += 1;
             } else {
@@ -1304,12 +1272,10 @@ fn array_at<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Re
             Ok(key) => key,
             Err(err) => return Err(err),
         };
-        let value =
-            match Object::get_property(vm, heap, state, vm_core::GetRequest::new(obj, key.erase()))
-            {
-                Ok(value) => scope.handle(value),
-                Err(err) => return Err(err),
-            };
+        let value = match Object::get_property(vm, heap, state, GetRequest::new(obj, key.erase())) {
+            Ok(value) => scope.handle(value),
+            Err(err) => return Err(err),
+        };
         Ok(value.get(heap))
     })
 }
@@ -1340,15 +1306,11 @@ fn array_includes<'a>(
         let mut k = Convert::to_clamped_index(vm, heap, state, args.get_handle(heap, 1), len)?;
         while k < len_f {
             let key = index_key(vm, heap, state, &scope, k as u64)?;
-            let value = match Object::get_property(
-                vm,
-                heap,
-                state,
-                vm_core::GetRequest::new(obj, key.erase()),
-            ) {
-                Ok(value) => scope.handle(value),
-                Err(err) => return Err(err),
-            };
+            let value =
+                match Object::get_property(vm, heap, state, GetRequest::new(obj, key.erase())) {
+                    Ok(value) => scope.handle(value),
+                    Err(err) => return Err(err),
+                };
             if Compare::same_value_zero(heap, search.get(heap), value.get(heap)) {
                 return Ok(Convert::boolean(heap, true));
             }
@@ -1520,12 +1482,8 @@ fn array_reverse<'a>(
             let upper_key = index_key(vm, heap, state, &scope, upper)?;
             let lower_present = Object::has_property(vm, heap, state, obj, lower_key.erase())?;
             let lower_value = if lower_present {
-                match Object::get_property(
-                    vm,
-                    heap,
-                    state,
-                    vm_core::GetRequest::new(obj, lower_key.erase()),
-                ) {
+                match Object::get_property(vm, heap, state, GetRequest::new(obj, lower_key.erase()))
+                {
                     Ok(value) => Some(scope.handle(value)),
                     Err(err) => return Err(err),
                 }
@@ -1534,12 +1492,8 @@ fn array_reverse<'a>(
             };
             let upper_present = Object::has_property(vm, heap, state, obj, upper_key.erase())?;
             let upper_value = if upper_present {
-                match Object::get_property(
-                    vm,
-                    heap,
-                    state,
-                    vm_core::GetRequest::new(obj, upper_key.erase()),
-                ) {
+                match Object::get_property(vm, heap, state, GetRequest::new(obj, upper_key.erase()))
+                {
                     Ok(value) => Some(scope.handle(value)),
                     Err(err) => return Err(err),
                 }
@@ -1675,15 +1629,11 @@ fn array_shift<'a>(
             return Ok(vm.known().undefined.get(heap).erase());
         }
         let first_key = index_key(vm, heap, state, &scope, 0)?;
-        let first = match Object::get_property(
-            vm,
-            heap,
-            state,
-            vm_core::GetRequest::new(obj, first_key.erase()),
-        ) {
-            Ok(value) => scope.handle(value),
-            Err(err) => return Err(err),
-        };
+        let first =
+            match Object::get_property(vm, heap, state, GetRequest::new(obj, first_key.erase())) {
+                Ok(value) => scope.handle(value),
+                Err(err) => return Err(err),
+            };
         let mut k = 1u64;
         while k < len {
             let from_key = index_key(vm, heap, state, &scope, k)?;
@@ -1694,7 +1644,7 @@ fn array_shift<'a>(
                     vm,
                     heap,
                     state,
-                    vm_core::GetRequest::new(obj, from_key.erase()),
+                    GetRequest::new(obj, from_key.erase()),
                 ) {
                     Ok(value) => scope.handle(value),
                     Err(err) => return Err(err),
@@ -1794,7 +1744,7 @@ fn array_unshift<'a>(
                         vm,
                         heap,
                         state,
-                        vm_core::GetRequest::new(obj, from_key.erase()),
+                        GetRequest::new(obj, from_key.erase()),
                     ) {
                         Ok(value) => scope.handle(value),
                         Err(err) => return Err(err),
@@ -1907,7 +1857,7 @@ fn array_of<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Re
                 vm_core::DefineRequest {
                     target: array,
                     key: key.erase(),
-                    descriptor: vm_core::PartialDescriptor::data(item),
+                    descriptor: PartialDescriptor::data(item),
                 },
             ) {
                 Ok(()) => {}

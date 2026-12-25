@@ -1,10 +1,11 @@
 use crate::{
     AccessorPair, AccessorPairInit, ContextInit, ContextObject, DenseString, Dynamic, Edit,
     Encoding, ExternalString, FixedArray, FixedByteArray, FixedByteArrayInit, Handle, HandleScope,
-    Heap, HeapObject, HeapRef, HoleArrayInit, NameDictionary, NameDictionaryInit, NumberDictionary,
-    NumberDictionaryInit, Object, ObjectInit, Row, Smi, Transition, Utf8String, Value, Word,
+    Heap, HeapObject, HeapRef, HoleArrayInit, MapKind, NameDictionary, NameDictionaryInit,
+    NumberDictionary, NumberDictionaryInit, Object, ObjectInit, Prototype, Row, Smi, Transition,
+    Tuple, Utf8String, Value, Word,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CloneError;
@@ -85,6 +86,30 @@ impl<'s> Cloner<'s> {
             return Ok(scope.handle(raw));
         }
         Self::new().clone_value(heap, scope, value)
+    }
+
+    /// Deep-freezes plain objects, arrays, and tuples reachable from `value`,
+    /// promoting every deeply immutable subgraph to `MapKind::BY_REF`.
+    pub fn freeze(
+        heap: &mut Heap,
+        scope: &'s HandleScope<'_>,
+        root: Handle<'_, Dynamic>,
+    ) -> Handle<'s, Dynamic> {
+        let (nodes, all_by_ref) = collect_freezable(heap, scope, root.get(heap));
+        if all_by_ref {
+            for node in nodes {
+                freeze_node(heap, scope, node, true);
+            }
+        } else {
+            for node in nodes.into_iter().rev() {
+                let mut ok = true;
+                let can_by_ref =
+                    for_each_own_child(heap, node.get(heap), |v| ok &= Self::is_by_ref(heap, v))
+                        && ok;
+                freeze_node(heap, scope, node, can_by_ref);
+            }
+        }
+        scope.handle(root.get(heap))
     }
 
     fn lookup(&mut self, heap: &Heap, src: HeapRef<'_, HeapObject>) -> Option<Handle<'s, Dynamic>> {
@@ -565,4 +590,150 @@ fn clone_number_dictionary<'s>(
         target.value_slot(entry).set(heap, target, cloned_val);
     }
     Ok(cloned)
+}
+
+/// Visits every own data property, element, or tuple slot of `any`.
+/// Returns `false` if `any` has a script accessor (which prevents `BY_REF`).
+fn for_each_own_child<'h>(
+    heap: &'h Heap,
+    any: HeapRef<'h, HeapObject>,
+    mut f: impl FnMut(Value<'h>),
+) -> bool {
+    let with_map = any.with_map(heap);
+    if let Some(tuple) = with_map.cast::<Tuple>() {
+        for i in 0..tuple.len() {
+            f(tuple.at(heap, i));
+        }
+        return true;
+    }
+    let Some(obj) = with_map.cast::<Object>() else {
+        return false;
+    };
+    let map = obj.map(heap);
+    let mut pure_data = true;
+    if let Some(dict) = obj.property_dictionary(heap) {
+        dict.for_each_entry(heap, |_, val, details, _| {
+            if details.is_accessor() {
+                pure_data = false;
+            } else {
+                f(val);
+            }
+        });
+    } else {
+        let slots = obj.slots(heap);
+        for d in map.descriptors() {
+            if d.flags().is_accessor() {
+                if d.value.get(heap).cast::<AccessorPair>(heap).is_some() {
+                    pure_data = false;
+                }
+            } else {
+                f(slots.at(heap, d.offset()));
+            }
+        }
+    }
+    if let Some(dict) = obj.element_dictionary(heap) {
+        dict.for_each_entry(heap, |_, val, details| {
+            if details.is_accessor() {
+                pure_data = false;
+            } else {
+                f(val);
+            }
+        });
+    } else if let Some(elements) = obj.elements_array(heap) {
+        let hole = heap.known().the_hole.get(heap);
+        let bound = obj.max_element_index(heap).min(elements.len());
+        for i in 0..bound {
+            let elem = elements.at(heap, i);
+            if elem != hole {
+                f(elem);
+            }
+        }
+    }
+    pure_data
+}
+
+fn collect_freezable<'s>(
+    heap: &Heap,
+    scope: &'s HandleScope<'_>,
+    root: Value<'_>,
+) -> (Vec<Handle<'s, HeapObject>>, bool) {
+    let mut nodes: Vec<Handle<'s, HeapObject>> = Vec::new();
+    let mut seen: HashSet<Word> = HashSet::new();
+    let mut stack: Vec<Value<'_>> = vec![root];
+    let mut all_by_ref = true;
+
+    while let Some(value) = stack.pop() {
+        let Some(any) = value.as_heap_object() else {
+            continue;
+        };
+        if !seen.insert(any.raw().to_bits()) {
+            continue;
+        }
+        let with_map = any.with_map(heap);
+        if with_map.cast::<Tuple>().is_some() {
+            if with_map.map().kind().is_by_ref() {
+                continue;
+            }
+            nodes.push(scope.handle(any));
+            for_each_own_child(heap, any, |v| stack.push(v));
+            continue;
+        }
+        if let Some(obj) = with_map.cast::<Object>() {
+            let kind = obj.map(heap).kind();
+            if kind.is_frozen()
+                || !kind.is_plain_object_or_array()
+                || kind.intersects(MapKind::INTERNAL_SLOTS)
+            {
+                if !kind.is_by_ref() {
+                    all_by_ref = false;
+                }
+                continue;
+            }
+            nodes.push(scope.handle(any));
+            if !for_each_own_child(heap, any, |v| stack.push(v)) {
+                all_by_ref = false;
+            }
+            continue;
+        }
+        if !Cloner::is_by_ref(heap, value) {
+            all_by_ref = false;
+        }
+    }
+
+    (nodes, all_by_ref)
+}
+
+fn freeze_node(
+    heap: &mut Heap,
+    scope: &HandleScope<'_>,
+    node: Handle<'_, HeapObject>,
+    by_ref: bool,
+) {
+    if let Some(tuple) = node.get(heap).cast::<Tuple>(heap) {
+        if by_ref && !node.get(heap).map(heap).kind().is_by_ref() {
+            let shared_map = heap.known().tuple_shared_map.get(heap);
+            tuple.header.set_map(heap, tuple, shared_map);
+        }
+        return;
+    }
+    let Some(obj) = scope.cast::<Object>(heap, node.get(heap).erase()) else {
+        return;
+    };
+    {
+        let raw = obj.get(heap);
+        if raw.map(heap).kind().is_frozen() {
+            return;
+        }
+        if let Some(dict) = raw.property_dictionary(heap) {
+            dict.freeze_entries(heap);
+        }
+        if let Some(dict) = raw.element_dictionary(heap) {
+            dict.freeze_entries(heap);
+        }
+    }
+    let old_map = scope.handle(obj.get(heap).map(heap));
+    let target = Transition::install(heap, scope, old_map, Edit::Freeze { by_ref }).target;
+    let raw = obj.get(heap);
+    Prototype::invalidate(heap, old_map.get(heap), MapKind::NONE);
+    raw.header.set_map(heap, raw, target.get(heap));
 }

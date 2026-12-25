@@ -2,7 +2,7 @@
 //! IteratorComplete and IteratorValue.
 use crate::JSRuntime;
 use js_compiler::native::NativeIds;
-use vm_core::{Args, CallInfo, Convert, HostCtx, Object, Value, VmError, bail};
+use vm_core::{Args, CallInfo, Convert, GetRequest, HostCtx, Object, Value, VmError, bail};
 
 register_natives! {
     NativeIds;
@@ -29,7 +29,7 @@ pub fn get_iterator<'a>(
             vm,
             heap,
             state,
-            vm_core::GetRequest::new(obj, symbol),
+            GetRequest::new(obj, symbol),
         )?);
         let method_tagged = method.get(heap);
         if method_tagged == vm.known().undefined.get(heap)
@@ -71,7 +71,7 @@ pub fn iterator_next<'a>(
             vm,
             heap,
             state,
-            vm_core::GetRequest::new(iter, next_name),
+            GetRequest::new(iter, next_name),
         )?);
         let call_args = scope.stage_handles(&[iter]);
         let result = match HostCtx::enter(
@@ -110,7 +110,7 @@ pub fn iterator_done<'a>(
             vm,
             heap,
             state,
-            vm_core::GetRequest::new(result, done_name),
+            GetRequest::new(result, done_name),
         )?);
         let truthy = v.get(heap).is_truthy(heap);
         Ok(Convert::boolean(heap, truthy))
@@ -133,7 +133,7 @@ pub fn iterator_value<'a>(
             vm,
             heap,
             state,
-            vm_core::GetRequest::new(result, value_name),
+            GetRequest::new(result, value_name),
         )?);
         Ok(v.get(heap))
     })

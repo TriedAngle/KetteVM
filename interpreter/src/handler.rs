@@ -3,7 +3,9 @@ use crate::slow::*;
 use crate::utils::*;
 #[cfg(feature = "jit")]
 use vm_core::interpreter::SAFEPOINT_INTERVAL;
-use vm_core::{Array, Atom, Compare, Float, FloatInit, Handle, HoleArrayInit, ObjectInit, Tuple};
+use vm_core::{
+    Array, Atom, Compare, Float, FloatInit, Handle, HoleArrayInit, Name, ObjectInit, Tuple,
+};
 
 #[cfg(not(feature = "fast"))]
 use handler_derive::handler_loop_match as handler;
@@ -389,6 +391,26 @@ pub fn op_load_keyed_property(frame: Frame) {
     tail!(slow_keyed_load)
 }
 
+fn own_enumerable_data_slot<'h>(
+    heap: &'h Heap,
+    object: HeapRef<'h, Object>,
+    name: Name<'h>,
+) -> Option<Value<'h>> {
+    if let Some(dict) = object.property_dictionary(heap) {
+        let entry = dict.find(heap, name)?;
+        let details = dict.details_at(heap, entry);
+        return (details.is_enumerable() && !details.is_accessor())
+            .then(|| dict.value_at(heap, entry));
+    }
+    for descriptor in object.map(heap).descriptors() {
+        if descriptor.name(heap) == name {
+            return (descriptor.flags().is_enumerable() && !descriptor.flags().is_accessor())
+                .then(|| object.slot(heap, descriptor.offset()).get(heap));
+        }
+    }
+    None
+}
+
 #[handler(LoadOwnSlotOrHole)]
 pub fn op_load_own_slot_or_hole(frame: Frame) {
     let heap = frame.ctx().heap();
@@ -396,26 +418,10 @@ pub fn op_load_own_slot_or_hole(frame: Frame) {
     let name_idx = frame.unsigned::<1>();
     let name = frame.ctx().constants_ref(heap).at(heap, name_idx).as_name();
     let hole = heap.known().the_hole.get(heap).erase();
-    let mut result = hole;
-    if let Some(object) = value.as_object(heap) {
-        if let Some(dict) = object.property_dictionary(heap) {
-            if let Some(entry) = dict.find(heap, name) {
-                let details = dict.details_at(heap, entry);
-                if details.is_enumerable() && !details.is_accessor() {
-                    result = dict.value_at(heap, entry);
-                }
-            }
-        } else {
-            for descriptor in object.map(heap).descriptors() {
-                if descriptor.name(heap) == name {
-                    if descriptor.flags().is_enumerable() && !descriptor.flags().is_accessor() {
-                        result = object.slot(heap, descriptor.offset()).get(heap);
-                    }
-                    break;
-                }
-            }
-        }
-    }
+    let result = value
+        .as_object(heap)
+        .and_then(|object| own_enumerable_data_slot(heap, object, name))
+        .unwrap_or(hole);
     frame.set_acc(result);
     next!()
 }
@@ -547,26 +553,7 @@ pub fn op_load_indexed_or_hole(frame: Frame) {
         if let Some(value) = object.element_value(heap, index as usize) {
             value
         } else {
-            let name = key.as_name();
-            let mut found = hole;
-            if let Some(dict) = object.property_dictionary(heap) {
-                if let Some(entry) = dict.find(heap, name) {
-                    let details = dict.details_at(heap, entry);
-                    if details.is_enumerable() && !details.is_accessor() {
-                        found = dict.value_at(heap, entry);
-                    }
-                }
-            } else {
-                for descriptor in object.map(heap).descriptors() {
-                    if descriptor.name(heap) == name {
-                        if descriptor.flags().is_enumerable() && !descriptor.flags().is_accessor() {
-                            found = object.slot(heap, descriptor.offset()).get(heap);
-                        }
-                        break;
-                    }
-                }
-            }
-            found
+            own_enumerable_data_slot(heap, object, key.as_name()).unwrap_or(hole)
         }
     } else {
         hole

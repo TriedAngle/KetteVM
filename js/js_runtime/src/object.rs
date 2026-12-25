@@ -1,9 +1,9 @@
 //! ES 20.1: the Object constructor, statics, and prototype methods.
 use crate::JSRuntime;
 use vm_core::{
-    Args, Array, CallInfo, Compare, Convert, DenseString, Dynamic, Errors, Handle, HandleScope,
-    HandleSlice, Heap, HostCtx, NativeIndex, Object, ObjectInit, PartialDescriptor, Result, Symbol,
-    ThreadState, VM, Value, VmError, bail,
+    Args, Array, CallInfo, Compare, Convert, DefineRequest, DenseString, Dynamic, Errors,
+    GetRequest, Handle, HandleScope, HandleSlice, Heap, HostCtx, NativeIndex, Object, ObjectInit,
+    PartialDescriptor, Result, Symbol, ThreadState, VM, Value, VmError, bail,
 };
 
 use crate::register_natives;
@@ -77,7 +77,7 @@ fn object_to_string<'a>(
             vm,
             heap,
             state,
-            vm_core::GetRequest::new(object, symbol),
+            GetRequest::new(object, symbol),
         )?);
         let tag = tag
             .get(heap)
@@ -379,8 +379,7 @@ fn define_properties<'s>(
         if !current.is_enumerable() {
             continue;
         }
-        let desc_obj =
-            Object::get_property(vm, heap, state, vm_core::GetRequest::new(properties, key))?;
+        let desc_obj = Object::get_property(vm, heap, state, GetRequest::new(properties, key))?;
         let desc_obj = scope.handle(desc_obj);
         let partial = Object::to_property_descriptor(vm, heap, state, scope, desc_obj)?;
         descriptors.push((key, partial));
@@ -392,7 +391,7 @@ fn define_properties<'s>(
             heap,
             state,
             scope,
-            vm_core::DefineRequest {
+            DefineRequest {
                 target: obj,
                 key,
                 descriptor: partial,
@@ -455,7 +454,7 @@ fn object_define_property<'a>(
             heap,
             state,
             &scope,
-            vm_core::DefineRequest {
+            DefineRequest {
                 target,
                 key: key.erase(),
                 descriptor,
@@ -605,7 +604,7 @@ fn set_integrity_level(
             heap,
             state,
             scope,
-            vm_core::DefineRequest {
+            DefineRequest {
                 target,
                 key,
                 descriptor: partial,

@@ -15,8 +15,8 @@
 //! through [`time_clip`].
 use crate::JSRuntime;
 use vm_core::{
-    Args, CallInfo, DenseString, Dynamic, Float, Handle, HandleScope, Heap, Hint, HostCtx, MapKind,
-    Object, Result, ThreadState, VM, Value, VmError, bail,
+    Args, CallInfo, DenseString, Dynamic, Float, GetRequest, Handle, HandleScope, Heap, Hint,
+    HostCtx, MapKind, Object, Result, ThreadState, VM, Value, VmError, bail,
 };
 
 use crate::register_natives;
@@ -1327,11 +1327,10 @@ fn date_to_json<'a>(
             return Ok(vm.known().null.get(heap).erase());
         }
         let name = known.strings.to_iso_string.get_handle(heap, &scope).erase();
-        let method =
-            match Object::get_property(vm, heap, state, vm_core::GetRequest::new(object, name)) {
-                Ok(value) => scope.handle(value),
-                Err(err) => return Err(err),
-            };
+        let method = match Object::get_property(vm, heap, state, GetRequest::new(object, name)) {
+            Ok(value) => scope.handle(value),
+            Err(err) => return Err(err),
+        };
         if !method.get(heap).is_callable(heap) {
             bail!(heap, state, VmError::InvalidOperandType);
         }

@@ -1,6 +1,6 @@
 use vm_core::{
-    Args, CallInfo, Convert, DenseString, Dynamic, Errors, Handle, HandleScope, Heap, HostCtx, Map,
-    Object, ThreadState, VM, Value, VmError, bail,
+    Args, CallInfo, Convert, DenseString, Dynamic, Errors, GetRequest, Handle, HandleScope, Heap,
+    HostCtx, Map, Object, ThreadState, VM, Value, VmError, bail,
 };
 
 use crate::register_natives;
@@ -222,7 +222,7 @@ fn string_property<'s>(
         vm,
         heap,
         state,
-        vm_core::GetRequest::new(receiver, key),
+        GetRequest::new(receiver, key),
     )?);
     if value.get(heap) == vm.known().undefined.get(heap) {
         return Ok(default);
