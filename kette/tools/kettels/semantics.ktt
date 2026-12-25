@@ -12,7 +12,7 @@ let NATIVE_DOCS = {
     wait: "Blocks while `atomic` equals `expected`, optionally up to a `Duration` or nanoseconds."
     wakeOne: "Wakes one thread waiting on `atomic`."
     wakeAll: "Wakes all threads waiting on `atomic`."
-    monitor: "Monitors target thread termination, delivering `[:down, ref, thread, reason]`."
+    monitor: "Monitors target thread termination, delivering `(:down, ref, thread, reason)`."
     demonitor: "Removes a monitor created by `monitor()` and flushes any queued `:down` notice for `ref`."
     exitReason: "Returns the thread's terminal exit reason or `null` if still running."
     cancel: "Requests cooperative cancellation and wakes the target thread."

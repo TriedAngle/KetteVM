@@ -1,8 +1,8 @@
 use crate::{
-    CloneError, Cloner, Dynamic, EdgeVisitable, FixedArray, GcObject, Handle, HandleScope, Heap,
-    HeapRef, Name, Object, RawCell, RawValue, Register, RegisterOutcome, Rootable, Smi, SyncState,
-    ThreadId, ThreadObject, ThreadState, VM, Value, Visitor, WaitKind, WaitResult, WaitSource,
-    WakeClaim, WakePortState, sync,
+    CloneError, Cloner, Dynamic, EdgeVisitable, GcObject, Handle, HandleScope, Heap, HeapRef, Name,
+    RawCell, RawValue, Register, RegisterOutcome, Rootable, Smi, SyncState, ThreadId, ThreadObject,
+    ThreadState, Tuple, VM, Value, Visitor, WaitKind, WaitResult, WaitSource, WakeClaim,
+    WakePortState, sync,
 };
 use std::{
     collections::VecDeque,
@@ -235,17 +235,10 @@ impl LocalMailbox {
                 self.inner.partition_point(|entry| entry.seq < mark.seq)
             });
         let Some(offset) = self.inner.iter().skip(start).position(|entry| {
-            let Some(obj) = entry.value.get(heap).cast::<Object>(heap) else {
+            let Some(tuple) = entry.value.get(heap).cast::<Tuple>(heap) else {
                 return false;
             };
-            let Some(elems) = obj.elements.get(heap).cast::<FixedArray>(heap) else {
-                return false;
-            };
-            obj.map(heap).kind().is_array()
-                && obj.length() >= 2
-                && elems.len() >= 2
-                && elems.at(heap, 0) == down
-                && elems.at(heap, 1) == reference
+            tuple.len() >= 2 && tuple.at(heap, 0) == down && tuple.at(heap, 1) == reference
         }) else {
             return false;
         };
@@ -663,21 +656,21 @@ impl SendTarget for &Mailbox {
 }
 
 impl SendTarget for HeapRef<'_, ThreadObject> {
-    fn resolve_sync(self, vm: &VM, _heap: &Heap) -> Option<Arc<SyncState>> {
-        vm.sync_for(self.tid())
+    fn resolve_sync(self, _vm: &VM, heap: &Heap) -> Option<Arc<SyncState>> {
+        self.sync_arc(heap)
     }
 }
 
 impl SendTarget for Handle<'_, ThreadObject> {
-    fn resolve_sync(self, vm: &VM, heap: &Heap) -> Option<Arc<SyncState>> {
-        vm.sync_for(self.get(heap).tid())
+    fn resolve_sync(self, _vm: &VM, heap: &Heap) -> Option<Arc<SyncState>> {
+        self.get(heap).sync_arc(heap)
     }
 }
 
 impl SendTarget for Handle<'_, Dynamic> {
-    fn resolve_sync(self, vm: &VM, heap: &Heap) -> Option<Arc<SyncState>> {
+    fn resolve_sync(self, _vm: &VM, heap: &Heap) -> Option<Arc<SyncState>> {
         self.get(heap)
             .cast::<ThreadObject>(heap)
-            .and_then(|thread| vm.sync_for(thread.tid()))
+            .and_then(|thread| thread.sync_arc(heap))
     }
 }

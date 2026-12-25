@@ -6,7 +6,7 @@ use KetteTools.primitives { thread as Thread, wakePort as WakePort }
 let ReplyTraits = {
     send: |value| {
         if self.active.compareExchange(1, 0) == 1 {
-            self.owner.send([:reply, self.ref, value])
+            self.owner.send((:reply, self.ref, value))
         } else {
             false
         }
@@ -42,18 +42,18 @@ let ThreadTraits = {
         reply.owner = me
         reply.ref = ref
         reply.active = AtomicI64.new(1)
-        self.send([:call, reply, request])
+        self.send((:call, reply, request))
 
         receive {
-            [:reply, ^ref, value] => {
+            (:reply, ^ref, value) => {
                 self.demonitor(ref)
                 value
             }
-            [:down, ^ref, _, [:exception, err]] => {
+            (:down, ^ref, _, (:exception, err)) => {
                 reply.cancel()
                 signal err
             }
-            [:down, ^ref, _, reason] => {
+            (:down, ^ref, _, reason) => {
                 reply.cancel()
                 signal reason
             }
@@ -61,14 +61,14 @@ let ThreadTraits = {
                 let err = if me.isCancelled() { :cancelled } else { :timeout }
                 if reply.active.swap(0) == 0 {
                     let result = receive {
-                        [:reply, ^ref, value] => {
+                        (:reply, ^ref, value) => {
                             self.demonitor(ref)
-                            [:ok, value]
+                            (:ok, value)
                         }
-                        [:down, ^ref, _, _] => [:err]
+                        (:down, ^ref, _, _) => (:err,)
                     }
                     match result {
-                        [:ok, value] => value
+                        (:ok, value) => value
                         _ => signal (err)
                     }
                 } else {

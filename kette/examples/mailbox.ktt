@@ -10,13 +10,13 @@ let pool = ThreadPool.newWithSize(2)
 let counter = pool.spawnNamed("counter", {
     let* loop = |total| {
         receive {
-            [:add, n] if n > 0 => loop(total + n)
-            [:sub, n] if n > 0 => loop(total - n)
-            [:call, from, :get] => {
+            (:add, n) if n > 0 => loop(total + n)
+            (:sub, n) if n > 0 => loop(total - n)
+            (:call, from, :get) => {
                 from.send(total)
                 loop(total)
             }
-            [:call, from, :stop] => from.send(total)
+            (:call, from, :stop) => from.send(total)
         }
     }
     loop(0)
@@ -26,32 +26,32 @@ let client = pool.spawnNamed("client", {
     let me = Thread.current()
 
     // Queue unrelated notices first to exercise selective receive.
-    me.send([:notice, "background-1"])
-    me.send([:notice, "background-2"])
+    me.send((:notice, "background-1"))
+    me.send((:notice, "background-2"))
 
-    counter.send([:add, 10])
-    counter.send([:add, 5])
-    counter.send([:sub, 3])
+    counter.send((:add, 10))
+    counter.send((:add, 5))
+    counter.send((:sub, 3))
 
     let value = counter.call(:get, 1.s)
     print("counter value: " + value)
 
-    let n1 = receive { [:notice, text] => text }
-    let n2 = receive { [:notice, text] => text }
+    let n1 = receive { (:notice, text) => text }
+    let n2 = receive { (:notice, text) => text }
     print("preserved notices: " + n1 + ", " + n2)
 
     let stopRef = counter.monitor()
     let final = counter.call(:stop, 1.s)
     let exitLabel = receive {
-        [:down, ^stopRef, _, :normal] => "normal"
-        [:down, ^stopRef, _, :cancelled] => "cancelled"
-        [:down, ^stopRef, _, [:exception, e]] => "exception: " + e
+        (:down, ^stopRef, _, :normal) => "normal"
+        (:down, ^stopRef, _, :cancelled) => "cancelled"
+        (:down, ^stopRef, _, (:exception, e)) => "exception: " + e
         after 1.s => "timeout"
     }
     print("counter stopped at: " + final + " (" + exitLabel + ")")
 
     let idle = receive {
-        [:never] => "received"
+        (:never,) => "received"
         after 10.ms => "timeout"
     }
     print("idle check: " + idle)

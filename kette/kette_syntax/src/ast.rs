@@ -65,6 +65,8 @@ ast_node!(LetStmt, LetStmt);
 ast_node!(UseStmt, UseStmt);
 ast_node!(PatternName, PatternName);
 ast_node!(PatternArray, PatternArray);
+ast_node!(PatternTuple, PatternTuple);
+ast_node!(PatternParen, PatternParen);
 ast_node!(PatternAlias, PatternAlias);
 ast_node!(PatternLiteral, PatternLiteral);
 ast_node!(PatternWildcard, PatternWildcard);
@@ -88,6 +90,7 @@ ast_node!(Slot, Slot);
 ast_node!(ParamList, ParamList);
 ast_node!(ArgList, ArgList);
 ast_node!(Array, Array);
+ast_node!(Tuple, Tuple);
 ast_node!(GetExpr, Get);
 ast_node!(IndexExpr, Index);
 ast_node!(SendExpr, Send);
@@ -119,6 +122,7 @@ ast_enum!(Expr {
     Paren(Paren),
     Object(Object),
     Array(Array),
+    Tuple(Tuple),
     If(IfExpr),
     While(WhileExpr),
     For(ForExpr),
@@ -149,6 +153,8 @@ ast_enum!(Stmt {
 ast_enum!(Pattern {
     Name(PatternName),
     Array(PatternArray),
+    Tuple(PatternTuple),
+    Paren(PatternParen),
     Alias(PatternAlias),
     Literal(PatternLiteral),
     Wildcard(PatternWildcard),
@@ -376,6 +382,24 @@ impl<'a> PatternArray<'a> {
             }
         }
         None
+    }
+}
+
+impl<'a> PatternTuple<'a> {
+    pub fn elements(self) -> AstChildren<'a, Pattern<'a>> {
+        self.syntax.children_as()
+    }
+}
+
+impl<'a> PatternParen<'a> {
+    pub fn pattern(self) -> Option<Pattern<'a>> {
+        self.syntax.child_as()
+    }
+}
+
+impl<'a> Tuple<'a> {
+    pub fn elements(self) -> AstChildren<'a, Expr<'a>> {
+        self.syntax.children_as()
     }
 }
 

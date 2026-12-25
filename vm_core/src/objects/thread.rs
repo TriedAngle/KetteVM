@@ -1,8 +1,10 @@
 use crate::{
     Alloc, Dynamic, GcInit, GcSlot, Header, Heap, HeapRef, Object, RefMode, RefTypes, RuntimeId,
-    Smi, ThreadId, Value, gc_object,
+    Smi, SyncState, ThreadId, Value, WakePortState, gc_object,
 };
-use core::sync::atomic::{AtomicI64, AtomicU16, Ordering};
+use core::ptr;
+use core::sync::atomic::{AtomicPtr, AtomicU16, Ordering};
+use std::sync::Arc;
 
 #[repr(i64)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -52,23 +54,43 @@ impl ThreadLifecycle {
 #[gc_object]
 pub struct WakePortObject {
     pub header: Header,
-    /// Slot in `WakePortRegistry`, or `-1` when closed.
-    pub slot: AtomicI64,
+    /// Non-owning pointer to `WakePortState`, kept alive until STW after close.
+    state: AtomicPtr<WakePortState>,
 }
 
 pub struct WakePortObjectInit {
-    pub slot: usize,
+    pub state: *const WakePortState,
 }
 
 impl WakePortObject {
-    pub fn slot(&self) -> Option<usize> {
-        let value = self.slot.load(Ordering::Acquire);
-        (value >= 0).then_some(value as usize)
+    #[inline(always)]
+    pub fn state<'h>(&self, _heap: &'h Heap) -> Option<&'h WakePortState> {
+        let ptr = self.state.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        // Safety: `ptr` comes from an `Arc<WakePortState>` kept alive in
+        // `WakePortRegistry` or its STW-retired list until the next safepoint;
+        // holding `&'h Heap` proves no STW pause can run for `'h`.
+        Some(unsafe { &*ptr })
     }
 
-    pub fn take_slot(&self) -> Option<usize> {
-        let value = self.slot.swap(-1, Ordering::AcqRel);
-        (value >= 0).then_some(value as usize)
+    #[inline(always)]
+    pub fn state_arc(&self, _heap: &Heap) -> Option<Arc<WakePortState>> {
+        let ptr = self.state.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        // Safety: same as `state`; strong count is >= 1 until the next STW pause.
+        unsafe {
+            Arc::increment_strong_count(ptr);
+            Some(Arc::from_raw(ptr))
+        }
+    }
+
+    pub fn take_state_ptr(&self) -> Option<*const WakePortState> {
+        let ptr = self.state.swap(ptr::null_mut(), Ordering::AcqRel);
+        (!ptr.is_null()).then_some(ptr.cast_const())
     }
 }
 
@@ -83,7 +105,7 @@ impl<M> GcInit<M> for WakePortObjectInit {
         dst.header
             .map
             .init_value(heap.known().wake_port_map.get(heap));
-        dst.slot.store(self.slot as i64, Ordering::Release);
+        dst.state = AtomicPtr::new(self.state.cast_mut());
     }
 }
 
@@ -96,6 +118,8 @@ pub struct ThreadObject {
     pub name: GcSlot<Dynamic>,
     pub lifecycle: GcSlot<Smi>,
     runtime: AtomicU16,
+    /// Non-owning pointer to `SyncState`, kept alive until STW after finish.
+    sync: AtomicPtr<SyncState>,
     /// Return value when `lifecycle == Normal`, or thrown value when `Exception`.
     pub outcome: GcSlot<Option<Dynamic>>,
     pub wake_port: GcSlot<Option<WakePortObject>>,
@@ -149,6 +173,40 @@ impl ThreadObject {
         self.runtime.store(runtime.0, Ordering::Release);
     }
 
+    #[inline(always)]
+    pub fn sync<'h>(&self, _heap: &'h Heap) -> Option<&'h SyncState> {
+        let ptr = self.sync.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        // Safety: `ptr` comes from an `Arc<SyncState>` kept alive in
+        // `ThreadRegistry` or its STW-retired list until the next safepoint;
+        // holding `&'h Heap` proves no STW pause can run for `'h`.
+        Some(unsafe { &*ptr })
+    }
+
+    #[inline(always)]
+    pub fn sync_arc(&self, _heap: &Heap) -> Option<Arc<SyncState>> {
+        let ptr = self.sync.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        // Safety: same as `sync`; strong count is >= 1 until the next STW pause.
+        unsafe {
+            Arc::increment_strong_count(ptr);
+            Some(Arc::from_raw(ptr))
+        }
+    }
+
+    pub fn set_sync_ptr(&self, sync: &Arc<SyncState>) {
+        self.sync
+            .store(Arc::as_ptr(sync).cast_mut(), Ordering::Release);
+    }
+
+    pub fn clear_sync_ptr(&self) {
+        self.sync.store(ptr::null_mut(), Ordering::Release);
+    }
+
     pub fn result<'a>(&self, heap: &'a Heap) -> Option<Value<'a>> {
         (self.lifecycle() == ThreadLifecycle::Normal)
             .then(|| self.outcome.get_acquire(heap))
@@ -195,6 +253,7 @@ impl<M: RefTypes> GcInit<M> for ThreadObjectInit<M> {
             .write_init::<YOUNG>(heap, &*dst, M::get(self.name, heap));
         dst.lifecycle.set_smi(Smi::new(self.lifecycle as i64));
         dst.runtime = AtomicU16::new(u16::MAX);
+        dst.sync = AtomicPtr::new(ptr::null_mut());
         dst.outcome.clear(heap);
         dst.wake_port.clear(heap);
     }

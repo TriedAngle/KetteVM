@@ -120,6 +120,7 @@ enum MatchLiteral {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum MatchTestKind {
     IsObject,
+    IsTuple,
     ArraySource,
     LengthEq(usize),
     LengthAtLeast(usize),
@@ -954,6 +955,21 @@ impl<'a> FunctionGen<'a> {
                     g.b.store_in_array_literal(array, index as u32, feedback);
                 }
                 g.b.load(array);
+                Ok(())
+            }
+            Expr::Tuple(tuple) => {
+                let elements: Vec<_> = tuple.elements().collect();
+                let mut g = TempScope::new(self);
+                let mut args = Vec::with_capacity(elements.len());
+                for element in elements {
+                    g.expr(element)?;
+                    if !g.b.is_live() {
+                        return Ok(());
+                    }
+                    args.push(RtArg::Reg(g.stage_acc()));
+                }
+                let make_tuple = g.builtins.make_tuple;
+                g.b.call_native_staged(make_tuple, &args);
                 Ok(())
             }
             Expr::If(expr) => self.if_expr(expr, false),
@@ -1968,22 +1984,44 @@ impl<'a> FunctionGen<'a> {
             subjects.push(subject);
         } else if let Some(scrutinee) = expr.scrutinee() {
             let mut multi = false;
-            if let Expr::Array(array) = scrutinee {
-                let elements: Vec<Expr<'a>> = array.elements().collect();
-                if elements.len() > 1
-                    && arms.iter().all(|arm| {
-                        arm.pattern()
-                            .is_some_and(|pattern| supports_multi_pattern(pattern, elements.len()))
-                    })
-                {
-                    for element in elements {
-                        let reg = g.temp();
-                        g.expr(element)?;
-                        g.b.store(reg);
-                        subjects.push(reg);
+            match scrutinee {
+                Expr::Array(array) => {
+                    let elements: Vec<Expr<'a>> = array.elements().collect();
+                    if elements.len() > 1
+                        && arms.iter().all(|arm| {
+                            arm.pattern().is_some_and(|pattern| {
+                                supports_multi_pattern(pattern, elements.len(), false)
+                            })
+                        })
+                    {
+                        for element in elements {
+                            let reg = g.temp();
+                            g.expr(element)?;
+                            g.b.store(reg);
+                            subjects.push(reg);
+                        }
+                        multi = true;
                     }
-                    multi = true;
                 }
+                Expr::Tuple(tuple) => {
+                    let elements: Vec<Expr<'a>> = tuple.elements().collect();
+                    if elements.len() > 1
+                        && arms.iter().all(|arm| {
+                            arm.pattern().is_some_and(|pattern| {
+                                supports_multi_pattern(pattern, elements.len(), true)
+                            })
+                        })
+                    {
+                        for element in elements {
+                            let reg = g.temp();
+                            g.expr(element)?;
+                            g.b.store(reg);
+                            subjects.push(reg);
+                        }
+                        multi = true;
+                    }
+                }
+                _ => {}
             }
             if !multi {
                 let subject = g.temp();
@@ -2144,6 +2182,16 @@ impl<'a> FunctionGen<'a> {
             Pattern::Array(array) => {
                 for element in array.elements() {
                     self.collect_pattern_refs(element, out);
+                }
+            }
+            Pattern::Tuple(tuple) => {
+                for element in tuple.elements() {
+                    self.collect_pattern_refs(element, out);
+                }
+            }
+            Pattern::Paren(paren) => {
+                if let Some(inner) = paren.pattern() {
+                    self.collect_pattern_refs(inner, out);
                 }
             }
             Pattern::Object(object) => {
@@ -2967,6 +3015,26 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
                 }
                 Ok(plans)
             }
+            Pattern::Tuple(tuple) => {
+                let elements: Vec<Pattern<'a>> = tuple.elements().collect();
+                if elements.len() != self.subjects {
+                    return self.function.err_node(
+                        tuple.syntax().id(),
+                        "multi-match tuple pattern has the wrong shape",
+                    );
+                }
+                for (index, element) in elements.into_iter().enumerate() {
+                    plans = self.lower_pattern(element, index as u32, plans)?;
+                }
+                Ok(plans)
+            }
+            Pattern::Paren(paren) => {
+                if let Some(inner) = paren.pattern() {
+                    self.lower_multi_pattern(inner, plans)
+                } else {
+                    Ok(plans)
+                }
+            }
             Pattern::Or(or) => {
                 let mut result = Vec::new();
                 for alternative in or.alternatives() {
@@ -3183,6 +3251,34 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
                     }
                 }
                 Ok(plans)
+            }
+            Pattern::Tuple(tuple) => {
+                let test = self.intern_test(occurrence, MatchTestKind::IsTuple);
+                for plan in &mut plans {
+                    Self::push_demand(plan, test);
+                }
+                let elements: Vec<Pattern<'a>> = tuple.elements().collect();
+                let len_test =
+                    self.intern_test(occurrence, MatchTestKind::LengthEq(elements.len()));
+                for plan in &mut plans {
+                    Self::push_demand(plan, len_test);
+                }
+                for (index, element) in elements.iter().enumerate() {
+                    let child = self.intern_occurrence(occurrence, MatchAccess::Index(index));
+                    let present = self.intern_test(child, MatchTestKind::Present);
+                    for plan in &mut plans {
+                        Self::push_demand(plan, present);
+                    }
+                    plans = self.lower_pattern(*element, child, plans)?;
+                }
+                Ok(plans)
+            }
+            Pattern::Paren(paren) => {
+                if let Some(inner) = paren.pattern() {
+                    self.lower_pattern(inner, occurrence, plans)
+                } else {
+                    Ok(plans)
+                }
             }
             Pattern::BitString(bits) => {
                 let mut segments: Vec<bit_program::Segment> = Vec::new();
@@ -3902,6 +3998,11 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
                 );
                 g.b.jump_if_falsy(no);
             }
+            MatchTestKind::IsTuple => {
+                let feedback = g.b.new_feedback();
+                g.b.test_type(occurrence, occurrence, TestTypeKind::Tuple as u32, feedback);
+                g.b.jump_if_falsy(no);
+            }
             MatchTestKind::ArraySource => {
                 let source = self.occurrences[test.occurrence as usize];
                 let base = source.base.expect("array source has a base");
@@ -4140,13 +4241,19 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
     }
 }
 
-fn supports_multi_pattern(pattern: Pattern<'_>, count: usize) -> bool {
+fn supports_multi_pattern(pattern: Pattern<'_>, count: usize, is_tuple: bool) -> bool {
     match pattern {
         Pattern::Wildcard(_) => true,
-        Pattern::Array(array) => array.rest().is_none() && array.elements().count() == count,
+        Pattern::Array(array) => {
+            !is_tuple && array.rest().is_none() && array.elements().count() == count
+        }
+        Pattern::Tuple(tuple) => is_tuple && tuple.elements().count() == count,
+        Pattern::Paren(paren) => paren
+            .pattern()
+            .is_some_and(|inner| supports_multi_pattern(inner, count, is_tuple)),
         Pattern::Or(or) => or
             .alternatives()
-            .all(|alternative| supports_multi_pattern(alternative, count)),
+            .all(|alternative| supports_multi_pattern(alternative, count, is_tuple)),
         _ => false,
     }
 }

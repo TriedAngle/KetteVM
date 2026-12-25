@@ -31,6 +31,7 @@ let KINDS = [
     :PatternObject, :PatternField, :PatternType, :PatternOr, :PatternValue,
     :PatternAtom, :AtomLiteral,
     :BitString, :BitStringSegment, :PatternBitString, :PatternBitStringSegment,
+    :Tuple, :PatternTuple, :PatternParen,
 ]
 
 if raw.kindCount() != KINDS.length {

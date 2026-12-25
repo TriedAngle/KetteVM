@@ -2,7 +2,7 @@ use crate::bit_array::BitArray;
 use crate::bitops;
 use vm_core::{
     Args, Atom, CallInfo, Dynamic, Float, Handle, HandleScope, Heap, HostCtx, Object, Result, Smi,
-    StringRef, ThreadState, Utf8String, VM, Value, VmError, bail,
+    StringRef, ThreadState, Tuple, Utf8String, VM, Value, VmError, bail,
 };
 
 fn string_bytes(heap: &vm_core::Heap, value: Value<'_>) -> Option<Vec<u8>> {
@@ -60,6 +60,17 @@ fn equals(heap: &vm_core::Heap, a: Value<'_>, b: Value<'_>) -> bool {
     }
     if let (Some(a), Some(b)) = (a.cast::<BitArray>(heap), b.cast::<BitArray>(heap)) {
         return bitops::equals(heap, a, b);
+    }
+    if let (Some(a), Some(b)) = (a.cast::<Tuple>(heap), b.cast::<Tuple>(heap)) {
+        if a.len() != b.len() {
+            return false;
+        }
+        for i in 0..a.len() {
+            if !equals(heap, a.at(heap, i), b.at(heap, i)) {
+                return false;
+            }
+        }
+        return true;
     }
     if let (Some(x), Some(y)) = (a.to_i64(), b.to_i64()) {
         return x == y;
@@ -318,7 +329,7 @@ pub fn number_bnot<'a>(
     }
 }
 
-fn value_to_bytes(
+pub fn value_to_bytes(
     vm: &VM,
     heap: &mut Heap,
     state: &ThreadState,
@@ -329,8 +340,27 @@ fn value_to_bytes(
         return Ok(bytes);
     }
     if let Some(atom) = value.get(heap).cast::<Atom>(heap) {
-        let mut out = b":".to_vec();
-        out.extend_from_slice(atom.name(heap).to_rust_string(heap).as_bytes());
+        if let Some(name) = atom.name(heap) {
+            let mut out = b":".to_vec();
+            out.extend_from_slice(name.to_rust_string(heap).as_bytes());
+            return Ok(out);
+        }
+        return Ok(b"<ref>".to_vec());
+    }
+    if let Some(tuple) = value.get(heap).cast::<Tuple>(heap) {
+        let len = tuple.len();
+        let mut out = b"(".to_vec();
+        for i in 0..len {
+            if i > 0 {
+                out.extend_from_slice(b", ");
+            }
+            let elem = scope.handle(value.get(heap).cast::<Tuple>(heap).unwrap().at(heap, i));
+            out.extend_from_slice(&value_to_bytes(vm, heap, state, scope, elem)?);
+        }
+        if len == 1 {
+            out.push(b',');
+        }
+        out.push(b')');
         return Ok(out);
     }
     let text = scope.handle(Object::to_string(vm, heap, state, value)?);

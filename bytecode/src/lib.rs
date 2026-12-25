@@ -25,6 +25,7 @@ pub enum TestTypeKind {
     Function = 7,
     User = 8,
     IntoArray = 9,
+    Tuple = 10,
 }
 pub use program::{
     AtomSwitchTable, CallableKind, Constant, FrontendDiagnostic, FrontendError, FrontendErrorKind,

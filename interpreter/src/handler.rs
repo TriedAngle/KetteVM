@@ -3,7 +3,7 @@ use crate::slow::*;
 use crate::utils::*;
 #[cfg(feature = "jit")]
 use vm_core::interpreter::SAFEPOINT_INTERVAL;
-use vm_core::{Array, Atom, Compare, Float, FloatInit, Handle, HoleArrayInit, ObjectInit};
+use vm_core::{Array, Atom, Compare, Float, FloatInit, Handle, HoleArrayInit, ObjectInit, Tuple};
 
 #[cfg(not(feature = "fast"))]
 use handler_derive::handler_loop_match as handler;
@@ -130,6 +130,8 @@ pub fn op_test_type(frame: Frame) {
         value
             .as_object(heap)
             .is_some_and(|object| object.is_array_exotic(heap))
+    } else if kind == TestTypeKind::Tuple as usize {
+        value.cast::<Tuple>(heap).is_some()
     } else if kind == TestTypeKind::String as usize {
         StringRef::try_from(heap, value).is_some()
     } else if kind == TestTypeKind::Number as usize {
@@ -170,6 +172,9 @@ pub fn op_load_length(frame: Frame) {
         let value = frame.regs().get(frame.signed::<0>(), heap);
         if let Some(string) = StringRef::try_from(heap, value) {
             return Ok(Smi::new(string.len() as i64).into_value());
+        }
+        if let Some(tuple) = value.cast::<Tuple>(heap) {
+            return Ok(Smi::new(tuple.len() as i64).into_value());
         }
         let Some(object) = value.as_heap_object() else {
             return Ok(roots.undefined.get_value(heap));
@@ -462,6 +467,15 @@ pub fn op_load_indexed(frame: Frame) {
             && idx >= 0
         {
             element_index = Some(idx as usize);
+            if let Some(tuple) = recv.cast::<Tuple>(heap) {
+                let v = if (idx as usize) < tuple.len() {
+                    tuple.at(heap, idx as usize)
+                } else {
+                    roots.undefined.get_value(heap)
+                };
+                frame.set_acc(v);
+                next!()
+            }
             if let Some(obj) = recv.as_heap_object()
                 && let Some(v) = obj.element_value_array(heap, idx as usize)
             {
@@ -519,6 +533,15 @@ pub fn op_load_indexed_or_hole(frame: Frame) {
     let key = frame.acc();
     let result = if let Some(index) = key.to_i64()
         && index >= 0
+        && let Some(tuple) = recv.cast::<Tuple>(heap)
+    {
+        if (index as usize) < tuple.len() {
+            tuple.at(heap, index as usize)
+        } else {
+            hole
+        }
+    } else if let Some(index) = key.to_i64()
+        && index >= 0
         && let Some(object) = recv.as_object(heap)
     {
         if let Some(value) = object.element_value(heap, index as usize) {
@@ -561,6 +584,15 @@ pub fn op_load_keyed_property_reg(frame: Frame) {
     if let Some(idx) = key.to_i64()
         && idx >= 0
     {
+        if let Some(tuple) = recv.cast::<Tuple>(heap) {
+            let v = if (idx as usize) < tuple.len() {
+                tuple.at(heap, idx as usize)
+            } else {
+                roots.undefined.get_value(heap)
+            };
+            frame.set_acc(v);
+            next!()
+        }
         if let Some(obj) = recv.as_heap_object()
             && let Some(v) = obj.element_value_array(heap, idx as usize)
         {
@@ -584,6 +616,15 @@ pub fn op_load_element_imm(frame: Frame) {
     let recv = frame.regs().get(frame.signed::<0>(), heap);
     let idx = frame.unsigned::<1>();
     let fb = frame.unsigned::<2>();
+    if let Some(tuple) = recv.cast::<Tuple>(heap) {
+        let v = if idx < tuple.len() {
+            tuple.at(heap, idx)
+        } else {
+            roots.undefined.get_value(heap)
+        };
+        frame.set_acc(v);
+        next!()
+    }
     if let Some(obj) = recv.as_heap_object()
         && let Some(v) = obj.element_value_array(heap, idx)
     {
@@ -1559,7 +1600,7 @@ pub fn op_switch_atom(frame: Frame) {
     let header = Smi::decode(switch_table.at(heap, 0).raw())
         .expect("atom switch header")
         .value();
-    let atom = value.cast::<Atom>(heap);
+    let atom_id = value.cast::<Atom>(heap).as_deref().and_then(Atom::id);
     let offset = if header < 0 {
         let count = Smi::decode(switch_table.at(heap, 1).raw())
             .expect("atom switch count")
@@ -1567,10 +1608,10 @@ pub fn op_switch_atom(frame: Frame) {
         let default = Smi::decode(switch_table.at(heap, 2).raw())
             .expect("atom switch default")
             .value();
-        let Some(atom) = atom else {
+        let Some(id) = atom_id else {
             dispatch!(frame.ip().wrapping_offset(default as isize))
         };
-        let id = atom.id() as i64;
+        let id = id as i64;
         let mut lo = 0usize;
         let mut hi = count;
         let mut offset = default;
@@ -1596,11 +1637,11 @@ pub fn op_switch_atom(frame: Frame) {
         let default = Smi::decode(switch_table.at(heap, switch_table.len() - 1).raw())
             .expect("atom switch default")
             .value();
-        let Some(atom) = atom else {
+        let Some(id) = atom_id else {
             dispatch!(frame.ip().wrapping_offset(default as isize))
         };
         let count = switch_table.len() - 2;
-        let index = atom.id() as i64 - header;
+        let index = id as i64 - header;
         if index >= 0 && (index as usize) < count {
             Smi::decode(switch_table.at(heap, 1 + index as usize).raw())
                 .expect("atom switch target")

@@ -308,7 +308,7 @@ fn materialize_atom_switch<'s>(
         .map(|(name, &target)| {
             let name = intern(heap, state, scope, vm, name);
             let atom = Atom::intern(heap, scope, name);
-            (atom.get(heap).id(), target)
+            (atom.get(heap).id().expect("interned atom has id"), target)
         })
         .collect();
     entries.sort_by_key(|(id, _)| *id);

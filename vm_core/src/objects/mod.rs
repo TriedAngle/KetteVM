@@ -23,6 +23,7 @@ pub mod string;
 pub mod symbol;
 pub mod thread;
 pub mod transition_array;
+pub mod tuple;
 
 pub use array::{
     Array, ClearedWeakArrayInit, FixedArray, FixedArrayInit, HoleArrayInit, HoleWeakArrayInit,
@@ -68,6 +69,7 @@ pub use thread::{
     ThreadKind, ThreadLifecycle, ThreadObject, ThreadObjectInit, WakePortObject, WakePortObjectInit,
 };
 pub use transition_array::TransitionArray;
+pub use tuple::{Tuple, TupleInit};
 
 use crate::{
     CloneError, Cloner, Dynamic, EdgeVisitable, GcObject, GcSlot, Handle, HandleScope, HandleSlice,

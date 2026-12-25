@@ -1,11 +1,11 @@
 use crate::{
-    Args, AtomicI64Object, AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit, CallInfo,
-    CloneError, Cloner, Convert, DenseString, ExecState, FloatInit, Handle, HandleScope,
+    Args, AtomInit, AtomicI64Object, AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit,
+    CallInfo, CloneError, Cloner, Convert, DenseString, ExecState, FloatInit, Handle, HandleScope,
     HandleSlice, Heap, HostCtx, KetteTools, Mailbox, Map, MapInit, MapKind, MonitorEntry,
     MountOutcome, Name, NativeIndex, Object, ObjectInit, ParkRequest, PropertyDescriptor,
-    RegisterOutcome, Result as VmResult, Rooted, RuntimeId, SetupError, SlotFlags, Smi, SymbolInit,
-    SyncState, Termination, Thread, ThreadKind, ThreadLifecycle, ThreadObject, ThreadObjectInit,
-    ThreadState, Thrown, VM, Value, VmError, WaitKind, WaitResult, WaitSource, WakePortObject,
+    RegisterOutcome, Result as VmResult, Rooted, RuntimeId, SetupError, SlotFlags, Smi, SyncState,
+    Termination, Thread, ThreadKind, ThreadLifecycle, ThreadObject, ThreadObjectInit, ThreadState,
+    Thrown, VM, Value, VmError, WaitKind, WaitResult, WaitSource, WakePortObject,
     WakePortObjectInit, WakePortState, bail, extend_lifetime, sync,
 };
 use std::{
@@ -288,15 +288,12 @@ fn start_virtual_task(
     {
         return false;
     }
-    let id = object.get(heap).tid();
     let runtime = current_runtime(heap, state);
     object.get(heap).set_runtime(runtime);
-    let sync = vm.create_registered_task(heap, id, ExecState::Runnable);
-    sync.set_thread_object(object.get(heap));
+    let sync = vm.create_registered_task(heap, object.get(heap), ExecState::Runnable);
     if let Some(port_obj) = object.get(heap).wake_port(heap) {
         let attached = port_obj
-            .slot()
-            .and_then(|port_slot| vm.wake_ports().get(port_slot))
+            .state_arc(heap)
             .is_some_and(|port| sync.set_wake_port(Some(port)));
         if !attached {
             sync.cancel(false);
@@ -365,9 +362,7 @@ fn thread_set_wake_port<'h>(
     call: CallInfo<'_>,
     args: Args,
 ) -> VmResult<Value<'h>> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+    let HostCtx { heap, state, .. } = ctx;
     let Some(object) = call.receiver.get(heap).cast::<ThreadObject>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
@@ -385,18 +380,14 @@ fn thread_set_wake_port<'h>(
     };
     let port_state = match port_obj {
         Some(port_obj) => {
-            let Some(port) = port_obj
-                .slot()
-                .and_then(|slot| vm.wake_ports().get(slot))
-                .filter(|port| !port.is_closed())
-            else {
+            let Some(port) = port_obj.state_arc(heap).filter(|port| !port.is_closed()) else {
                 return Ok(Convert::boolean(heap, false));
             };
             Some(port)
         }
         None => None,
     };
-    if let Some(sync) = vm.sync_for(object.tid())
+    if let Some(sync) = object.sync_arc(heap)
         && !sync.set_wake_port(port_state)
     {
         return Ok(Convert::boolean(heap, false));
@@ -431,8 +422,7 @@ fn thread_start<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
             bail!(heap, state, VmError::ThreadAlreadyStarted);
         }
         let id = object.get(heap).tid();
-        let sync = vm.create_registered_task(heap, id, ExecState::Runnable);
-        sync.set_thread_object(object.get(heap));
+        let sync = vm.create_registered_task(heap, object.get(heap), ExecState::Runnable);
         let runtime = current_runtime(heap, state);
         let os_name = object
             .get(heap)
@@ -450,6 +440,7 @@ fn thread_start<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
                 drop(handle);
             }
             Err(_) => {
+                object.get(heap).clear_sync_ptr();
                 object.get(heap).set_lifecycle(ThreadLifecycle::New);
                 vm.remove_unmounted(id);
                 bail!(heap, state, VmError::InvalidOperandType);
@@ -541,7 +532,7 @@ fn thread_join<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResul
         if lifecycle == ThreadLifecycle::New {
             return Ok(vm.known().undefined.get(heap).erase());
         }
-        if let Some(target_sync) = vm.sync_for(object.get(heap).tid())
+        if let Some(target_sync) = object.get(heap).sync_arc(heap)
             && !target_sync.is_finished()
         {
             let mut wait = JoinWait(target_sync);
@@ -577,9 +568,7 @@ fn thread_join<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResul
 }
 
 fn thread_monitor<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResult<Value<'h>> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+    let HostCtx { heap, state, .. } = ctx;
     state.handle_scope(|scope| {
         let Some(target) = scope.cast::<ThreadObject>(heap, call.receiver.get(heap)) else {
             bail!(heap, state, VmError::InvalidOperandType);
@@ -587,14 +576,15 @@ fn thread_monitor<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmRe
         if target.get(heap).lifecycle() == ThreadLifecycle::New {
             bail!(heap, state, VmError::InvalidOperandType);
         }
-        let sym = heap.alloc_handle(&scope, SymbolInit::<Rooted<'_>> { description: None });
+        let sym = heap.alloc_handle(&scope, AtomInit::<Rooted<'_>>::unique());
         let reference = sym.erase();
         state.mailbox_record_mark(reference.get(heap));
 
         let watcher_sync = state.sync_arc();
         let entry = MonitorEntry::new(&watcher_sync, reference.get(heap));
-        let registered = vm
-            .sync_for(target.get(heap).tid())
+        let registered = target
+            .get(heap)
+            .sync(heap)
             .is_some_and(|target_sync| target_sync.try_add_monitor(entry));
         if !registered {
             let lifecycle = target.get(heap).lifecycle();
@@ -607,15 +597,13 @@ fn thread_monitor<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmRe
 }
 
 fn thread_demonitor<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+    let HostCtx { heap, state, .. } = ctx;
     let Some(target) = call.receiver.get(heap).cast::<ThreadObject>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
     let reference = args.get(heap, 0);
-    let removed = vm
-        .sync_for(target.tid())
+    let removed = target
+        .sync(heap)
         .is_some_and(|sync| sync.remove_monitor(heap, reference));
     if !removed {
         state.mailbox_flush_down(heap, reference);
@@ -653,29 +641,23 @@ fn thread_result<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmRes
 }
 
 fn thread_is_alive<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResult<Value<'h>> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+    let HostCtx { heap, state, .. } = ctx;
     let Some(object) = call.receiver.get(heap).cast::<ThreadObject>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
-    let alive = vm
-        .sync_for(object.tid())
-        .is_some_and(|sync| !sync.is_finished());
+    let alive = object.sync(heap).is_some_and(|sync| !sync.is_finished());
     Ok(Convert::boolean(heap, alive))
 }
 
 fn thread_is_ready<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResult<Value<'h>> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+    let HostCtx { heap, state, .. } = ctx;
     let Some(object) = call.receiver.get(heap).cast::<ThreadObject>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
-    let ready = match vm.sync_for(object.tid()) {
-        Some(sync) => sync.is_runnable(),
-        None => object.as_ref().lifecycle() == ThreadLifecycle::New,
-    };
+    let ready = object.sync(heap).map_or_else(
+        || object.as_ref().lifecycle() == ThreadLifecycle::New,
+        SyncState::is_runnable,
+    );
     Ok(Convert::boolean(heap, ready))
 }
 
@@ -740,8 +722,12 @@ fn thread_mount<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
         if target.get(heap).lifecycle() == ThreadLifecycle::New {
             let _ = start_virtual_task(vm, heap, state, target);
         }
-        let tid = target.get(heap).tid();
-        let target_state = match vm.try_mount_for_run(tid) {
+        let target_state = match target
+            .get(heap)
+            .sync_arc(heap)
+            .ok_or(MountOutcome::Busy)
+            .and_then(|sync| sync.try_mount_for_run())
+        {
             Ok(mounted) => mounted,
             Err(outcome) => {
                 let outcome = if outcome == MountOutcome::Busy
@@ -812,15 +798,11 @@ fn thread_mount<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResu
 }
 
 fn thread_cancel<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmResult<Value<'h>> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+    let HostCtx { heap, state, .. } = ctx;
     let Some(object) = call.receiver.get(heap).cast::<ThreadObject>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
-    let woke = vm
-        .sync_for(object.tid())
-        .is_some_and(|sync| sync.cancel(true));
+    let woke = object.sync_arc(heap).is_some_and(|sync| sync.cancel(true));
     Ok(Convert::boolean(heap, woke))
 }
 
@@ -829,15 +811,13 @@ fn thread_is_cancelled<'h>(
     call: CallInfo<'_>,
     _args: Args,
 ) -> VmResult<Value<'h>> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+    let HostCtx { heap, state, .. } = ctx;
     let Some(object) = call.receiver.get(heap).cast::<ThreadObject>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
-    let cancelled = vm.sync_for(object.tid()).map_or_else(
+    let cancelled = object.sync(heap).map_or_else(
         || object.as_ref().lifecycle() == ThreadLifecycle::Cancelled,
-        |s| s.is_cancelled(),
+        SyncState::is_cancelled,
     );
     Ok(Convert::boolean(heap, cancelled))
 }
@@ -1077,39 +1057,30 @@ fn close_wake_port_state(vm: &VM, heap: &mut Heap, port: &WakePortState) {
     }
 }
 
-fn resolve_wake_port(
-    vm: &VM,
-    heap: &mut Heap,
-    state: &ThreadState,
-    call: CallInfo<'_>,
-) -> VmResult<Option<Arc<WakePortState>>> {
-    let Some(port_obj) = call.receiver.get(heap).cast::<WakePortObject>(heap) else {
-        bail!(heap, state, VmError::InvalidOperandType);
-    };
-    Ok(port_obj.slot().and_then(|slot| vm.wake_ports().get(slot)))
-}
-
 fn wake_port_new<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, _args: Args) -> VmResult<Value<'h>> {
     let HostCtx { vm, heap, .. } = ctx;
     for dead in vm.wake_ports().take_reaped() {
         close_wake_port_state(vm, heap, &dead);
     }
-    let (slot, _) = vm.wake_ports().create();
-    let port = heap.alloc(WakePortObjectInit { slot });
-    vm.wake_ports().bind_owner(slot, port);
+    let state = WakePortState::new();
+    let port = heap.alloc(WakePortObjectInit {
+        state: Arc::as_ptr(&state),
+    });
+    vm.wake_ports().register(state, port);
     Ok(port.erase())
 }
 
 fn wake_port_push<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
-    let port = resolve_wake_port(vm, heap, state, call)?;
+    let HostCtx { heap, state, .. } = ctx;
+    let Some(port_obj) = call.receiver.get(heap).cast::<WakePortObject>(heap) else {
+        bail!(heap, state, VmError::InvalidOperandType);
+    };
     let Some(target) = args.get(heap, 0).cast::<ThreadObject>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
-    let pushed = port
-        .zip(vm.sync_for(target.tid()))
+    let pushed = port_obj
+        .state(heap)
+        .zip(target.sync_arc(heap))
         .is_some_and(|(port, sync)| port.push_sync(sync));
     Ok(Convert::boolean(heap, pushed))
 }
@@ -1119,10 +1090,11 @@ fn wake_port_try_take<'h>(
     call: CallInfo<'_>,
     _args: Args,
 ) -> VmResult<Value<'h>> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
-    if let Some(port) = resolve_wake_port(vm, heap, state, call)? {
+    let HostCtx { heap, state, .. } = ctx;
+    let Some(port_obj) = call.receiver.get(heap).cast::<WakePortObject>(heap) else {
+        bail!(heap, state, VmError::InvalidOperandType);
+    };
+    if let Some(port) = port_obj.state(heap) {
         while let Some(sync) = port.try_take() {
             if let Some(thread) = sync.thread_object(heap) {
                 return Ok(thread.erase());
@@ -1137,7 +1109,10 @@ fn wake_port_take<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmRes
         vm, heap, state, ..
     } = ctx;
     let timeout = parse_optional_duration(vm, heap, state, args, 0)?;
-    let Some(port) = resolve_wake_port(vm, heap, state, call)? else {
+    let Some(port_obj) = call.receiver.get(heap).cast::<WakePortObject>(heap) else {
+        bail!(heap, state, VmError::InvalidOperandType);
+    };
+    let Some(port) = port_obj.state_arc(heap) else {
         return Ok(heap.known().null.get(heap).erase());
     };
     let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
@@ -1169,14 +1144,16 @@ fn wake_port_set_wake_fd<'h>(
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let port = resolve_wake_port(vm, heap, state, call)?;
+    let Some(port_obj) = call.receiver.get(heap).cast::<WakePortObject>(heap) else {
+        bail!(heap, state, VmError::InvalidOperandType);
+    };
     let Some(poller_fd) = number_to_i64(args.get(heap, 0), heap) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
     let Some(wake_fd) = number_to_i64(args.get(heap, 1), heap) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
-    if let Some(port) = port {
+    if let Some(port) = port_obj.state(heap) {
         port.set_wake_fd(poller_fd as i32, wake_fd as i32);
     }
     Ok(vm.known().undefined.get(heap).erase())
@@ -1190,7 +1167,10 @@ fn wake_port_clear_wake_fd<'h>(
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    if let Some(port) = resolve_wake_port(vm, heap, state, call)? {
+    let Some(port_obj) = call.receiver.get(heap).cast::<WakePortObject>(heap) else {
+        bail!(heap, state, VmError::InvalidOperandType);
+    };
+    if let Some(port) = port_obj.state(heap) {
         port.clear_wake_fd();
     }
     Ok(vm.known().undefined.get(heap).erase())
@@ -1201,10 +1181,11 @@ fn wake_port_is_closed<'h>(
     call: CallInfo<'_>,
     _args: Args,
 ) -> VmResult<Value<'h>> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
-    let closed = resolve_wake_port(vm, heap, state, call)?.is_none_or(|port| port.is_closed());
+    let HostCtx { heap, state, .. } = ctx;
+    let Some(port_obj) = call.receiver.get(heap).cast::<WakePortObject>(heap) else {
+        bail!(heap, state, VmError::InvalidOperandType);
+    };
+    let closed = port_obj.state(heap).is_none_or(WakePortState::is_closed);
     Ok(Convert::boolean(heap, closed))
 }
 
@@ -1215,8 +1196,8 @@ fn wake_port_close<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmR
     let Some(port_obj) = call.receiver.get(heap).cast::<WakePortObject>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
-    if let Some(slot) = port_obj.take_slot()
-        && let Some(port) = vm.wake_ports().remove(slot)
+    if let Some(ptr) = port_obj.take_state_ptr()
+        && let Some(port) = vm.wake_ports().remove_and_retire(ptr)
     {
         close_wake_port_state(vm, heap, &port);
     }
@@ -1224,9 +1205,7 @@ fn wake_port_close<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, _args: Args) -> VmR
 }
 
 fn thread_send<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+    let HostCtx { heap, state, .. } = ctx;
     let Some(target) = call.receiver.get(heap).cast::<ThreadObject>(heap) else {
         bail!(heap, state, VmError::InvalidOperandType);
     };
@@ -1234,14 +1213,18 @@ fn thread_send<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult
     if value.raw().is_weak_ptr() {
         bail!(heap, state, VmError::InvalidOperandType);
     }
-    let tid = target.tid();
     if Cloner::is_by_ref(heap, value) {
         // Safety: `Smi` and `MapKind::BY_REF` values are safe to share by reference.
-        let delivered = unsafe { vm.send_moved(tid, value) };
+        let delivered = target
+            .sync(heap)
+            .is_some_and(|sync| unsafe { Mailbox::send_moved_to_sync(sync, value) });
         return Ok(Convert::boolean(heap, delivered));
     }
+    let Some(sync) = target.sync_arc(heap) else {
+        return Ok(Convert::boolean(heap, false));
+    };
     let value = args.get_handle(heap, 0);
-    match state.handle_scope(|scope| vm.send(heap, scope, tid, value)) {
+    match state.handle_scope(|scope| Mailbox::send_to_sync(heap, scope, &sync, value)) {
         Ok(delivered) => Ok(Convert::boolean(heap, delivered)),
         Err(CloneError) => bail!(heap, state, VmError::NotTransferable),
     }
@@ -1360,9 +1343,7 @@ pub fn thread_mailbox_wait_deadline<'h>(
 
 fn thread_make_ref<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, _args: Args) -> VmResult<Value<'h>> {
     let HostCtx { heap, state, .. } = ctx;
-    let value = heap
-        .alloc(SymbolInit::<Rooted<'_>> { description: None })
-        .erase();
+    let value = heap.alloc(AtomInit::<Rooted<'_>>::unique()).erase();
     state.mailbox_record_mark(value);
     Ok(value)
 }

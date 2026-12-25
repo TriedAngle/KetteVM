@@ -176,8 +176,10 @@ pub fn restart_to_string<'a>(
         };
         let name_val = restart.name.get(heap);
         let report_val = scope.handle(restart.report.get(heap));
-        let name_str = if let Some(atom) = name_val.cast::<Atom>(heap) {
-            format!(":{}", atom.name(heap).to_rust_string(heap))
+        let name_str = if let Some(atom) = name_val.cast::<Atom>(heap)
+            && let Some(name) = atom.name(heap)
+        {
+            format!(":{}", name.to_rust_string(heap))
         } else {
             "<unnamed>".to_string()
         };
@@ -224,7 +226,9 @@ fn lookup_restart(
 ) -> Result<Option<ActiveRestart>> {
     let restarts = Conditions::collect_restarts(heap, state);
     if let Some(atom) = target.get(heap).cast::<Atom>(heap) {
-        let id = atom.id();
+        let Some(id) = atom.id() else {
+            return Ok(None);
+        };
         for restart in restarts {
             if restart_matches(vm, heap, state, restart, Some(id), condition)? {
                 return Ok(Some(restart));
@@ -275,7 +279,7 @@ fn restart_matches(
         if let Some(expected) = name_id
             && name_val
                 .cast::<Atom>(heap)
-                .is_none_or(|a| a.id() != expected)
+                .is_none_or(|a| a.id() != Some(expected))
         {
             return Ok(false);
         }
@@ -354,11 +358,15 @@ fn materialize_restart<'h>(
 }
 
 fn restart_label(heap: &Heap, value: Value<'_>) -> String {
-    if let Some(atom) = value.cast::<Atom>(heap) {
-        format!(":{}", atom.name(heap).to_rust_string(heap))
+    if let Some(atom) = value.cast::<Atom>(heap)
+        && let Some(name) = atom.name(heap)
+    {
+        format!(":{}", name.to_rust_string(heap))
     } else if let Some(restart) = value.cast::<RestartObject>(heap) {
-        if let Some(atom) = restart.name.get(heap).cast::<Atom>(heap) {
-            format!(":{}", atom.name(heap).to_rust_string(heap))
+        if let Some(atom) = restart.name.get(heap).cast::<Atom>(heap)
+            && let Some(name) = atom.name(heap)
+        {
+            format!(":{}", name.to_rust_string(heap))
         } else {
             "<restart>".to_string()
         }

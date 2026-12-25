@@ -1,4 +1,4 @@
-use crate::{Float, Heap, Smi, StringRef, Value, WellKnown};
+use crate::{Float, Heap, Smi, StringRef, Tuple, Value, WellKnown};
 
 pub struct Compare;
 
@@ -57,6 +57,17 @@ impl Compare {
         }
         if let (Some(sx), Some(sy)) = (StringRef::try_from(heap, x), StringRef::try_from(heap, y)) {
             return sx.content_eq(heap, sy);
+        }
+        if let (Some(tx), Some(ty)) = (x.cast::<Tuple>(heap), y.cast::<Tuple>(heap)) {
+            if tx.len() != ty.len() {
+                return false;
+            }
+            for i in 0..tx.len() {
+                if !Self::strict_equal(heap, tx.at(heap, i), ty.at(heap, i)) {
+                    return false;
+                }
+            }
+            return true;
         }
         false
     }

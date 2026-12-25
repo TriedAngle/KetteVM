@@ -1,7 +1,8 @@
 use crate::{
     Alloc, Atom, Dynamic, EdgeVisitable, GcInit, GcSlot, Handle, HandleScope, Header, Heap,
-    HeapRef, HoleArrayInit, InlineArray, Map, MapInit, MapKind, Name, NumberDictionary, Object,
-    RefMode, SlotFlags, SlotName, Smi, StringRef, Value, Visitor, gc_object,
+    HeapRef, HoleArrayInit, IdentityHash, InlineArray, Map, MapInit, MapKind, Name,
+    NumberDictionary, Object, RefMode, SlotFlags, SlotName, Smi, StringRef, Symbol, Value, Visitor,
+    gc_object,
 };
 use core::alloc::Layout;
 
@@ -121,7 +122,10 @@ impl NameDictionary {
             return Self::mix(hash as u64);
         }
         if let Some(atom) = word.cast::<Atom>(heap) {
-            return Self::mix(atom.name(heap).hash(heap) as u64);
+            return Self::mix(atom.get_or_create_identity_hash(heap) as u64);
+        }
+        if let Some(symbol) = word.cast::<Symbol>(heap) {
+            return Self::mix(symbol.get_or_create_identity_hash(heap) as u64);
         }
         0
     }

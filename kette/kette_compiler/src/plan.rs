@@ -321,6 +321,11 @@ impl<'a> Planner<'a> {
                     self.expr(element, frame);
                 }
             }
+            Expr::Tuple(tuple) => {
+                for element in tuple.elements() {
+                    self.expr(element, frame);
+                }
+            }
             Expr::BitString(bits) => {
                 for segment in bits.segments() {
                     if let Some(value) = segment.value() {

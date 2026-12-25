@@ -106,6 +106,11 @@ impl Validator {
                     self.expr(element);
                 }
             }
+            Expr::Tuple(tuple) => {
+                for element in tuple.elements() {
+                    self.expr(element);
+                }
+            }
             Expr::BitString(bits) => {
                 for segment in bits.segments() {
                     if let Some(value) = segment.value() {

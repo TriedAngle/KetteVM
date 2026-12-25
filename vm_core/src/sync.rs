@@ -333,7 +333,8 @@ impl SyncState {
         }
     }
 
-    pub fn set_thread_object(&self, thread: HeapRef<'_, ThreadObject>) {
+    pub fn set_thread_object(self: &Arc<Self>, thread: HeapRef<'_, ThreadObject>) {
+        thread.set_sync_ptr(self);
         self.thread_object
             .as_raw()
             .store_atomic(thread.raw().to_bits(), Ordering::Release);
@@ -857,104 +858,73 @@ impl WakePortState {
 
 struct WakePortEntry {
     state: Arc<WakePortState>,
-    owner: Option<GcSlot<MaybeWeak<WakePortObject>>>,
+    owner: GcSlot<MaybeWeak<WakePortObject>>,
 }
 
 // Safety: `owner` is visited on every STW GC and only accessed atomically.
 unsafe impl Send for WakePortEntry {}
 
-#[derive(Default)]
-struct WakePortTable {
-    slots: Vec<Option<WakePortEntry>>,
-    free: Vec<usize>,
-}
-
-/// Slot registry for live `WakePortObject`s; weak owner slots allow GC auto-reaping.
+/// Registry of live `WakePortObject`s; weak owner slots allow GC auto-reaping.
 #[derive(Default)]
 pub struct WakePortRegistry {
-    table: Mutex<WakePortTable>,
+    entries: Mutex<Vec<WakePortEntry>>,
+    retired: Mutex<Vec<Arc<WakePortState>>>,
 }
 
 impl WakePortRegistry {
-    pub fn create(&self) -> (usize, Arc<WakePortState>) {
-        let port = WakePortState::new();
-        let entry = WakePortEntry {
-            state: Arc::clone(&port),
-            owner: None,
-        };
-        let mut table = self.table.lock().unwrap();
-        let slot = if let Some(slot) = table.free.pop() {
-            table.slots[slot] = Some(entry);
-            slot
-        } else {
-            let slot = table.slots.len();
-            table.slots.push(Some(entry));
-            slot
-        };
-        (slot, port)
-    }
-
-    pub fn bind_owner(&self, slot: usize, owner: HeapRef<'_, WakePortObject>) {
-        let mut table = self.table.lock().unwrap();
-        if let Some(Some(entry)) = table.slots.get_mut(slot) {
-            let weak = RawValue::from_bits(owner.raw().to_bits() | WEAK_PTR);
-            // Safety: visited by `WakePortRegistry::visit_edges` during STW GC.
-            entry.owner = Some(unsafe { GcSlot::from_raw(weak) });
-        }
-    }
-
-    pub fn get(&self, slot: usize) -> Option<Arc<WakePortState>> {
-        self.table
+    pub fn register(&self, state: Arc<WakePortState>, owner: HeapRef<'_, WakePortObject>) {
+        let weak = RawValue::from_bits(owner.raw().to_bits() | WEAK_PTR);
+        // Safety: visited by `WakePortRegistry::visit_edges` during STW GC.
+        let owner = unsafe { GcSlot::from_raw(weak) };
+        self.entries
             .lock()
             .unwrap()
-            .slots
-            .get(slot)
-            .and_then(|entry| entry.as_ref().map(|e| Arc::clone(&e.state)))
+            .push(WakePortEntry { state, owner });
     }
 
-    pub fn remove(&self, slot: usize) -> Option<Arc<WakePortState>> {
-        let mut table = self.table.lock().unwrap();
-        let entry = table.slots.get_mut(slot)?.take()?;
-        table.free.push(slot);
-        Some(entry.state)
+    pub fn remove_and_retire(&self, ptr: *const WakePortState) -> Option<Arc<WakePortState>> {
+        let state = {
+            let mut entries = self.entries.lock().unwrap();
+            let pos = entries
+                .iter()
+                .position(|entry| Arc::as_ptr(&entry.state) == ptr)?;
+            entries.swap_remove(pos).state
+        };
+        self.retired.lock().unwrap().push(Arc::clone(&state));
+        Some(state)
     }
 
     pub fn take_reaped(&self) -> Vec<Arc<WakePortState>> {
-        let mut table = self.table.lock().unwrap();
+        let mut entries = self.entries.lock().unwrap();
         let mut dead = Vec::new();
-        for slot in 0..table.slots.len() {
-            let cleared = table.slots[slot]
-                .as_ref()
-                .and_then(|e| e.owner.as_ref())
-                .is_some_and(GcSlot::is_cleared);
-            if cleared && let Some(entry) = table.slots[slot].take() {
-                table.free.push(slot);
-                dead.push(entry.state);
+        let mut i = 0;
+        while i < entries.len() {
+            if entries[i].owner.is_cleared() {
+                dead.push(entries.swap_remove(i).state);
+            } else {
+                i += 1;
             }
         }
         dead
     }
 
     pub fn close_all(&self) {
-        let ports: Vec<Arc<WakePortState>> = {
-            let table = self.table.lock().unwrap();
-            table
-                .slots
-                .iter()
-                .filter_map(|entry| entry.as_ref().map(|e| Arc::clone(&e.state)))
-                .collect()
-        };
+        let ports: Vec<Arc<WakePortState>> = self
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|entry| Arc::clone(&entry.state))
+            .collect();
         for port in ports {
             let _ = port.close_and_take_attached();
         }
     }
 
     pub fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        let table = self.table.lock().unwrap();
-        for entry in table.slots.iter().flatten() {
-            if let Some(owner) = &entry.owner {
-                visitor.visit(owner.as_raw());
-            }
+        self.retired.lock().unwrap().clear();
+        for entry in self.entries.lock().unwrap().iter() {
+            visitor.visit(entry.owner.as_raw());
         }
     }
 }

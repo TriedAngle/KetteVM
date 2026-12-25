@@ -13,8 +13,8 @@ let Counter = {
     actor*: ActorTraits
     total: 0
     onMessage: match |msg| {
-        [:add, n] => self.total = self.total + n
-        [:sub, n] => self.total = self.total - n
+        (:add, n) => self.total = self.total + n
+        (:sub, n) => self.total = self.total - n
     }
     onCall: match |req| {
         :get => self.total
@@ -25,16 +25,16 @@ let Counter = {
 // Spawn Counter under a Supervisor so crashes are isolated and restarted automatically.
 let sup = Supervisor.start(pool)
 let counter = sup.spawn(Counter)
-counter.send([:add, 10])
-counter.send([:add, 5])
-counter.send([:sub, 3])
+counter.send((:add, 10))
+counter.send((:add, 5))
+counter.send((:sub, 3))
 print("before crash: " + counter.call(:get))
 
 // Uncaught actor errors propagate to call(), while Supervisor spawns a fresh Counter.
 try counter.call(:crash) catch { err => print("caught: " + err) }
 
 let fresh = sup.awaitRestart(counter)
-fresh.send([:add, 42])
+fresh.send((:add, 42))
 print("after restart: " + fresh.call(:get) + " (restarts: " + sup.restarts(fresh) + ")")
 
 // One-shot virtual-thread tasks that return their result via await().

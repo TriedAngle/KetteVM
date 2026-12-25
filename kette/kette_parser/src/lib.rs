@@ -625,13 +625,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Ok(self.finish())
             }
-            LParen => {
-                self.start(Paren);
-                self.bump();
-                self.parse_expression()?;
-                self.expect(RParen)?;
-                Ok(self.finish())
-            }
+            LParen => self.parse_paren_or_tuple(),
             LBrace => self.parse_object(),
             LBracket => self.parse_array(),
             LtLt => self.parse_bit_string(),
@@ -880,7 +874,9 @@ impl<'a> Parser<'a> {
             }
             Ident => {
                 let next = self.peek2().0;
-                if !next.after_newline && matches!(next.kind, Ident | LBrace | LBracket | LtLt) {
+                if !next.after_newline
+                    && matches!(next.kind, Ident | LBrace | LBracket | LParen | LtLt)
+                {
                     self.start(PatternType);
                     self.bump();
                     match next.kind {
@@ -889,6 +885,9 @@ impl<'a> Parser<'a> {
                         }
                         LBracket => {
                             self.parse_array_pattern()?;
+                        }
+                        LParen => {
+                            self.parse_paren_or_tuple_pattern()?;
                         }
                         LtLt => {
                             self.parse_bit_string_pattern()?;
@@ -927,6 +926,7 @@ impl<'a> Parser<'a> {
             }
             LBrace => self.parse_object_pattern()?,
             LBracket => self.parse_array_pattern()?,
+            LParen => self.parse_paren_or_tuple_pattern()?,
             LtLt => self.parse_bit_string_pattern()?,
             Colon
                 if (self.peek2().0.kind.is_name() || self.peek2().0.kind == String)
@@ -1004,6 +1004,60 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(RBrace)?;
+        Ok(self.finish())
+    }
+
+    fn parse_paren_or_tuple(&mut self) -> Result<NodeId, ()> {
+        self.flush_trivia();
+        let checkpoint = self.builder.checkpoint();
+        self.bump();
+        if self.peek().kind == RParen {
+            self.builder.start_node_at(checkpoint, Tuple);
+            self.bump();
+            return Ok(self.finish());
+        }
+        self.parse_expression()?;
+        if self.peek().kind == Comma {
+            self.builder.start_node_at(checkpoint, Tuple);
+            while self.peek().kind == Comma {
+                self.bump();
+                if self.peek().kind == RParen {
+                    break;
+                }
+                self.parse_expression()?;
+            }
+            self.expect(RParen)?;
+            return Ok(self.finish());
+        }
+        self.builder.start_node_at(checkpoint, Paren);
+        self.expect(RParen)?;
+        Ok(self.finish())
+    }
+
+    fn parse_paren_or_tuple_pattern(&mut self) -> Result<NodeId, ()> {
+        self.flush_trivia();
+        let checkpoint = self.builder.checkpoint();
+        self.bump();
+        if self.peek().kind == RParen {
+            self.builder.start_node_at(checkpoint, PatternTuple);
+            self.bump();
+            return Ok(self.finish());
+        }
+        self.parse_pattern()?;
+        if self.peek().kind == Comma {
+            self.builder.start_node_at(checkpoint, PatternTuple);
+            while self.peek().kind == Comma {
+                self.bump();
+                if self.peek().kind == RParen {
+                    break;
+                }
+                self.parse_pattern()?;
+            }
+            self.expect(RParen)?;
+            return Ok(self.finish());
+        }
+        self.builder.start_node_at(checkpoint, PatternParen);
+        self.expect(RParen)?;
         Ok(self.finish())
     }
 

@@ -150,6 +150,9 @@ pub enum SyntaxKind {
     BitStringSegment,
     PatternBitString,
     PatternBitStringSegment,
+    Tuple,
+    PatternTuple,
+    PatternParen,
 }
 
 impl SyntaxKind {
@@ -299,6 +302,9 @@ impl SyntaxKind {
         Self::BitStringSegment,
         Self::PatternBitString,
         Self::PatternBitStringSegment,
+        Self::Tuple,
+        Self::PatternTuple,
+        Self::PatternParen,
     ];
 }
 

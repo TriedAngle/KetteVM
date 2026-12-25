@@ -132,7 +132,7 @@ fn virtual_mailbox_after_and_sleep_do_not_pin_single_carrier() {
         while i < 5 {
             sleepers.push(pool.spawn({
                 receive {
-                    [:never] => 0
+                    (:never,) => 0
                     after 120.ms => 1
                 }
             }))
@@ -177,7 +177,7 @@ fn monitor_and_join_semantics_on_normal_exception_and_dead_threads() {
         })
         let r1 = t1.monitor()
         let ok1 = receive {
-            [:down, ^r1, who, :normal] if who == t1 => 1
+            (:down, ^r1, who, :normal) if who == t1 => 1
             after 1.s => 0
         }
         score = score + ok1
@@ -190,7 +190,7 @@ fn monitor_and_join_semantics_on_normal_exception_and_dead_threads() {
         })
         let r2 = t2.monitor()
         let ok2 = receive {
-            [:down, ^r2, who, [:exception, msg]] if who == t2 and msg == "boom" => 1
+            (:down, ^r2, who, (:exception, msg)) if who == t2 and msg == "boom" => 1
             after 1.s => 0
         }
         score = score + ok2
@@ -204,7 +204,7 @@ fn monitor_and_join_semantics_on_normal_exception_and_dead_threads() {
         // 3. Monitoring an already-terminated thread immediately sends :down
         let r3 = t1.monitor()
         let ok3 = receive {
-            [:down, ^r3, who, :normal] if who == t1 => 1
+            (:down, ^r3, who, :normal) if who == t1 => 1
             after 1.s => 0
         }
         score = score + ok3
@@ -215,7 +215,7 @@ fn monitor_and_join_semantics_on_normal_exception_and_dead_threads() {
         t4.demonitor(r4)
         t4.join()
         let ok4 = receive {
-            [:down, ^r4, _, _] => 0
+            (:down, ^r4, _, _) => 0
             after 20.ms => 1
         }
         score = score + ok4
@@ -240,7 +240,7 @@ fn wake_port_close_cancels_parked_virtual_threads_and_notifies_monitors() {
         lock.lock()
 
         let t_recv = pool.spawn({
-            receive { [:never] => 0 }
+            receive { (:never,) => 0 }
         })
         let t_lock = pool.spawn({
             lock.lock()
@@ -259,15 +259,15 @@ fn wake_port_close_cancels_parked_virtual_threads_and_notifies_monitors() {
         lock.unlock()
 
         let ok_recv = receive {
-            [:down, ^r_recv, _, :cancelled] => 1
+            (:down, ^r_recv, _, :cancelled) => 1
             after 1.s => 0
         }
         let ok_lock = receive {
-            [:down, ^r_lock, _, :cancelled] => 1
+            (:down, ^r_lock, _, :cancelled) => 1
             after 1.s => 0
         }
         let ok_sleep = receive {
-            [:down, ^r_sleep, _, :cancelled] => 1
+            (:down, ^r_sleep, _, :cancelled) => 1
             after 1.s => 0
         }
 
@@ -376,7 +376,7 @@ fn multiple_custom_schedulers_and_raw_threads_interoperate() {
 
         let echo = Thread.newVirtual("echo", {
             receive {
-                [:ping, ref, from, val] => from.send([:pong, ref, val * 2])
+                (:ping, ref, from, val) => from.send((:pong, ref, val * 2))
             }
         }, custom_port)
         echo.start()
@@ -386,9 +386,9 @@ fn multiple_custom_schedulers_and_raw_threads_interoperate() {
         let caller = pool_a.spawn({
             let me = Thread.current()
             let ref = echo.monitor()
-            echo.send([:ping, ref, me, 21])
+            echo.send((:ping, ref, me, 21))
             reply = receive {
-                [:pong, ^ref, v] => v
+                (:pong, ^ref, v) => v
                 after 1.s => -1
             }
         })
@@ -462,7 +462,7 @@ fn raw_platform_threads_without_any_scheduler() {
         let ref = worker.monitor()
 
         let down_ok = receive {
-            [:down, ^ref, who, [:exception, msg]] if who == worker and msg == "platform-boom" => 1
+            (:down, ^ref, who, (:exception, msg)) if who == worker and msg == "platform-boom" => 1
             after 1.s => 0
         }
         score = score + down_ok
@@ -475,11 +475,11 @@ fn raw_platform_threads_without_any_scheduler() {
         score = score + j1 + j2
 
         let timed = receive {
-            [:never] => 0
+            (:never,) => 0
             after 500.us => 1
         }
         let poll_zero = receive {
-            [:never] => 0
+            (:never,) => 0
             after 0 => 1
         }
         score = score + timed + poll_zero
@@ -553,11 +553,11 @@ fn cooperative_cancel_unblocks_parked_virtual_thread_with_cleanup() {
         sleeper.join()
 
         let w_down = receive {
-            [:down, ^w_ref, _, :cancelled] => 100
+            (:down, ^w_ref, _, :cancelled) => 100
             after 1.s => 0
         }
         let s_down = receive {
-            [:down, ^s_ref, _, :cancelled] => 1000
+            (:down, ^s_ref, _, :cancelled) => 1000
             after 1.s => 0
         }
 
@@ -586,10 +586,10 @@ fn call_wrapper_reply_alias_and_demonitor_auto_flush() {
 
         // 2. Normal RPC + selective receive preserving unrelated notices + one-shot reply
         let me = Thread.current()
-        me.send([:keep, 7])
+        me.send((:keep, 7))
         let echo = pool.spawn({
             receive {
-                [:call, from, n] => {
+                (:call, from, n) => {
                     from.send(n * 2)
                     // Second send on one-shot alias must be dropped silently.
                     from.send(999)
@@ -598,12 +598,12 @@ fn call_wrapper_reply_alias_and_demonitor_auto_flush() {
         })
         if echo.call(21) == 42 { score = score + 10 }
         echo.join()
-        let kept = receive { [:keep, v] => v }
+        let kept = receive { (:keep, v) => v }
         if kept == 7 and Thread.mailboxLen() == 0 { score = score + 100 }
 
         // 3. Peer crash during call() rethrows the peer's exception with zero leaked messages
         let crasher = pool.spawn({
-            receive { [:call, _, _] => signal "rpc-boom" }
+            receive { (:call, _, _) => signal "rpc-boom" }
         })
         try crasher.call(:go) catch {
             "rpc-boom" => score = score + 1000
@@ -615,7 +615,7 @@ fn call_wrapper_reply_alias_and_demonitor_auto_flush() {
         let late_sent = AtomicI64.new(0)
         let slow = pool.spawn({
             receive {
-                [:call, from, _] => {
+                (:call, from, _) => {
                     Thread.sleep(60.ms)
                     let delivered = from.send(:tooLate)
                     late_sent.store(if delivered { 1 } else { 2 })
@@ -700,13 +700,13 @@ fn futex_wake_one_skips_stale_waiter_and_edge_cases() {
         let big_sleep = pool.spawn({ Thread.sleep(100000000000000000000.s) })
         let big_recv = pool.spawn({
             receive {
-                [:ok] => 1
+                (:ok,) => 1
                 after 1000000000000000000000000000000 => 0
             }
         })
         Thread.sleep(15.ms)
         big_sleep.cancel()
-        big_recv.send([:ok])
+        big_recv.send((:ok,))
         big_sleep.join()
         big_recv.join()
         score = score + 10
@@ -735,12 +735,12 @@ fn futex_wake_one_skips_stale_waiter_and_edge_cases() {
         }
 
         // 5. Invalid timeout in thread.call() throws before registering a monitor.
-        let idle = pool.spawn({ receive { [:stop] => 0 } })
+        let idle = pool.spawn({ receive { (:stop,) => 0 } })
         let bad_threw = 0
         try idle.call(:hi, -5) catch {
             _ => bad_threw = 1
         }
-        idle.send([:stop])
+        idle.send((:stop,))
         idle.join()
         if bad_threw == 1 and Thread.mailboxLen() == 0 {
             score = score + 10000
@@ -773,13 +773,13 @@ fn actor_traits_supervisor_and_task() {
             total: 0
             ticks: 0
             onMessage: match |msg| {
-                [:add, n] => { self.total = self.total + n }
+                (:add, n) => { self.total = self.total + n }
                 _ => null
             }
             onCall: match |req| {
-                :state => [self.total, self.ticks]
+                :state => (self.total, self.ticks)
                 :crash => signal "boom"
-                _ => signal ([:unknown, req])
+                _ => signal (:unknown, req)
             }
             onIdle: {
                 self.ticks = self.ticks + 1
@@ -792,12 +792,12 @@ fn actor_traits_supervisor_and_task() {
         }
 
         let actor = Ticker.spawn(pool)
-        actor.send([:add, 7])
-        actor.send([:add, 5])
+        actor.send((:add, 7))
+        actor.send((:add, 5))
         Thread.sleep(20.ms)
         let st = actor.call(:state)
         let stopRes = actor.stop()
-        if st[0] == 12 and st[1] >= 1 and stopRes == :ok and stopped.load() == 1 and !actor.isAlive() {
+        if st.0 == 12 and st.1 >= 1 and stopRes == :ok and stopped.load() == 1 and !actor.isAlive() {
             score = score + 1
         }
 
@@ -809,11 +809,11 @@ fn actor_traits_supervisor_and_task() {
             "boom" => caught = 1
         }
         let w2 = sup.awaitRestart(w1, 1.s)
-        w2.send([:add, 99])
+        w2.send((:add, 99))
         let w2_state = w2.call(:state)
         let restarts = sup.restarts(w2)
         sup.stop()
-        if caught == 1 and w2 != w1 and w2_state[0] == 99 and restarts == 1 and !w2.isAlive() {
+        if caught == 1 and w2 != w1 and w2_state.0 == 99 and restarts == 1 and !w2.isAlive() {
             score = score + 10
         }
 
@@ -849,4 +849,96 @@ fn actor_traits_supervisor_and_task() {
         "#,
     );
     assert_eq!(result, 111);
+}
+
+#[test]
+fn tuples_immutability_equality_patterns_and_by_ref_messaging() {
+    let result = eval_kette_i64(
+        r#"
+        use std.collections.hash_map { HashMap }
+        use std.collections.pool { ThreadPool }
+        use std.threads { Thread }
+
+        let score = 0
+
+        // 1. Grouping vs 0/1/2-tuples
+        let x = 10
+        let y = 10 + (x)
+        let t0 = ()
+        let t1 = (x,)
+        let t2 = (:add, 42)
+        let t2_trail = (:add, 42,)
+        if y == 20 and Tuple.isTuple(t0) and t0.length == 0 and t0.toString() == "()" and Tuple.isTuple(t1) and t1.length == 1 and t1.0 == 10 and t1.toString() == "(10,)" and Tuple.isTuple(t2) and t2.length == 2 and t2.0 == :add and t2[1] == 42 and t2 == t2_trail and !Tuple.isTuple([1, 2]) and !Tuple.isTuple(x) {
+            score = score + 1
+        }
+
+        // 2. Immutability
+        let imm1 = 0
+        try { t2[0] = :sub } catch { _ => imm1 = 1 }
+        let imm2 = 0
+        try { t2.1 = 99 } catch { _ => imm2 = 1 }
+        if imm1 == 1 and imm2 == 1 and t2.0 == :add and t2.1 == 42 {
+            score = score + 10
+        }
+
+        // 3. Structural equality + HashMap keys + conversion + spread
+        let m = HashMap.new()
+        m[(1, :a)] = 100
+        let arr = t2.toArray()
+        let rebuilt = Tuple.fromArray(arr)
+        let sum3 = |a, b, c| { a + b + c }
+        let spread_sum = sum3(...(10, 20, 12))
+        if m[(1, :a)] == 100 and rebuilt == t2 and spread_sum == 42 {
+            score = score + 100
+        }
+
+        // 4. Pattern matching (exact distinction from arrays, nested, multi-match, paren pattern)
+        let (a, b) = (3, 4)
+        let p_check = match (:ok, (10, 20)) {
+            [:ok, _] => 0
+            (:ok, (u, v)) => u + v
+            _ => 0
+        }
+        let arr_not_tuple = match [1, 2] {
+            (1, 2) => 0
+            [1, 2] => 1
+            _ => 0
+        }
+        let multi = match (a, b) {
+            (3, 4) => 1
+            _ => 0
+        }
+        let paren_pat = match :b {
+            (:a | :b) as tag => if tag == :b { 1 } else { 0 }
+            _ => 0
+        }
+        if a == 3 and b == 4 and p_check == 30 and arr_not_tuple == 1 and multi == 1 and paren_pat == 1 {
+            score = score + 1000
+        }
+
+        // 5. Pure BY_REF tuple passes zero-copy (eq == true), while tuple with mutable element deep-clones
+        let pool = ThreadPool.newWithSize(2)
+        let shared = (:msg, 7, "hello")
+        let mutArr = [1, 2, 3]
+        let mixed = (:data, mutArr)
+
+        let me = Thread.current()
+        me.send(shared)
+        me.send(mixed)
+        mutArr[0] = 999
+
+        let got_shared = receive { (:msg, 7, "hello") as t => t }
+        let got_mixed = receive { (:data, copy) as t => (t, copy) }
+
+        let by_ref_ok = got_shared.eq(shared)
+        let cloned_ok = !got_mixed.0.eq(mixed) and got_mixed.1[0] == 1 and mutArr[0] == 999
+        if by_ref_ok and cloned_ok {
+            score = score + 10000
+        }
+
+        pool.shutdown()
+        score
+        "#,
+    );
+    assert_eq!(result, 11111);
 }

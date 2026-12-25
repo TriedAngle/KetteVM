@@ -27,6 +27,7 @@ pub struct KetteBuiltins {
     pub mailbox_reset: NativeIndex,
     pub mailbox_seek_ref: NativeIndex,
     pub mailbox_deadline: NativeIndex,
+    pub make_tuple: NativeIndex,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -126,8 +126,8 @@ pub use objects::{
     ProxyInit, ProxyObject, RefMode, RefTypes, Rooted, ScopeFlags, ScopeInfo, ScopeInfoInit,
     ScriptContextTable, ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags, StringData,
     StringOwn, StringRef, Symbol, SymbolInit, ThreadKind, ThreadLifecycle, ThreadObject,
-    ThreadObjectInit, TransitionArray, TypedArrayInit, Utf8String, Utf8StringInit, WakePortObject,
-    WakePortObjectInit, WeakFixedArray, gc_object,
+    ThreadObjectInit, TransitionArray, Tuple, TupleInit, TypedArrayInit, Utf8String,
+    Utf8StringInit, WakePortObject, WakePortObjectInit, WeakFixedArray, gc_object,
 };
 pub use prototype::{ChainGuard, Prototype};
 pub use proxy::Proxy;
@@ -287,9 +287,12 @@ impl ThreadId {
 
 type StateMap = HashMap<ThreadId, Arc<SyncState>, BuildHasherDefault<FxU64Hasher>>;
 
+const RETIRED_SYNC_GC_THRESHOLD: usize = 256;
+
 #[derive(Default)]
 struct ThreadRegistry {
     states: Mutex<StateMap>,
+    retired: Mutex<Vec<Arc<SyncState>>>,
     next_id: AtomicUsize,
     attached: Mutex<HashMap<std::thread::ThreadId, Arc<SyncState>>>,
     wake_ports: WakePortRegistry,
@@ -350,26 +353,26 @@ impl ThreadRegistry {
         self.states.lock().unwrap().get(&id).cloned()
     }
 
-    fn try_mount_for_run(&self, id: ThreadId) -> Result<MountedTask, MountOutcome> {
-        let Some(sync) = self.states.lock().unwrap().get(&id).cloned() else {
-            return Err(MountOutcome::Busy);
-        };
-        sync.try_mount_for_run()
-    }
-
-    fn remove_mounted(&self, task: MountedTask) {
+    fn remove_mounted(&self, task: MountedTask) -> usize {
         let id = task.id();
-        self.states.lock().unwrap().remove(&id);
+        let retired_len = if let Some(sync) = self.states.lock().unwrap().remove(&id) {
+            let mut retired = self.retired.lock().unwrap();
+            retired.push(sync);
+            retired.len()
+        } else {
+            0
+        };
         drop(task);
+        retired_len
     }
 
     fn remove_unmounted(&self, id: ThreadId) {
-        let mut states = self.states.lock().unwrap();
-        if let Some(sync) = states.remove(&id) {
+        if let Some(sync) = self.states.lock().unwrap().remove(&id) {
             assert!(
                 !sync.is_mounted(),
                 "cannot remove a task that is still mounted"
             );
+            self.retired.lock().unwrap().push(sync);
         }
     }
 
@@ -382,6 +385,7 @@ impl ThreadRegistry {
     }
 
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
+        self.retired.lock().unwrap().clear();
         for sync in self.states.lock().unwrap().values() {
             // Safety: called during STW GC.
             unsafe { sync.visit_edges(visitor) };
@@ -1204,12 +1208,10 @@ impl<'a, 's> ThreadScope<'a, 's> {
     }
 
     /// Allocates a unique reference and records a receive mark at the current mailbox tail.
-    pub fn make_ref(&mut self) -> Handle<'s, Symbol> {
-        let sym = self
-            .heap
-            .alloc(SymbolInit::<Rooted<'_>> { description: None });
-        self.state.mailbox_record_mark(sym.erase());
-        self.scope.handle(sym)
+    pub fn make_ref(&mut self) -> Handle<'s, Atom> {
+        let atom = self.heap.alloc(AtomInit::<Rooted<'_>>::unique());
+        self.state.mailbox_record_mark(atom.erase());
+        self.scope.handle(atom)
     }
 
     /// Compiles and evaluates `src` under runtime `R`, rooting the result in this scope.
@@ -1650,12 +1652,19 @@ impl VM {
     fn create_registered_task(
         &self,
         heap: &Heap,
-        id: ThreadId,
+        object: HeapRef<'_, ThreadObject>,
         initial_state: ExecState,
     ) -> Arc<SyncState> {
+        let id = object.tid();
+        let sync = SyncState::new_for_heap(heap, id, initial_state);
+        sync.set_thread_object(object);
         self.shared
             .threads
-            .create_registered(heap, id, initial_state)
+            .states
+            .lock()
+            .unwrap()
+            .insert(id, Arc::clone(&sync));
+        sync
     }
 
     pub fn sync_for(&self, id: ThreadId) -> Option<Arc<SyncState>> {
@@ -1696,10 +1705,6 @@ impl VM {
         unsafe { Mailbox::send_moved_to_sync(&sync, value) }
     }
 
-    fn try_mount_for_run(&self, id: ThreadId) -> Result<MountedTask, MountOutcome> {
-        self.shared.threads.try_mount_for_run(id)
-    }
-
     pub fn exit_reason_value<'s>(
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
@@ -1717,7 +1722,7 @@ impl VM {
                 let ex =
                     exception.unwrap_or_else(|| known.undefined.get_handle(heap, scope).erase());
                 let staged = scope.stage(&[tag.get(heap), ex.get(heap)]);
-                scope.handle(Array::from_values(heap, scope, staged).erase())
+                scope.handle(Tuple::from_values(heap, staged).erase())
             }
         }
     }
@@ -1736,7 +1741,7 @@ impl VM {
             target.get(heap).erase(),
             reason.get(heap),
         ]);
-        let msg = scope.handle(Array::from_values(heap, scope, staged).erase());
+        let msg = scope.handle(Tuple::from_values(heap, staged).erase());
         if let Ok(cloned) = Cloner::deep(heap, scope, msg) {
             return cloned;
         }
@@ -1747,8 +1752,7 @@ impl VM {
             target.get(heap).erase(),
             fallback.get(heap),
         ]);
-        let msg = scope.handle(Array::from_values(heap, scope, staged).erase());
-        Cloner::deep(heap, scope, msg).expect("fallback :down message is always cloneable")
+        scope.handle(Tuple::from_values(heap, staged).erase())
     }
 
     pub fn deliver_down(
@@ -1794,12 +1798,17 @@ impl VM {
                 }
             }
             task.sync().finish();
+            if let Some(target) = target {
+                target.get(heap).clear_sync_ptr();
+            }
         });
-        self.remove_mounted(task);
+        if self.remove_mounted(task) >= RETIRED_SYNC_GC_THRESHOLD {
+            heap.collect_minor();
+        }
     }
 
-    fn remove_mounted(&self, task: MountedTask) {
-        self.shared.threads.remove_mounted(task);
+    fn remove_mounted(&self, task: MountedTask) -> usize {
+        self.shared.threads.remove_mounted(task)
     }
 
     fn remove_unmounted(&self, id: ThreadId) {

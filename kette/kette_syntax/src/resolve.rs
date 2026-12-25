@@ -262,6 +262,16 @@ impl<'a> Resolver<'a> {
                     out.push(binding);
                 }
             }
+            Pattern::Tuple(tuple) => {
+                for element in tuple.elements() {
+                    self.pattern_bindings(element, out);
+                }
+            }
+            Pattern::Paren(paren) => {
+                if let Some(inner) = paren.pattern() {
+                    self.pattern_bindings(inner, out);
+                }
+            }
             Pattern::Or(or) => {
                 if let Some(first) = or.alternatives().next() {
                     self.pattern_bindings(first, out);
@@ -401,6 +411,16 @@ impl<'a> Resolver<'a> {
                 }
                 if let Some(rest) = array.rest() {
                     self.declare_token(scope, rest, BindingKind::Rest);
+                }
+            }
+            Pattern::Tuple(tuple) => {
+                for element in tuple.elements() {
+                    self.declare_pattern(scope, element, kind);
+                }
+            }
+            Pattern::Paren(paren) => {
+                if let Some(inner) = paren.pattern() {
+                    self.declare_pattern(scope, inner, kind);
                 }
             }
             Pattern::Or(or) => {
@@ -549,6 +569,16 @@ impl<'a> Resolver<'a> {
                     self.declare_token(scope, rest, BindingKind::Rest);
                 }
             }
+            Pattern::Tuple(tuple) => {
+                for element in tuple.elements() {
+                    self.declare_use_pattern(scope, element, None, None);
+                }
+            }
+            Pattern::Paren(paren) => {
+                if let Some(inner) = paren.pattern() {
+                    self.declare_use_pattern(scope, inner, None, None);
+                }
+            }
             _ => self.declare_pattern(scope, pattern, BindingKind::Let),
         }
     }
@@ -581,6 +611,16 @@ impl<'a> Resolver<'a> {
                 }
                 if let Some(rest) = array.rest() {
                     out.push(rest);
+                }
+            }
+            Pattern::Tuple(tuple) => {
+                for element in tuple.elements() {
+                    self.pattern_binding_tokens(element, out);
+                }
+            }
+            Pattern::Paren(paren) => {
+                if let Some(inner) = paren.pattern() {
+                    self.pattern_binding_tokens(inner, out);
                 }
             }
             Pattern::Alias(alias) => {
@@ -641,6 +681,16 @@ impl<'a> Resolver<'a> {
                 }
                 if let Some(rest) = array.rest() {
                     self.bind_alternative_token(scope, rest, BindingKind::Rest, by_name, used);
+                }
+            }
+            Pattern::Tuple(tuple) => {
+                for element in tuple.elements() {
+                    self.declare_alternative(scope, element, kind, by_name, used);
+                }
+            }
+            Pattern::Paren(paren) => {
+                if let Some(inner) = paren.pattern() {
+                    self.declare_alternative(scope, inner, kind, by_name, used);
                 }
             }
             Pattern::Alias(alias) => {
@@ -726,6 +776,11 @@ impl<'a> Resolver<'a> {
             }
             Expr::Array(array) => {
                 for element in array.elements() {
+                    self.collect_expr(element, false);
+                }
+            }
+            Expr::Tuple(tuple) => {
+                for element in tuple.elements() {
                     self.collect_expr(element, false);
                 }
             }
@@ -1176,6 +1231,16 @@ impl<'a> Resolver<'a> {
                     out.push(binding);
                 }
             }
+            Pattern::Tuple(tuple) => {
+                for element in tuple.elements() {
+                    self.use_pattern_bindings(element, out);
+                }
+            }
+            Pattern::Paren(paren) => {
+                if let Some(inner) = paren.pattern() {
+                    self.use_pattern_bindings(inner, out);
+                }
+            }
             _ => self.pattern_bindings(pattern, out),
         }
     }
@@ -1192,6 +1257,11 @@ impl<'a> Resolver<'a> {
             Expr::Object(object) => self.resolve_object(object, scope),
             Expr::Array(array) => {
                 for element in array.elements() {
+                    self.resolve_expr(element, scope);
+                }
+            }
+            Expr::Tuple(tuple) => {
+                for element in tuple.elements() {
                     self.resolve_expr(element, scope);
                 }
             }
@@ -1543,6 +1613,16 @@ impl<'a> Resolver<'a> {
             Pattern::Array(array) => {
                 for element in array.elements() {
                     self.resolve_pattern_types(element, scope);
+                }
+            }
+            Pattern::Tuple(tuple) => {
+                for element in tuple.elements() {
+                    self.resolve_pattern_types(element, scope);
+                }
+            }
+            Pattern::Paren(paren) => {
+                if let Some(inner) = paren.pattern() {
+                    self.resolve_pattern_types(inner, scope);
                 }
             }
             Pattern::Or(or) => {

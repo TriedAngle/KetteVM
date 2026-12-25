@@ -451,11 +451,10 @@ fn stringify_value<'s, 'd>(
         return Ok(Some(number.to_string()));
     }
     if let Some(atom) = raw.cast::<Atom>(heap) {
-        let name = atom.name(heap);
-        let text = StringRef::try_from(heap, name.erase())
-            .map(|s| s.to_rust_string(heap))
-            .unwrap_or_default();
-        return Ok(Some(quote(&text)));
+        let Some(name) = atom.name(heap) else {
+            return Ok(None);
+        };
+        return Ok(Some(quote(&name.to_rust_string(heap))));
     }
     if let Some(string) = StringRef::try_from(heap, raw) {
         let units = string.to_units(heap);
@@ -508,9 +507,10 @@ fn stringify_value<'s, 'd>(
             let key_text = if let Some(smi) = key_value.as_smi() {
                 smi.value().to_string()
             } else if let Some(atom) = key_value.cast::<Atom>(heap) {
-                StringRef::try_from(heap, atom.name(heap).erase())
-                    .map(|s| s.to_rust_string(heap))
-                    .unwrap_or_default()
+                let Some(name) = atom.name(heap) else {
+                    continue;
+                };
+                name.to_rust_string(heap)
             } else if let Some(string) = StringRef::try_from(heap, key_value) {
                 string.to_rust_string(heap)
             } else {

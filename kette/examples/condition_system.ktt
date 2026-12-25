@@ -37,25 +37,25 @@ print("=== 1. try / catch ===")
 // `on` runs live on top of the signaling stack without unwinding.
 // Arms can `resume(v)`, `abort(v)`, `return v` (non-local), or fall off to decline.
 
-let divide = |a, b| { a / (if b == 0 { signal [:divByZero, a] } else { b }) }
+let divide = |a, b| { a / (if b == 0 { signal (:divByZero, a) } else { b }) }
 
 print("\n=== 2. Non-unwinding `on` handlers ===")
 
 // `resume(v)` returns `v` straight to `signal` and continues `divide`.
-print("  resume(7) for 42/0 -> " + try divide(42, 0) on { [:divByZero, _] => resume(7) })
+print("  resume(7) for 42/0 -> " + try divide(42, 0) on { (:divByZero, _) => resume(7) })
 
 // Falling off an `on` arm declines without unwinding and delegates outward.
 let innerDecline = |a| {
-    try divide(a, 0) on { [:divByZero, n] => print("  inner declined divByZero for " + n) }
+    try divide(a, 0) on { (:divByZero, n) => print("  inner declined divByZero for " + n) }
 }
-print("  outer resumed -> " + try innerDecline(42) on { [:divByZero, _] => resume(2) })
+print("  outer resumed -> " + try innerDecline(42) on { (:divByZero, _) => resume(2) })
 
 // `abort(v)` unwinds directly to the enclosing `try` expression's value.
-print("  abort -> " + try divide(10, 0) + 999 on { [:divByZero, _] => abort("aborted cleanly") })
+print("  abort -> " + try divide(10, 0) + 999 on { (:divByZero, _) => abort("aborted cleanly") })
 
 // `return v` performs a Lisp-style non-local return from the enclosing function.
 let earlyOut = || {
-    try divide(10, 0) on { [:divByZero, _] => return "returned from earlyOut" }
+    try divide(10, 0) on { (:divByZero, _) => return "returned from earlyOut" }
     "unreachable"
 }
 print("  non-local return -> " + earlyOut())
@@ -125,10 +125,10 @@ let ConfigParser = {
         }
     }
 
-    // Layer 2: parse one [service, rawPort] row; offers :skipEntry.
+    // Layer 2: parse one (service, rawPort) row; offers :skipEntry.
     parseEntry: |row, lineNo| {
         try {
-            let [service, rawPort] = row
+            let (service, rawPort) = row
             if service == "" { signal ConfigError.of(lineNo, :badLine, "", "empty service name") }
             { service, port: self.parsePort(rawPort, lineNo) }
         } restart {
@@ -150,7 +150,7 @@ let ConfigParser = {
 }
 
 let fmt = |entries| { entries.map(|e| { e.service + ":" + e.port }).collect().join(", ") }
-let rows = [["api", "3000"], ["admin", "oops"], ["", "80"], ["metrics", "99999"], ["worker", "4000"]]
+let rows = [("api", "3000"), ("admin", "oops"), ("", "80"), ("metrics", "99999"), ("worker", "4000")]
 
 // Policy A: inspect active restarts via `computeRestarts`, repair ports, skip bad rows.
 let repaired = try ConfigParser.withDefaults(true).parse(rows) on {

@@ -5,14 +5,15 @@ use vm::vm_ffi::{
     TypeKind,
 };
 use vm::{
-    AccessorInfoInit, AccessorPairInit, AtomicI64ObjectInit, CallableInfoInit, CellInit,
+    AccessorInfoInit, AccessorPairInit, AtomInit, AtomicI64ObjectInit, CallableInfoInit, CellInit,
     ClearedWeakArrayInit, CodeInit, ContextInit, DataHandlerInit, DefaultInterpreter, DenseString,
     Dynamic, Encoding, ExternalStringInit, FeedbackVectorInit, FixedArrayInit, FixedByteArrayInit,
     FloatInit, HandlerEntryInit, HandlerTableInit, HeapObject, HeapPtr, HeapRef, LanguageMode,
     MapInit, MapKind, MaybeWeakVal, NameToIndexHashTableInit, NativeIndex, NumberDictionaryInit,
     ObjectInit, PrototypeInfoInit, ProxyInit, RawCell, RuntimeId, ScopeInfoInit,
     ScriptContextTableInit, Smi, SymbolInit, ThreadId, ThreadKind, ThreadLifecycle,
-    ThreadObjectInit, TypedArrayInit, Utf8String, VM, Visitor, VmCore, WakePortObjectInit,
+    ThreadObjectInit, TupleInit, TypedArrayInit, Utf8String, VM, Visitor, VmCore,
+    WakePortObjectInit,
 };
 
 struct Visited(Vec<usize>);
@@ -71,7 +72,12 @@ fn every_object_kind_visits_its_entire_layout() {
             [atomic.get(heap).header.map,]
         );
 
-        let wake_port = heap.alloc_handle(&scope, WakePortObjectInit { slot: 0 });
+        let wake_port = heap.alloc_handle(
+            &scope,
+            WakePortObjectInit {
+                state: core::ptr::null(),
+            },
+        );
         assert_edges!(
             "WakePortObject",
             wake_port.get(heap).as_ref(),
@@ -122,6 +128,16 @@ fn every_object_kind_visits_its_entire_layout() {
             let raw = fixed.get(heap).as_ref();
             assert_edges!(
                 "FixedArray",
+                raw,
+                [raw.header.map, raw.element_slot(0), raw.element_slot(1),]
+            );
+        }
+
+        let tuple = heap.alloc_handle(&scope, TupleInit::new(scope.stage(&values)));
+        {
+            let raw = tuple.get(heap).as_ref();
+            assert_edges!(
+                "Tuple",
                 raw,
                 [raw.header.map, raw.element_slot(0), raw.element_slot(1),]
             );
@@ -196,6 +212,12 @@ fn every_object_kind_visits_its_entire_layout() {
         {
             let raw = symbol.get(heap).as_ref();
             assert_edges!("Symbol", raw, [raw.header.map, raw.description]);
+        }
+
+        let atom = heap.alloc_handle(&scope, AtomInit::unique());
+        {
+            let raw = atom.get(heap).as_ref();
+            assert_edges!("Atom", raw, [raw.header.map, raw.name]);
         }
 
         let cell = heap.alloc_handle(

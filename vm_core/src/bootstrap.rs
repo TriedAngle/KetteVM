@@ -1,13 +1,13 @@
 use crate::{
-    AccessorInfo, AccessorInfoInit, AccessorPair, Atom, AtomicI64Object, AtomicRefObject,
+    AccessorInfo, AccessorInfoInit, AccessorPair, Atom, AtomInit, AtomicI64Object, AtomicRefObject,
     CallableInfoObject, Cell, CellInit, Code, ContextInit, ContextObject, DataHandler, DenseString,
     Dynamic, Edit, ElementsKind, ExternalString, FeedbackVector, FixedArray, FixedArrayInit,
     FixedByteArray, Float, GcAlloc, Handle, HandleScope, HandleSlice, HandlerTable, Heap, Map,
     MapInit, MapKind, MaybeWeakVal, NameDictionary, NameToIndexHashTable, NameToIndexHashTableInit,
-    NumberDictionary, Object, ObjectInit, PropertyDescriptor, PrototypeInfo, ProxyObject,
+    NumberDictionary, Object, ObjectInit, PropertyDescriptor, PrototypeInfo, ProxyObject, Rooted,
     ScopeInfo, ScopeInfoInit, ScriptContextTable, ScriptContextTableInit, SlotFlags, SlotName, Smi,
-    StringInterner, Symbol, SymbolInit, ThreadObject, Transition, Utf8String, WakePortObject,
-    WeakFixedArray,
+    StringInterner, Symbol, SymbolInit, ThreadObject, Transition, Tuple, TupleInit, Utf8String,
+    WakePortObject, WeakFixedArray,
 };
 
 /// Define a GC-rooted table of `GcSlot<T>` fields (plus optional nested
@@ -185,6 +185,9 @@ define_roots! {
         pub boolean_map: Map,
         pub js_array_map: Map,
         pub holey_array_map: Map,
+        pub tuple_map: Map,
+        pub tuple_shared_map: Map,
+        pub empty_tuple: Tuple,
         pub error_map: Map,
         pub type_error_map: Map,
         pub reference_error_map: Map,
@@ -225,7 +228,7 @@ define_roots! {
         pub class_constructor_map: Map,
         pub to_primitive_symbol: Symbol,
         /// IC megamorphic sentinel (never user-visible).
-        pub megamorphic_symbol: Symbol,
+        pub megamorphic_symbol: Atom,
         pub number_dictionary_map: Map,
         pub name_dictionary_map: Map,
         pub proxy_map: Map,
@@ -485,6 +488,14 @@ impl WellKnown {
         let data_handler_map = alloc_map::<DataHandler>(heap, &scope, MapKind::NONE);
         let number_dictionary_map = alloc_map::<NumberDictionary>(heap, &scope, MapKind::NONE);
         let name_dictionary_map = alloc_map::<NameDictionary>(heap, &scope, MapKind::NONE);
+        let tuple_map = alloc_map::<Tuple>(heap, &scope, MapKind::NONE);
+        let tuple_shared_map = alloc_map::<Tuple>(heap, &scope, MapKind::BY_REF);
+        known.tuple_map.init_value(tuple_map.get(heap));
+        known
+            .tuple_shared_map
+            .init_value(tuple_shared_map.get(heap));
+        let empty_tuple = heap.alloc_handle(&scope, TupleInit::new(HandleSlice::EMPTY));
+        known.empty_tuple.init_value(empty_tuple.get(heap));
 
         let function_map = heap.alloc_handle(
             &scope,
@@ -735,7 +746,7 @@ impl WellKnown {
         // permanently takes the slow path
         known
             .megamorphic_symbol
-            .init_value(alloc_symbol(heap, &scope, "<megamorphic>").get(heap));
+            .init_value(heap.alloc(AtomInit::<Rooted<'_>>::unique()));
 
         let empty_scope_info = heap.alloc_handle(
             &scope,

@@ -7,8 +7,8 @@ use vm_core::{
     LanguageMode, Lookup, LookupMode, Map, MapInit, MapKind, NameToIndexHashTableInit, NativeIndex,
     Object, ObjectInit, ParentMode, PartialDescriptor, PropertyDescriptor, PropertyHit,
     PropertyLocation, Prototype, Runtime, RuntimeId, ScriptContextTableInit, SetRequest,
-    SetupError, SlotFlags, Smi, StoreSemantics, StringData, StringRef, Symbol, ThreadState,
-    Transition, VM, Value, Visitor, VmCore, VmError, bail, threading, tools::KetteTools,
+    SetupError, SlotFlags, Smi, StoreSemantics, StringData, StringRef, ThreadState, Transition,
+    Tuple, VM, Value, Visitor, VmCore, VmError, bail, threading, tools::KetteTools,
 };
 
 pub mod bit_array;
@@ -92,6 +92,7 @@ impl Runtime for KetteRuntime {
             mailbox_reset: vm.register_leaf_native(threading::thread_mailbox_reset),
             mailbox_seek_ref: vm.register_leaf_native(threading::thread_mailbox_seek_ref),
             mailbox_deadline: vm.register_leaf_native(threading::thread_mailbox_deadline),
+            make_tuple: vm.register_leaf_native(tuple_make),
         };
         let callable_apply_fn = vm.register_native(callable_apply);
         let cond_resume = vm.register_leaf_native(conditions::resume);
@@ -224,6 +225,13 @@ impl Runtime for KetteRuntime {
         let text_unit_slice = vm.register_native(textops::unit_slice);
         let text_char_from_scalar = vm.register_native(textops::char_from_scalar);
         let kette_array_constructor = vm.register_native(array_constructor);
+        let tuple_len = vm.register_leaf_native(tuple_len);
+        let tuple_get = vm.register_leaf_native(tuple_get);
+        let tuple_immutable_set = vm.register_native(tuple_immutable_set);
+        let tuple_to_array = vm.register_native(tuple_to_array);
+        let tuple_to_string = vm.register_native(tuple_to_string);
+        let tuple_is_tuple = vm.register_leaf_native(tuple_is_tuple);
+        let tuple_from_array = vm.register_native(tuple_from_array);
         let process = process::Process::capture();
         let mut thread = vm.attach();
         thread.handle_scope(|thread_vm, heap, thread_state, scope| {
@@ -856,6 +864,73 @@ impl Runtime for KetteRuntime {
                 global,
                 bit_array_name.as_name(),
                 PropertyDescriptor::data(bit_module.erase()),
+            );
+
+            let tuple_prototype = heap.alloc_handle(&scope, ObjectInit::new(proto_map));
+            install_methods(
+                thread_vm,
+                heap,
+                &scope,
+                tuple_prototype,
+                callable_map,
+                &[
+                    ("[]", tuple_get, 1),
+                    ("[]=", tuple_immutable_set, 2),
+                    ("at", tuple_get, 1),
+                    ("toArray", tuple_to_array, 0),
+                    ("toString", tuple_to_string, 0),
+                ],
+            );
+            for name in ["length", "size"] {
+                install_getter(
+                    thread_vm,
+                    heap,
+                    thread_state,
+                    &scope,
+                    scope.handle(tuple_prototype.get(heap).erase()),
+                    name,
+                    tuple_len,
+                    callable_map,
+                );
+            }
+            for tuple_map in [
+                heap.known().tuple_map.get_handle(heap, &scope),
+                heap.known().tuple_shared_map.get_handle(heap, &scope),
+            ] {
+                let m = tuple_map.get(heap);
+                m.prototype
+                    .set_release(heap, m, tuple_prototype.get(heap).erase());
+                m.mark_flags(MapKind::INDEXABLE, heap);
+            }
+            let tuple_module = heap.alloc_handle(&scope, ObjectInit::new(proto_map));
+            install_methods(
+                thread_vm,
+                heap,
+                &scope,
+                tuple_module,
+                callable_map,
+                &[
+                    ("isTuple", tuple_is_tuple, 1),
+                    ("fromArray", tuple_from_array, 1),
+                ],
+            );
+            for name in ["prototype", "parent"] {
+                define_value(
+                    thread_vm,
+                    heap,
+                    &scope,
+                    tuple_module,
+                    name,
+                    tuple_prototype.erase(),
+                );
+            }
+            define_value(
+                thread_vm,
+                heap,
+                &scope,
+                global,
+                "Tuple",
+                tuple_module.erase(),
             );
 
             let range_proto_map = heap.alloc_handle(
@@ -1606,6 +1681,14 @@ fn append_array_like<'s>(
     object: Handle<'_, Dynamic>,
     out: &mut Vec<Handle<'s, Dynamic>>,
 ) -> vm_core::Result<()> {
+    if let Some(tuple) = object.get(heap).cast::<Tuple>(heap) {
+        let len = tuple.len();
+        out.reserve(len);
+        for i in 0..len {
+            out.push(scope.handle(tuple.at(heap, i)));
+        }
+        return Ok(());
+    }
     if let Some(obj) = object.get(heap).cast::<Object>(heap)
         && obj.is_array_exotic(heap)
         && obj.map(heap).kind().elements() == ElementsKind::Packed
@@ -2164,8 +2247,7 @@ fn tools_publish_flat_module<'a>(
             {
                 continue;
             }
-            if key.get(heap).cast::<Symbol>(heap).is_none()
-                && key.get(heap).cast::<Atom>(heap).is_none()
+            if key.get(heap).cast::<Atom>(heap).is_none()
                 && (!preserve_extras
                     || Object::get_own_property_ordinary(heap, &scope, old_owners, key).is_some())
             {
@@ -2523,9 +2605,19 @@ fn atom_to_string<'a>(
     args: Args,
 ) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
-    let value = args.get_handle(heap, 0).get(heap);
-    if let Some(atom) = value.cast::<Atom>(heap) {
-        return Ok(atom.as_ref().name(heap).erase());
+    let value = args.get_handle(heap, 0);
+    if value
+        .get(heap)
+        .cast::<Atom>(heap)
+        .is_some_and(|atom| atom.is_interned() && atom.name(heap).is_some())
+    {
+        return Ok(value
+            .get(heap)
+            .cast::<Atom>(heap)
+            .unwrap()
+            .name(heap)
+            .unwrap()
+            .erase());
     }
     Err(Errors::throw_with(
         heap,
@@ -2572,7 +2664,11 @@ fn atom_is_atom<'a>(
 ) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, .. } = ctx;
     let value = args.get_handle(heap, 0).get(heap);
-    if value.cast::<Atom>(heap).is_some() {
+    if value
+        .cast::<Atom>(heap)
+        .as_deref()
+        .is_some_and(Atom::is_interned)
+    {
         Ok(heap.known().true_object.get(heap).erase())
     } else {
         Ok(heap.known().false_object.get(heap).erase())
@@ -2644,5 +2740,120 @@ fn console_print<'a>(
             .unwrap_or_default();
         println!("{text}");
         Ok(vm.known().undefined.get(heap).erase())
+    })
+}
+
+fn tuple_make<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
+    let HostCtx { heap, state, .. } = ctx;
+    if args.is_empty() {
+        return Ok(heap.known().empty_tuple.get(heap).erase());
+    }
+    let slice = state.stack().slice(args);
+    Ok(Tuple::from_values(heap, slice).erase())
+}
+
+fn tuple_len<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> vm_core::Result<Value<'a>> {
+    let HostCtx { heap, state, .. } = ctx;
+    let Some(tuple) = call.receiver.get(heap).cast::<Tuple>(heap) else {
+        bail!(heap, state, VmError::InvalidOperandType);
+    };
+    Ok(Smi::new(tuple.len() as i64).into_value())
+}
+
+fn tuple_get<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
+    let HostCtx { heap, state, .. } = ctx;
+    let Some(tuple) = call.receiver.get(heap).cast::<Tuple>(heap) else {
+        bail!(heap, state, VmError::InvalidOperandType);
+    };
+    if let Some(index) = args.get(heap, 0).to_i64()
+        && index >= 0
+        && (index as usize) < tuple.len()
+    {
+        return Ok(tuple.at(heap, index as usize));
+    }
+    Ok(heap.known().undefined.get(heap).erase())
+}
+
+fn tuple_immutable_set<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Value<'a>> {
+    let HostCtx { heap, state, .. } = ctx;
+    Err(Errors::throw_with(
+        heap,
+        state,
+        VmError::InvalidOperandType,
+        "tuple is immutable",
+    ))
+}
+
+fn tuple_is_tuple<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Value<'a>> {
+    let HostCtx { heap, .. } = ctx;
+    let known = heap.known();
+    if args.get(heap, 0).cast::<Tuple>(heap).is_some() {
+        Ok(known.true_object.get(heap).erase())
+    } else {
+        Ok(known.false_object.get(heap).erase())
+    }
+}
+
+fn tuple_to_array<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Value<'a>> {
+    let HostCtx { heap, state, .. } = ctx;
+    state.handle_scope(|scope| {
+        let Some(tuple) = scope.cast::<Tuple>(heap, call.receiver.get(heap)) else {
+            bail!(heap, state, VmError::InvalidOperandType);
+        };
+        let len = tuple.get(heap).len();
+        let values: Vec<Value<'_>> = (0..len).map(|i| tuple.get(heap).at(heap, i)).collect();
+        let staged = scope.stage(&values);
+        Ok(Array::from_values(heap, scope, staged).erase())
+    })
+}
+
+fn tuple_from_array<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Value<'a>> {
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
+    let source = args.get_handle(heap, 0);
+    state.handle_scope(|scope| {
+        let mut items = Vec::new();
+        append_array_like(vm, heap, state, scope, source, &mut items)?;
+        let values: Vec<Value<'_>> = items.iter().map(|h| h.get(heap)).collect();
+        let staged = scope.stage(&values);
+        Ok(Tuple::from_values(heap, staged).erase())
+    })
+}
+
+fn tuple_to_string<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Value<'a>> {
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
+    state.handle_scope(|scope| {
+        let Some(tuple) = scope.cast::<Tuple>(heap, call.receiver.get(heap)) else {
+            bail!(heap, state, VmError::InvalidOperandType);
+        };
+        let bytes = ops::value_to_bytes(vm, heap, state, scope, tuple.erase())?;
+        Ok(
+            DenseString::from_utf8(heap, scope, &String::from_utf8_lossy(&bytes))
+                .get(heap)
+                .erase(),
+        )
     })
 }
