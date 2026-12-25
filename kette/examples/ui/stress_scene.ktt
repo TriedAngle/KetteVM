@@ -68,9 +68,7 @@ let makeWobbleBody = |index, font, width| {
 let makeSeparatorBody = |index, font, width| {
     let leftLabel = makeLabel("A" + index, ui.rgb(245, 245, 245), font, 90)
     let rightLabel = makeLabel("B" + index, ui.rgb(245, 245, 245), font, 90)
-    let nestedBody = null
-    let vsplitter = null
-    if index % 2 == 0 {
+    let nestedBody = if index % 2 == 0 {
         let top = ui.Widgets.Col(ui.Insets.all(2), 0, [rightLabel])
         top.color = ui.rgb(78, 104, 86)
         top.clip = 1
@@ -81,13 +79,14 @@ let makeSeparatorBody = |index, font, width| {
         let start = 26
         top.constraints.height = ui.Resizer.exact(start)
         top.h = start
-        nestedBody = ui.Splitter.col(ui.Insets.all(4), 4, top, bottom, ui.rgb(220, 180, 70))
-        vsplitter = nestedBody.children[1]
-        vsplitter.data.minLeft = 16
-        vsplitter.data.minRight = 18
-        nestedBody.constraints.linear.weight = 1
-        nestedBody.constraints.linear.cross = :stretch
+        let body = ui.Splitter.col(ui.Insets.all(4), 4, top, bottom, ui.rgb(220, 180, 70))
+        body.children[1].data.minLeft = 16
+        body.children[1].data.minRight = 18
+        body.constraints.linear.weight = 1
+        body.constraints.linear.cross = :stretch
+        body
     }
+    let vsplitter = if nestedBody != null { nestedBody.children[1] }
 
     let left = ui.Widgets.Col(ui.Insets.all(8), 0, [leftLabel])
     left.color = LEFT_COLORS[index % LEFT_COLORS.length]
@@ -278,20 +277,19 @@ let build = |width, height, font| {
         let radiusY = cellH * (0.16 + (index % 4) * 0.06)
 
         let glassy = family == 0
-        let content = null
-        let control = null
-        if wobble {
-            content = makeWobbleBody(index, font, w)
+        let control = if separator { makeSeparatorBody(index, font, w) }
+        let content = if wobble {
+            makeWobbleBody(index, font, w)
         } else if separator {
-            control = makeSeparatorBody(index, font, w)
-            content = control.body
+            control.body
         } else {
             let mode = if bounce { "bounce / main" } else { "circle / main" }
-            content = makeTextBody(index, font, mode, w)
+            let body = makeTextBody(index, font, mode, w)
             if glassy {
-                content.children[0].color = ui.rgb(248, 250, 255)
-                content.children[1].color = ui.rgb(206, 222, 240)
+                body.children[0].color = ui.rgb(248, 250, 255)
+                body.children[1].color = ui.rgb(206, 222, 240)
             }
+            body
         }
 
         let startX = 0

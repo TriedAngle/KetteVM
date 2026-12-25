@@ -12,15 +12,10 @@ let HashMapTraits = {
         while size < capacity {
             size = size * 2
         }
-        let map = self.clone()
-        map.capacity = size
-        map.slots = []
-        map.slots.length = size * 3
-        map.slots.fill(0)
-        map.count = 0
-        map.deleted = 0
-        map.version = 0
-        map
+        let slots = []
+        slots.length = size * 3
+        slots.fill(0)
+        self.clone({ capacity: size, slots, })
     }
     size: {
         self.count
@@ -260,9 +255,9 @@ let HashMapTraits = {
 let HashMap = {
     traits*: HashMapTraits
     slots: null,
-    capacity: null,
-    count: null,
-    deleted: null,
+    capacity: 0,
+    count: 0,
+    deleted: 0,
     version: 0,
 }
 

@@ -71,27 +71,22 @@ let build = |font| {
     }
 
     let embedNode = |embed| {
-        let view = null
         let i = 0
         while i < state.embedViews.length {
             if state.embedViews[i].id == embed.id {
-                view = state.embedViews[i]
-                break
+                return state.embedViews[i].node
             }
             i = i + 1
         }
-        if view == null {
-            let node = ui.Widgets.Box(20, 20, ui.rgb(210, 60, 60))
-            node.name = "embed-red-circle"
-            node.radius = 10
-            node.constraints.width = ui.Resizer.exact(20)
-            node.constraints.height = ui.Resizer.exact(20)
-            node.mouseEnabled = 0
-            view = { id: embed.id, node: node }
-            state.embedViews.push(view)
-            state.rich.addChild(node)
-        }
-        view.node
+        let node = ui.Widgets.Box(20, 20, ui.rgb(210, 60, 60))
+        node.name = "embed-red-circle"
+        node.radius = 10
+        node.constraints.width = ui.Resizer.exact(20)
+        node.constraints.height = ui.Resizer.exact(20)
+        node.mouseEnabled = 0
+        state.embedViews.push({ id: embed.id, node, })
+        state.rich.addChild(node)
+        node
     }
 
     let render = || {

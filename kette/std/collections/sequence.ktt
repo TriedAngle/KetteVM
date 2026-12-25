@@ -21,7 +21,6 @@ let SequenceTraits = {
         if size < 0 or size % 1 != 0 {
             signal IndexOutOfBounds("sequence size out of range", size, 0)
         }
-        let sequence = self.clone()
         let items = []
         let* visit = |i| {
             if i < size {
@@ -30,11 +29,7 @@ let SequenceTraits = {
             }
         }
         visit(0)
-        sequence.items = items
-        sequence.start = 0
-        sequence.count = size
-        sequence.version = 0
-        sequence
+        self.clone({ items, count: size })
     }
     from: |collection| {
         let result = Sequence.new()
@@ -314,8 +309,8 @@ let SequenceTraits = {
 let Sequence = {
     traits*: SequenceTraits
     items: null,
-    start: null,
-    count: null,
+    start: 0,
+    count: 0,
     // Own slot: parent writes mutate the holder.
     version: 0
 }

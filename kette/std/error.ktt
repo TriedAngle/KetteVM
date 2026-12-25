@@ -1,11 +1,7 @@
 let ErrorTraits = {
     toString: { self.name + ": " + self.message }
 
-    new: |message| {
-        let error = self.clone()
-        error.message = message
-        error
-    }
+    new: |message| { self.clone({ message, }) }
 
     fromArray: |args| { self.new(args[0]) }
 
@@ -53,11 +49,7 @@ let IndexOutOfBoundsTraits = {
     parent*: ErrorTraits
 
     new: |message, index, length| {
-        let error = self.clone()
-        error.message = message
-        error.index = index
-        error.length = length
-        error
+        self.clone({ message, index, length })
     }
 
     fromArray: |args| { self.new(args[0], args[1], args[2]) }
@@ -75,10 +67,7 @@ let UnimplementedErrorTraits = {
     parent*: ErrorTraits
 
     new: |function_name| {
-        let error = self.clone()
-        error.function = function_name
-        error.message = function_name
-        error
+        self.clone({ function: function_name, message: function_name })
     }
 
     fromArray: |args| { self.new(args[0]) }
@@ -114,11 +103,7 @@ let IoErrorTraits = {
     parent*: ErrorTraits
 
     of: |kind, message, detail| {
-        let error = self.clone()
-        error.kind = kind
-        error.message = message
-        error.detail = detail
-        error
+        self.clone({ kind, message, detail })
     }
 
     fromArray: |args| { self.of(args[0], args[1], args[2]) }

@@ -35,19 +35,20 @@ let Font = {
     }
 
     fromJson: |json, size| {
-        let f = self.clone()
         let sign = if json.atlas.yOrigin == "top" { -1 } else { 1 }
-        f.size = size
-        f.atlasSize = json.atlas.size
-        f.atlasWidth = json.atlas.width
-        f.atlasHeight = json.atlas.height
-        f.lineHeight = json.metrics.lineHeight * size
-        f.ascender = sign * json.metrics.ascender * size
-        f.descender = sign * json.metrics.descender * size
-        f.distanceRange = json.atlas.distanceRange
-        f.pxRange = json.atlas.distanceRange * size / json.atlas.size
-        f.fallbackAdvance = size * 0.5
-        f.chars = HashMap.new()
+        let f = self.clone({
+            size,
+            atlasSize: json.atlas.size,
+            atlasWidth: json.atlas.width,
+            atlasHeight: json.atlas.height,
+            lineHeight: json.metrics.lineHeight * size,
+            ascender: sign * json.metrics.ascender * size,
+            descender: sign * json.metrics.descender * size,
+            distanceRange: json.atlas.distanceRange,
+            pxRange: json.atlas.distanceRange * size / json.atlas.size,
+            fallbackAdvance: size * 0.5,
+            chars: HashMap.new(),
+        })
         json.glyphs.forEach(|g| {
             if g.unicode != null {
                 let glyph = {

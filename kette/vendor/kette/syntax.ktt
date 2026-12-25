@@ -104,12 +104,7 @@ let Tokens = {
     version: 0
 
     size: { self.end - self.start }
-    tokenAt: |index| {
-        let token = Token.clone()
-        token.tree = self.tree
-        token.index = index
-        token
-    }
+    tokenAt: |index| { Token.clone({ tree: self.tree, index, }) }
     get: |index| { self.tokenAt(self.start + index) }
     forEach: |block| {
         let* visit = |index| {
@@ -164,20 +159,8 @@ let Tree = {
         ffi.string(raw.tokenTextPtr(self.ptr, token), raw.tokenTextLen(self.ptr, token))
     }
 
-    tokens>>: {
-        let tokens = Tokens.clone()
-        tokens.tree = self
-        tokens.start = 0
-        tokens.end = self.tokenCount
-        tokens
-    }
-    tokensFrom: |start| {
-        let tokens = Tokens.clone()
-        tokens.tree = self
-        tokens.start = start
-        tokens.end = self.tokenCount
-        tokens
-    }
+    tokens>>: { Tokens.clone({ tree: self, end: self.tokenCount }) }
+    tokensFrom: |start| { Tokens.clone({ tree: self, start, end: self.tokenCount }) }
 
     errorStart: |index| { raw.errorStart(self.ptr, index) }
     errorEnd: |index| { raw.errorEnd(self.ptr, index) }
@@ -254,9 +237,7 @@ let resolve = |tree| {
     if ffi.isNull(ptr) {
         signal "kette: cannot resolve source"
     }
-    let resolved = Resolved.clone()
-    resolved.ptr = ptr
-    resolved
+    Resolved.clone({ ptr, })
 }
 
 let isTokenChild = |child| {
@@ -274,9 +255,7 @@ let parse = |source| {
     if ffi.isNull(ptr) {
         signal "kette: cannot parse source"
     }
-    let tree = Tree.clone()
-    tree.ptr = ptr
-    tree
+    Tree.clone({ ptr, })
 }
 
 let parseFile = |path| {
@@ -284,9 +263,7 @@ let parseFile = |path| {
     if ffi.isNull(ptr) {
         signal "kette: cannot read or parse " + path
     }
-    let tree = Tree.clone()
-    tree.ptr = ptr
-    tree
+    Tree.clone({ ptr, })
 }
 
 

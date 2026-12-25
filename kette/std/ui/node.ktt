@@ -154,11 +154,11 @@ let Effects = {
 
 let ShadowTraits = {
     new: |color, blur, offsetY| {
-        let shadow = self.clone()
-        shadow.color = color
-        shadow.blur = if blur == null { 20 } else { blur }
-        shadow.offsetY = if offsetY == null { 8 } else { offsetY }
-        shadow
+        self.clone({
+            color,
+            blur: if blur == null { 20 } else { blur },
+            offsetY: if offsetY == null { 8 } else { offsetY },
+        })
     }
 
     insets: |node| {
@@ -202,11 +202,11 @@ let Shadow = {
 
 let GlassTraits = {
     new: |tint, tintAlpha, blur| {
-        let glass = self.clone()
-        glass.tint = tint
-        glass.tintAlpha = if tintAlpha == null { 0.18 } else { tintAlpha }
-        glass.blur = if blur == null { 20 } else { blur }
-        glass
+        self.clone({
+            tint,
+            tintAlpha: if tintAlpha == null { 0.18 } else { tintAlpha },
+            blur: if blur == null { 20 } else { blur },
+        })
     }
 
     paintBackdrop: |node, list, x, y| {
@@ -229,9 +229,7 @@ let Glass = {
 
 let BlurTraits = {
     new: |radius| {
-        let blur = self.clone()
-        blur.radius = if radius == null { 16 } else { radius }
-        blur
+        self.clone({ radius: if radius == null { 16 } else { radius } })
     }
 
     insets: |node| {
@@ -247,16 +245,11 @@ let Blur = {
 
 let MergeTraits = {
     new: |radius| {
-        let merge = self.clone()
-        merge.radius = if radius == null { 16 } else { radius }
-        merge.above = 0
-        merge
+        self.clone({ radius: if radius == null { 16 } else { radius } })
     }
 
     over: |radius| {
-        let merge = self.new(radius)
-        merge.above = 1
-        merge
+        self.clone({ radius: if radius == null { 16 } else { radius }, above: 1 })
     }
 }
 
@@ -298,15 +291,14 @@ let NodeTraits = {
     parent*: EventTargetTraits
 
     new: {
-        let n = self.clone()
-        n.children = []
-        n.name = "box"
-        n.layout = LeafLayout
-        n.visuals = RectVisual
-        n.constraints = Constraints.new()
-        n.measured = Measure.new()
-        n.pSegments = []
-        n
+        self.clone({
+            children: []
+            layout: LeafLayout
+            visuals: RectVisual
+            constraints: Constraints.new()
+            measured: Measure.new()
+            pSegments: []
+        })
     }
 
     create: |fields| {
@@ -890,19 +882,10 @@ let NodeTraits = {
             self.invalidate()
             if self.paintBoundary == 1 and self.space != null {
                 let owner = self.owner
-                let boundary = null
-                while owner != null {
-                    if owner.paintBoundary == 1 {
-                        boundary = owner
-                        break
-                    }
+                while owner != null and owner.paintBoundary != 1 {
                     owner = owner.owner
                 }
-                if boundary != null {
-                    boundary.invalidate()
-                } else {
-                    self.space.root.invalidate()
-                }
+                (if owner != null { owner } else { self.space.root }).invalidate()
             }
         }
         self
@@ -1078,20 +1061,16 @@ let FlowItem = {
 
 let Flow = {
     text: |text, color, font, wobble| {
-        let item = FlowItem.clone()
-        item.kind = :text
-        item.text = text
-        item.color = color
-        item.font = font
-        item.wobble = if wobble == null { 0 } else { wobble }
-        item
+        FlowItem.clone({
+            text,
+            color,
+            font,
+            wobble: if wobble == null { 0 } else { wobble },
+        })
     }
 
     embed: |node| {
-        let item = FlowItem.clone()
-        item.kind = :embed
-        item.embed = node
-        item
+        FlowItem.clone({ kind: :embed, embed: node })
     }
 
     link: |text, color, hoverColor, font, onEnter, onLeave| {
@@ -1371,7 +1350,7 @@ let FlowLayoutTraits = {
         }
         let ensureLine = || {
             if line == null {
-                line = FlowLineBuilder.cloneWith({
+                line = FlowLineBuilder.clone({
                     atoms: []
                     width: 0
                     height: 0
@@ -1397,7 +1376,7 @@ let FlowLayoutTraits = {
                 }
                 line.atoms.forEach(|a| {
                     if a.embed != null {
-                        let embed = FlowEntry.cloneWith({
+                        let embed = FlowEntry.clone({
                             kind: :embed
                             node: a.embed
                             itemIndex: a.itemIndex
@@ -1432,7 +1411,7 @@ let FlowLayoutTraits = {
                                 previous.end = run.end
                                 previous.width = previous.width + width
                             } else {
-                                let placed = FlowEntry.cloneWith({
+                                let placed = FlowEntry.clone({
                                     kind: :run
                                     item: run.item
                                     itemIndex: run.itemIndex
@@ -1455,7 +1434,7 @@ let FlowLayoutTraits = {
                     }
                 })
                 if line.width > contentW { contentW = line.width }
-                lines.push(FlowLine.cloneWith({
+                lines.push(FlowLine.clone({
                     y: lineY
                     width: line.width
                     height: line.height
@@ -1519,7 +1498,7 @@ let FlowLayoutTraits = {
         }
         if lines.length == 0 {
             let h = if n.data.emptyLineHeight != null { n.data.emptyLineHeight } else { 20 }
-            lines.push(FlowLine.cloneWith({
+            lines.push(FlowLine.clone({
                 height: h
                 ascent: h
                 textHeight: h
@@ -1604,9 +1583,8 @@ let FlowLayoutTraits = {
             return { x: 0, y: 0, w: 1, h: 0 }
         }
         let lines = layout.lines
-        let result = null
         let lineIndex = 0
-        while lineIndex < lines.length and result == null {
+        while lineIndex < lines.length {
             let line = lines[lineIndex]
             let last = lineIndex == lines.length - 1
             if (index >= line.startOffset and index <= line.endOffset) or last {
@@ -1645,15 +1623,12 @@ let FlowLayoutTraits = {
                     found = 1
                 }
                 if found == 1 {
-                    result = { x: caretX, y: line.y, w: 1, h: line.height }
+                    return { x: caretX, y: line.y, w: 1, h: line.height }
                 }
             }
             lineIndex = lineIndex + 1
         }
-        if result == null {
-            return { x: 0, y: 0, w: 1, h: 0 }
-        }
-        result
+        { x: 0, y: 0, w: 1, h: 0 }
     }
 
     indexAt: |t, x, y| {

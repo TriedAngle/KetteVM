@@ -31,18 +31,7 @@ let DOUBLE_CLICK_MS = 400
 
 let MouseProcessorTraits = {
     new: |space| {
-        let p = self.clone()
-        p.space = space
-        p.pressedMask = 0
-        p.lastEnteredTargets = []
-        p.lastMouseDownEvent = null
-        p.lastMouseDownTarget = null
-        p.lastClickEvent = null
-        p.currentDragTarget = null
-        p.dragging = false
-        p.lastMouseX = 0
-        p.lastMouseY = 0
-        p
+        self.clone({ space, lastEnteredTargets: [] })
     }
 
     handle: |event| {
@@ -293,11 +282,7 @@ let MouseProcessor = {
 
 let KeyboardProcessorTraits = {
     new: |space| {
-        let p = self.clone()
-        p.space = space
-        p.focusOwner = null
-        p.buffer = []
-        p
+        self.clone({ space, buffer: [] })
     }
 
     focus: |target| {
@@ -371,53 +356,41 @@ let SpaceTraits = {
         root.color = rgb(32, 32, 36)
         root.constraints.width = Resizer.matchParent
         root.constraints.height = Resizer.matchParent
-        let s = self.clone()
-        s.root = root
-        s.list = []
-        s.owner = Thread.current()
-        s.time = 0
-        s.tasks = Queue.new()
-        s.events = Queue.new()
-        s.animations = []
-        s.shaderNodes = []
-        s.overlayVersion = 0
-        s.pulseRequested = AtomicI64.new(1)
-        s.inPulse = 0
-        s.frameId = 0
-        s.settleLock = Mutex.new()
-        s.settleWaiters = Condition.new()
-        s.waker = null
-        s.root.pGroup = 0
-        s.root.spatialValid = 0
-        s.nextGroupId = 1
-        s.groupChanges = []
-        s.dirtyGroups = []
-        s.boundaries = []
-        s.plan = []
-        s.planVersion = 0
-        s.planCheck = 0
-        s.planForce = 0
-        s.consumedPlanVersion = 0
-        s.segmentChanges = []
-        s.segmentDirty = []
-        s.paintVersion = 0
-        s.renderVersion = 1
-        s.groups = [{
-            id: 0
-            x: 0
-            y: 0
-            x0: 0
-            y0: 0
-            x1: w
-            y1: h
-            version: 0
-        }]
-        s.elementsNeedingLayout = []
-        s.paintDirty = []
-        s.damages = []
-        s.damageQueued = []
-        s.damageFull = 1
-        s.cursor = "arrow"
+        root.pGroup = 0
+        root.spatialValid = 0
+        let s = self.clone({
+            root,
+            list: [],
+            owner: Thread.current(),
+            tasks: Queue.new(),
+            events: Queue.new(),
+            animations: [],
+            shaderNodes: [],
+            pulseRequested: AtomicI64.new(1),
+            settleLock: Mutex.new(),
+            settleWaiters: Condition.new(),
+            groupChanges: [],
+            dirtyGroups: [],
+            boundaries: [],
+            plan: [],
+            segmentChanges: [],
+            segmentDirty: [],
+            groups: [{
+                id: 0
+                x: 0
+                y: 0
+                x0: 0
+                y0: 0
+                x1: w
+                y1: h
+                version: 0
+            }],
+            elementsNeedingLayout: [],
+            paintDirty: [],
+            damages: [],
+            damageQueued: [],
+            damageFull: 1,
+        })
         s.keyboard = KeyboardProcessor.new(s)
         s.mouse = MouseProcessor.new(s)
         s.filter(MouseEvent, |e| {
@@ -559,11 +532,11 @@ let SpaceTraits = {
             return self
         }
         self.requestPulse()
-        self.settleLock.lock()
-        while !self.isSettled() {
-            self.settleWaiters.await(self.settleLock)
-        }
-        self.settleLock.unlock()
+        self.settleLock.withLock({
+            while !self.isSettled() {
+                self.settleWaiters.await(self.settleLock)
+            }
+        })
         self
     }
 
@@ -1183,9 +1156,7 @@ let SpaceTraits = {
         if self.inPulse == 1 {
             signal IllegalStateError("space is already pulsing")
         }
-        self.settleLock.lock()
-        self.inPulse = 1
-        self.settleLock.unlock()
+        self.settleLock.withLock({ self.inPulse = 1 })
         self.pulseRequested.store(0)
 
         try {
@@ -1199,11 +1170,11 @@ let SpaceTraits = {
                 self.requestPulse()
             }
 
-            self.settleLock.lock()
-            self.inPulse = 0
-            self.frameId = self.frameId + 1
-            self.settleWaiters.signalAll()
-            self.settleLock.unlock()
+            self.settleLock.withLock({
+                self.inPulse = 0
+                self.frameId = self.frameId + 1
+                self.settleWaiters.signalAll()
+            })
         }
         self.list
     }
@@ -1308,30 +1279,29 @@ let TermTraits = {
     ramp: [" ", ".", ":", "-", "=", "+", "*", "#", "%", "@"]
 
     new: |sceneW, sceneH, cols, rows, mode| {
-        let c = self.clone()
-        c.sceneW = sceneW
-        c.sceneH = sceneH
-        c.cols = cols
-        c.rows = rows
-        c.mode = mode
-        c.cells = []
-        c.colors = []
+        let cells = []
+        let colors = []
         let total = cols * rows
         let* visit = |i| {
             if i < total {
-                c.cells.push(" ")
-                c.colors.push(rgb(0, 0, 0))
+                cells.push(" ")
+                colors.push(rgb(0, 0, 0))
                 visit(i + 1)
             }
         }
         visit(0)
-        c.stack = []
-        c.depth = 0
-        c.clipX = 0
-        c.clipY = 0
-        c.clipW = sceneW
-        c.clipH = sceneH
-        c
+        self.clone({
+            sceneW,
+            sceneH,
+            cols,
+            rows,
+            mode,
+            cells,
+            colors,
+            stack: [],
+            clipW: sceneW,
+            clipH: sceneH,
+        })
     }
 
     render: |ops, sceneW, sceneH, cols, rows, mode| {

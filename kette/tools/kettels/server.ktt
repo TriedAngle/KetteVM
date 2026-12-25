@@ -166,35 +166,34 @@ let readMessage = |connection| {
 }
 let ConnectionTraits = {
     new: |stream, name, stdio| {
-        let connection = self.clone()
-        connection.stream = stream
-        connection.name = name
-        connection.stdio = stdio
-        connection.documents = HashMap.new()
-        connection.closed = AtomicI64.new(0)
-        connection.diagnosticsTask = null
-        connection.io = {
-            outbox: Queue.new()
-            reader: null
-            writer: null
-            readBuffer: Bytes.new(1)
-            done: AtomicI64.new(0)
-            idlePolls: 0
-        }
-        connection.index = {
-            sources: HashMap.new()
-            resolutions: HashMap.new()
-            parses: HashMap.new()
-            semantic: HashMap.new()
-            unitMaps: HashMap.new()
-            globals: HashMap.new()
-            slots: HashMap.new()
-            names: HashMap.new()
-            indexSources: HashMap.new()
-            indexedUnits: HashMap.new()
-            indexedDocs: HashMap.new()
-        }
-        connection
+        self.clone({
+            stream,
+            name,
+            stdio,
+            documents: HashMap.new(),
+            closed: AtomicI64.new(0),
+            io: {
+                outbox: Queue.new()
+                reader: null
+                writer: null
+                readBuffer: Bytes.new(1)
+                done: AtomicI64.new(0)
+                idlePolls: 0
+            },
+            index: {
+                sources: HashMap.new()
+                resolutions: HashMap.new()
+                parses: HashMap.new()
+                semantic: HashMap.new()
+                unitMaps: HashMap.new()
+                globals: HashMap.new()
+                slots: HashMap.new()
+                names: HashMap.new()
+                indexSources: HashMap.new()
+                indexedUnits: HashMap.new()
+                indexedDocs: HashMap.new()
+            },
+        })
     }
     send: |message| {
         let body = JSON.stringify(message)
@@ -284,10 +283,7 @@ let startConnection = |connection| {
     connection.io.writer = writer
     let reader = pool.spawnNamed("kettels-reader-" + connection.name, {
         while true {
-            let message = null
-            try {
-                message = readMessage(connection)
-            } catch { error => {
+            let message = try readMessage(connection) catch { error => {
                 if !Thread.current().isCancelled() {
                     log("kettels: " + errorText(error))
                 }
@@ -337,22 +333,13 @@ let RpcError = {
     name: "RpcError"
     code: -32603
     message: ""
-    of: |code, message| {
-        let e = self.clone()
-        e.code = code
-        e.message = message
-        e
-    }
+    of: |code, message| { self.clone({ code, message }) }
 }
 let TranscriptEvent = {
     traits*: NotificationTraits
     name: "TranscriptEvent"
     text: ""
-    of: |text| {
-        let e = self.clone()
-        e.text = text
-        e
-    }
+    of: |text| { self.clone({ text, }) }
     defaultAction: {
         pendingTranscript.push(self.text)
         null

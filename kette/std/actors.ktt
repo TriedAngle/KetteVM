@@ -76,10 +76,7 @@ let ActorTraits = {
 let TaskTraits = {
     async: |pool, block| {
         let thread = spawnThread(pool, "task", block)
-        let task = self.clone()
-        task.thread = thread
-        task.ref = thread.monitor()
-        task
+        self.clone({ thread, ref: thread.monitor() })
     }
     await: |timeout| {
         let ref = self.ref
@@ -88,9 +85,8 @@ let TaskTraits = {
             (:down, ^ref, _, (:exception, err)) => signal err
             (:down, ^ref, _, reason) => signal reason
             after timeout => {
-                self.thread.demonitor(ref)
-                self.thread.cancel()
-                signal (:timeout)
+                self.cancel()
+                signal :timeout
             }
         }
     }
@@ -132,10 +128,13 @@ let SupervisorTraits = {
     actorName: "supervisor"
     maxRestarts: 5
     onStart: { self.entries = [] }
+    spawnChild: |actor, init| {
+        if actor.spawn != null { actor.spawn(self.pool, init) } else { actor(self.pool) }
+    }
     addChild: |actor, init| {
-        let thread = if actor.spawn != null { actor.spawn(self.pool, init) } else { actor(self.pool) }
+        let thread = self.spawnChild(actor, init)
         self.entries.push({
-            actor: actor, init: init, thread: thread, ref: thread.monitor(),
+            actor, init, thread, ref: thread.monitor(),
             restarts: 0, previous: null, waiters: [],
         })
         thread
@@ -179,11 +178,7 @@ let SupervisorTraits = {
             if entry.ref == ref {
                 entry.restarts = entry.restarts + 1
                 if entry.restarts <= self.maxRestarts {
-                    let thread = if entry.actor.spawn != null {
-                        entry.actor.spawn(self.pool, entry.init)
-                    } else {
-                        entry.actor(self.pool)
-                    }
+                    let thread = self.spawnChild(entry.actor, entry.init)
                     entry.previous = entry.thread
                     entry.thread = thread
                     entry.ref = thread.monitor()
@@ -214,15 +209,15 @@ let SupervisorTraits = {
     }
     start: |pool, maxRestarts| {
         let pending = AtomicRef.new(null)
-        let handle = SupervisorHandle.clone()
-        handle.spawnLock = Mutex.new()
-        handle.pending = pending
-        handle.thread = self.spawn(pool, |sup| {
-            sup.pool = pool
-            sup.pending = pending
-            if maxRestarts != null { sup.maxRestarts = maxRestarts }
+        SupervisorHandle.clone({
+            spawnLock: Mutex.new(),
+            pending,
+            thread: self.spawn(pool, |sup| {
+                sup.pool = pool
+                sup.pending = pending
+                if maxRestarts != null { sup.maxRestarts = maxRestarts }
+            })
         })
-        handle
     }
 }
 

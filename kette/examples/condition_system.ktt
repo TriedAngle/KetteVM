@@ -12,7 +12,7 @@ use std.error.traits { ErrorTraits, NotificationTraits }
 
 let HttpError = {
     traits*: ErrorTraits, name: "HttpError", status: 500, message: ""
-    of: |status, message| { let e = self.clone(); e.status = status; e.message = message; e }
+    of: |status, message| { self.clone({ status, message }) }
 }
 
 let fetch = match |path| {
@@ -86,7 +86,7 @@ print("  outcome: " + outcome + " (" + trace.join(" -> ") + ")")
 print("\n=== 4. defaultAction ===")
 let MissingEnv = {
     traits*: NotificationTraits, name: "MissingEnv", key: "", fallback: ""
-    of: |key, fallback| { let c = self.clone(); c.key = key; c.fallback = fallback; c }
+    of: |key, fallback| { self.clone({ key, fallback }) }
     defaultAction: { self.fallback }
 }
 
@@ -104,16 +104,12 @@ print("\n=== 5. Named Restarts (config parser) ===")
 
 let ConfigError = {
     traits*: ErrorTraits, name: "ConfigError", lineNo: 0, kind: :invalid, raw: "", message: ""
-    of: |lineNo, kind, raw, message| {
-        let e = self.clone()
-        e.lineNo = lineNo; e.kind = kind; e.raw = raw; e.message = message
-        e
-    }
+    of: |lineNo, kind, raw, message| { self.clone({ lineNo, kind, raw, message }) }
 }
 
 let ConfigParser = {
     allowDefault: false
-    withDefaults: |flag| { let p = self.clone(); p.allowDefault = flag; p }
+    withDefaults: |flag| { self.clone({ allowDefault: flag }) }
 
     // Layer 1: validate one port; `signal ... restart` binds recovery restarts to the error.
     parsePort: |raw, lineNo| {

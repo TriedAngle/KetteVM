@@ -15,21 +15,18 @@ let ChannelTraits = {
         if capacity < 1 or capacity % 1 != 0 {
             signal IndexOutOfBounds("channel capacity out of range", capacity, 1)
         }
-        let channel = self.clone()
-        channel.items = []
-        channel.items[capacity - 1] = null
-        channel.head = 0
-        channel.count = 0
-        channel.limit = capacity
-        channel.closed = false
-        channel.lock = Mutex.new()
-        channel.notEmpty = Condition.new()
-        channel.notFull = Condition.new()
-        channel
+        let items = []
+        items[capacity - 1] = null
+        self.clone({
+            items,
+            limit: capacity,
+            lock: Mutex.new(),
+            notEmpty: Condition.new(),
+            notFull: Condition.new(),
+        })
     }
     send: |value| {
-        self.lock.lock()
-        try {
+        self.lock.withLock({
             while self.count == self.limit and !self.closed {
                 self.notFull.await(self.lock)
             }
@@ -41,13 +38,10 @@ let ChannelTraits = {
             self.count = self.count + 1
             self.notEmpty.signal()
             true
-        } finally {
-            self.lock.unlock()
-        }
+        })
     }
     receive: {
-        self.lock.lock()
-        try {
+        self.lock.withLock({
             while self.count == 0 and !self.closed {
                 self.notEmpty.await(self.lock)
             }
@@ -60,13 +54,10 @@ let ChannelTraits = {
             self.count = self.count - 1
             self.notFull.signal()
             value
-        } finally {
-            self.lock.unlock()
-        }
+        })
     }
     trySend: |value| {
-        self.lock.lock()
-        try {
+        self.lock.withLock({
             if self.closed or self.count == self.limit {
                 return false
             }
@@ -75,13 +66,10 @@ let ChannelTraits = {
             self.count = self.count + 1
             self.notEmpty.signal()
             true
-        } finally {
-            self.lock.unlock()
-        }
+        })
     }
     tryReceive: {
-        self.lock.lock()
-        try {
+        self.lock.withLock({
             if self.count == 0 {
                 return None
             }
@@ -91,53 +79,33 @@ let ChannelTraits = {
             self.count = self.count - 1
             self.notFull.signal()
             value
-        } finally {
-            self.lock.unlock()
-        }
+        })
     }
     close: {
-        self.lock.lock()
-        try {
+        self.lock.withLock({
             if !self.closed {
                 self.closed = true
                 self.notEmpty.signalAll()
                 self.notFull.signalAll()
             }
             self
-        } finally {
-            self.lock.unlock()
-        }
+        })
     }
     dispose: { self.close() }
-    isClosed: {
-        self.lock.lock()
-        try self.closed finally { self.lock.unlock() }
-    }
-    size: {
-        self.lock.lock()
-        try self.count finally { self.lock.unlock() }
-    }
-    capacity: {
-        self.lock.lock()
-        try self.limit finally { self.lock.unlock() }
-    }
-    isEmpty: {
-        self.lock.lock()
-        try self.count == 0 finally { self.lock.unlock() }
-    }
-    isFull: {
-        self.lock.lock()
-        try self.count == self.limit finally { self.lock.unlock() }
-    }
+    isClosed: { self.lock.withLock({ self.closed }) }
+    size: { self.lock.withLock({ self.count }) }
+    capacity: { self.lock.withLock({ self.limit }) }
+    isEmpty: { self.lock.withLock({ self.count == 0 }) }
+    isFull: { self.lock.withLock({ self.count == self.limit }) }
 }
 
 let Channel = {
     traits*: ChannelTraits
     items: null,
-    head: null,
-    count: null,
-    limit: null,
-    closed: null,
+    head: 0,
+    count: 0,
+    limit: 0,
+    closed: false,
     lock: null,
     notEmpty: null,
     notFull: null,

@@ -4,11 +4,7 @@ let StringBufferTraits = {
 
     new: |capacity| {
         let cap = if capacity == null { 64 } else { capacity }
-        let buffer = self.clone()
-        buffer.data = ByteArray.new(cap)
-        buffer.length = 0
-        buffer.capacity = cap
-        buffer
+        self.clone({ data: ByteArray.new(cap), capacity: cap })
     }
 
     ensure: |capacity| {

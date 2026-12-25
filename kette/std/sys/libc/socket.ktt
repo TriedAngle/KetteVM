@@ -87,26 +87,30 @@ let TcpStreamTraits = {
         self.fromFds(fd, fd, true, null)
     }
     fromFds: |readFd, writeFd, owned, ownerPoller| {
-        let stream = self.clone()
-        stream.readFd = readFd
-        stream.writeFd = writeFd
-        stream.owned = owned
-        stream.disposed = false
         if readFd >= 0 {
             native.setNonBlocking(readFd)
         }
         if writeFd >= 0 and writeFd != readFd {
             native.setNonBlocking(writeFd)
         }
-        stream.poller = if ownerPoller == null { poller.current() } else { ownerPoller }
-        if readFd == writeFd {
-            stream.readWaiter = stream.poller.open(readFd, READABLE ||| WRITABLE)
-            stream.writeWaiter = stream.readWaiter
+        let activePoller = if ownerPoller == null { poller.current() } else { ownerPoller }
+        let readWaiter = activePoller.open(
+            readFd,
+            if readFd == writeFd { READABLE ||| WRITABLE } else { READABLE }
+        )
+        let writeWaiter = if readFd == writeFd {
+            readWaiter
         } else {
-            stream.readWaiter = stream.poller.open(readFd, READABLE)
-            stream.writeWaiter = stream.poller.open(writeFd, WRITABLE)
+            activePoller.open(writeFd, WRITABLE)
         }
-        stream
+        self.clone({
+            readFd,
+            writeFd,
+            owned,
+            poller: activePoller,
+            readWaiter,
+            writeWaiter,
+        })
     }
 
     readInto: |buffer, max| {
@@ -198,15 +202,17 @@ let TcpListenerTraits = {
     disposable*: Disposable
 
     bind: |host, port, ownerPoller| {
-        let listener = self.clone()
-        listener.fd = raw.socket(AF_INET, SOCK_STREAM, 0)
-        if listener.fd < 0 {
+        let fd = raw.socket(AF_INET, SOCK_STREAM, 0)
+        if fd < 0 {
             signal IoError.of(:socket, "socket creation failed", null)
         }
-        listener.disposed = false
-        native.setNonBlocking(listener.fd)
-        listener.poller = if ownerPoller == null { poller.current() } else { ownerPoller }
-        listener.waiter = listener.poller.open(listener.fd, READABLE)
+        native.setNonBlocking(fd)
+        let activePoller = if ownerPoller == null { poller.current() } else { ownerPoller }
+        let listener = self.clone({
+            fd,
+            poller: activePoller,
+            waiter: activePoller.open(fd, READABLE),
+        })
         let address = makeAddress(host, port)
         let bound = try raw.bind(listener.fd, address, 16) finally { address.free() }
         if bound != 0 {

@@ -50,7 +50,7 @@ let pieceFromBytes = |bytes, style| {
         }
         i = i + 1
     }
-    Piece.cloneWith({
+    Piece.clone({
         text: bytes
         embed: null
         style: style
@@ -60,7 +60,7 @@ let pieceFromBytes = |bytes, style| {
 }
 
 let pieceFromEmbed = |embed, style| {
-    Piece.cloneWith({
+    Piece.clone({
         text: null
         embed: embed
         style: style
@@ -136,7 +136,7 @@ let makeLeaf = |pieces| {
             embeds = embeds + 1
         }
     })
-    Node.cloneWith({
+    Node.clone({
         height: 0
         children: null
         pieces: clean
@@ -161,7 +161,7 @@ let makeInternal = |children| {
         lines = lines + child.lines
         embeds = embeds + child.embeds
     })
-    Node.cloneWith({
+    Node.clone({
         height: children[0].height + 1
         children: children
         pieces: null
@@ -592,11 +592,11 @@ let isBoundaryAt = |root, pos| {
 
 let BTreeTraits = {
     new: {
-        self.cloneWith({ root: null })
+        self.clone({ root: null })
     }
 
     withRoot: |root| {
-        self.cloneWith({ root: root })
+        self.clone({ root: root })
     }
 
     units>>: {

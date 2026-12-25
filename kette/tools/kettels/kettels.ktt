@@ -30,8 +30,7 @@ while argumentIndex < arguments.length {
     argumentIndex = argumentIndex + 1
 }
 
-let connection = null
-if tcpPort > 0 {
+let connection = if tcpPort > 0 {
     let listener = try TcpListener.bind("127.0.0.1", tcpPort, kls.pool.ensurePoller()) catch {
         error => {
             kls.log("kettels: " + kls.errorText(error))
@@ -61,9 +60,11 @@ if tcpPort > 0 {
             listener.dispose()
         }
     })
+    null
 } else {
-    connection = kls.Connection.new(TcpStream.fromFds(0, 1, false, kls.pool.ensurePoller()), "stdio", true)
-    kls.startConnection(connection)
+    let conn = kls.Connection.new(TcpStream.fromFds(0, 1, false, kls.pool.ensurePoller()), "stdio", true)
+    kls.startConnection(conn)
+    conn
 }
 
 kls.serve(connection)

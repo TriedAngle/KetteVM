@@ -2,15 +2,7 @@
 // which dirty and damage through the regular UI path.
 let AnimationTraits = {
     new: |duration, apply| {
-        let animation = self.clone()
-        animation.duration = duration
-        animation.apply = apply
-        animation.active = 0
-        animation.elapsed = 0
-        animation.last = 0
-        animation.onDone = null
-        animation.space = null
-        animation
+        self.clone({ duration, apply, })
     }
 
     loop: |apply| {

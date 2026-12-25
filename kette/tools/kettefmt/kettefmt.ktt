@@ -404,12 +404,7 @@ while scan < pending.length {
     let path = pending[scan]
     scan = scan + 1
 
-    let entries = null
-    try {
-        entries = sys.file.readDir(path)
-    } catch { e => {
-        entries = null
-    } }
+    let entries = try sys.file.readDir(path) catch { _ => null }
 
     if entries == null {
         if isKtt(path) and !seen.has(path) {
@@ -438,11 +433,9 @@ let results = files.map(|path| {
 
 let formatFile = |result| {
     let path = result.path
-    let source = null
-    try {
-        source = readSource(path)
-    } catch { e => {
+    let source = try readSource(path) catch { e => {
         result.message = [path + ": " + e]
+        null
     } }
 
     if source != null {

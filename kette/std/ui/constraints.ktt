@@ -10,30 +10,9 @@ let Insets = {
     b: 0
     width>>: { self.l + self.r }
     height>>: { self.t + self.b }
-    all: |n| {
-        let i = self.clone()
-        i.l = n
-        i.t = n
-        i.r = n
-        i.b = n
-        i
-    }
-    xy: |x, y| {
-        let i = self.clone()
-        i.l = x
-        i.t = y
-        i.r = x
-        i.b = y
-        i
-    }
-    new: |l, t, r, b| {
-        let i = self.clone()
-        i.l = l
-        i.t = t
-        i.r = r
-        i.b = b
-        i
-    }
+    all: |n| { self.clone({ l: n, t: n, r: n, b: n }) }
+    xy: |x, y| { self.clone({ l: x, t: y, r: x, b: y }) }
+    new: |l, t, r, b| { self.clone({ l, t, r, b }) }
 }
 
 // One axis: what a child asks its parent for.
@@ -41,30 +20,10 @@ let Insets = {
 let Resizer = {
     kind: :fit
     value: 0
-    fit>>: {
-        let r = self.clone()
-        r.kind = :fit
-        r.value = 0
-        r
-    }
-    matchParent>>: {
-        let r = self.clone()
-        r.kind = :matchParent
-        r.value = 0
-        r
-    }
-    exact: |n| {
-        let r = self.clone()
-        r.kind = :exact
-        r.value = n
-        r
-    }
-    fitLimited: |n| {
-        let r = self.clone()
-        r.kind = :fitLimited
-        r.value = n
-        r
-    }
+    fit>>: { self.clone({ kind: :fit, value: 0 }) }
+    matchParent>>: { self.clone({ kind: :matchParent, value: 0 }) }
+    exact: |n| { self.clone({ kind: :exact, value: n }) }
+    fitLimited: |n| { self.clone({ kind: :fitLimited, value: n }) }
 }
 
 // What a parent may impose while measuring a child.
@@ -95,31 +54,27 @@ let Constraints = {
     frame: { h: :center, v: :center }
 
     new: {
-        let c = self.clone()
-        c.width = Resizer.fit
-        c.height = Resizer.fit
-        c.minW = 0
-        c.maxW = MAX_SIZE
-        c.minH = 0
-        c.maxH = MAX_SIZE
-        c.margin = Insets.all(0)
-        c.padding = Insets.all(0)
-        c.position = { x: 0, y: 0 }
-        c.linear = { weight: 0, cross: :auto }
-        c.frame = { h: :center, v: :center }
-        c
+        self.clone({
+            width: Resizer.fit
+            height: Resizer.fit
+            margin: Insets.all(0)
+            padding: Insets.all(0)
+            position: { x: 0, y: 0 }
+            linear: { weight: 0, cross: :auto }
+            frame: { h: :center, v: :center }
+        })
     }
 
     copy: {
-        let c = self.clone()
-        c.width = self.width.clone()
-        c.height = self.height.clone()
-        c.margin = self.margin.clone()
-        c.padding = self.padding.clone()
-        c.position = { x: self.position.x, y: self.position.y }
-        c.linear = { weight: self.linear.weight, cross: self.linear.cross }
-        c.frame = { h: self.frame.h, v: self.frame.v }
-        c
+        self.clone({
+            width: self.width.clone()
+            height: self.height.clone()
+            margin: self.margin.clone()
+            padding: self.padding.clone()
+            position: { x: self.position.x, y: self.position.y }
+            linear: { weight: self.linear.weight, cross: self.linear.cross }
+            frame: { h: self.frame.h, v: self.frame.v }
+        })
     }
 }
 
@@ -733,19 +688,9 @@ let LinearLayout = {
     gap: 0
     mainAlign: :start
 
-    horizontal: |gap| {
-        let l = self.clone()
-        l.orientation = :horizontal
-        l.gap = gap
-        l
-    }
+    horizontal: |gap| { self.clone({ orientation: :horizontal, gap, }) }
 
-    vertical: |gap| {
-        let l = self.clone()
-        l.orientation = :vertical
-        l.gap = gap
-        l
-    }
+    vertical: |gap| { self.clone({ orientation: :vertical, gap, }) }
 }
 
 let TextLayoutTraits = {

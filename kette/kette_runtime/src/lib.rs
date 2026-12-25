@@ -105,7 +105,6 @@ impl Runtime for KetteRuntime {
         let restart_invoke = vm.register_native(conditions::restart_invoke);
         let restart_to_string = vm.register_native(conditions::restart_to_string);
         state.clone = vm.register_native(object_clone);
-        let clone_with = vm.register_native(object_clone_with);
         state.add_parent_uncached = vm.register_native(object_add_parent_uncached);
         state.delete_property = vm.register_native(object_delete_property);
         state.define_in_place = vm.register_native(object_define_in_place);
@@ -760,8 +759,7 @@ impl Runtime for KetteRuntime {
                 object_prototype,
                 callable_map,
                 &[
-                    ("clone", clone, 0),
-                    ("cloneWith", clone_with, 1),
+                    ("clone", clone, 1),
                     ("toString", obj_to_string, 0),
                     ("eq", obj_eq, 1),
                     ("==", eq, 1),
@@ -1504,24 +1502,11 @@ fn os_exit<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core::Re
     Err(KetteTools::request_shutdown(vm, heap, state))
 }
 
+/// `clone ( [fields] )`
+/// Shallow-clones an object and, when `fields` is provided, overlays validated own slots.
+/// Cloning a frozen prototype initializes its own data slots on the fresh clone, preserving
+/// `BY_REF` when all overlaid values are `BY_REF` and demoting to `FROZEN` otherwise.
 fn object_clone<'a>(
-    ctx: HostCtx<'a>,
-    call: CallInfo<'_>,
-    _args: Args,
-) -> vm_core::Result<Value<'a>> {
-    let HostCtx { heap, state, .. } = ctx;
-    state.handle_scope(|scope| {
-        let receiver = scope.handle(call.receiver.get(heap));
-        let Some(clone) = Cloner::shallow(heap, &scope, receiver) else {
-            bail!(heap, state, VmError::InvalidOperandType);
-        };
-        Ok(clone.get(heap).erase())
-    })
-}
-
-/// `cloneWith ( fields )`
-/// Shallow-clones an object and overlays validated own slots.
-fn object_clone_with<'a>(
     ctx: HostCtx<'a>,
     call: CallInfo<'_>,
     args: Args,
@@ -1531,33 +1516,80 @@ fn object_clone_with<'a>(
     } = ctx;
     state.handle_scope(|scope| {
         let receiver = scope.handle(call.receiver.get(heap));
-        let fields = args.get_handle(heap, 0);
         let Some(clone) = Cloner::shallow(heap, &scope, receiver) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
-        if fields.get(heap).is_nullish(heap) {
+        if args.is_empty() || args.get(heap, 0).is_nullish(heap) {
             return Ok(clone.get(heap).erase());
         }
-        if fields.get(heap).as_heap_object().is_none() {
+        let fields = args.get_handle(heap, 0);
+        if fields.get(heap).cast::<Object>(heap).is_none() {
             bail!(heap, state, VmError::InvalidOperandType);
         }
+        let kind = clone.get(heap).map(heap).kind();
+        let frozen = kind.is_frozen();
+        let was_by_ref = kind.is_by_ref();
+        let mut demote_by_ref = false;
         let keys = Object::own_property_keys(vm, heap, state, &scope, fields)?;
         for key in keys {
             let key = scope.handle(key.get(heap));
-            if Object::get_own_property(vm, heap, state, &scope, receiver.erase(), key.erase())?
-                .is_none()
-            {
-                return Err(Errors::throw_with(
-                    heap,
-                    state,
-                    VmError::InvalidOperandType,
-                    "cloneWith: unknown slot",
-                ));
-            }
+            let direct = match Lookup::find_value(
+                heap,
+                clone.get(heap).erase(),
+                key.get(heap),
+                LookupMode::Own,
+            ) {
+                Hit::Property(p) if !p.flags.is_accessor() && (frozen || p.flags.is_writable()) => {
+                    Some(p.location)
+                }
+                Hit::Property(p) if !frozen && p.flags.is_accessor() => None,
+                Hit::Property(_) | Hit::Parent { .. } | Hit::StringOwn { .. } => {
+                    return Err(Errors::throw_with(
+                        heap,
+                        state,
+                        VmError::InvalidOperandType,
+                        "clone: slot is not writable",
+                    ));
+                }
+                Hit::Miss | Hit::Proxy(_) => {
+                    return Err(Errors::throw_with(
+                        heap,
+                        state,
+                        VmError::InvalidOperandType,
+                        "clone: unknown slot",
+                    ));
+                }
+            };
             let value =
                 Object::get_property(vm, heap, state, GetRequest::new(fields, key.erase()))?;
             let value = scope.handle(value);
-            let applied = Object::set_property(
+            if let Some(location) = direct {
+                if frozen && was_by_ref && !Cloner::is_by_ref(heap, value.get(heap)) {
+                    demote_by_ref = true;
+                }
+                let obj = clone.get(heap);
+                match location {
+                    PropertyLocation::MapSlot { offset, .. } => {
+                        obj.slots(heap).set(heap, offset as usize, value.get(heap));
+                    }
+                    PropertyLocation::Dictionary(entry) => {
+                        let dict = obj.property_dictionary(heap).expect("dictionary hit");
+                        dict.value_slot(entry).set(heap, dict, value.get(heap));
+                    }
+                    PropertyLocation::Element(index) => {
+                        if let Some(dict) = obj.element_dictionary(heap) {
+                            let entry = dict.find(heap, index).expect("element hit");
+                            dict.value_slot(entry).set(heap, dict, value.get(heap));
+                        } else {
+                            obj.elements_array(heap).expect("dense element hit").set(
+                                heap,
+                                index,
+                                value.get(heap),
+                            );
+                        }
+                    }
+                }
+            } else if let SetApplied::Rejected = Object::set_property(
                 vm,
                 heap,
                 state,
@@ -1570,15 +1602,27 @@ fn object_clone_with<'a>(
                     contextual: false,
                     mode: LanguageMode::Strict,
                 },
-            )?;
-            if let SetApplied::Rejected = applied {
+            )? {
                 return Err(Errors::throw_with(
                     heap,
                     state,
                     VmError::InvalidOperandType,
-                    "cloneWith: slot is not writable",
+                    "clone: slot is not writable",
                 ));
             }
+        }
+        if demote_by_ref {
+            let old_map = scope.handle(clone.get(heap).map(heap));
+            let base = old_map
+                .get(heap)
+                .pred
+                .get(heap)
+                .filter(|p| !p.kind().is_frozen())
+                .map_or(old_map, |p| scope.handle(p));
+            let target =
+                Transition::install(heap, &scope, base, Edit::Freeze { by_ref: false }).target;
+            let raw = clone.get(heap);
+            raw.header.set_map(heap, raw, target.get(heap));
         }
         Ok(clone.get(heap).erase())
     })

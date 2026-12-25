@@ -27,11 +27,10 @@ let backend = match name {
 
 let ByteBufferTraits = {
     new: |capacity| {
-        let buffer = self.clone()
-        buffer.data = ffi.array(u8, capacity + 1).new()
-        buffer.length = 0
-        buffer.capacity = capacity + 1
-        buffer
+        self.clone({
+            data: ffi.array(u8, capacity + 1).new()
+            capacity: capacity + 1
+        })
     }
     ensure: |capacity| {
         if capacity > self.capacity {
@@ -84,15 +83,11 @@ let TcpStreamTraits = {
     disposable*: Disposable
 
     fromFd: |fd| {
-        let stream = self.clone()
-        stream.inner = backend.TcpStream.fromFd(fd)
-        stream
+        self.clone({ inner: backend.TcpStream.fromFd(fd) })
     }
 
     fromFds: |readFd, writeFd, owned, ownerPoller| {
-        let stream = self.clone()
-        stream.inner = backend.TcpStream.fromFds(readFd, writeFd, owned, ownerPoller)
-        stream
+        self.clone({ inner: backend.TcpStream.fromFds(readFd, writeFd, owned, ownerPoller) })
     }
 
     readInto: |buffer, max| { self.inner.readInto(buffer, max) }
@@ -120,9 +115,7 @@ let TcpListenerTraits = {
     disposable*: Disposable
 
     bind: |host, port, ownerPoller| {
-        let listener = self.clone()
-        listener.inner = backend.TcpListener.bind(host, port, ownerPoller)
-        listener
+        self.clone({ inner: backend.TcpListener.bind(host, port, ownerPoller) })
     }
 
     tryAccept: {
@@ -130,9 +123,7 @@ let TcpListenerTraits = {
         if inner == null {
             return null
         }
-        let stream = TcpStream.clone()
-        stream.inner = inner
-        stream
+        TcpStream.clone({ inner, })
     }
 
     dispose: {

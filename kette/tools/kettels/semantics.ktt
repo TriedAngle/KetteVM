@@ -7,7 +7,7 @@ let LEGEND = [
 ]
 let NATIVE_DOCS = {
     new: "Creates a new instance."
-    clone: "Returns a shallow copy of the receiver."
+    clone: "Returns a shallow copy of the receiver, optionally overlaying own slots from `fields`."
     yield: "Yields execution to another thread."
     wait: "Blocks while `atomic` equals `expected`, optionally up to a `Duration` or nanoseconds."
     wakeOne: "Wakes one thread waiting on `atomic`."
@@ -486,11 +486,10 @@ let resolveAccess = |connection, tree, resolved, key, source, token| {
     let targets = if result == null { [] } else { result[3] }
     let target = sourceTarget(targets)
     let member = packageMember(connection, tree, resolved, key, token)
-    let slot = null
-    if target == null and member.length == 0 {
+    let slot = if target == null and member.length == 0 {
         ensureIndex(connection)
         let units = receiverUnits(connection, tree, resolved, key, token)
-        slot = pickLocation(slotCandidates(connection, token.text, units), key)
+        pickLocation(slotCandidates(connection, token.text, units), key)
     }
     {
         target,
@@ -596,15 +595,16 @@ let orderLocations = |locations, key| {
     result
 }
 let sourceTarget = |targets| {
-    let result = null
     if targets != null {
-        targets.forEach(|target| {
-            if result == null and target[1] != "" {
-                result = target
+        let i = 0
+        while i < targets.length {
+            if targets[i][1] != "" {
+                return targets[i]
             }
-        })
+            i = i + 1
+        }
     }
-    result
+    null
 }
 let pickLocation = |locations, key| {
     let ordered = orderLocations(locations, key)
@@ -672,14 +672,7 @@ let TokenSink = {
     first: true
 
     new: {
-        let sink = self.clone()
-        sink.chunks = []
-        sink.chunk = Array(TOKEN_CHUNK_ELEMENTS)
-        sink.at = 0
-        sink.previousLine = 0
-        sink.previousCharacter = 0
-        sink.first = true
-        sink
+        self.clone({ chunks: [], chunk: Array(TOKEN_CHUNK_ELEMENTS) })
     }
     add: |line, character, length, kind| {
         if self.first {

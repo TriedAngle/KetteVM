@@ -238,26 +238,16 @@ let WindowTraits = {
             _ => {}
         }
 
-        let window = self.clone()
-        window.handle = raw.create_window(width, height, title, null, null)
-        if window.handle == null {
+        let handle = raw.create_window(width, height, title, null, null)
+        if handle == null {
             if state.windows == 0 {
                 raw.terminate()
                 state.initialized = false
             }
             signal "glfwCreateWindow failed"
         }
-        window.disposed = false
-        window.keyCallback = null
-        window.charCallback = null
-        window.cursorCallback = null
-        window.cursorEnterCallback = null
-        window.scrollCallback = null
-        window.mouseCallback = null
-        window.refreshCallback = null
-        window.sizeCallback = null
         state.windows = state.windows + 1
-        window
+        self.clone({ handle, })
     }
 
     isOpen: {

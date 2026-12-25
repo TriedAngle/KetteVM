@@ -30,20 +30,22 @@ let setFields = |target, fields| {
 // Event types are base objects; each group has its own event shape.
 let EventTypeTraits = {
     new: |name, parent, base| {
-        let type = self.clone()
-        type.name = name
-        type.parent = parent
-        type.base = if base == null or base == null {
+        let resolvedBase = if base == null {
             if parent != null { parent.base } else { null }
         } else {
             base
         }
-        type.ancestors = if parent == null { [] } else { parent.ancestors.clone() }
+        let ancestors = if parent == null { [] } else { parent.ancestors.clone() }
         if parent != null {
-            type.ancestors.push(parent)
+            ancestors.push(parent)
         }
-        type.fieldNames = Object.getOwnPropertyNames(type.base)
-        type
+        self.clone({
+            name,
+            parent,
+            base: resolvedBase,
+            ancestors,
+            fieldNames: Object.getOwnPropertyNames(resolvedBase),
+        })
     }
 
     create: |fields| {
@@ -84,10 +86,7 @@ let EventTargetTraits = {
 
 let EventTraits = {
     new: |type, fields| {
-        let event = type.base.clone()
-        event.type = type
-        setFields(event, fields)
-        event
+        setFields(type.base.clone({ type, }), fields)
     }
 
     consume: {

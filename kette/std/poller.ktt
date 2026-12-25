@@ -9,16 +9,16 @@ let TAG_BASE = 4294967296
 
 let PollWaiterTraits = {
     new: |id, generation, tag, fd, events| {
-        let waiter = self.clone()
-        waiter.id = id
-        waiter.generation = generation
-        waiter.tag = tag
-        waiter.fd = fd
-        waiter.events = events
-        waiter.readReady = AtomicI64.new(0)
-        waiter.writeReady = AtomicI64.new(0)
-        waiter.released = AtomicI64.new(0)
-        waiter
+        self.clone({
+            id,
+            generation,
+            tag,
+            fd,
+            events,
+            readReady: AtomicI64.new(0),
+            writeReady: AtomicI64.new(0),
+            released: AtomicI64.new(0),
+        })
     }
 
     signal: |mask| {
@@ -69,19 +69,18 @@ let PollWaiter = {
 
 let PollerTraits = {
     setup: {
-        let poller = self.clone()
         let created = native.create()
-        poller.fd = created[0]
-        poller.wakeFd = created[1]
-        poller.blocks = AtomicRef.new([])
-        poller.next = AtomicI64.new(1)
-        poller.generation = AtomicI64.new(0)
-        poller.free = []
-        poller.openLock = Mutex.new()
-        poller.closed = AtomicI64.new(0)
-        poller.failed = AtomicI64.new(0)
-        poller.thread = null
-        poller
+        self.clone({
+            fd: created[0]
+            wakeFd: created[1]
+            blocks: AtomicRef.new([])
+            next: AtomicI64.new(1)
+            generation: AtomicI64.new(0)
+            free: []
+            openLock: Mutex.new()
+            closed: AtomicI64.new(0)
+            failed: AtomicI64.new(0)
+        })
     }
 
     new: {
@@ -107,54 +106,52 @@ let PollerTraits = {
     }
 
     open: |fd, events| {
-        self.openLock.lock()
-        if self.closed.load() != 0 or self.failed.load() != 0 {
-            self.openLock.unlock()
-            signal "poller is closed"
-        }
-        let id = 0
-        if self.free.length > 0 {
-            id = self.free.pop()
-        } else {
-            id = self.next.load()
-            self.next.store(id + 1)
-        }
-        let blockIndex = (id / SLOT_BLOCK).floor()
-        let blocks = self.blocks.load()
-        if blockIndex >= blocks.length {
-            let grown = []
-            blocks.forEach(|block| {
-                grown.push(block)
-            })
-            while grown.length <= blockIndex {
-                let block = {
-                    base: grown.length * SLOT_BLOCK
-                    slots: []
-                }
-                let index = 0
-                while index < SLOT_BLOCK {
-                    block.slots.push(AtomicRef.new(0))
-                    index = index + 1
-                }
-                grown.push(block)
+        let (block, offset, id, tag, waiter) = self.openLock.withLock({
+            if self.closed.load() != 0 or self.failed.load() != 0 {
+                signal "poller is closed"
             }
-            self.blocks.store(grown)
-            blocks = grown
-        }
-        let block = blocks[blockIndex]
-        let offset = id - block.base
-        let generation = self.generation.add(1) &&& 65535
-        let tag = generation * TAG_BASE + id
-        let waiter = PollWaiter.new(id, generation, tag, fd, events)
-        block.slots[offset].store(waiter)
-        self.openLock.unlock()
+            let id = if self.free.length > 0 {
+                self.free.pop()
+            } else {
+                let next = self.next.load()
+                self.next.store(next + 1)
+                next
+            }
+            let blockIndex = (id / SLOT_BLOCK).floor()
+            let blocks = self.blocks.load()
+            if blockIndex >= blocks.length {
+                let grown = []
+                blocks.forEach(|block| {
+                    grown.push(block)
+                })
+                while grown.length <= blockIndex {
+                    let block = {
+                        base: grown.length * SLOT_BLOCK
+                        slots: []
+                    }
+                    let index = 0
+                    while index < SLOT_BLOCK {
+                        block.slots.push(AtomicRef.new(0))
+                        index = index + 1
+                    }
+                    grown.push(block)
+                }
+                self.blocks.store(grown)
+                blocks = grown
+            }
+            let block = blocks[blockIndex]
+            let offset = id - block.base
+            let generation = self.generation.add(1) &&& 65535
+            let tag = generation * TAG_BASE + id
+            let waiter = PollWaiter.new(id, generation, tag, fd, events)
+            block.slots[offset].store(waiter)
+            (block, offset, id, tag, waiter)
+        })
 
         let status = native.ctl(self.fd, native.add, fd, events, tag)
         if status != 0 {
             block.slots[offset].store(0)
-            self.openLock.lock()
-            self.free.push(id)
-            self.openLock.unlock()
+            self.openLock.withLock({ self.free.push(id) })
             signal "poller: cannot register fd " + fd
         }
         native.wake(self.fd, self.wakeFd)
@@ -174,9 +171,7 @@ let PollerTraits = {
         }
         native.ctl(self.fd, native.del, waiter.fd, 0, waiter.tag)
         waiter.signal(READABLE ||| WRITABLE)
-        self.openLock.lock()
-        self.free.push(waiter.id)
-        self.openLock.unlock()
+        self.openLock.withLock({ self.free.push(waiter.id) })
         0
     }
 
@@ -193,10 +188,7 @@ let PollerTraits = {
         if self.failed.load() != 0 {
             return 0
         }
-        let events = null
-        try {
-            events = native.wait(self.fd, self.wakeFd, timeout)
-        } catch { error => {
+        let events = try native.wait(self.fd, self.wakeFd, timeout) catch { error => {
             self.fail(error)
             return 0
         } }

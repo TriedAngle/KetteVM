@@ -8,7 +8,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicU64, AtomicUsize, Ordering, fence},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -27,6 +27,7 @@ struct OuterQueue {
 /// Shared MPSC outer queue lazily allocated on `SyncState`.
 pub struct OuterMailbox {
     queue: Mutex<OuterQueue>,
+    has_outer: AtomicBool,
     total_len: AtomicUsize,
     next_seq: AtomicU64,
 }
@@ -39,9 +40,15 @@ impl OuterMailbox {
                 waiter: None,
                 closed: false,
             }),
+            has_outer: AtomicBool::new(false),
             total_len: AtomicUsize::new(0),
             next_seq: AtomicU64::new(0),
         }
+    }
+
+    #[inline(always)]
+    pub fn has_pending(&self) -> bool {
+        self.has_outer.load(Ordering::Acquire)
     }
 
     pub fn len(&self) -> usize {
@@ -72,6 +79,7 @@ impl OuterMailbox {
         // which visits every entry on STW GC.
         let cell = unsafe { RawCell::from_word(word) };
         q.messages.push_back(OuterEntry { value: cell, seq });
+        self.has_outer.store(true, Ordering::Release);
         self.total_len.fetch_add(1, Ordering::Release);
         let wake_target = q
             .waiter
@@ -103,6 +111,7 @@ impl OuterMailbox {
             let mut q = self.queue.lock().unwrap();
             q.closed = true;
             q.messages.clear();
+            self.has_outer.store(false, Ordering::Release);
             self.total_len.store(0, Ordering::Release);
             q.waiter
                 .take()
@@ -143,6 +152,7 @@ struct RecvMark {
 /// Private single-consumer inner queue with Erlang-style selective-receive cursor.
 pub struct LocalMailbox {
     inner: VecDeque<LocalEntry>,
+    scratch: VecDeque<OuterEntry>,
     save: usize,
     marks: Vec<RecvMark>,
     next_mark: usize,
@@ -152,15 +162,16 @@ impl LocalMailbox {
     pub fn new() -> Self {
         Self {
             inner: VecDeque::new(),
+            scratch: VecDeque::new(),
             save: 0,
             marks: Vec::new(),
             next_mark: 0,
         }
     }
 
-    fn append_outer(&mut self, outer: VecDeque<OuterEntry>) {
-        self.inner.reserve(outer.len());
-        for entry in outer {
+    fn drain_scratch(&mut self) {
+        self.inner.reserve(self.scratch.len());
+        for entry in self.scratch.drain(..) {
             let raw = RawValue::from_bits(entry.value.load_atomic(Ordering::Acquire));
             // Safety: `LocalMailbox` lives on `ThreadState`, visited on every STW GC,
             // and `OuterMailbox::push` rejects weak pointers.
@@ -255,6 +266,7 @@ impl LocalMailbox {
 
 impl EdgeVisitable for LocalMailbox {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
+        debug_assert!(self.scratch.is_empty());
         for entry in &self.inner {
             visitor.visit_root(entry.value.as_cell());
         }
@@ -296,7 +308,11 @@ impl WaitSource for MailboxWait {
             let drained = {
                 let mut q = outer.queue.lock().unwrap();
                 if !q.messages.is_empty() {
-                    Some(core::mem::take(&mut q.messages))
+                    let mut slot = state.mailbox_cell().borrow_mut();
+                    let local = slot.get_or_insert_with(|| Box::new(LocalMailbox::new()));
+                    core::mem::swap(&mut q.messages, &mut local.scratch);
+                    outer.has_outer.store(false, Ordering::Release);
+                    true
                 } else if q.closed || vm.is_shutdown() {
                     return RegisterOutcome::Closed;
                 } else {
@@ -304,8 +320,13 @@ impl WaitSource for MailboxWait {
                     return RegisterOutcome::Registered;
                 }
             };
-            if let Some(messages) = drained {
-                state.append_outer_messages(messages);
+            if drained {
+                state
+                    .mailbox_cell()
+                    .borrow_mut()
+                    .as_deref_mut()
+                    .expect("local mailbox initialized")
+                    .drain_scratch();
             }
         }
     }
@@ -393,8 +414,6 @@ impl Mailbox {
             return false;
         }
         let outer = sync.mailbox_or_init();
-        // Pair with `SyncState::finish` so a lazily created mailbox cannot stay open on a dead thread.
-        fence(Ordering::SeqCst);
         unsafe { outer.push(sync, value) }
     }
 
@@ -487,25 +506,25 @@ impl Mailbox {
 
 impl ThreadState {
     pub fn drain_mailbox(&self) -> bool {
-        let sync = self.sync_arc();
-        let Some(outer) = sync.mailbox() else {
+        let Some(outer) = self.outer_mailbox() else {
             return false;
         };
-        let drained = {
-            let mut q = outer.queue.lock().unwrap();
-            if q.messages.is_empty() {
-                return false;
-            }
-            core::mem::take(&mut q.messages)
-        };
-        self.append_outer_messages(drained);
-        true
-    }
-
-    fn append_outer_messages(&self, outer: VecDeque<OuterEntry>) {
+        if !outer.has_pending() {
+            return false;
+        }
         let mut slot = self.mailbox_cell().borrow_mut();
         let local = slot.get_or_insert_with(|| Box::new(LocalMailbox::new()));
-        local.append_outer(outer);
+        {
+            let mut q = outer.queue.lock().unwrap();
+            if q.messages.is_empty() {
+                outer.has_outer.store(false, Ordering::Release);
+                return false;
+            }
+            core::mem::swap(&mut q.messages, &mut local.scratch);
+            outer.has_outer.store(false, Ordering::Release);
+        }
+        local.drain_scratch();
+        true
     }
 
     pub fn mailbox_has_at_save(&self) -> bool {
@@ -516,7 +535,7 @@ impl ThreadState {
     }
 
     pub fn mailbox_len(&self) -> usize {
-        self.sync_arc().mailbox().map_or(0, OuterMailbox::len)
+        self.outer_mailbox().map_or(0, OuterMailbox::len)
     }
 
     pub fn try_recv<'h>(&self, heap: &'h Heap) -> Option<Value<'h>> {
@@ -555,7 +574,7 @@ impl ThreadState {
             .borrow_mut()
             .as_deref_mut()?
             .take_at_save(heap)?;
-        if let Some(outer) = self.sync_arc().mailbox() {
+        if let Some(outer) = self.outer_mailbox() {
             outer.dec_len();
         }
         Some(value)
@@ -574,7 +593,7 @@ impl ThreadState {
     }
 
     pub fn mailbox_record_mark(&self, reference: Value<'_>) {
-        let seq = self.sync_arc().mailbox().map_or(0, OuterMailbox::next_seq);
+        let seq = self.outer_mailbox().map_or(0, OuterMailbox::next_seq);
         let mut slot = self.mailbox_cell().borrow_mut();
         let local = slot.get_or_insert_with(|| Box::new(LocalMailbox::new()));
         local.record_mark(reference, seq);
@@ -596,7 +615,7 @@ impl ThreadState {
             .borrow_mut()
             .as_deref_mut()
             .is_some_and(|local| local.flush_down(heap, reference));
-        if flushed && let Some(outer) = self.sync_arc().mailbox() {
+        if flushed && let Some(outer) = self.outer_mailbox() {
             outer.dec_len();
         }
         flushed

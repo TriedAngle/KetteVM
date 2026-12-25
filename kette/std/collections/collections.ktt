@@ -532,16 +532,11 @@ let IteratorTraits = {
 let Iter = {
     traits*: IteratorTraits
     source: null,
-    index: null,
-    lastRet: null,
-    version: null,
+    index: 0,
+    lastRet: -1,
+    version: 0,
     newWithSource: |source| {
-        let it = self.clone()
-        it.source = source
-        it.index = 0
-        it.lastRet = -1
-        it.version = source.version
-        it
+        self.clone({ source, version: source.version })
     }
 }
 

@@ -198,95 +198,71 @@ let defaults = || {
 }
 
 let readFileText = |path| {
-    let text = null
-    try {
-        text = with(File.open(path, "rb"), |file| {
-            file.readText()
-        })
-    } catch { e => {
-        text = null
-    } }
-    text
+    try with(File.open(path, "rb"), |file| {
+        file.readText()
+    }) catch { _ => null }
 }
 
 let defaultPath = || {
     if globalThis.KETTE_EDITOR_KEYBINDS != null {
         return globalThis.KETTE_EDITOR_KEYBINDS
     }
-    let home = null
-    if env != null {
-        if env.HOME != null {
-            home = env.HOME
-        } else if env.USERPROFILE != null {
-            home = env.USERPROFILE
-        }
+    let home = if env != null {
+        if env.HOME != null { env.HOME } else { env.USERPROFILE }
     }
-    if home == null {
-        home = cwd
-    }
-    home + "/.kette-editor-keybinds.json"
+    (if home != null { home } else { cwd }) + "/.kette-editor-keybinds.json"
 }
 
 let KeyMapTraits = {
     new: {
-        let map = self.clone()
-        map.bindings = defaults()
-        map.path = defaultPath()
-        map
+        self.clone({ bindings: defaults(), path: defaultPath() })
     }
 
     bindingFor: |action| {
-        let found = null
         let i = 0
         while i < self.bindings.length {
             if self.bindings[i].action == action {
-                found = self.bindings[i]
-                break
+                return self.bindings[i]
             }
             i = i + 1
         }
-        found
+        null
     }
 
     conflict: |key, mods, except| {
-        let found = null
         let i = 0
         while i < self.bindings.length {
             let binding = self.bindings[i]
             if binding.action != except and binding.key == key and binding.mods == mods {
-                found = binding
-                break
+                return binding
             }
             i = i + 1
         }
-        found
+        null
     }
 
     lookup: |key, mods| {
         let normalized = normalizeMods(mods)
-        let found = null
         let i = 0
         while i < self.bindings.length {
             let binding = self.bindings[i]
             if binding.key == key and binding.mods == normalized {
-                found = binding.action
-                break
+                return binding.action
             }
             i = i + 1
         }
-        if found == null and (normalized &&& SHIFT) != 0 {
+        if (normalized &&& SHIFT) != 0 {
             let withoutShift = normalized &&& (COMMAND ||| ALT)
             i = 0
             while i < self.bindings.length {
                 let binding = self.bindings[i]
                 if binding.key == key and binding.mods == withoutShift {
-                    found = binding.action
-                    break
+                    return binding.action
                 }
                 i = i + 1
             }
         }
-        found
+        null
     }
 
     format: |binding| {

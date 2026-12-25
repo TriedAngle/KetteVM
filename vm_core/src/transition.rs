@@ -212,7 +212,9 @@ impl Transition {
 
         let source_ref = source.get(heap);
         debug_assert!(
-            !source_ref.kind().is_frozen(),
+            !source_ref.kind().is_frozen()
+                || (matches!(edit, Edit::Freeze { by_ref: false })
+                    && source_ref.kind().is_by_ref()),
             "frozen maps cannot transition"
         );
         let vtable = source_ref.vtable();
@@ -261,7 +263,9 @@ impl Transition {
             Edit::Elements(elements) => kind = kind.with_elements(elements),
             Edit::PreventExtensions => kind = kind.difference(MapKind::EXTENDABLE),
             Edit::Freeze { by_ref } => {
-                kind = kind.difference(MapKind::EXTENDABLE).union(MapKind::FROZEN);
+                kind = kind
+                    .difference(MapKind::EXTENDABLE | MapKind::BY_REF)
+                    .union(MapKind::FROZEN);
                 if by_ref {
                     kind = kind.union(MapKind::BY_REF);
                 }
@@ -560,7 +564,7 @@ fn find_in_table<'h>(
             Edit::Elements(kind) => target.kind().elements() == kind,
             Edit::PreventExtensions => !target.kind().is_extendable(),
             Edit::Freeze { by_ref } => {
-                target.kind().is_frozen() && (!by_ref || target.kind().is_by_ref())
+                target.kind().is_frozen() && target.kind().is_by_ref() == by_ref
             }
         };
         if matches {

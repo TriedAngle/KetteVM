@@ -50,16 +50,16 @@ let runSync = |task| {
         } catch { error => {
             failure = error
         } }
-        lock.lock()
-        finished = true
-        condition.signal()
-        lock.unlock()
+        lock.withLock({
+            finished = true
+            condition.signal()
+        })
     })
-    lock.lock()
-    while !finished {
-        condition.await(lock)
-    }
-    lock.unlock()
+    lock.withLock({
+        while !finished {
+            condition.await(lock)
+        }
+    })
     if failure != null {
         signal failure
     }

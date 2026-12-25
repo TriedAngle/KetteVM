@@ -12,9 +12,7 @@ let IllegalLockState = {
 // 3-state futex mutex: 0 = unlocked, 1 = locked (uncontended), 2 = locked (contended).
 let MutexTraits = {
     new: {
-        let mutex = self.clone()
-        mutex.state = AtomicI64.new(0)
-        mutex
+        self.clone({ state: AtomicI64.new(0) })
     }
     lock: {
         if self.state.compareExchange(0, 1) == 0 {
@@ -83,11 +81,11 @@ let Mutex = {
 
 let RecursiveMutexTraits = {
     new: {
-        let mutex = self.clone()
-        mutex.inner = Mutex.new()
-        mutex.owner = AtomicI64.new(-1)
-        mutex.recursions = 0
-        mutex
+        self.clone({
+            inner: Mutex.new()
+            owner: AtomicI64.new(-1)
+            recursions: 0
+        })
     }
     lock: {
         let me_id = Thread.current().threadId()
@@ -153,9 +151,7 @@ let RecursiveMutex = {
 
 let ConditionTraits = {
     new: {
-        let condition = self.clone()
-        condition.seq = AtomicI64.new(0)
-        condition
+        self.clone({ seq: AtomicI64.new(0) })
     }
     signal: {
         self.seq.add(1)

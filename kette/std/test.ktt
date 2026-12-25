@@ -110,12 +110,12 @@ let Test = {
     assertThrows: |block| {
         self.count = self.count + 1
         let threw = false
-        let error = null
-        try {
+        let error = try {
             block()
+            null
         } catch { e => {
             threw = true
-            error = e
+            e
         } }
         if !threw {
             self.failures = self.failures + 1

@@ -1,7 +1,7 @@
 extern crate self as vm_core;
 
 use conditions::{ConditionState, UnwindMode};
-use core::cell::{Cell as StdCell, Ref, RefCell};
+use core::cell::{Cell as StdCell, OnceCell, Ref, RefCell};
 use handle::{HandleData, RootRegistry};
 use mailbox::{LocalMailbox, OuterMailbox};
 use std::collections::HashMap;
@@ -420,6 +420,7 @@ pub struct ThreadState {
     park_request: StdCell<Option<ParkRequest>>,
     park_pending: StdCell<Option<ParkRequest>>,
     active_wait: RefCell<Option<ActiveWait>>,
+    outer_mailbox: OnceCell<Arc<OuterMailbox>>,
     mailbox: RefCell<Option<Box<LocalMailbox>>>,
     conditions: RefCell<ConditionState>,
 }
@@ -455,6 +456,7 @@ impl ThreadState {
                 execute_depth: StdCell::new(0),
                 task_base: StdCell::new(0),
                 construct_cache: Register::new_none(),
+                outer_mailbox: OnceCell::new(),
                 mailbox: RefCell::new(None),
                 conditions: RefCell::new(ConditionState::new()),
             }
@@ -469,6 +471,22 @@ impl ThreadState {
         self.sync
             .upgrade()
             .expect("mounted ThreadState has live SyncState")
+    }
+
+    #[inline(always)]
+    pub fn outer_mailbox(&self) -> Option<&OuterMailbox> {
+        if let Some(outer) = self.outer_mailbox.get() {
+            return Some(outer);
+        }
+        self.resolve_outer_mailbox_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_outer_mailbox_cold(&self) -> Option<&OuterMailbox> {
+        let outer = self.sync_arc().mailbox_arc()?;
+        let _ = self.outer_mailbox.set(outer);
+        self.outer_mailbox.get().map(Arc::as_ref)
     }
 
     pub fn reset_rust_stack_base(&self) {

@@ -208,7 +208,7 @@ pub struct SyncState {
     cancelled_flag: AtomicBool,
     watchers: Mutex<DeathWatchers>,
     thread_object: GcSlot<Option<ThreadObject>>,
-    mailbox: OnceLock<OuterMailbox>,
+    mailbox: OnceLock<Arc<OuterMailbox>>,
     state: OnceLock<ThreadState>,
 }
 
@@ -372,12 +372,30 @@ impl SyncState {
         self.inner.lock().unwrap().state == ExecState::Runnable
     }
 
+    #[inline(always)]
     pub fn mailbox(&self) -> Option<&OuterMailbox> {
-        self.mailbox.get()
+        self.mailbox.get().map(Arc::as_ref)
     }
 
+    pub fn mailbox_arc(&self) -> Option<Arc<OuterMailbox>> {
+        self.mailbox.get().map(Arc::clone)
+    }
+
+    #[inline(always)]
     pub fn mailbox_or_init(&self) -> &OuterMailbox {
-        self.mailbox.get_or_init(OuterMailbox::new)
+        if let Some(mailbox) = self.mailbox.get() {
+            return mailbox;
+        }
+        self.init_mailbox_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_mailbox_cold(&self) -> &OuterMailbox {
+        let mailbox = self.mailbox.get_or_init(|| Arc::new(OuterMailbox::new()));
+        // Pair with `SyncState::finish` so a lazily created mailbox cannot stay open on a dead thread.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        mailbox
     }
 
     pub fn begin_parking(&self) -> bool {

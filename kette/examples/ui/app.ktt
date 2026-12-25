@@ -2182,9 +2182,8 @@ let run = |options| {
                 0
             }
             let dirty = if full == 1 { null } else {
-                let d = null
-                if space.damage != null {
-                    d = {
+                let d = if space.damage != null {
+                    {
                         x0: space.damage.x0
                         y0: space.damage.y0
                         x1: space.damage.x1

@@ -10,15 +10,15 @@ let ThreadPoolTraits = {
     newInline: { self.newInlineWithSize(Thread.availableProcessors()) }
     newInlineWithSize: |workers| { self.newWithSizeAndDriver(workers, :inline) }
     newWithSizeAndDriver: |workers, driver| {
-        let pool = self.clone()
-        pool.size = if workers < 1 { 1 } else { workers }
-        pool.driver = driver
-        pool.port = WakePort.new()
-        pool.threads = []
-        pool.poller = null
-        pool.pollerLock = Mutex.new()
-        pool.pollerReady = AtomicI64.new(0)
-        pool.polling = AtomicI64.new(0)
+        let pool = self.clone({
+            size: if workers < 1 { 1 } else { workers },
+            driver,
+            port: WakePort.new(),
+            threads: [],
+            pollerLock: Mutex.new(),
+            pollerReady: AtomicI64.new(0),
+            polling: AtomicI64.new(0),
+        })
         let index = 0
         while index < pool.size {
             let thread = Thread.newPlatform("pool-worker-" + index, {
@@ -87,18 +87,17 @@ let ThreadPoolTraits = {
         if self.pollerReady.load() != 0 {
             return self.poller
         }
-        self.pollerLock.lock()
-        if self.poller == null {
-            let poller = if self.driver == :inline { Poller.newInline() } else { Poller.new() }
-            if self.driver == :inline {
-                self.port.setWakeFd(poller.fd, poller.wakeFd)
+        self.pollerLock.withLock({
+            if self.poller == null {
+                let poller = if self.driver == :inline { Poller.newInline() } else { Poller.new() }
+                if self.driver == :inline {
+                    self.port.setWakeFd(poller.fd, poller.wakeFd)
+                }
+                self.poller = poller
+                self.pollerReady.store(1)
             }
-            self.poller = poller
-            self.pollerReady.store(1)
-        }
-        let poller = self.poller
-        self.pollerLock.unlock()
-        poller
+            self.poller
+        })
     }
     isClosed: { self.port.isClosed() }
     shutdown: {

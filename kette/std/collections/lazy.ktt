@@ -14,24 +14,16 @@ let Lazy = {
         if source.isLazy == true {
             source
         } else {
-            let lazy = self.clone()
-            lazy.source = source
-            lazy.steps = []
-            lazy.stopped = false
-            lazy.snapshot = null
-            lazy
+            self.clone({ source, steps: [] })
         }
     }
 
     asLazy: { self }
 
     append: |step| {
-        let next = self.clone()
         let steps = self.steps.clone()
         steps.push(step)
-        next.steps = steps
-        next.snapshot = null
-        next
+        self.clone({ steps, snapshot: null })
     }
 
     map: |block| {
@@ -54,10 +46,7 @@ let Lazy = {
 
     take: |count| {
         if count <= 0 {
-            let stopped = self.clone()
-            stopped.stopped = true
-            stopped.snapshot = null
-            stopped
+            self.clone({ stopped: true, snapshot: null })
         } else {
             self.append(|downstream| {
                 let remaining = count

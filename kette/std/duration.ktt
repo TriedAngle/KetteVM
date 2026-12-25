@@ -3,11 +3,7 @@ let NS_PER_MS = 1000000
 let NS_PER_S = 1000000000
 
 let DurationTraits = {
-    ns: |n| {
-        let d = self.clone()
-        d.nanos = n
-        d
-    }
+    ns: |n| { self.clone({ nanos: n }) }
     us: |n| { self.ns(n * NS_PER_US) }
     ms: |n| { self.ns(n * NS_PER_MS) }
     s: |n| { self.ns(n * NS_PER_S) }
@@ -27,10 +23,10 @@ let DurationTraits = {
     }
 }
 
-let Duration = {
+let Duration = Object.freeze({
     traits*: DurationTraits
     nanos: 0
-}
+})
 
 Object.addParent(Number.parent, "duration", {
     ns>>: { Duration.ns(self) }

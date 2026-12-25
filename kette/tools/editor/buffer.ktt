@@ -17,34 +17,21 @@ let basename = |path| {
 }
 
 let readFileText = |path| {
-    let text = null
-    try {
-        text = with(File.open(path, "rb"), |file| {
-            file.readText()
-        })
-    } catch { e => {
-        text = null
-    } }
-    text
+    try with(File.open(path, "rb"), |file| {
+        file.readText()
+    }) catch { _ => null }
 }
 
 let BufferTraits = {
     new: |name| {
-        let buffer = self.clone()
-        buffer.name = if name == null { "*scratch*" } else { name }
-        buffer.path = null
-        buffer.rope = BTree.new()
-        buffer.anchor = 0
-        buffer.cursor = 0
-        buffer.undoStack = []
-        buffer.redoStack = []
-        buffer.savedRoot = buffer.rope.root
-        buffer.savedText = null
-        buffer.lastKind = null
-        buffer.lastAfterRoot = null
-        buffer.lastAfterCursor = 0
-        buffer.version = 0
-        buffer
+        let rope = BTree.new()
+        self.clone({
+            name: if name == null { "*scratch*" } else { name },
+            rope,
+            undoStack: [],
+            redoStack: [],
+            savedRoot: rope.root,
+        })
     }
 
     text>>: { self.rope.text() }
@@ -360,9 +347,7 @@ let Buffer = {
 
 let BufferSetTraits = {
     new: {
-        let set = self.clone()
-        set.buffers = []
-        set.current = 0
+        let set = self.clone({ buffers: [] })
         set.newBuffer("*scratch*")
         set
     }

@@ -953,13 +953,7 @@ let createRenderPipeline = { |device, options|
         resources: []
 
         new: {
-            let gpu = self.clone()
-            gpu.present = null
-            gpu.frame = null
-            gpu.lastExtent = null
-            gpu.resources = []
-            let failed = false
-            let error = null
+            let gpu = self.clone({ resources: [] })
             try {
                 with(ffi.array(Ptr, 1).new(), |queues| {
                     let instance = raw.instance_create(null)
@@ -975,13 +969,9 @@ let createRenderPipeline = { |device, options|
                     gpu.resources.push({ dispose: { raw.queue_destroy(queue) } })
                 })
             } catch { e => {
-                failed = true
-                error = e
-            } }
-            if failed {
                 gpu.dispose()
-                signal error
-            }
+                signal e
+            } }
             gpu
         }
         track: |dispose| {
@@ -1115,8 +1105,6 @@ let createRenderPipeline = { |device, options|
         swapchainEndFrame: |options| {
             with(ffi.array(Ptr, 1).new(), |commands| {
                 commands.set(0, options.command)
-                let failed = false
-                let error = null
                 try {
                     ensureStatus(
                         raw.swapchain_end_frame(
@@ -1128,13 +1116,8 @@ let createRenderPipeline = { |device, options|
                         ),
                         "tgpu_swapchain_end_frame"
                     )
-                } catch { e => {
-                    failed = true
-                    error = e
-                } }
-                raw.command_buffer_destroy(options.command)
-                if failed {
-                    signal error
+                } finally {
+                    raw.command_buffer_destroy(options.command)
                 }
             })
         }
@@ -1334,30 +1317,14 @@ let createRenderPipeline = { |device, options|
                 recorder: options.recorder
                 desc: options.desc
             })
-            let result = null
-            let failed = false
-            let error = null
             try {
-                result = block(options.recorder)
-            } catch { e => {
-                failed = true
-                error = e
-            } }
-            let end_failed = false
-            let end_error = null
-            try {
+                let result = block(options.recorder)
                 self.recorderEndRender({ recorder: options.recorder })
+                result
             } catch { e => {
-                end_failed = true
-                end_error = e
+                try self.recorderEndRender({ recorder: options.recorder }) catch { _ => {} }
+                signal e
             } }
-            if failed {
-                signal error
-            }
-            if end_failed {
-                signal end_error
-            }
-            result
         }
         recorderBeginRender: |options| {
             ensureStatus(
@@ -1457,38 +1424,41 @@ let NativeFont = {
     handleCount: 0
 
     load: |path, faceIndex, size, pxRange, initialSize, maxSize| {
-        let font = self.clone()
-        font.handle = with(ffi.cstring(path), |value| {
+        let handle = with(ffi.cstring(path), |value| {
             raw.font_create(value, faceIndex)
         })
-        if font.handle == null {
+        if handle == null {
             ensureLast("tgpu_font_create")
         }
         let metrics = FontMetrics.new()
-        ensureStatus(raw.font_metrics(font.handle, metrics), "tgpu_font_metrics")
-        font.size = size
-        font.pxRange = pxRange
-        font.lineHeight = metrics.line_height * size
-        font.ascender = metrics.ascender * size
-        font.descender = metrics.descender * size
-        font.fallbackAdvance = size * 0.5
-        font.atlas = raw.atlas_create(initialSize, maxSize)
-        if font.atlas == null {
+        ensureStatus(raw.font_metrics(handle, metrics), "tgpu_font_metrics")
+        let atlas = raw.atlas_create(initialSize, maxSize)
+        if atlas == null {
             ensureLast("tgpu_atlas_create")
         }
-        font.atlasWidth = raw.atlas_width(font.atlas, 0)
-        font.atlasHeight = raw.atlas_height(font.atlas, 0)
-        font.atlasPageCount = raw.atlas_page_count(font.atlas)
-        font.generation = raw.atlas_generation(font.atlas, 0)
-        font.chars = HashMap.new()
-        font.advances = HashMap.new()
-        font.pageWidths = [font.atlasWidth]
-        font.pageHeights = [font.atlasHeight]
-        font.atlasHandles = []
-        font.handleData = ffi.array(ffi.u32, 8).new()
-        font.handleCapacity = 8
-        font.handleCount = 0
-        font
+        let atlasWidth = raw.atlas_width(atlas, 0)
+        let atlasHeight = raw.atlas_height(atlas, 0)
+        self.clone({
+            handle,
+            size,
+            pxRange,
+            lineHeight: metrics.line_height * size,
+            ascender: metrics.ascender * size,
+            descender: metrics.descender * size,
+            fallbackAdvance: size * 0.5,
+            atlas,
+            atlasWidth,
+            atlasHeight,
+            atlasPageCount: raw.atlas_page_count(atlas),
+            generation: raw.atlas_generation(atlas, 0),
+            chars: HashMap.new(),
+            advances: HashMap.new(),
+            pageWidths: [atlasWidth],
+            pageHeights: [atlasHeight],
+            atlasHandles: [],
+            handleData: ffi.array(ffi.u32, 8).new(),
+            handleCapacity: 8,
+        })
     }
 
     advanceChar: |ch| {
@@ -1509,8 +1479,7 @@ let NativeFont = {
         if cached != null {
             cached
         } else {
-            let result = null
-            try {
+            let result = try {
                 let glyph = AtlasGlyph.new()
                 with(ffi.cstring(ch), |value| {
                     ensureStatus(
@@ -1519,7 +1488,7 @@ let NativeFont = {
                     )
                 })
                 let page = glyph.page
-                result = {
+                let entry = {
                     advance: glyph.advance
                     planeL: glyph.plane_left
                     planeT: glyph.plane_top
@@ -1545,9 +1514,8 @@ let NativeFont = {
                 self.atlasPageCount = raw.atlas_page_count(self.atlas)
                 self.generation = raw.atlas_generation(self.atlas, page)
                 self.version = self.version + 1
-            } catch { error => {
-                result = false
-            } }
+                entry
+            } catch { _ => false }
             self.chars.set(ch, result)
             result
         }
