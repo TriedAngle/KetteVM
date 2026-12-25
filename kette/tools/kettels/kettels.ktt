@@ -5,6 +5,7 @@ KetteTools.evalFile("kette/tools/kettels/boot.ktt")
 
 use std { sys }
 use std.sys.socket { TcpListener, TcpStream }
+use std.threads { Thread }
 use tool { kettels as kls }
 
 kls.hooks.onSave = |uri, text| {
@@ -31,32 +32,34 @@ while argumentIndex < arguments.length {
 
 let connection = null
 if tcpPort > 0 {
-    let listener = null
-    try {
-        listener = TcpListener.bind("127.0.0.1", tcpPort, kls.pool.ensurePoller())
-    } catch (error) {
-        kls.log("kettels: " + kls.errorText(error))
-        sys.exit(1)
+    let listener = try TcpListener.bind("127.0.0.1", tcpPort, kls.pool.ensurePoller()) catch {
+        error => {
+            kls.log("kettels: " + kls.errorText(error))
+            sys.exit(1)
+        }
     }
     kls.log("kettels: listening on 127.0.0.1:" + tcpPort)
     kls.pool.spawnNamed("kettels-acceptor", {
-        while true {
-            let stream = try {
-                listener.tryAccept()
-            } catch (error) {
-                kls.log("kettels: accept failed: " + kls.errorText(error))
-                kls.inbox.close()
-                break
+        try {
+            while true {
+                let stream = try listener.tryAccept() catch {
+                    error => {
+                        kls.log("kettels: accept failed: " + kls.errorText(error))
+                        kls.inbox.close()
+                        break
+                    }
+                }
+                if stream == null {
+                    Thread.sleep(10.ms)
+                } else {
+                    kls.inbox.push({
+                        accept: stream
+                    })
+                }
             }
-            if stream == null {
-                kls.pool.sleep(10000000)
-            } else {
-                kls.inbox.push({
-                    accept: stream
-                })
-            }
+        } finally {
+            listener.dispose()
         }
-        listener.dispose()
     })
 } else {
     connection = kls.Connection.new(TcpStream.fromFds(0, 1, false, kls.pool.ensurePoller()), "stdio", true)

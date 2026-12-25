@@ -1,10 +1,9 @@
 use crate::{
-    Alloc, Dynamic, GcInit, GcSlot, Heap, Object, RefMode, RefTypes, RuntimeId, Smi, ThreadId,
-    Value, gc_object,
+    Alloc, Dynamic, GcInit, GcSlot, Header, Heap, HeapRef, Object, RefMode, RefTypes, RuntimeId,
+    Smi, ThreadId, Value, gc_object,
 };
-use core::sync::atomic::{AtomicU16, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU16, Ordering};
 
-/// Guest-visible thread kind.
 #[repr(i64)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ThreadKind {
@@ -22,56 +21,91 @@ impl ThreadKind {
     }
 }
 
-/// Thread lifecycle state.
+/// Terminal/startup lifecycle (live scheduling state lives on `SyncState`).
 #[repr(i64)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ThreadStatus {
+pub enum ThreadLifecycle {
     New = 0,
-    Ready = 1,
-    Running = 2,
-    Blocked = 3,
-    Terminated = 4,
+    Started = 1,
+    Normal = 2,
+    Exception = 3,
+    Cancelled = 4,
 }
 
-impl ThreadStatus {
+impl ThreadLifecycle {
     pub fn from_i64(value: i64) -> Self {
         match value {
             0 => Self::New,
-            1 => Self::Ready,
-            2 => Self::Running,
-            3 => Self::Blocked,
-            4 => Self::Terminated,
-            _ => unreachable!("invalid thread state {value}"),
+            1 => Self::Started,
+            2 => Self::Normal,
+            3 => Self::Exception,
+            4 => Self::Cancelled,
+            _ => unreachable!("invalid thread lifecycle {value}"),
         }
     }
 
-    pub fn is_alive(self) -> bool {
-        matches!(self, Self::Ready | Self::Running | Self::Blocked)
+    pub fn is_terminated(self) -> bool {
+        matches!(self, Self::Normal | Self::Exception | Self::Cancelled)
     }
 }
 
-/// Guest-facing thread object.
+#[gc_object]
+pub struct WakePortObject {
+    pub header: Header,
+    /// Slot in `WakePortRegistry`, or `-1` when closed.
+    pub slot: AtomicI64,
+}
+
+pub struct WakePortObjectInit {
+    pub slot: usize,
+}
+
+impl WakePortObject {
+    pub fn slot(&self) -> Option<usize> {
+        let value = self.slot.load(Ordering::Acquire);
+        (value >= 0).then_some(value as usize)
+    }
+
+    pub fn take_slot(&self) -> Option<usize> {
+        let value = self.slot.swap(-1, Ordering::AcqRel);
+        (value >= 0).then_some(value as usize)
+    }
+}
+
+impl<M> GcInit<M> for WakePortObjectInit {
+    type Target = WakePortObject;
+
+    #[inline]
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, WakePortObject>, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        dst.header
+            .map
+            .init_value(heap.known().wake_port_map.get(heap));
+        dst.slot.store(self.slot as i64, Ordering::Release);
+    }
+}
+
 #[gc_object(base = base)]
 pub struct ThreadObject {
     pub base: Object,
-    /// Stable guest id; also the VM thread-state key.
     pub tid: ThreadId,
-    /// Platform or virtual.
     pub kind: Smi,
     pub target: GcSlot<Dynamic>,
     pub name: GcSlot<Dynamic>,
-    pub state: GcSlot<Smi>,
-    /// Interrupt flag.
-    pub interrupted: GcSlot<Smi>,
+    pub lifecycle: GcSlot<Smi>,
     runtime: AtomicU16,
-    pub exception: GcSlot<Option<Dynamic>>,
+    /// Return value when `lifecycle == Normal`, or thrown value when `Exception`.
+    pub outcome: GcSlot<Option<Dynamic>>,
+    pub wake_port: GcSlot<Option<WakePortObject>>,
 }
 
 pub struct ThreadObjectInit<M: RefTypes> {
     pub kind: ThreadKind,
     pub target: M::Ref<Dynamic>,
     pub name: M::Ref<Dynamic>,
-    pub state: ThreadStatus,
+    pub lifecycle: ThreadLifecycle,
     pub tid: ThreadId,
 }
 
@@ -88,33 +122,20 @@ impl ThreadObject {
         self.tid
     }
 
-    pub fn kind(&self, _heap: &Heap) -> ThreadKind {
+    pub fn kind(&self) -> ThreadKind {
         ThreadKind::from_i64(self.kind.value())
     }
 
-    pub fn is_virtual(&self, heap: &Heap) -> bool {
-        self.kind(heap) == ThreadKind::Virtual
+    pub fn is_virtual(&self) -> bool {
+        self.kind() == ThreadKind::Virtual
     }
 
-    pub fn state(&self, _heap: &Heap) -> ThreadStatus {
-        ThreadStatus::from_i64(self.state.load_smi_acquire().value())
+    pub fn lifecycle(&self) -> ThreadLifecycle {
+        ThreadLifecycle::from_i64(self.lifecycle.load_smi_acquire().value())
     }
 
-    pub fn set_state(&self, state: ThreadStatus) {
-        self.state.set_smi_release(Smi::new(state as i64));
-    }
-
-    pub fn is_alive(&self, heap: &Heap) -> bool {
-        self.state(heap).is_alive()
-    }
-
-    pub fn is_interrupted(&self, _heap: &Heap) -> bool {
-        self.interrupted.load_smi_acquire().value() != 0
-    }
-
-    pub fn set_interrupted(&self, interrupted: bool) {
-        self.interrupted
-            .set_smi_release(Smi::new(interrupted as i64));
+    pub fn set_lifecycle(&self, lifecycle: ThreadLifecycle) {
+        self.lifecycle.set_smi_release(Smi::new(lifecycle as i64));
     }
 
     pub fn runtime(&self) -> Option<RuntimeId> {
@@ -128,16 +149,31 @@ impl ThreadObject {
         self.runtime.store(runtime.0, Ordering::Release);
     }
 
+    pub fn result<'a>(&self, heap: &'a Heap) -> Option<Value<'a>> {
+        (self.lifecycle() == ThreadLifecycle::Normal)
+            .then(|| self.outcome.get_acquire(heap))
+            .flatten()
+    }
+
     pub fn exception<'a>(&self, heap: &'a Heap) -> Option<Value<'a>> {
-        self.exception.get_acquire(heap)
+        (self.lifecycle() == ThreadLifecycle::Exception)
+            .then(|| self.outcome.get_acquire(heap))
+            .flatten()
     }
 
-    pub fn set_exception(&self, heap: &Heap, exception: Value<'_>) {
-        self.exception.set_release(heap, self, Some(exception));
+    pub fn set_outcome(&self, heap: &Heap, value: Value<'_>) {
+        self.outcome.set_release(heap, self, Some(value));
     }
 
-    pub fn clear_exception(&self, heap: &Heap) {
-        self.exception.clear_release(heap);
+    pub fn wake_port<'a>(&self, heap: &'a Heap) -> Option<HeapRef<'a, WakePortObject>> {
+        self.wake_port.get_acquire(heap)
+    }
+
+    pub fn set_wake_port(&self, heap: &Heap, port: Option<HeapRef<'_, WakePortObject>>) {
+        match port {
+            Some(port) => self.wake_port.set_release(heap, self, Some(port)),
+            None => self.wake_port.clear_release(heap),
+        }
     }
 }
 
@@ -157,9 +193,9 @@ impl<M: RefTypes> GcInit<M> for ThreadObjectInit<M> {
             .write_init::<YOUNG>(heap, &*dst, M::get(self.target, heap));
         dst.name
             .write_init::<YOUNG>(heap, &*dst, M::get(self.name, heap));
-        dst.state.set_smi(Smi::new(self.state as i64));
-        dst.interrupted.set_smi(Smi::new(0));
+        dst.lifecycle.set_smi(Smi::new(self.lifecycle as i64));
         dst.runtime = AtomicU16::new(u16::MAX);
-        dst.exception.clear(heap);
+        dst.outcome.clear(heap);
+        dst.wake_port.clear(heap);
     }
 }

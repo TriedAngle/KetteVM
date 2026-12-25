@@ -98,7 +98,7 @@ let HashMapTraits = {
     }
     get: |key| {
         self.getOrElse(key, {
-            throw NoSuchElementError("key not found")
+            signal NoSuchElementError("key not found")
         })
     }
     get?: |key| {

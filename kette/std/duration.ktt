@@ -1,0 +1,50 @@
+let NS_PER_US = 1000
+let NS_PER_MS = 1000000
+let NS_PER_S = 1000000000
+
+let DurationTraits = {
+    ns: |n| {
+        let d = self.clone()
+        d.nanos = n
+        d
+    }
+    us: |n| { self.ns(n * NS_PER_US) }
+    ms: |n| { self.ns(n * NS_PER_MS) }
+    s: |n| { self.ns(n * NS_PER_S) }
+    toNanos: |value| {
+        if value.nanos != null { value.nanos } else { value }
+    }
+    asNanos>>: { self.nanos }
+    asMicros>>: { self.nanos / NS_PER_US }
+    asMillis>>: { self.nanos / NS_PER_MS }
+    asSeconds>>: { self.nanos / NS_PER_S }
+    add: |other| {
+        self.ns(self.nanos + self.toNanos(other))
+    }
+    sub: |other| {
+        let diff = self.nanos - self.toNanos(other)
+        self.ns(if diff < 0 { 0 } else { diff })
+    }
+}
+
+let Duration = {
+    traits*: DurationTraits
+    nanos: 0
+}
+
+Object.addParent(Number.parent, "duration", {
+    ns>>: { Duration.ns(self) }
+    us>>: { Duration.us(self) }
+    ms>>: { Duration.ms(self) }
+    s>>: { Duration.s(self) }
+})
+
+
+
+{
+    Duration,
+    DurationTraits,
+    NS_PER_US,
+    NS_PER_MS,
+    NS_PER_S,
+}

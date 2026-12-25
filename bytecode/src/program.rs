@@ -210,6 +210,16 @@ pub enum Constant {
     SwitchTable(SwitchTable),
     /// Atom jump table: atom names plus the default-last relative offsets.
     AtomSwitchTable(AtomSwitchTable),
+    /// Static metadata for a named restart (`[name_atom, report_str_or_fn, test_fn]`).
+    RestartMeta(RestartMeta),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RestartMeta {
+    pub name: Box<[u8]>,
+    pub report_text: Option<Box<[u8]>>,
+    pub report_fn: Option<FunctionId>,
+    pub test_fn: Option<FunctionId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -224,31 +234,26 @@ pub struct AtomSwitchTable {
     pub targets: Box<[i32]>,
 }
 
-impl Constant {
-    /// Key identity for pool deduplication: bit-exact for floats.
-    fn key(&self) -> ConstantKey<'_> {
-        match self {
-            Self::String(bytes) => ConstantKey::String(bytes),
-            Self::Utf8String(bytes) => ConstantKey::Utf8String(bytes),
-            Self::Bytes(bytes) => ConstantKey::Bytes(bytes),
-            Self::Atom(bytes) => ConstantKey::Atom(bytes),
-            Self::Float(f) => ConstantKey::Float(f.to_bits()),
-            Self::Smi(v) => ConstantKey::Smi(*v),
-            Self::Callable(id) => ConstantKey::Callable(*id),
-            Self::ScopeInfo(layout) => ConstantKey::ScopeInfo(layout),
-            Self::GlobalDeclarations(decls) => ConstantKey::GlobalDeclarations(decls),
-            Self::ObjectPrototype => ConstantKey::ObjectPrototype,
-            Self::FunctionPrototype => ConstantKey::FunctionPrototype,
-            Self::GlobalObject => ConstantKey::GlobalObject,
-            Self::SwitchTable(table) => ConstantKey::SwitchTable(table),
-            Self::AtomSwitchTable(table) => ConstantKey::AtomSwitchTable(table),
-        }
-    }
-}
-
 impl PartialEq for Constant {
     fn eq(&self, other: &Self) -> bool {
-        self.key() == other.key()
+        match (self, other) {
+            (Self::String(a), Self::String(b))
+            | (Self::Utf8String(a), Self::Utf8String(b))
+            | (Self::Bytes(a), Self::Bytes(b))
+            | (Self::Atom(a), Self::Atom(b)) => a == b,
+            (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
+            (Self::Smi(a), Self::Smi(b)) => a == b,
+            (Self::Callable(a), Self::Callable(b)) => a == b,
+            (Self::ScopeInfo(a), Self::ScopeInfo(b)) => a == b,
+            (Self::GlobalDeclarations(a), Self::GlobalDeclarations(b)) => a == b,
+            (Self::ObjectPrototype, Self::ObjectPrototype)
+            | (Self::FunctionPrototype, Self::FunctionPrototype)
+            | (Self::GlobalObject, Self::GlobalObject) => true,
+            (Self::SwitchTable(a), Self::SwitchTable(b)) => a == b,
+            (Self::AtomSwitchTable(a), Self::AtomSwitchTable(b)) => a == b,
+            (Self::RestartMeta(a), Self::RestartMeta(b)) => a == b,
+            _ => false,
+        }
     }
 }
 
@@ -256,37 +261,58 @@ impl Eq for Constant {}
 
 impl core::hash::Hash for Constant {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        self.key().hash(state)
+        core::mem::discriminant(self).hash(state);
+        match self {
+            Self::String(bytes)
+            | Self::Utf8String(bytes)
+            | Self::Bytes(bytes)
+            | Self::Atom(bytes) => bytes.hash(state),
+            Self::Float(f) => f.to_bits().hash(state),
+            Self::Smi(v) => v.hash(state),
+            Self::Callable(id) => id.hash(state),
+            Self::ScopeInfo(layout) => layout.hash(state),
+            Self::GlobalDeclarations(decls) => decls.hash(state),
+            Self::ObjectPrototype | Self::FunctionPrototype | Self::GlobalObject => {}
+            Self::SwitchTable(table) => table.hash(state),
+            Self::AtomSwitchTable(table) => table.hash(state),
+            Self::RestartMeta(meta) => meta.hash(state),
+        }
     }
 }
 
-/// Borrowed, hashable view of a [`Constant`] (floats by bits).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ConstantKey<'a> {
-    String(&'a [u8]),
-    Utf8String(&'a [u8]),
-    Bytes(&'a [u8]),
-    Atom(&'a [u8]),
-    Float(u64),
-    Smi(i64),
-    Callable(FunctionId),
-    ScopeInfo(&'a ScopeLayout),
-    GlobalDeclarations(&'a GlobalDeclarations),
-    ObjectPrototype,
-    FunctionPrototype,
-    GlobalObject,
-    SwitchTable(&'a SwitchTable),
-    AtomSwitchTable(&'a AtomSwitchTable),
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HandlerKind {
+    #[default]
+    Catch = 0,
+    Finally = 1,
+    Signal = 2,
+    Restart = 3,
 }
 
-/// `layout [try_start, try_end, handler_pc]`: a half-open bytecode region.
-/// An exception raised at a pc inside `[try_start, try_end)` transfers
-/// control to `handler_pc` with the exception in the accumulator.
+impl HandlerKind {
+    pub const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Finally,
+            2 => Self::Signal,
+            3 => Self::Restart,
+            _ => Self::Catch,
+        }
+    }
+}
+
+/// A half-open bytecode region `[try_start, try_end)` with a handler or restart target.
+/// Entries in `Function::handlers` are sorted innermost-first at build time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandlerEntry {
     pub try_start: usize,
     pub try_end: usize,
     pub handler_pc: usize,
+    pub kind: HandlerKind,
+    /// `Signal`: handler `Callable` constant; `Restart`: `Atom` or `RestartMeta` constant.
+    pub const_idx: u32,
+    /// `Signal`: optional `tag_reg` slot; `Restart`: optional `cond_reg` slot.
+    pub reg: Option<i32>,
 }
 
 /// A byte range in a compile unit's source.

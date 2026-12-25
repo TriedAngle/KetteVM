@@ -386,12 +386,6 @@ impl Object {
             .cast::<CallableInfoObject>(heap)
     }
 
-    pub fn constant_slot_name<'h>(&self, heap: &'h Heap, idx: usize) -> Name<'h> {
-        self.callable_info(heap)
-            .expect("callable must have callable info")
-            .constant_slot_name(heap, idx)
-    }
-
     #[inline(always)]
     pub fn map<'h>(&self, heap: &'h Heap) -> HeapRef<'h, Map> {
         self.header.map(heap)

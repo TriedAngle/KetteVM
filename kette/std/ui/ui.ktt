@@ -525,7 +525,7 @@ let SpaceTraits = {
 
     dispatchEvent: |event| {
         if self.owner != Thread.current() {
-            throw IllegalStateError("dispatchEvent must run on the space owner thread")
+            signal IllegalStateError("dispatchEvent must run on the space owner thread")
         }
         if event.target == null or event.target == self {
             EventDispatch.space(self, event)
@@ -1175,42 +1175,35 @@ let SpaceTraits = {
 
     pulse: {
         if self.owner != Thread.current() {
-            throw IllegalStateError("pulse must run on the space owner thread")
+            signal IllegalStateError("pulse must run on the space owner thread")
         }
         if !self.hasWork() {
             return self.list
         }
         if self.inPulse == 1 {
-            throw IllegalStateError("space is already pulsing")
+            signal IllegalStateError("space is already pulsing")
         }
         self.settleLock.lock()
         self.inPulse = 1
         self.settleLock.unlock()
         self.pulseRequested.store(0)
 
-        let failure = null
         try {
             self.runTasks()
             self.dispatchEvents()
             self.runAnimations()
             self.runLayout()
             self.runPaint()
-        } catch (e) {
-            failure = e
-        }
+        } finally {
+            if !self.tasks.isEmpty() or !self.events.isEmpty() or self.elementsNeedingLayout.length > 0 or self.paintDirty.length > 0 {
+                self.requestPulse()
+            }
 
-        if !self.tasks.isEmpty() or !self.events.isEmpty() or self.elementsNeedingLayout.length > 0 or self.paintDirty.length > 0 {
-            self.requestPulse()
-        }
-
-        self.settleLock.lock()
-        self.inPulse = 0
-        self.frameId = self.frameId + 1
-        self.settleWaiters.signalAll()
-        self.settleLock.unlock()
-
-        if failure != null {
-            throw failure
+            self.settleLock.lock()
+            self.inPulse = 0
+            self.frameId = self.frameId + 1
+            self.settleWaiters.signalAll()
+            self.settleLock.unlock()
         }
         self.list
     }

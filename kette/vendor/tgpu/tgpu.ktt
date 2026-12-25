@@ -406,7 +406,7 @@ let raw = {
 }
 
 let fail = { |what|
-    throw what + ": " + ffi.string_at(error_buffer)
+    signal what + ": " + ffi.string_at(error_buffer)
 }
 let ensureStatus = { |status, what|
     if status != 0 {
@@ -428,50 +428,50 @@ let ensureHandle = { |value, what|
 
 let loadSpirv = { |path|
     if sys.raw.access(path, 0) != 0 {
-        throw "cannot open shader: " + path
+        signal "cannot open shader: " + path
     }
     let file = sys.raw.fopen(path, "rb")
     if ffi.isNull(file) {
-        throw "cannot open shader: " + path
+        signal "cannot open shader: " + path
     }
     sys.raw.fseek(file, 0, 2)
     let size = sys.raw.ftell(file)
     sys.raw.fseek(file, 0, 0)
     if size <= 0 or size % 4 != 0 {
         sys.raw.fclose(file)
-        throw "not a SPIR-V file: " + path
+        signal "not a SPIR-V file: " + path
     }
     let bytes = ffi.array(u8, size).new()
     let read = sys.raw.fread(bytes, 1, size, file)
     sys.raw.fclose(file)
     if read != size {
         bytes.free()
-        throw "cannot read shader: " + path
+        signal "cannot read shader: " + path
     }
     { data: bytes, size: size }
 }
 
 let loadSlang = { |device, path|
     if sys.raw.access(path, 0) != 0 {
-        throw "cannot open shader: " + path
+        signal "cannot open shader: " + path
     }
     let file = sys.raw.fopen(path, "rb")
     if ffi.isNull(file) {
-        throw "cannot open shader: " + path
+        signal "cannot open shader: " + path
     }
     sys.raw.fseek(file, 0, 2)
     let size = sys.raw.ftell(file)
     sys.raw.fseek(file, 0, 0)
     if size <= 0 {
         sys.raw.fclose(file)
-        throw "empty shader: " + path
+        signal "empty shader: " + path
     }
     let bytes = ffi.array(u8, size + 1).new()
     let read = sys.raw.fread(bytes, 1, size, file)
     sys.raw.fclose(file)
     if read != size {
         bytes.free()
-        throw "cannot read shader: " + path
+        signal "cannot read shader: " + path
     }
     bytes.set(size, 0)
     let value = raw.shader_create_slang(device, path, bytes, size)
@@ -974,13 +974,13 @@ let createRenderPipeline = { |device, options|
                     gpu.queue = queue
                     gpu.resources.push({ dispose: { raw.queue_destroy(queue) } })
                 })
-            } catch (e) {
+            } catch { e => {
                 failed = true
                 error = e
-            }
+            } }
             if failed {
                 gpu.dispose()
-                throw error
+                signal error
             }
             gpu
         }
@@ -1128,13 +1128,13 @@ let createRenderPipeline = { |device, options|
                         ),
                         "tgpu_swapchain_end_frame"
                     )
-                } catch (e) {
+                } catch { e => {
                     failed = true
                     error = e
-                }
+                } }
                 raw.command_buffer_destroy(options.command)
                 if failed {
-                    throw error
+                    signal error
                 }
             })
         }
@@ -1339,23 +1339,23 @@ let createRenderPipeline = { |device, options|
             let error = null
             try {
                 result = block(options.recorder)
-            } catch (e) {
+            } catch { e => {
                 failed = true
                 error = e
-            }
+            } }
             let end_failed = false
             let end_error = null
             try {
                 self.recorderEndRender({ recorder: options.recorder })
-            } catch (e) {
+            } catch { e => {
                 end_failed = true
                 end_error = e
-            }
+            } }
             if failed {
-                throw error
+                signal error
             }
             if end_failed {
-                throw end_error
+                signal end_error
             }
             result
         }
@@ -1545,9 +1545,9 @@ let NativeFont = {
                 self.atlasPageCount = raw.atlas_page_count(self.atlas)
                 self.generation = raw.atlas_generation(self.atlas, page)
                 self.version = self.version + 1
-            } catch (error) {
+            } catch { error => {
                 result = false
-            }
+            } }
             self.chars.set(ch, result)
             result
         }

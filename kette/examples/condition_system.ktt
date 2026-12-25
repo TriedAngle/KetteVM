@@ -1,0 +1,179 @@
+// Condition system: try/catch, non-unwinding `on` handlers, `finally`,
+// Smalltalk-style `defaultAction`, and Common Lisp named restarts.
+// Run: cargo run -- kette/examples/condition_system.ktt
+
+KetteTools.evalFile("kette/std/startup.ktt")
+
+use std.error { Warning, tryRestart }
+use std.error.traits { ErrorTraits, NotificationTraits }
+
+// === 1. try / catch with typed pattern destructuring ===
+// `catch` tests patterns before unwinding, then unwinds and returns a fallback value.
+
+let HttpError = {
+    traits*: ErrorTraits, name: "HttpError", status: 500, message: ""
+    of: |status, message| { let e = self.clone(); e.status = status; e.message = message; e }
+}
+
+let fetch = match |path| {
+    "/ok"      => "200 OK"
+    "/missing" => signal HttpError.of(404, "not found")
+    "/teapot"  => signal HttpError.of(418, "short and stout")
+    _          => signal :networkDown
+}
+
+let describe = |path| {
+    try fetch(path) catch {
+        HttpError { status: 404, message, ... } => "missing (" + message + ")"
+        HttpError { status, message, ... }      => "http " + status + ": " + message
+        :networkDown                            => "offline"
+    }
+}
+
+print("=== 1. try / catch ===")
+["/ok", "/missing", "/teapot", "/other"].forEach(|p| { print("  " + p + " -> " + describe(p)) })
+
+// === 2. Non-unwinding `on` handlers ===
+// `on` runs live on top of the signaling stack without unwinding.
+// Arms can `resume(v)`, `abort(v)`, `return v` (non-local), or fall off to decline.
+
+let divide = |a, b| { a / (if b == 0 { signal [:divByZero, a] } else { b }) }
+
+print("\n=== 2. Non-unwinding `on` handlers ===")
+
+// `resume(v)` returns `v` straight to `signal` and continues `divide`.
+print("  resume(7) for 42/0 -> " + try divide(42, 0) on { [:divByZero, _] => resume(7) })
+
+// Falling off an `on` arm declines without unwinding and delegates outward.
+let innerDecline = |a| {
+    try divide(a, 0) on { [:divByZero, n] => print("  inner declined divByZero for " + n) }
+}
+print("  outer resumed -> " + try innerDecline(42) on { [:divByZero, _] => resume(2) })
+
+// `abort(v)` unwinds directly to the enclosing `try` expression's value.
+print("  abort -> " + try divide(10, 0) + 999 on { [:divByZero, _] => abort("aborted cleanly") })
+
+// `return v` performs a Lisp-style non-local return from the enclosing function.
+let earlyOut = || {
+    try divide(10, 0) on { [:divByZero, _] => return "returned from earlyOut" }
+    "unreachable"
+}
+print("  non-local return -> " + earlyOut())
+
+// Re-signaling inside an active handler skips that handler (no infinite loop).
+let innerEscalate = || { try signal :diskFull on { :diskFull => resume(signal :diskFull) } }
+print("  re-signal -> " + try innerEscalate() on { :diskFull => resume("handled by supervisor") })
+
+// === 3. Mixed `{ on ... catch ... }` and `finally` ===
+// `on` runs before inner `finally` unwinds; `catch` runs after unwinding.
+
+print("\n=== 3. Mixed handlers + finally ===")
+let trace = []
+let failingStep = || {
+    try { trace.push("body"); signal :boom } finally { trace.push("inner-finally") }
+}
+let outcome = try failingStep() {
+    on :boom    => trace.push("live-on")
+    catch :boom => { trace.push("catch"); "recovered" }
+} finally {
+    trace.push("outer-finally")
+}
+print("  outcome: " + outcome + " (" + trace.join(" -> ") + ")")
+
+// === 4. Smalltalk-style `defaultAction` ===
+// Unhandled conditions with a `defaultAction` method resume with its return value.
+
+print("\n=== 4. defaultAction ===")
+let MissingEnv = {
+    traits*: NotificationTraits, name: "MissingEnv", key: "", fallback: ""
+    of: |key, fallback| { let c = self.clone(); c.key = key; c.fallback = fallback; c }
+    defaultAction: { self.fallback }
+}
+
+signal Warning.new("deprecated option ignored")
+let defaultHost = signal MissingEnv.of("HOST", "127.0.0.1")
+let prodHost = try signal MissingEnv.of("HOST", "127.0.0.1") on {
+    MissingEnv { key: "HOST", ... } => resume("prod.internal")
+}
+print("  MissingEnv default=" + defaultHost + ", overridden=" + prodHost)
+
+// === 5. Named Restarts (3-layer config parser) ===
+// Lower layers offer recovery mechanisms (`restart`); outer callers choose policy (`on`).
+
+print("\n=== 5. Named Restarts (config parser) ===")
+
+let ConfigError = {
+    traits*: ErrorTraits, name: "ConfigError", lineNo: 0, kind: :invalid, raw: "", message: ""
+    of: |lineNo, kind, raw, message| {
+        let e = self.clone()
+        e.lineNo = lineNo; e.kind = kind; e.raw = raw; e.message = message
+        e
+    }
+}
+
+let ConfigParser = {
+    allowDefault: false
+    withDefaults: |flag| { let p = self.clone(); p.allowDefault = flag; p }
+
+    // Layer 1: validate one port; `signal ... restart` binds recovery restarts to the error.
+    parsePort: |raw, lineNo| {
+        let n = Number.fromString(raw)
+        if n != null and n >= 1 and n <= 65535 { return n }
+        signal ConfigError.of(lineNo, :badPort, raw, "invalid port '" + raw + "'") restart {
+            :useValue |port| "use a replacement port" => port
+            :useDefault "fall back to 8080" if self.allowDefault => 8080
+        }
+    }
+
+    // Layer 2: parse one [service, rawPort] row; offers :skipEntry.
+    parseEntry: |row, lineNo| {
+        try {
+            let [service, rawPort] = row
+            if service == "" { signal ConfigError.of(lineNo, :badLine, "", "empty service name") }
+            { service, port: self.parsePort(rawPort, lineNo) }
+        } restart {
+            :skipEntry "skip line " + lineNo => null
+        }
+    }
+
+    // Layer 3: recursively parse all rows; offers :abortParse with partial results.
+    parse: |rows| {
+        let entries = []
+        let* walk = |i| {
+            if i >= rows.length { return entries }
+            let entry = self.parseEntry(rows[i], i + 1)
+            if entry != null { entries.push(entry) }
+            walk(i + 1)
+        }
+        try walk(0) restart { :abortParse "return entries parsed so far" => entries }
+    }
+}
+
+let fmt = |entries| { entries.map(|e| { e.service + ":" + e.port }).collect().join(", ") }
+let rows = [["api", "3000"], ["admin", "oops"], ["", "80"], ["metrics", "99999"], ["worker", "4000"]]
+
+// Policy A: inspect active restarts via `computeRestarts`, repair ports, skip bad rows.
+let repaired = try ConfigParser.withDefaults(true).parse(rows) on {
+    ConfigError { kind: :badPort, raw: "oops", lineNo, message, ... } as e => {
+        print("  restarts for line " + lineNo + " (" + message + "):")
+        computeRestarts(e).forEach(|r| { print("    - " + r.toString()) })
+        tryRestart(:useValue, e, 8443)
+    }
+    ConfigError { kind: :badPort, ... } as e => tryRestart(:useDefault, e)
+    ConfigError { kind: :badLine, ... } as e => tryRestart(:skipEntry, e)
+}
+print("  Policy A (repair + skip): " + fmt(repaired))
+
+// Policy B: skip every bad row (`if` guard hides :useDefault when allowDefault == false).
+let skipped = try ConfigParser.parse(rows) on { ConfigError e => tryRestart(:skipEntry, e) }
+print("  Policy B (skip all):      " + fmt(skipped))
+
+// Policy C: stop on first error and keep parsed prefix.
+let partial = try ConfigParser.parse(rows) on { ConfigError e => tryRestart(:abortParse, e) }
+print("  Policy C (abort partial): " + fmt(partial))
+
+// Policy D: strict catch unwinds everything on first error.
+let strict = try ConfigParser.parse(rows) catch {
+    ConfigError { lineNo, message, ... } => "failed at line " + lineNo + ": " + message
+}
+print("  Policy D (strict catch):  " + strict)

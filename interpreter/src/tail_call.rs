@@ -4,8 +4,8 @@ use crate::{FloatReg, Frame, RootsArg, execute_with, handler, resume_with};
 use bytecode::Opcode;
 use handler_derive::{handler, handler_tail_call, tail_call_table};
 use vm_core::{
-    Acc, Ctx, Dynamic, EntryFn, ErasedRuntimeState, Handle, HandleSlice, Heap, Interpreter, Object,
-    Ops, Regs, Result, ThreadState, VM, Value, VmError,
+    Acc, Conditions, Ctx, Dynamic, EntryFn, ErasedRuntimeState, Handle, HandleSlice, Heap,
+    Interpreter, Object, Ops, Regs, Result, SignalAction, ThreadState, Unwind, VM, Value, VmError,
 };
 
 #[macro_export]
@@ -197,33 +197,36 @@ macro_rules! call_enter {
                 let h = $table.get(unsafe { *code_ptr });
                 become h(code_ptr, regs, acc, $ctx, $table, $roots, $float)
             }
-            other => match utils::finish_non_frame_call($ctx, other) {
-                utils::NonFrameOutcome::Enter { code_ptr, regs } => {
-                    let acc = Acc::set($roots.undefined.get_value($ctx.heap()));
-                    let h = $table.get(unsafe { *code_ptr });
-                    become h(code_ptr, regs, acc, $ctx, $table, $roots, $float)
-                }
-                utils::NonFrameOutcome::Return(acc) => {
-                    $ctx.reload_code();
-                    let fault_ip = unsafe { $ctx.code_ptr().add($pc) };
-                    if acc.is_exception() {
-                        become throw_dispatch::<STRIDE>(
-                            fault_ip, $regs, acc, $ctx, $table, $roots, $float,
-                        )
+            other => {
+                $ctx.state().set_host_pc($pc);
+                match utils::finish_non_frame_call($ctx, other) {
+                    utils::NonFrameOutcome::Enter { code_ptr, regs } => {
+                        let acc = Acc::set($roots.undefined.get_value($ctx.heap()));
+                        let h = $table.get(unsafe { *code_ptr });
+                        become h(code_ptr, regs, acc, $ctx, $table, $roots, $float)
                     }
-                    let size = (if STRIDE == 2 { 2 } else { 1 })
-                        + STRIDE * const { Opcode::$op.operands().len() };
-                    if $ctx.state().park_requested() {
-                        $ctx.state()
-                            .suspend_for_park($pc, $pc + size, acc.get($ctx.heap()));
-                        return acc;
+                    utils::NonFrameOutcome::Return(acc) => {
+                        $ctx.reload_code();
+                        let fault_ip = unsafe { $ctx.code_ptr().add($pc) };
+                        if acc.is_exception() {
+                            become throw_dispatch::<STRIDE>(
+                                fault_ip, $regs, acc, $ctx, $table, $roots, $float,
+                            )
+                        }
+                        let size = (if STRIDE == 2 { 2 } else { 1 })
+                            + STRIDE * const { Opcode::$op.operands().len() };
+                        if $ctx.state().park_requested() {
+                            $ctx.state()
+                                .suspend_for_park($pc, $pc + size, acc.get($ctx.heap()));
+                            return acc;
+                        }
+                        let p = unsafe { fault_ip.add(size) };
+                        let regs = $ctx.regs();
+                        let h = $table.get(unsafe { *p });
+                        become h(p, regs, acc, $ctx, $table, $roots, $float)
                     }
-                    let p = unsafe { fault_ip.add(size) };
-                    let regs = $ctx.regs();
-                    let h = $table.get(unsafe { *p });
-                    become h(p, regs, acc, $ctx, $table, $roots, $float)
                 }
-            },
+            }
         }
     }};
 }
@@ -348,34 +351,14 @@ pub extern "rust-preserve-none" fn throw_dispatch<'h, const STRIDE: usize>(
 ) -> Acc {
     // The throw may have collected and moved the code object; derive the
     // offset from the code pointer the faulting ip came from first.
-    let mut pc = ip as usize - ctx.code_ptr() as usize;
+    let pc = ip as usize - ctx.code_ptr() as usize;
     ctx.reload_code();
-    loop {
-        let base = ctx.frame_base();
-        let handled = if ctx.state().termination().is_some() {
-            None
-        } else {
-            ctx.stack()
-                .frame_header(base)
-                .callable(ctx.heap())
-                .callable_info(ctx.heap())
-                .and_then(|info| info.handlers.get(ctx.heap()))
-                .and_then(|handlers| handlers.lookup(pc))
-        };
-        if let Some(handler_pc) = handled {
-            let ex = ctx
-                .state()
-                .take_pending_exception_value(ctx.heap())
-                .expect("pending exception must be set while unwinding");
+    match Unwind::from_fault(ctx, pc) {
+        Unwind::Caught { pc: handler_pc, ex } => {
             let acc = Acc::set(ex);
             dispatch_frame!(handler_pc, acc, ctx, table, roots, float)
         }
-        if base == ctx.base_anchor() {
-            return Acc::EXCEPTION;
-        }
-        let (caller, _crossed) = ctx.stack().pop_frame(base);
-        ctx.switch_frame(caller.base);
-        pc = caller.handler_pc();
+        Unwind::Escaped => Acc::EXCEPTION,
     }
 }
 
@@ -419,14 +402,54 @@ fn op_return_cross_runtime(frame: Frame) {
 }
 
 #[handler_tail_call(Return)]
+#[cold]
+fn op_return_signal(frame: Frame) {
+    let heap = frame.ctx().heap();
+    if acc.get(heap) != roots.the_hole.get_value(heap) {
+        let (caller, code_ptr, regs) = Conditions::finish_signal_resume(frame.ctx());
+        let p = unsafe { code_ptr.add(caller.pc) };
+        let h = table.get(unsafe { *p });
+        become h(p, regs, acc, frame.ctx(), table, roots, float)
+    }
+    let (caller, action) = Conditions::decline_signal(frame.ctx());
+    match action {
+        SignalAction::EnterFrame { code_ptr, regs } => {
+            enter_frame!(code_ptr, regs)
+        }
+        SignalAction::Resumed(res) => {
+            if frame.ctx().state().park_requested() {
+                frame.ctx().state().suspend_for_park(
+                    caller.handler_pc(),
+                    caller.pc,
+                    res.get(frame.ctx().heap()),
+                );
+                return res;
+            }
+            let p = unsafe { frame.ctx().code_ptr().add(caller.pc) };
+            let regs = frame.ctx().regs();
+            let h = table.get(unsafe { *p });
+            become h(p, regs, res, frame.ctx(), table, roots, float)
+        }
+        SignalAction::Throw => {
+            let p = unsafe { frame.ctx().code_ptr().add(caller.handler_pc()) };
+            let regs = frame.ctx().regs();
+            become throw_dispatch::<STRIDE>(p, regs, acc, frame.ctx(), table, roots, float)
+        }
+    }
+}
+
+#[handler_tail_call(Return)]
 fn op_return(frame: Frame) {
     frame.opcode_check();
     let base = frame.ctx().frame_base();
     if base == frame.ctx().base_anchor() {
         return acc;
     }
-    let (regcount, caller_base, raw_pc, is_construct) = frame.regs().frame_header().return_info();
-    if is_construct {
+    let (regcount, caller_base, raw_pc, is_special) = frame.regs().frame_header().return_info();
+    if is_special {
+        if frame.regs().frame_header().is_signal() {
+            become op_return_signal::<STRIDE>(ip, regs, acc, frame.ctx(), table, roots, float)
+        }
         become op_return_construct::<STRIDE>(ip, regs, acc, frame.ctx(), table, roots, float)
     }
     frame.ctx().stack().pop_top(base, regcount);

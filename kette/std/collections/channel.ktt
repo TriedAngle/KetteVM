@@ -13,7 +13,7 @@ let ChannelTraits = {
     new: { self.newWithCapacity(16) }
     newWithCapacity: |capacity| {
         if capacity < 1 or capacity % 1 != 0 {
-            throw IndexOutOfBounds("channel capacity out of range", capacity, 1)
+            signal IndexOutOfBounds("channel capacity out of range", capacity, 1)
         }
         let channel = self.clone()
         channel.items = []
@@ -29,104 +29,105 @@ let ChannelTraits = {
     }
     send: |value| {
         self.lock.lock()
-        while self.count == self.limit and !self.closed {
-            self.notFull.await(self.lock)
-        }
-        if self.closed {
+        try {
+            while self.count == self.limit and !self.closed {
+                self.notFull.await(self.lock)
+            }
+            if self.closed {
+                return false
+            }
+            let index = (self.head + self.count) % self.limit
+            self.items[index] = value
+            self.count = self.count + 1
+            self.notEmpty.signal()
+            true
+        } finally {
             self.lock.unlock()
-            return false
         }
-        let index = (self.head + self.count) % self.limit
-        self.items[index] = value
-        self.count = self.count + 1
-        self.notEmpty.signal()
-        self.lock.unlock()
-        true
     }
     receive: {
         self.lock.lock()
-        while self.count == 0 and !self.closed {
-            self.notEmpty.await(self.lock)
-        }
-        if self.count == 0 {
+        try {
+            while self.count == 0 and !self.closed {
+                self.notEmpty.await(self.lock)
+            }
+            if self.count == 0 {
+                signal ChannelClosed.new("receive from closed channel")
+            }
+            let value = self.items[self.head]
+            self.items[self.head] = null
+            self.head = (self.head + 1) % self.limit
+            self.count = self.count - 1
+            self.notFull.signal()
+            value
+        } finally {
             self.lock.unlock()
-            throw ChannelClosed.new("receive from closed channel")
         }
-        let value = self.items[self.head]
-        self.items[self.head] = null
-        self.head = (self.head + 1) % self.limit
-        self.count = self.count - 1
-        self.notFull.signal()
-        self.lock.unlock()
-        value
     }
     trySend: |value| {
         self.lock.lock()
-        if self.closed or self.count == self.limit {
+        try {
+            if self.closed or self.count == self.limit {
+                return false
+            }
+            let index = (self.head + self.count) % self.limit
+            self.items[index] = value
+            self.count = self.count + 1
+            self.notEmpty.signal()
+            true
+        } finally {
             self.lock.unlock()
-            return false
         }
-        let index = (self.head + self.count) % self.limit
-        self.items[index] = value
-        self.count = self.count + 1
-        self.notEmpty.signal()
-        self.lock.unlock()
-        true
     }
     tryReceive: {
         self.lock.lock()
-        if self.count == 0 {
+        try {
+            if self.count == 0 {
+                return None
+            }
+            let value = self.items[self.head]
+            self.items[self.head] = null
+            self.head = (self.head + 1) % self.limit
+            self.count = self.count - 1
+            self.notFull.signal()
+            value
+        } finally {
             self.lock.unlock()
-            return None
         }
-        let value = self.items[self.head]
-        self.items[self.head] = null
-        self.head = (self.head + 1) % self.limit
-        self.count = self.count - 1
-        self.notFull.signal()
-        self.lock.unlock()
-        value
     }
     close: {
         self.lock.lock()
-        if !self.closed {
-            self.closed = true
-            self.notEmpty.signalAll()
-            self.notFull.signalAll()
+        try {
+            if !self.closed {
+                self.closed = true
+                self.notEmpty.signalAll()
+                self.notFull.signalAll()
+            }
+            self
+        } finally {
+            self.lock.unlock()
         }
-        self.lock.unlock()
-        self
     }
     dispose: { self.close() }
     isClosed: {
         self.lock.lock()
-        let closed = self.closed
-        self.lock.unlock()
-        closed
+        try self.closed finally { self.lock.unlock() }
     }
     size: {
         self.lock.lock()
-        let count = self.count
-        self.lock.unlock()
-        count
+        try self.count finally { self.lock.unlock() }
     }
     capacity: {
         self.lock.lock()
-        let capacity = self.limit
-        self.lock.unlock()
-        capacity
+        try self.limit finally { self.lock.unlock() }
     }
     isEmpty: {
         self.lock.lock()
-        let empty = self.count == 0
-        self.lock.unlock()
-        empty
+        try self.count == 0 finally { self.lock.unlock() }
     }
     isFull: {
         self.lock.lock()
-        let full = self.count == self.limit
-        self.lock.unlock()
-        full
+        try self.count == self.limit finally { self.lock.unlock() }
     }
 }
 

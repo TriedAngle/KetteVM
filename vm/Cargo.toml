@@ -33,4 +33,3 @@ stress-minor-gc = ["vm_core/stress-minor-gc"]
 fast = ["interpreter/fast"]
 # Compile JIT bookkeeping and entry checks. Runtime enablement is separate.
 jit = ["interpreter/jit", "vm_core/jit"]
-# Keep TSan's fiber tracking in sync with stackful continuations.

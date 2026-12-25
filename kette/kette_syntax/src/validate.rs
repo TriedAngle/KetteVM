@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::ast::{
     AstNode, BinaryExpr, CallExpr, Expr, ForExpr, IfExpr, IndexExpr, LetStmt, Object, ObjectEntry,
-    SendExpr, Slot, SlotEntry, SlotKind, Stmt, ThrowExpr, TryExpr, UnaryExpr, UseStmt, WhileExpr,
+    SendExpr, SignalExpr, Slot, SlotEntry, SlotKind, Stmt, TryExpr, UnaryExpr, UseStmt, WhileExpr,
 };
 use crate::{AstChildren, TextRange, Tree};
 
@@ -120,7 +120,7 @@ impl Validator {
             Expr::While(expr) => self.while_expr(expr),
             Expr::For(expr) => self.for_expr(expr),
             Expr::Try(expr) => self.try_expr(expr),
-            Expr::Throw(expr) => self.throw_expr(expr),
+            Expr::Signal(expr) => self.signal_expr(expr),
             Expr::Return(statement) => {
                 if let Some(value) = statement.value() {
                     self.expr(value);
@@ -230,7 +230,7 @@ impl Validator {
         }
     }
 
-    fn throw_expr(&mut self, expr: ThrowExpr<'_>) {
+    fn signal_expr(&mut self, expr: SignalExpr<'_>) {
         if let Some(value) = expr.value() {
             self.expr(value);
         }
@@ -270,11 +270,32 @@ impl Validator {
     }
 
     fn try_expr(&mut self, expr: TryExpr<'_>) {
-        if let Some(body) = expr.body() {
+        if let Some(body) = expr.body_block() {
             self.object(body, true);
+        } else if let Some(body) = expr.body() {
+            self.expr(body);
         }
-        if let Some(handler) = expr.catch() {
-            self.object(handler, true);
+        for arm in expr.handler_arms() {
+            if let Some(guard) = arm.guard() {
+                self.expr(guard);
+            }
+            if let Some(body) = arm.body() {
+                self.expr(body);
+            }
+        }
+        for arm in expr.restart_arms() {
+            if let Some(report) = arm.report().and_then(|r| r.value()) {
+                self.expr(report);
+            }
+            if let Some(guard) = arm.guard().and_then(|g| g.condition()) {
+                self.expr(guard);
+            }
+            if let Some(body) = arm.body() {
+                self.expr(body);
+            }
+        }
+        if let Some(finally) = expr.finally_body() {
+            self.object(finally, true);
         }
     }
 

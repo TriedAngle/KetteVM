@@ -1,6 +1,6 @@
 use std.atomic { AtomicI64, AtomicRef }
 use std.sync.Mutex
-use std.threads { Thread, wake }
+use std.threads { Thread }
 
 use KetteTools.primitives { poller as native }
 use native { readable as READABLE, writable as WRITABLE }
@@ -15,69 +15,43 @@ let PollWaiterTraits = {
         waiter.tag = tag
         waiter.fd = fd
         waiter.events = events
-        waiter.readState = AtomicRef.new(0)
-        waiter.writeState = AtomicRef.new(0)
+        waiter.readReady = AtomicI64.new(0)
+        waiter.writeReady = AtomicI64.new(0)
         waiter.released = AtomicI64.new(0)
         waiter
     }
 
     signal: |mask| {
         if (mask &&& READABLE) != 0 {
-            let old = self.readState.swap(1)
-            if old != 0 and old != 1 and old != 2 {
-                wake(old)
+            if self.readReady.swap(1) == 0 {
+                Thread.wakeAll(self.readReady)
             }
         }
         if (mask &&& WRITABLE) != 0 {
-            let old = self.writeState.swap(1)
-            if old != 0 and old != 1 and old != 2 {
-                wake(old)
+            if self.writeReady.swap(1) == 0 {
+                Thread.wakeAll(self.writeReady)
             }
         }
     }
 
-    waitRead: {
-        let state = self.readState
-        while true {
-            if state.compareExchange(1, 0) == 1 {
+    waitFlag: |flag| {
+        while self.released.load() == 0 {
+            if flag.compareExchange(1, 0) == 1 {
                 return true
             }
-            if state.compareExchange(0, 2) == 0 {
-                break
+            if Thread.wait(flag, 0) == :cancelled {
+                return false
             }
-            throw "poller: concurrent wait"
         }
-        let me = Thread.current()
-        if state.compareExchange(2, me) == 2 {
-            Thread.park()
-        }
-        state.swap(0) == 1
+        false
     }
 
-    waitWrite: {
-        let state = self.writeState
-        while true {
-            if state.compareExchange(1, 0) == 1 {
-                return true
-            }
-            if state.compareExchange(0, 2) == 0 {
-                break
-            }
-            throw "poller: concurrent wait"
-        }
-        let me = Thread.current()
-        if state.compareExchange(2, me) == 2 {
-            Thread.park()
-        }
-        state.swap(0) == 1
-    }
+    waitRead: { self.waitFlag(self.readReady) }
+
+    waitWrite: { self.waitFlag(self.writeReady) }
 
     wait: |mask| {
-        if (mask &&& READABLE) != 0 {
-            self.waitRead()
-        } else {
-            self.waitWrite()
-        }
+        self.waitFlag(if (mask &&& READABLE) != 0 { self.readReady } else { self.writeReady })
     }
 }
 
@@ -88,8 +62,8 @@ let PollWaiter = {
     tag: null,
     fd: null,
     events: null,
-    readState: null,
-    writeState: null,
+    readReady: null,
+    writeReady: null,
     released: null,
 }
 
@@ -136,7 +110,7 @@ let PollerTraits = {
         self.openLock.lock()
         if self.closed.load() != 0 or self.failed.load() != 0 {
             self.openLock.unlock()
-            throw "poller is closed"
+            signal "poller is closed"
         }
         let id = 0
         if self.free.length > 0 {
@@ -181,7 +155,7 @@ let PollerTraits = {
             self.openLock.lock()
             self.free.push(id)
             self.openLock.unlock()
-            throw "poller: cannot register fd " + fd
+            signal "poller: cannot register fd " + fd
         }
         native.wake(self.fd, self.wakeFd)
         waiter
@@ -222,10 +196,10 @@ let PollerTraits = {
         let events = null
         try {
             events = native.wait(self.fd, self.wakeFd, timeout)
-        } catch (error) {
+        } catch { error => {
             self.fail(error)
             return 0
-        }
+        } }
         let index = 0
         while index < events.length {
             let id = events[index]

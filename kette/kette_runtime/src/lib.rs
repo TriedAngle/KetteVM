@@ -2,18 +2,19 @@ use std::io::Write;
 
 use vm_core::{
     Args, Array, Atom, CallInfo, CallableInfoObject, Cloner, Convert, DefineRequest, DenseString,
-    Dynamic, EdgeVisitable, Edit, ElementsKind, Errors, FixedArrayInit, Float, GetRequest, Handle,
-    HandleScope, Hash, Heap, HeapRef, Hit, HoleArrayInit, HostCtx, Key, LanguageMode, Lookup,
-    LookupMode, Map, MapInit, MapKind, NameToIndexHashTableInit, NativeIndex, Object, ObjectInit,
-    ParentMode, PartialDescriptor, PropertyDescriptor, PropertyHit, PropertyLocation, Prototype,
-    Runtime, RuntimeId, ScriptContextTableInit, SetRequest, SetupError, SlotFlags, Smi,
-    StoreSemantics, StringRef, Symbol, ThreadState, Transition, VM, Value, Visitor, VmCore,
-    VmError, bail, threading, tools::KetteTools,
+    Dynamic, EdgeVisitable, Edit, ElementsKind, Errors, FixedArray, FixedArrayInit, Float,
+    GetRequest, Handle, HandleScope, Hash, Heap, HeapRef, Hit, HoleArrayInit, HostCtx, Key,
+    LanguageMode, Lookup, LookupMode, Map, MapInit, MapKind, NameToIndexHashTableInit, NativeIndex,
+    Object, ObjectInit, ParentMode, PartialDescriptor, PropertyDescriptor, PropertyHit,
+    PropertyLocation, Prototype, Runtime, RuntimeId, ScriptContextTableInit, SetRequest,
+    SetupError, SlotFlags, Smi, StoreSemantics, StringData, StringRef, Symbol, ThreadState,
+    Transition, VM, Value, Visitor, VmCore, VmError, bail, threading, tools::KetteTools,
 };
 
 pub mod bit_array;
 pub mod bitops;
 pub mod byteops;
+pub mod conditions;
 pub mod ops;
 pub mod process;
 pub mod range;
@@ -24,6 +25,7 @@ vm_core::define_roots! {
     pub struct KetteKnown {
         pub bit_array_map: Map,
         pub range_map: Map,
+        pub restart_map: Map,
     }
 }
 
@@ -81,6 +83,8 @@ impl Runtime for KetteRuntime {
         state.builtins = kette_compiler::KetteBuiltins {
             declare_globals: vm.register_native(VmCore::declare_globals),
             install_accessor: vm.register_native(install_accessor),
+            call_spread: vm.register_native(call_spread),
+            unwind_handler: vm.register_leaf_native(conditions::unwind_handler),
             mailbox_wait: vm.register_leaf_native(threading::thread_mailbox_wait_deadline),
             mailbox_peek: vm.register_leaf_native(threading::thread_mailbox_peek),
             mailbox_take: vm.register_leaf_native(threading::thread_mailbox_take),
@@ -89,6 +93,16 @@ impl Runtime for KetteRuntime {
             mailbox_seek_ref: vm.register_leaf_native(threading::thread_mailbox_seek_ref),
             mailbox_deadline: vm.register_leaf_native(threading::thread_mailbox_deadline),
         };
+        let callable_apply_fn = vm.register_native(callable_apply);
+        let cond_resume = vm.register_leaf_native(conditions::resume);
+        let cond_abort = vm.register_leaf_native(conditions::abort);
+        let cond_invoke_restart = vm.register_native(conditions::invoke_restart);
+        let cond_find_restart = vm.register_native(conditions::find_restart);
+        let cond_compute_restarts = vm.register_native(conditions::compute_restarts);
+        let restart_name = vm.register_leaf_native(conditions::restart_name);
+        let restart_report = vm.register_leaf_native(conditions::restart_report);
+        let restart_invoke = vm.register_native(conditions::restart_invoke);
+        let restart_to_string = vm.register_native(conditions::restart_to_string);
         state.clone = vm.register_native(object_clone);
         let clone_with = vm.register_native(object_clone_with);
         state.add_parent_uncached = vm.register_native(object_add_parent_uncached);
@@ -103,6 +117,8 @@ impl Runtime for KetteRuntime {
         let is_plain = vm.register_native(object_is_plain);
         let is_indexable = vm.register_native(object_is_indexable);
         let is_callable = vm.register_native(object_is_callable);
+        let obj_eq = vm.register_leaf_native(object_eq);
+        let obj_to_string = vm.register_native(object_to_string);
         let set_indexable = vm.register_native(object_set_indexable);
         let get_property = vm.register_native(object_get_property);
         let set_property = vm.register_native(object_set_property);
@@ -405,7 +421,7 @@ impl Runtime for KetteRuntime {
             let object_module = realm_object(heap, &scope, module_map);
             if let Some(shared) = shared_global_get(thread_vm, heap, thread_state, &scope, "Object")
             {
-                for name in ["getOwnPropertyNames", "getPrototypeOf", "is"] {
+                for name in ["getOwnPropertyNames", "getPrototypeOf"] {
                     if let Some(value) =
                         property_of(thread_vm, heap, thread_state, &scope, shared, name)
                     {
@@ -436,6 +452,14 @@ impl Runtime for KetteRuntime {
                 global,
                 "Object",
                 object_module.erase(),
+            );
+            install_methods(
+                thread_vm,
+                heap,
+                &scope,
+                callable_traits,
+                callable_map,
+                &[("apply", callable_apply_fn, 2)],
             );
             define_global(
                 thread_vm,
@@ -534,6 +558,14 @@ impl Runtime for KetteRuntime {
                 "prototype",
                 number_traits.erase(),
             );
+            define_value(
+                thread_vm,
+                heap,
+                &scope,
+                number_module,
+                "parent",
+                number_traits.erase(),
+            );
             define_global(
                 thread_vm,
                 heap,
@@ -601,7 +633,68 @@ impl Runtime for KetteRuntime {
                 &scope,
                 global,
                 callable_map,
-                &[("print", print, 0)],
+                &[
+                    ("print", print, 0),
+                    ("resume", cond_resume, 1),
+                    ("abort", cond_abort, 1),
+                    ("invokeRestart", cond_invoke_restart, 1),
+                    ("findRestart", cond_find_restart, 1),
+                    ("computeRestarts", cond_compute_restarts, 0),
+                ],
+            );
+            let restart_proto = heap.alloc_handle(&scope, ObjectInit::new(map));
+            install_methods(
+                thread_vm,
+                heap,
+                &scope,
+                restart_proto,
+                callable_map,
+                &[
+                    ("invoke", restart_invoke, 0),
+                    ("toString", restart_to_string, 0),
+                ],
+            );
+            let undef = heap.known().undefined.get_handle(heap, &scope).erase();
+            for (prop, getter_id) in [("name", restart_name), ("report", restart_report)] {
+                let key = thread_vm.interner().intern_str(heap, &scope, prop);
+                let getter = Object::native_function(
+                    thread_vm,
+                    heap,
+                    &scope,
+                    getter_id,
+                    0,
+                    Some(prop),
+                    callable_map,
+                );
+                Object::define_own_property_ordinary(
+                    heap,
+                    &scope,
+                    restart_proto,
+                    key.as_name(),
+                    PropertyDescriptor::Accessor {
+                        get: getter.erase(),
+                        set: undef,
+                        enumerable: true,
+                        configurable: true,
+                    },
+                );
+            }
+            let restart_map = heap.alloc_handle(
+                &scope,
+                MapInit::for_type::<conditions::RestartObject>(
+                    MapKind::NONE,
+                    &[],
+                    restart_proto.erase(),
+                ),
+            );
+            state.known.restart_map.init_value(restart_map.get(heap));
+            define_value(
+                thread_vm,
+                heap,
+                &scope,
+                global,
+                "Restart",
+                restart_proto.erase(),
             );
             Object::define_own_property_ordinary(
                 heap,
@@ -622,6 +715,8 @@ impl Runtime for KetteRuntime {
                 &[
                     ("clone", clone, 0),
                     ("cloneWith", clone_with, 1),
+                    ("toString", obj_to_string, 0),
+                    ("eq", obj_eq, 1),
                     ("==", eq, 1),
                     ("!=", ne, 1),
                     ("!", not, 0),
@@ -1452,6 +1547,37 @@ fn object_is_indexable<'a>(
     }
 }
 
+fn object_eq<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
+    let HostCtx { heap, .. } = ctx;
+    let a = call.receiver.get(heap);
+    let b = args.get(heap, 0);
+    let same = a == b
+        || match (a.as_number(heap), b.as_number(heap)) {
+            (Some(x), Some(y)) => x.to_bits() == y.to_bits(),
+            _ => false,
+        };
+    let known = heap.known();
+    Ok(if same {
+        known.true_object.get(heap).erase()
+    } else {
+        known.false_object.get(heap).erase()
+    })
+}
+
+fn object_to_string<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Value<'a>> {
+    let HostCtx { heap, state, .. } = ctx;
+    let text = if call.receiver.get(heap).is_callable(heap) {
+        "<callable>"
+    } else {
+        "<object>"
+    };
+    state.handle_scope(|scope| Ok(DenseString::from_utf8(heap, scope, text).get(heap).erase()))
+}
+
 /// `Object.isCallable(value)` — whether the value has a call target.
 fn object_is_callable<'a>(
     ctx: HostCtx<'a>,
@@ -1470,6 +1596,127 @@ fn object_is_callable<'a>(
     } else {
         Ok(known.false_object.get(heap).erase())
     }
+}
+
+fn append_array_like<'s>(
+    vm: &VM,
+    heap: &mut Heap,
+    state: &ThreadState,
+    scope: &'s HandleScope<'_>,
+    object: Handle<'_, Dynamic>,
+    out: &mut Vec<Handle<'s, Dynamic>>,
+) -> vm_core::Result<()> {
+    if let Some(obj) = object.get(heap).cast::<Object>(heap)
+        && obj.is_array_exotic(heap)
+        && obj.map(heap).kind().elements() == ElementsKind::Packed
+    {
+        let len = obj.length();
+        if len == 0 {
+            return Ok(());
+        }
+        if let Some(elements) = obj.elements(heap).cast::<FixedArray>(heap) {
+            let bound = len.min(elements.len());
+            out.reserve(bound);
+            for i in 0..bound {
+                out.push(scope.handle(elements.at(heap, i)));
+            }
+            return Ok(());
+        }
+    }
+    if object.get(heap).is_primitive(heap) {
+        bail!(heap, state, VmError::CreateListFromArrayLikeNonObject);
+    }
+    let length = Object::length_of_array_like(vm, heap, state, scope, object)?;
+    out.reserve(length as usize);
+    for index in 0..length {
+        let index = scope.handle(Smi::new(index as i64).into_value());
+        let key = scope.handle(Object::to_property_key(vm, heap, state, index)?);
+        let value = Object::get_property(vm, heap, state, GetRequest::new(object, key.erase()))?;
+        out.push(scope.handle(value));
+    }
+    Ok(())
+}
+
+fn enter_callable<'h>(
+    vm: &'h VM,
+    heap: &'h mut Heap,
+    state: &'h ThreadState,
+    scope: &HandleScope<'_>,
+    callee: Handle<'_, Dynamic>,
+    receiver: Handle<'_, Dynamic>,
+    elements: &[Handle<'_, Dynamic>],
+) -> vm_core::Result<Value<'h>> {
+    let mut call_args = Vec::with_capacity(elements.len() + 1);
+    call_args.push(receiver.get(heap));
+    call_args.extend(elements.iter().map(|e| e.get(heap)));
+    let staged = scope.stage(&call_args);
+    HostCtx::enter(
+        vm,
+        state.runtime(vm, heap),
+        heap,
+        state,
+        callee,
+        staged,
+        None,
+    )
+}
+
+fn callable_apply<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Value<'a>> {
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
+    let callee = call.receiver;
+    let receiver = if args.is_empty() {
+        callee
+    } else {
+        args.get_handle(heap, 0)
+    };
+    state.handle_scope(|scope| {
+        let mut elements = Vec::new();
+        if args.len() > 1 {
+            let arg_array = args.get_handle(heap, 1);
+            if !arg_array.get(heap).is_nullish(heap) {
+                append_array_like(vm, heap, state, &scope, arg_array, &mut elements)?;
+            }
+        }
+        enter_callable(vm, heap, state, &scope, callee, receiver, &elements)
+    })
+}
+
+fn call_spread<'a>(
+    ctx: HostCtx<'a>,
+    _call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Value<'a>> {
+    let HostCtx {
+        vm, heap, state, ..
+    } = ctx;
+    let callee = args.get_handle(heap, 0);
+    let receiver = args.get_handle(heap, 1);
+    let mask_val = args.get_handle(heap, 2);
+    state.handle_scope(|scope| {
+        let Some(mask_str) = mask_val.get(heap).cast::<DenseString>(heap) else {
+            bail!(heap, state, VmError::InvalidOperandType);
+        };
+        let StringData::Latin1(bytes) = mask_str.data(heap) else {
+            bail!(heap, state, VmError::InvalidOperandType);
+        };
+        let mask = bytes.to_vec();
+        let mut elements = Vec::with_capacity(mask.len());
+        for (i, &flag) in mask.iter().enumerate() {
+            let arg = args.get_handle(heap, 3 + i);
+            if flag == b'1' {
+                append_array_like(vm, heap, state, &scope, arg, &mut elements)?;
+            } else {
+                elements.push(arg);
+            }
+        }
+        enter_callable(vm, heap, state, &scope, callee, receiver, &elements)
+    })
 }
 
 /// `Object.setIndexable(value, enabled)` — mark a value as using `[]`/`[]=`.

@@ -46,7 +46,7 @@ let StringBufferTraits = {
 
     slice: |start, end| {
         if !self.isBoundary(start) or !self.isBoundary(end) {
-            throw "string buffer slice is not on a UTF-8 boundary"
+            signal "string buffer slice is not on a UTF-8 boundary"
         }
         self.data.text(start, end)
     }
@@ -61,7 +61,7 @@ let StringBufferTraits = {
 
     insert: |offset, text| {
         if offset < 0 or offset > self.length or !self.isBoundary(offset) {
-            throw "string buffer offset out of range"
+            signal "string buffer offset out of range"
         }
         let bytes = text.size()
         self.ensure(self.length + bytes)
@@ -76,7 +76,7 @@ let StringBufferTraits = {
     remove: |start, end| {
         if start < 0 or end < start or end > self.length or
             !self.isBoundary(start) or !self.isBoundary(end) {
-            throw "string buffer range out of range"
+            signal "string buffer range out of range"
         }
         if end < self.length {
             self.data.copyWithin(start, end, self.length - end)

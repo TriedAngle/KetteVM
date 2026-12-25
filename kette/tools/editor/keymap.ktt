@@ -50,9 +50,9 @@ let keyName = |key| {
     } else {
         try {
             "" + key
-        } catch (e) {
+        } catch { e => {
             "unknown"
-        }
+        } }
     }
 }
 
@@ -114,9 +114,9 @@ let keyLabel = |key| {
     } else {
         try {
             key.toChar()
-        } catch (e) {
+        } catch { e => {
             "?"
-        }
+        } }
     }
 }
 
@@ -203,9 +203,9 @@ let readFileText = |path| {
         text = with(File.open(path, "rb"), |file| {
             file.readText()
         })
-    } catch (e) {
+    } catch { e => {
         text = null
-    }
+    } }
     text
 }
 
@@ -344,9 +344,9 @@ let KeyMapTraits = {
                         }
                     })
                 }
-            } catch (e) {
+            } catch { e => {
                 null
-            }
+            } }
         }
         map
     }
@@ -368,9 +368,9 @@ let KeyMapTraits = {
             with(File.open(path, "wb"), |file| {
                 file.writeText(JSON.stringify(entries))
             })
-        } catch (e) {
+        } catch { e => {
             null
-        }
+        } }
         self
     }
 

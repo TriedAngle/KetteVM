@@ -165,9 +165,9 @@ let build = |font| {
             } else if mode == :saveAs {
                 buffer.saveAs(value)
             }
-        } catch (e) {
+        } catch { e => {
             state.message = "error: " + e
-        }
+        } }
         hidePrompt()
         render()
     }
@@ -340,9 +340,9 @@ let build = |font| {
             state.message = ""
             try {
                 buffer.saveForce(null)
-            } catch (e) {
+            } catch { e => {
                 state.message = "error: " + e
-            }
+            } }
             state.overwritePath = null
             updateStatus()
         } else if buffer.diskChanged {
@@ -353,9 +353,9 @@ let build = |font| {
             state.message = ""
             try {
                 buffer.save(null)
-            } catch (e) {
+            } catch { e => {
                 state.message = "error: " + e
-            }
+            } }
             updateStatus()
         }
     }

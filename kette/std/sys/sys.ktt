@@ -57,9 +57,9 @@ let lib = |name| {
         let path = home + "/lib/" + name
         let loaded = try {
             ffi.library(path)
-        } catch (e) {
+        } catch { e => {
             null
-        }
+        } }
         if loaded != null {
             return loaded
         }

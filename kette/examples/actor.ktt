@@ -1,0 +1,47 @@
+// ActorTraits, Supervisor, and Task example.
+// Run: cargo run -- kette/examples/actor.ktt
+
+KetteTools.evalFile("kette/std/startup.ktt")
+
+use std.actors { ActorTraits, Supervisor, Task }
+use std.collections.pool { ThreadPool }
+
+let pool = ThreadPool.newWithSize(2)
+
+// Actor blueprint: cloned inside its own virtual thread
+let Counter = {
+    actor*: ActorTraits
+    total: 0
+    onMessage: match |msg| {
+        [:add, n] => self.total = self.total + n
+        [:sub, n] => self.total = self.total - n
+    }
+    onCall: match |req| {
+        :get => self.total
+        :crash => signal "boom"
+    }
+}
+
+// Spawn Counter under a Supervisor so crashes are isolated and restarted automatically.
+let sup = Supervisor.start(pool)
+let counter = sup.spawn(Counter)
+counter.send([:add, 10])
+counter.send([:add, 5])
+counter.send([:sub, 3])
+print("before crash: " + counter.call(:get))
+
+// Uncaught actor errors propagate to call(), while Supervisor spawns a fresh Counter.
+try counter.call(:crash) catch { err => print("caught: " + err) }
+
+let fresh = sup.awaitRestart(counter)
+fresh.send([:add, 42])
+print("after restart: " + fresh.call(:get) + " (restarts: " + sup.restarts(fresh) + ")")
+
+// One-shot virtual-thread tasks that return their result via await().
+let t1 = Task.async(pool, { 20 + 22 })
+let t2 = Task.async(pool, { 6 * 7 })
+print("tasks: " + t1.await() + ", " + t2.await())
+
+// Stop supervisor (stops children in reverse order), then shut down the worker pool.
+sup.stop()
+pool.shutdown()

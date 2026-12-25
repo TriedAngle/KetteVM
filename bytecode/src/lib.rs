@@ -5,8 +5,8 @@ mod program;
 mod validate;
 
 pub use builder::{
-    BuildError, ConstIdx, Feedback, FnBuilder, FunctionMeta, Label, REGISTER_FILE_START, Reg,
-    RegList, RtArg, TempScope, TryBlock,
+    BoundLabel, BuildError, ConstIdx, EndedTry, Feedback, FnBuilder, FunctionMeta, JumpTarget,
+    Label, OpenTry, REGISTER_FILE_START, Reg, RegList, RtArg, TempScope,
 };
 pub use disasm::{disassemble, disassemble_function};
 pub use opcodes::{OPERAND_SIZES_NARROW, OPERAND_SIZES_WIDE, Opcode};
@@ -28,9 +28,9 @@ pub enum TestTypeKind {
 }
 pub use program::{
     AtomSwitchTable, CallableKind, Constant, FrontendDiagnostic, FrontendError, FrontendErrorKind,
-    Function, FunctionId, GlobalDeclarations, GlobalFunctionDecl, HandlerEntry, Program,
-    ScopeLayout, ScopeLocal, SourceEntry, SourceEntryKind, SourceInfo, SourceMode, SourceSpan,
-    SwitchTable,
+    Function, FunctionId, GlobalDeclarations, GlobalFunctionDecl, HandlerEntry, HandlerKind,
+    Program, RestartMeta, ScopeLayout, ScopeLocal, SourceEntry, SourceEntryKind, SourceInfo,
+    SourceMode, SourceSpan, SwitchTable,
 };
 pub use validate::{ValidationError, validate, validate_function};
 
@@ -97,56 +97,65 @@ impl Operand {
         use Operand::*;
         matches!(self, Register | RegisterListStart | Immediate)
     }
+
+    pub const fn fits(self, v: u32, scale: Scale) -> bool {
+        if self.is_signed() {
+            let x = v as i32;
+            match scale {
+                Scale::Byte1 => x >= i8::MIN as i32 && x <= i8::MAX as i32,
+                Scale::Byte2 => x >= i16::MIN as i32 && x <= i16::MAX as i32,
+            }
+        } else {
+            match scale {
+                Scale::Byte1 => v <= u8::MAX as u32,
+                Scale::Byte2 => v <= u16::MAX as u32,
+            }
+        }
+    }
+
+    pub fn encode(self, out: &mut Vec<u8>, v: u32, scale: Scale) {
+        assert!(
+            self.fits(v, scale),
+            "operand {v} does not fit in {} byte(s)",
+            scale as usize
+        );
+        match scale {
+            Scale::Byte1 => out.push(v as u8),
+            Scale::Byte2 => out.extend_from_slice(&(v as u16).to_le_bytes()),
+        }
+    }
 }
 
 /// A lazy cursor over one instruction's operands: values are read
-/// straight from the code stream on access — positional, idempotent,
-/// never materialized. Per-operand offset, size and signedness come
-/// from packed per-opcode tables (see the `OPERAND_*` statics).
-///
-/// The `code` view is anchored to a heap borrow and therefore valid
-/// only until the next safepoint (any allocation): fast paths read
-/// their operands immediately after [`decode`]; across a safepoint,
-/// re-derive the view from the rooted code register (the position
-/// words — `pc`, `base` — are plain integers and always safe).
+/// straight from the operand slice on access.
 #[derive(Clone, Copy)]
 pub struct Operands<'c> {
-    code: &'c [u8],
-    /// Byte offset of the first operand.
-    base: u32,
-    row: &'static [u8; 5],
+    bytes: &'c [u8],
+    op: Opcode,
+    scale: Scale,
 }
 
 impl<'c> Operands<'c> {
     /// Read operand `i` from the stream.
     #[inline(always)]
     fn read(&self, i: usize) -> u32 {
-        let e = self.row[i] as usize;
-        debug_assert!(e != 0, "no operand {i}");
-        let off = self.base as usize + (e & 0x0f) - 1;
-        debug_assert!(
-            off + if e & 0x10 != 0 { 2 } else { 1 } <= self.code.len(),
-            "operand read past the end of the code stream"
-        );
-        // Safety: the stream was validated at materialization, and the
-        // row encodes this operand's exact offset and size.
-        unsafe {
-            if e & 0x10 != 0 {
-                let w = u16::from_le_bytes([
-                    *self.code.get_unchecked(off),
-                    *self.code.get_unchecked(off + 1),
-                ]) as u32;
-                if e & 0x20 != 0 {
-                    (w as i16) as i32 as u32
-                } else {
-                    w
-                }
-            } else {
-                let b = *self.code.get_unchecked(off) as u32;
-                if e & 0x20 != 0 {
+        let kind = self.op.operands()[i];
+        let off = i * self.scale as usize;
+        match self.scale {
+            Scale::Byte1 => {
+                let b = self.bytes[off] as u32;
+                if kind.is_signed() {
                     (b as i8) as i32 as u32
                 } else {
                     b
+                }
+            }
+            Scale::Byte2 => {
+                let w = u16::from_le_bytes([self.bytes[off], self.bytes[off + 1]]) as u32;
+                if kind.is_signed() {
+                    (w as i16) as i32 as u32
+                } else {
+                    w
                 }
             }
         }
@@ -193,73 +202,153 @@ pub fn emit(code: &mut Vec<u8>, op: Opcode, operands: &[u32]) {
     let kinds = op.operands();
     assert_eq!(kinds.len(), operands.len(), "operand count mismatch");
 
-    let wide = kinds.iter().zip(operands).any(|(kind, value)| {
-        if kind.is_signed() {
-            let v = *value as i32;
-            v < i8::MIN as i32 || v > i8::MAX as i32
-        } else {
-            *value > u8::MAX as u32
-        }
-    });
+    let wide = kinds
+        .iter()
+        .zip(operands)
+        .any(|(&kind, &value)| !kind.fits(value, Scale::Byte1));
     let scale = if wide { Scale::Byte2 } else { Scale::Byte1 };
     if wide {
         code.push(Opcode::Wide as u8);
     }
     code.push(op as u8);
 
-    for (kind, value) in kinds.iter().zip(operands) {
-        let size = kind.size_in_stream(scale);
-        let fits = if kind.is_signed() {
-            let v = *value as i32;
-            match size {
-                1 => v >= i8::MIN as i32 && v <= i8::MAX as i32,
-                2 => v >= i16::MIN as i32 && v <= i16::MAX as i32,
-                _ => unreachable!("signed operands are at most 2 bytes"),
-            }
-        } else {
-            (*value as u64) < (1u64 << (size * 8))
-        };
-        assert!(fits, "operand {value} does not fit in {size} byte(s)");
-        code.extend_from_slice(&value.to_le_bytes()[..size]);
+    for (&kind, &value) in kinds.iter().zip(operands) {
+        kind.encode(code, value, scale);
     }
 }
 
-/// Fallible [`decode`]: `None` on an unknown opcode byte or a stream that
-/// ends inside an instruction. The validator's checked twin.
+/// Fallible decode: `None` on an unknown opcode byte, a nested `Wide`,
+/// or a stream that ends inside an instruction.
 pub fn try_decode<'c>(code: &'c [u8], mut pc: usize) -> Option<(Opcode, Operands<'c>, usize)> {
     let mut byte = *code.get(pc)?;
     pc += 1;
     let wide = byte == Opcode::Wide as u8;
     if wide {
         byte = *code.get(pc)?;
+        if byte == Opcode::Wide as u8 {
+            return None;
+        }
         pc += 1;
     }
     let op = Opcode::from_byte(byte)?;
     let idx = op as usize;
-    let row = &(if wide {
-        opcodes::OPERAND_ROWS_WIDE
-    } else {
-        opcodes::OPERAND_ROWS_NARROW
-    })[idx];
     let size = (if wide {
         opcodes::OPERAND_SIZES_WIDE
     } else {
         opcodes::OPERAND_SIZES_NARROW
     })[idx] as usize;
-    if pc + size > code.len() {
-        return None;
-    }
-    Some((
-        op,
-        Operands {
-            code,
-            base: pc as u32,
-            row,
-        },
-        pc + size,
-    ))
+    let end = pc.checked_add(size)?;
+    let bytes = code.get(pc..end)?;
+    let scale = if wide { Scale::Byte2 } else { Scale::Byte1 };
+    Some((op, Operands { bytes, op, scale }, end))
 }
 
 pub fn jump_target(pc: usize, offset: i32) -> usize {
     pc.wrapping_add_signed(offset as isize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn operand_fits_and_encode_roundtrip() {
+        assert!(Operand::Register.fits((-128i32) as u32, Scale::Byte1));
+        assert!(Operand::Register.fits(127, Scale::Byte1));
+        assert!(!Operand::Register.fits((-129i32) as u32, Scale::Byte1));
+        assert!(!Operand::Register.fits(128, Scale::Byte1));
+        assert!(Operand::Register.fits((-32768i32) as u32, Scale::Byte2));
+        assert!(Operand::Register.fits(32767, Scale::Byte2));
+        assert!(!Operand::Register.fits((-32769i32) as u32, Scale::Byte2));
+
+        assert!(Operand::Index.fits(0, Scale::Byte1));
+        assert!(Operand::Index.fits(255, Scale::Byte1));
+        assert!(!Operand::Index.fits(256, Scale::Byte1));
+        assert!(Operand::Index.fits(65535, Scale::Byte2));
+        assert!(!Operand::Index.fits(65536, Scale::Byte2));
+
+        let mut code = Vec::new();
+        emit(&mut code, Opcode::LoadSmi, &[(-10i32) as u32]);
+        emit(&mut code, Opcode::LoadSmi, &[(-500i32) as u32]);
+        emit(
+            &mut code,
+            Opcode::LoadNamedProperty,
+            &[(-8i32) as u32, 300, 2],
+        );
+
+        let (op0, ops0, pc1) = try_decode(&code, 0).unwrap();
+        assert_eq!(op0, Opcode::LoadSmi);
+        assert_eq!(ops0.imm(0), -10);
+        assert_eq!(pc1, 2);
+
+        let (op1, ops1, pc2) = try_decode(&code, pc1).unwrap();
+        assert_eq!(op1, Opcode::LoadSmi);
+        assert_eq!(ops1.imm(0), -500);
+        assert_eq!(pc2, 6);
+
+        let (op2, ops2, pc3) = try_decode(&code, pc2).unwrap();
+        assert_eq!(op2, Opcode::LoadNamedProperty);
+        assert_eq!(ops2.reg(0), -8);
+        assert_eq!(ops2.idx(1), 300);
+        assert_eq!(ops2.idx(2), 2);
+        assert_eq!(pc3, code.len());
+    }
+
+    #[test]
+    fn try_decode_rejects_nested_wide_and_truncation() {
+        assert!(try_decode(&[Opcode::Wide as u8, Opcode::Wide as u8], 0).is_none());
+        assert!(
+            try_decode(
+                &[Opcode::Wide as u8, Opcode::Wide as u8, Opcode::Return as u8],
+                0
+            )
+            .is_none()
+        );
+        assert!(try_decode(&[Opcode::Wide as u8], 0).is_none());
+        assert!(try_decode(&[Opcode::Wide as u8, 0xFF], 0).is_none());
+        assert!(try_decode(&[Opcode::Wide as u8, Opcode::Load as u8, 0x00], 0).is_none());
+    }
+
+    #[test]
+    fn opcode_written_reg_metadata() {
+        assert_eq!(Opcode::BinaryOp.written_reg(), Some(0));
+        assert_eq!(Opcode::UnaryOp.written_reg(), Some(0));
+    }
+
+    #[test]
+    fn constant_eq_and_hash_distinguish_float_bits() {
+        let pos_zero = Constant::Float(0.0);
+        let neg_zero = Constant::Float(-0.0);
+        assert_ne!(pos_zero, neg_zero);
+
+        let nan1 = Constant::Float(f64::NAN);
+        let nan2 = Constant::Float(f64::NAN);
+        assert_eq!(nan1, nan2);
+
+        let mut set = HashSet::new();
+        set.insert(pos_zero);
+        set.insert(neg_zero);
+        set.insert(nan1);
+        set.insert(nan2);
+        assert_eq!(set.len(), 3);
+    }
+
+    #[test]
+    fn disasm_formats_verbose_and_short_constants() {
+        let mut b = FnBuilder::new(0);
+        let s = b.name(b"hello");
+        let a = b.constant(Constant::Atom(b"ok".as_slice().into()));
+        b.load_constant(s);
+        b.load_constant(a);
+        b.ret();
+        let f = b.finish(FunctionMeta::default()).unwrap();
+        let mut program = Program::default();
+        let id = program.add_function(f);
+        let text = disassemble_function(&program, id);
+        assert!(text.contains("c0 = String(\"hello\")"));
+        assert!(text.contains("c1 = Atom(:ok)"));
+        assert!(text.contains("c0(\"hello\")"));
+        assert!(text.contains("c1(:ok)"));
+    }
 }

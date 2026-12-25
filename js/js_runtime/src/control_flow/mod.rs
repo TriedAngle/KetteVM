@@ -89,13 +89,10 @@ fn delete_property_operator<'a>(
     } = ctx;
     let target = args.get_handle(heap, 0);
     let raw_key = args.get_handle(heap, 1);
-    // TODO: getting strict this way is really cumbersome this should be made easier.
     let strict = state
         .stack()
         .frame_header(state.frame_base())
-        .callable(heap)
-        .callable_info(heap)
-        .expect("a bytecode frame's callable must have callable info")
+        .info(heap)
         .mode()
         .is_strict();
     state.handle_scope(|scope| {
@@ -1023,12 +1020,11 @@ fn store_dynamic_name<'a>(
     let name = args.get_handle(heap, 1);
     state.handle_scope(|scope| {
         debug_assert!(state.is_frame_active());
-        let header = state.stack().frame_header(state.frame_base());
-        let callable = header.callable(heap);
-        let info = callable
-            .callable_info(heap)
-            .expect("a bytecode frame's callable must have callable info");
-        let mode = info.mode();
+        let mode = state
+            .stack()
+            .frame_header(state.frame_base())
+            .info(heap)
+            .mode();
 
         let Some(context) = state.current_context(heap) else {
             unreachable!("no active frame");
@@ -1157,9 +1153,9 @@ fn resolve_direct_eval<'a>(
         && state
             .stack()
             .frame_header(state.frame_base())
-            .callable(heap)
-            .callable_info(heap)
-            .is_some_and(|info| info.mode() == LanguageMode::Strict);
+            .info(heap)
+            .mode()
+            == LanguageMode::Strict;
     let mode = if strict {
         bytecode::SourceMode::EvalStrict
     } else {
@@ -1434,7 +1430,7 @@ fn create_arguments<'a>(
         let values: Vec<Handle<'_, Dynamic>> = (0..argc)
             .map(|i| scope.handle(state.stack().reg(heap, base, (i + 1) as i32)))
             .collect();
-        let function = scope.handle(state.stack().callable(heap, base).erase());
+        let function = scope.handle(state.stack().callable(heap, base));
         let parameter_map = if mapped {
             let context = state.stack().context(heap, base);
             let mut entries: Vec<Handle<'_, Dynamic>> =

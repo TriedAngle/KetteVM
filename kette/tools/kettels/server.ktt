@@ -1,13 +1,14 @@
 // JSON-RPC transport, connection state, and request dispatch.
 use std.collections.pool { ThreadPool }
 use std.collections.queue { Queue }
+use std.error.traits { ErrorTraits, NotificationTraits }
 use std.sync { Mutex }
 use std { sys }
 use std.sys.file { File }
 use std.sys.socket { Bytes, TcpListener, TcpStream }
 use std.atomic { AtomicI64 }
 use vendor.kette { syntax }
-use std.threads { Thread, interrupt }
+use std.threads { Thread }
 use tool { kettels as kls }
 use std.collections.hash_map { HashMap }
 let pool = ThreadPool.newInline()
@@ -31,15 +32,13 @@ let pause = |connection| {
         delay = 5000000
     }
     connection.io.idlePolls = idle + 1
-    pool.sleep(delay)
+    Thread.sleep(delay)
 }
 let activity = |connection| {
     connection.io.idlePolls = 0
 }
 let log = |text| {
-    logLock.lock()
-    sys.writeStderr(text + "\n")
-    logLock.unlock()
+    logLock.withLock({ sys.writeStderr(text + "\n") })
 }
 let writeAll = |connection, text| {
     let stream = connection.stream
@@ -62,7 +61,7 @@ let writeAll = |connection, text| {
 }
 let readOne = |connection| {
     while true {
-        if Thread.current().isInterrupted() {
+        if Thread.current().isCancelled() {
             return null
         }
         connection.io.readBuffer.clear()
@@ -84,26 +83,26 @@ let readExact = |connection, count| {
         return ""
     }
     let buffer = Bytes.new(count)
-    let offset = 0
-    while offset < count {
-        if Thread.current().isInterrupted() {
-            buffer.free()
-            return null
+    try {
+        let offset = 0
+        while offset < count {
+            if Thread.current().isCancelled() {
+                return null
+            }
+            let got = connection.stream.readInto(buffer, count - offset)
+            if got == null {
+                pause(connection)
+            } else if got == 0 {
+                return null
+            } else {
+                activity(connection)
+                offset = offset + got
+            }
         }
-        let got = connection.stream.readInto(buffer, count - offset)
-        if got == null {
-            pause(connection)
-        } else if got == 0 {
-            buffer.free()
-            return null
-        } else {
-            activity(connection)
-            offset = offset + got
-        }
+        buffer.text()
+    } finally {
+        buffer.free()
     }
-    let text = buffer.text()
-    buffer.free()
-    text
 }
 let digit = match |c| {
     48 => 0
@@ -137,7 +136,7 @@ let parseNumber = |text, start| {
 let parseContentLength = |header| {
     let at = kls.findSubstring(header, "Content-Length:", 0)
     if at < 0 {
-        throw "lsp: missing Content-Length"
+        signal "lsp: missing Content-Length"
     }
     let { value, ... } = parseNumber(header, at + 15)
     value
@@ -237,7 +236,7 @@ let ConnectionTraits = {
         self.io.outbox.close()
         let reader = self.io.reader
         if reader != null {
-            interrupt(reader)
+            reader.cancel()
         }
         self
     }
@@ -269,13 +268,13 @@ let startConnection = |connection| {
             }
             try {
                 writeAll(connection, payload)
-            } catch (error) {
-                if !Thread.current().isInterrupted() {
+            } catch { error => {
+                if !Thread.current().isCancelled() {
                     log("kettels: write failed: " + errorText(error))
                 }
                 failed = true
                 break
-            }
+            } }
         }
         connection.finish()
         if failed {
@@ -288,12 +287,12 @@ let startConnection = |connection| {
             let message = null
             try {
                 message = readMessage(connection)
-            } catch (error) {
-                if !Thread.current().isInterrupted() {
+            } catch { error => {
+                if !Thread.current().isCancelled() {
                     log("kettels: " + errorText(error))
                 }
                 break
-            }
+            } }
             if message == null {
                 break
             }
@@ -316,20 +315,49 @@ let scheduleDiagnostics = |connection, uri| {
         connection.diagnosticsTask.cancel()
     }
     let text = connection.documents[uri]
-    connection.diagnosticsTask = pool.scheduler.schedule(120000000, {
-        inbox.push({
-            diagnostics: {
-                connection,
-                uri,
-                text,
-            }
-        })
+    connection.diagnosticsTask = pool.spawnNamed("kettels-diagnostics", {
+        Thread.sleep(120.ms)
+        if !Thread.current().isCancelled() {
+            inbox.push({
+                diagnostics: {
+                    connection,
+                    uri,
+                    text,
+                }
+            })
+        }
     })
 }
 let evaluations = 0
 let imageEpoch = 0
 let started = Thread.nanoTime()
-globalThis.KETTE_TRANSCRIPT = []
+let pendingTranscript = []
+let RpcError = {
+    traits*: ErrorTraits
+    name: "RpcError"
+    code: -32603
+    message: ""
+    of: |code, message| {
+        let e = self.clone()
+        e.code = code
+        e.message = message
+        e
+    }
+}
+let TranscriptEvent = {
+    traits*: NotificationTraits
+    name: "TranscriptEvent"
+    text: ""
+    of: |text| {
+        let e = self.clone()
+        e.text = text
+        e
+    }
+    defaultAction: {
+        pendingTranscript.push(self.text)
+        null
+    }
+}
 let inspect = |value| {
     if globalThis.inspect != null {
         globalThis.inspect(value, 4)
@@ -338,19 +366,19 @@ let inspect = |value| {
     }
 }
 globalThis.print = |value| {
-    globalThis.KETTE_TRANSCRIPT.push(inspect(value))
+    signal TranscriptEvent.of(inspect(value))
 }
 if globalThis.Console != null {
     Console.print = |value| {
-        globalThis.KETTE_TRANSCRIPT.push(inspect(value))
+        signal TranscriptEvent.of(inspect(value))
     }
     Console.write = |value| {
-        globalThis.KETTE_TRANSCRIPT.push("" + value)
+        signal TranscriptEvent.of("" + value)
     }
 }
 let drainTranscript = {
-    let text = globalThis.KETTE_TRANSCRIPT.join("")
-    globalThis.KETTE_TRANSCRIPT.length = 0
+    let text = pendingTranscript.join("")
+    pendingTranscript.length = 0
     text
 }
 let errorText = |error| {
@@ -364,27 +392,30 @@ let evaluate = |source, name| {
     let ok = true
     let result = null
     let message = null
+    let transcript = []
     try {
         result = KetteTools.evalRepl("kette", source, name)
-    } catch (error) {
-        ok = false
-        message = errorText(error)
+    } {
+        on TranscriptEvent { text, ... } => {
+            transcript.push(text)
+            resume(null)
+        }
+        catch error => {
+            ok = false
+            message = errorText(error)
+        }
     }
     evaluations = evaluations + 1
     imageEpoch = imageEpoch + 1
-    let valueText = null
-    if !Object.is(result, null) {
-        try {
-            valueText = "" + result
-        } catch (error) {
-            valueText = "<object>"
-        }
+    let valueText = match result {
+        null => null
+        _ => try inspect(result) catch { _ => "<object>" }
     }
     {
         ok,
         value: valueText
         error: message
-        transcript: drainTranscript()
+        transcript: transcript.join("")
     }
 }
 let textDocument = |params| {
@@ -491,9 +522,9 @@ let handleRequest = |connection, message| {
             if hooks.onSave != null {
                 try {
                     hooks.onSave(uri, connection.documents[uri])
-                } catch (error) {
+                } catch { error => {
                     log("kettels: onSave failed: " + errorText(error))
-                }
+                } }
             }
         }
         :didClose => {
@@ -548,12 +579,7 @@ let handleRequest = |connection, message| {
                 connection.respond(id, [])
             } else {
                 let source = connection.documents[uri]
-                let formatted = try {
-                    tool.kettefmt.formatSource(source)
-                } catch (error) {
-                    connection.respondError(id, -32603, errorText(error))
-                    return true
-                }
+                let formatted = tool.kettefmt.formatSource(source)
                 if formatted == source {
                     connection.respond(id, [])
                 } else {
@@ -849,34 +875,36 @@ let handleRequest = |connection, message| {
                 with(File.open(path, "rb"), |file| {
                     file.readText()
                 })
-            } catch (error) {
+            } catch { error => {
                 connection.respond(id, {
                     ok: false
                     error: errorText(error)
                 })
                 return true
-            }
+            } }
             kls.noteLoaded(path)
             connection.index.sources[path] = source
             let packageName = std.packages.packageForFile(path)
             if packageName != null {
-                let result = null
-                let failure = null
-                try {
+                let transcript = []
+                let result = try {
                     std.packages.reload(packageName)
-                    result = {
+                    {
                         ok: true
                         value: "reloaded package " + packageName
                         error: null
-                        transcript: drainTranscript()
+                        transcript: transcript.join("")
                     }
-                } catch (error) {
-                    failure = errorText(error)
-                    result = {
+                } {
+                    on TranscriptEvent { text, ... } => {
+                        transcript.push(text)
+                        resume(null)
+                    }
+                    catch error => {
                         ok: false
                         value: null
-                        error: failure
-                        transcript: drainTranscript()
+                        error: errorText(error)
+                        transcript: transcript.join("")
                     }
                 }
                 connection.respond(id, result)
@@ -887,8 +915,9 @@ let handleRequest = |connection, message| {
         }
         :check => {
             let tree = syntax.parse(params.source)
-            let diagnostics = kls.diagnosticsFrom(tree, kls.buildMap(params.source))
-            tree.dispose()
+            let diagnostics = try kls.diagnosticsFrom(tree, kls.buildMap(params.source)) finally {
+                tree.dispose()
+            }
             connection.respond(id, {
                 diagnostics,
             })
@@ -899,12 +928,12 @@ let handleRequest = |connection, message| {
                     ok: true
                     text: tool.kettefmt.formatSource(params.source)
                 }
-            } catch (error) {
+            } catch { error => {
                 {
                     ok: false
                     error: errorText(error)
                 }
-            }
+            } }
             connection.respond(id, result)
         }
         :transcript => {
@@ -925,7 +954,7 @@ let handleRequest = |connection, message| {
         }
         _ => {
             if id != null {
-                connection.respondError(id, -32601, "unknown method: " + method)
+                signal RpcError.of(-32601, "unknown method: " + method)
             }
         }
     }
@@ -944,28 +973,34 @@ let serve = |connection| {
                 let accepted = Connection.new(item.accept, "tcp", false)
                 startConnection(accepted)
                 log("kettels: client connected")
-            } catch (error) {
+            } catch { error => {
                 log("kettels: accept failed: " + errorText(error))
-            }
+            } }
         } else if item.diagnostics != null {
             let pending = item.diagnostics
             pending.connection.diagnosticsTask = null
             if pending.connection.documents[pending.uri] == pending.text {
                 try {
                     kls.publishDiagnostics(pending.connection, pending.uri, pending.text)
-                } catch (error) {
+                } catch { error => {
                     log("kettels: diagnostics failed: " + errorText(error))
-                }
+                } }
             }
         } else {
-            let keepGoing = true
-            try {
-                keepGoing = handleRequest(item.connection, item.message)
-            } catch (error) {
-                let message = item.message
-                log("kettels: request failed: " + errorText(error))
-                if message.id != null {
-                    item.connection.respondError(message.id, -32603, errorText(error))
+            let keepGoing = try handleRequest(item.connection, item.message) catch {
+                RpcError { code, message, ... } => {
+                    log("kettels: request failed: " + message)
+                    if item.message.id != null {
+                        item.connection.respondError(item.message.id, code, message)
+                    }
+                    true
+                }
+                error => {
+                    log("kettels: request failed: " + errorText(error))
+                    if item.message.id != null {
+                        item.connection.respondError(item.message.id, -32603, errorText(error))
+                    }
+                    true
                 }
             }
             if !keepGoing {
@@ -976,8 +1011,11 @@ let serve = |connection| {
     if connection != null {
         connection.close()
         let { reader, writer, ... } = connection.io
-        while (reader != null and reader.isAlive()) or (writer != null and writer.isAlive()) {
-            Thread.sleep(1)
+        if reader != null {
+            try { reader.join() } catch { _ => null }
+        }
+        if writer != null {
+            try { writer.join() } catch { _ => null }
         }
     }
     inbox.close()

@@ -5,8 +5,8 @@ use crate::{
 };
 use bytecode::{
     CallableKind, ConstIdx, Constant, FnBuilder, FunctionId, FunctionMeta, GlobalDeclarations,
-    GlobalFunctionDecl, Label, Opcode, Program, PropertyFlags, Reg, RegList, RtArg, ScopeLayout,
-    ScopeLocal, TempScope,
+    GlobalFunctionDecl, JumpTarget, Label, Opcode, Program, PropertyFlags, Reg, RegList, RtArg,
+    ScopeLayout, ScopeLocal, TempScope,
 };
 use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
@@ -44,43 +44,55 @@ impl core::fmt::Display for CompileError {
 /// A breakable statement: loops add a continue target, switches don't.
 struct Breakable {
     labels: Vec<String>,
-    breaks: Label,
-    continues: Option<Label>,
+    breaks: JumpTarget,
+    continues: Option<JumpTarget>,
     /// active context depth at the target
     context_depth: usize,
 }
 
-/// A store target ready for the final store. `_temps` keeps the staged
-/// operand registers alive until the target is dropped; super receivers are
-/// staged in the caller's temp scope so they can outlive the home/key parts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeferredExit {
+    Return,
+    Break(usize),
+    Continue(usize),
+}
+
+struct FinallyFrame {
+    finally_entry: JumpTarget,
+    token_reg: Reg,
+    value_reg: Reg,
+    context_depth: usize,
+    breakable_depth: usize,
+    deferred: Vec<DeferredExit>,
+}
+
+/// A store target ready for the final store. Operand registers live in the
+/// caller's `TempScope`; super receivers are staged in an outer scope so they
+/// can outlive the home/key parts.
+#[derive(Clone, Copy)]
 enum StoreTarget {
     Named {
         obj: Reg,
         name_idx: ConstIdx,
-        _temps: TempScope,
     },
     Keyed {
         obj: Reg,
         key: Reg,
-        _temps: TempScope,
     },
     /// `this.#x = v`
     PrivateKeyed {
         obj: Reg,
         key: Reg,
-        _temps: TempScope,
     },
     SuperNamed {
         recv: Reg,
         home: Reg,
         name_idx: ConstIdx,
-        _temps: TempScope,
     },
     SuperKeyed {
         recv: Reg,
         home: Reg,
         key: Reg,
-        _temps: TempScope,
     },
 }
 
@@ -313,27 +325,65 @@ fn binding_item<'r, 'a>(p: &'r BindingPattern<'a>) -> PatElement<'r, 'a> {
     }
 }
 
-fn is_simple(p: &BindingPattern<'_>) -> bool {
-    matches!(p, BindingPattern::BindingIdentifier(_))
+/// Whether `op` has an immediate variant (`Add` -> `AddImmediate`).
+fn has_immediate(op: Opcode) -> bool {
+    matches!(
+        op,
+        Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::Div
+            | Opcode::Mod
+            | Opcode::Exp
+            | Opcode::BitwiseOr
+            | Opcode::BitwiseXor
+            | Opcode::BitwiseAnd
+            | Opcode::ShiftLeft
+            | Opcode::ShiftRight
+            | Opcode::ShiftRightLogical
+    )
 }
 
-/// The immediate form of a register arithmetic opcode (`Add` -> `AddImmediate`).
-fn immediate_variant(op: Opcode) -> Option<Opcode> {
-    Some(match op {
-        Opcode::Add => Opcode::AddImmediate,
-        Opcode::Sub => Opcode::SubImmediate,
-        Opcode::Mul => Opcode::MulImmediate,
-        Opcode::Div => Opcode::DivImmediate,
-        Opcode::Mod => Opcode::ModImmediate,
-        Opcode::Exp => Opcode::ExpImmediate,
-        Opcode::BitwiseOr => Opcode::BitwiseOrImmediate,
-        Opcode::BitwiseXor => Opcode::BitwiseXorImmediate,
-        Opcode::BitwiseAnd => Opcode::BitwiseAndImmediate,
-        Opcode::ShiftLeft => Opcode::ShiftLeftImmediate,
-        Opcode::ShiftRight => Opcode::ShiftRightImmediate,
-        Opcode::ShiftRightLogical => Opcode::ShiftRightLogicalImmediate,
-        _ => return None,
-    })
+fn emit_reg_op(b: &mut FnBuilder, op: Opcode, r: Reg) {
+    match op {
+        Opcode::Add => b.add(r),
+        Opcode::Sub => b.sub(r),
+        Opcode::Mul => b.mul(r),
+        Opcode::Div => b.div(r),
+        Opcode::Mod => b.mod_(r),
+        Opcode::Exp => b.exp(r),
+        Opcode::BitwiseOr => b.bitwise_or(r),
+        Opcode::BitwiseXor => b.bitwise_xor(r),
+        Opcode::BitwiseAnd => b.bitwise_and(r),
+        Opcode::ShiftLeft => b.shift_left(r),
+        Opcode::ShiftRight => b.shift_right(r),
+        Opcode::ShiftRightLogical => b.shift_right_logical(r),
+        Opcode::Equal => b.equal(r),
+        Opcode::EqualStrict => b.equal_strict(r),
+        Opcode::LessThan => b.less_than(r),
+        Opcode::LessThanOrEqual => b.less_than_or_equal(r),
+        Opcode::GreaterThan => b.greater_than(r),
+        Opcode::GreaterThanOrEqual => b.greater_than_or_equal(r),
+        _ => unreachable!("unexpected binary opcode {op:?}"),
+    }
+}
+
+fn emit_imm_op(b: &mut FnBuilder, op: Opcode, r: Reg, imm: i32) {
+    match op {
+        Opcode::Add => b.add_immediate(r, imm),
+        Opcode::Sub => b.sub_immediate(r, imm),
+        Opcode::Mul => b.mul_immediate(r, imm),
+        Opcode::Div => b.div_immediate(r, imm),
+        Opcode::Mod => b.mod_immediate(r, imm),
+        Opcode::Exp => b.exp_immediate(r, imm),
+        Opcode::BitwiseOr => b.bitwise_or_immediate(r, imm),
+        Opcode::BitwiseXor => b.bitwise_xor_immediate(r, imm),
+        Opcode::BitwiseAnd => b.bitwise_and_immediate(r, imm),
+        Opcode::ShiftLeft => b.shift_left_immediate(r, imm),
+        Opcode::ShiftRight => b.shift_right_immediate(r, imm),
+        Opcode::ShiftRightLogical => b.shift_right_logical_immediate(r, imm),
+        _ => unreachable!("unexpected immediate opcode {op:?}"),
+    }
 }
 
 /// Whether `op` is numeric-commutative (`imm OP x` == `x OP imm`).
@@ -452,16 +502,6 @@ fn is_this_member(m: MemberRef<'_>) -> bool {
     }
 }
 
-/// A member expression inside a simple assignment target.
-fn assign_member_ref_for_left<'a>(t: &'a ForStatementLeft<'a>) -> Option<MemberRef<'a>> {
-    match t {
-        ForStatementLeft::StaticMemberExpression(m) => Some(MemberRef::Static(m)),
-        ForStatementLeft::ComputedMemberExpression(m) => Some(MemberRef::Computed(m)),
-        ForStatementLeft::PrivateFieldExpression(m) => Some(MemberRef::Private(m)),
-        _ => None,
-    }
-}
-
 fn assign_member_ref<'a>(t: &'a AssignmentTarget<'a>) -> Option<MemberRef<'a>> {
     match t {
         AssignmentTarget::StaticMemberExpression(m) => Some(MemberRef::Static(m)),
@@ -487,19 +527,14 @@ fn simple_member_ref<'a>(t: &'a SimpleAssignmentTarget<'a>) -> Option<MemberRef<
 pub struct Compiler<'a, 'p> {
     scoping: &'p Scoping,
     facts: &'p Facts<'a>,
-    /// scopes allocating from each function's register/context space
-    /// (class / for contexts excluded), in scope-id order
-    scopes_by_fid: Vec<Vec<ScopeId>>,
-    /// context-free for-head scopes allocating function registers
-    for_scopes_by_fid: Vec<Vec<ScopeId>>,
-    /// scopes nested under a for scope that the function hosts
-    nested_scopes_by_fid: Vec<Vec<ScopeId>>,
-    /// symbol → slot, the single source of agreement between stores/loads
+    /// child scopes of each oxc scope, in scope-id order
+    scope_children: Vec<Vec<ScopeId>>,
+    /// symbol -> slot, the single source of agreement between stores/loads
     slots: HashMap<SymbolId, Slot>,
     /// per-fid layouts, filled as functions are compiled (reads only ever
     /// target already-compiled ancestors)
     layouts: Vec<Layout>,
-    /// fid → its oxc function scope (eval detection)
+    /// fid -> its oxc function scope (eval detection)
     fid_scope: HashMap<Fid, ScopeId>,
     /// any sloppy direct eval in the program (fast path for identifier
     /// resolution: without one, static bindings cannot be shadowed)
@@ -516,55 +551,11 @@ pub fn generate<'a>(
     ids: &NativeIds,
 ) -> Result<Program, CompileError> {
     let n = facts.functions.len();
-    let mut scopes_by_fid: Vec<Vec<ScopeId>> = (0..n).map(|_| Vec::new()).collect();
+    let mut scope_children: Vec<Vec<ScopeId>> = vec![Vec::new(); scoping.scopes_len()];
     for sid in 0..scoping.scopes_len() {
         let sid = ScopeId::from_usize(sid);
-        if let Some(&fid) = facts.scope_owner.get(&sid)
-            && fid != Fid(u32::MAX)
-        {
-            scopes_by_fid[fid.0 as usize].push(sid);
-        }
-    }
-    // register-allocated for heads (no context) and bindings nested under
-    // a for scope that the function hosts
-    let mut for_scopes_by_fid: Vec<Vec<ScopeId>> = (0..n).map(|_| Vec::new()).collect();
-    let mut nested_scopes_by_fid: Vec<Vec<ScopeId>> = (0..n).map(|_| Vec::new()).collect();
-    for sid in 0..scoping.scopes_len() {
-        let sid = ScopeId::from_usize(sid);
-        if facts.class_of_scope.contains_key(&sid) || facts.fn_scope_to_fid.contains_key(&sid) {
-            continue;
-        }
-        if let Some(head) = facts.for_heads.get(&sid) {
-            if !head.creates_context() {
-                let mut cur = scoping.scope_parent_id(sid);
-                while let Some(s) = cur {
-                    if let Some(&fid) = facts.fn_scope_to_fid.get(&s) {
-                        for_scopes_by_fid[fid.0 as usize].push(sid);
-                        break;
-                    }
-                    cur = scoping.scope_parent_id(s);
-                }
-            }
-            continue;
-        }
-        let mut crossed_for = false;
-        let mut owner = None;
-        let mut cur = scoping.scope_parent_id(sid);
-        while let Some(s) = cur {
-            if let Some(&fid) = facts.fn_scope_to_fid.get(&s) {
-                owner = Some(fid);
-                break;
-            }
-            if facts.class_of_scope.contains_key(&s) {
-                break;
-            }
-            if facts.for_heads.contains_key(&s) {
-                crossed_for = true;
-            }
-            cur = scoping.scope_parent_id(s);
-        }
-        if crossed_for && let Some(fid) = owner {
-            nested_scopes_by_fid[fid.0 as usize].push(sid);
+        if let Some(parent) = scoping.scope_parent_id(sid) {
+            scope_children[parent.index()].push(sid);
         }
     }
     let any_sloppy_eval = facts.fn_scope_to_fid.iter().any(|(&scope, &fid)| {
@@ -575,9 +566,7 @@ pub fn generate<'a>(
         scoping,
         facts,
         ids,
-        scopes_by_fid,
-        for_scopes_by_fid,
-        nested_scopes_by_fid,
+        scope_children,
         slots: HashMap::new(),
         layouts: (0..n)
             .map(|_| Layout {
@@ -758,11 +747,11 @@ impl<'a, 'p> Compiler<'a, 'p> {
     }
 
     /// Assign every slot of `fid`'s scopes (its prologue's layout).
+    /// Sibling child scopes (blocks, switches, catches, context-free `for`
+    /// heads) reuse register slots on exit; `max_reg` tracks the high-water
+    /// mark for the frame's register count.
     fn assign_function_slots(&mut self, fid: Fid) -> Layout {
-        let non_simple = self.facts.functions[fid.0 as usize]
-            .params
-            .iter()
-            .any(|p| p.rest || p.default.is_some() || !is_simple(p.pattern));
+        let non_simple = !self.facts.functions[fid.0 as usize].has_simple_params;
         // oxc propagates DirectEval to every ancestor scope, so the
         // function scope flag covers calls anywhere inside it
         let calls_eval = self
@@ -770,173 +759,51 @@ impl<'a, 'p> Compiler<'a, 'p> {
             .get(&fid)
             .is_some_and(|&s| self.scoping.scope_flags(s).contains(ScopeFlags::DirectEval));
 
-        let mut next_reg = 0u32;
-        let mut next_ctx = 0u32;
-        let mut slot_names: Vec<ScopeLocal> = Vec::new();
-        let mut block_slots: HashMap<ScopeId, Vec<ScopeLocal>> = HashMap::new();
-        let mut block_next: HashMap<ScopeId, u32> = HashMap::new();
-        let mut hole_fills: HashMap<ScopeId, Vec<u32>> = HashMap::new();
-        let mut this_slot = None;
-        let mut push_special = |name: &[u8]| {
-            let info = 0;
-            slot_names.push(ScopeLocal {
-                name: name.into(),
-                info,
-            });
-            next_ctx += 1;
-            next_ctx - 1
+        let mut state = SlotState {
+            fid,
+            non_simple,
+            calls_eval,
+            next_reg: 0,
+            max_reg: 0,
+            next_ctx: 0,
+            slot_names: Vec::new(),
+            block_slots: HashMap::new(),
+            block_next: HashMap::new(),
+            hole_fills: HashMap::new(),
         };
-        if self.facts.captures_this.contains(&fid) {
-            this_slot = Some(push_special(b"this"));
-        }
-        let mut new_target_slot = None;
-        if self.facts.captures_new_target.contains(&fid) {
-            new_target_slot = Some(push_special(b".new.target"));
-        }
-        let mut this_function_slot = None;
-        if self.facts.needs_this_function.contains(&fid) {
-            this_function_slot = Some(push_special(b".this_function"));
-        }
+        let mut push_special = |name: &[u8]| {
+            state.slot_names.push(ScopeLocal {
+                name: name.into(),
+                info: 0,
+            });
+            state.next_ctx += 1;
+            state.next_ctx - 1
+        };
+        let this_slot = self
+            .facts
+            .captures_this
+            .contains(&fid)
+            .then(|| push_special(b"this"));
+        let new_target_slot = self
+            .facts
+            .captures_new_target
+            .contains(&fid)
+            .then(|| push_special(b".new.target"));
+        let this_function_slot = self
+            .facts
+            .needs_this_function
+            .contains(&fid)
+            .then(|| push_special(b".this_function"));
 
-        for &sid in &self.scopes_by_fid[fid.0 as usize] {
-            for sym in self.scoping.iter_bindings_in(sid) {
-                let flags = self.scoping.symbol_flags(sym);
-                let block_context = self.facts.block_contexts.contains(&sid)
-                    && flags.intersects(SymbolFlags::BlockScopedVariable | SymbolFlags::Class);
-                match root_binding(self.facts.mode, self.facts.root, sid, flags) {
-                    Some(RootBinding::GlobalObject) => {
-                        self.slots.insert(sym, Slot::Global);
-                        continue;
-                    }
-                    Some(RootBinding::GlobalLexical) => {
-                        let slot = next_ctx;
-                        next_ctx += 1;
-                        slot_names.push(ScopeLocal {
-                            name: self.scoping.symbol_name(sym).as_bytes().into(),
-                            info: self.scope_local_info(sym) | INFO_GLOBAL as u32,
-                        });
-                        let slot = if self.facts.mode == Mode::Repl {
-                            Slot::Repl
-                        } else {
-                            Slot::Ctx {
-                                slot,
-                                hole_check: true,
-                            }
-                        };
-                        self.slots.insert(sym, slot);
-                        continue;
-                    }
-                    None => {}
-                }
-                let is_param = self.facts.param_symbols.contains_key(&sym);
-                let is_pattern_param = self.facts.pattern_params.contains(&sym);
-                let hole_check = if is_pattern_param {
-                    true
-                } else if is_param {
-                    non_simple
-                } else {
-                    flags.intersects(SymbolFlags::BlockScopedVariable | SymbolFlags::Class)
-                };
-                let mapped_param = is_param && self.facts.arguments_mapped.contains(&fid);
-                let forced = calls_eval || self.facts.captured.contains(&sym) || mapped_param;
-                let slot = if block_context {
-                    let slot = *block_next.entry(sid).or_default();
-                    block_next.insert(sid, slot + 1);
-                    block_slots.entry(sid).or_default().push(ScopeLocal {
-                        name: self.scoping.symbol_name(sym).as_bytes().into(),
-                        info: self.scope_local_info(sym),
-                    });
-                    Slot::CtxAt { slot, hole_check }
-                } else if is_param && !is_pattern_param && !forced {
-                    Slot::Param {
-                        index: self.facts.param_symbols[&sym],
-                        hole_check,
-                    }
-                } else if forced {
-                    let slot = next_ctx;
-                    next_ctx += 1;
-                    slot_names.push(ScopeLocal {
-                        name: self.scoping.symbol_name(sym).as_bytes().into(),
-                        info: self.scope_local_info(sym),
-                    });
-                    Slot::Ctx { slot, hole_check }
-                } else {
-                    let reg = next_reg;
-                    next_reg += 1;
-                    if hole_check {
-                        hole_fills.entry(sid).or_default().push(reg);
-                    }
-                    Slot::Local { reg, hole_check }
-                };
-                self.slots.insert(sym, slot);
-            }
-        }
-
-        for i in 0..self.for_scopes_by_fid[fid.0 as usize].len() {
-            let sid = self.for_scopes_by_fid[fid.0 as usize][i];
-            for sym in self.scoping.iter_bindings_in(sid) {
-                let reg = next_reg;
-                next_reg += 1;
-                hole_fills.entry(sid).or_default().push(reg);
-                self.slots.insert(
-                    sym,
-                    Slot::Local {
-                        reg,
-                        hole_check: true,
-                    },
-                );
-            }
-        }
-        for i in 0..self.nested_scopes_by_fid[fid.0 as usize].len() {
-            let sid = self.nested_scopes_by_fid[fid.0 as usize][i];
-            for sym in self.scoping.iter_bindings_in(sid) {
-                let flags = self.scoping.symbol_flags(sym);
-                let block_context = self.facts.block_contexts.contains(&sid)
-                    && flags.intersects(SymbolFlags::BlockScopedVariable | SymbolFlags::Class);
-                if block_context {
-                    let slot = *block_next.entry(sid).or_default();
-                    block_next.insert(sid, slot + 1);
-                    block_slots.entry(sid).or_default().push(ScopeLocal {
-                        name: self.scoping.symbol_name(sym).as_bytes().into(),
-                        info: self.scope_local_info(sym),
-                    });
-                    self.slots.insert(
-                        sym,
-                        Slot::CtxAt {
-                            slot,
-                            hole_check: true,
-                        },
-                    );
-                    continue;
-                }
-                let hole_check = self
-                    .scoping
-                    .symbol_flags(sym)
-                    .intersects(SymbolFlags::BlockScopedVariable | SymbolFlags::Class);
-                // no block context of its own: the function context hosts
-                // the binding (direct eval and closures reach it there)
-                if calls_eval || self.facts.captured.contains(&sym) {
-                    let slot = next_ctx;
-                    next_ctx += 1;
-                    slot_names.push(ScopeLocal {
-                        name: self.scoping.symbol_name(sym).as_bytes().into(),
-                        info: self.scope_local_info(sym),
-                    });
-                    self.slots.insert(sym, Slot::Ctx { slot, hole_check });
-                    continue;
-                }
-                let reg = next_reg;
-                next_reg += 1;
-                if hole_check {
-                    hole_fills.entry(sid).or_default().push(reg);
-                }
-                self.slots.insert(sym, Slot::Local { reg, hole_check });
-            }
+        if let Some(&root) = self.fid_scope.get(&fid) {
+            self.assign_scope_bindings(&mut state, root, true);
+            self.pin_non_reusable_locals(&mut state, root);
+            self.assign_child_scopes(&mut state, root);
         }
 
         let arguments_slot = if self.facts.arguments_needed.contains(&fid) {
-            let slot = slot_names.len() as u32;
-            slot_names.push(ScopeLocal {
+            let slot = state.slot_names.len() as u32;
+            state.slot_names.push(ScopeLocal {
                 name: b"arguments".as_slice().into(),
                 info: if self.facts.functions[fid.0 as usize].strict {
                     BindingMode::Const as u32
@@ -949,24 +816,181 @@ impl<'a, 'p> Compiler<'a, 'p> {
             None
         };
 
-        let creates_context = !slot_names.is_empty() || !block_slots.is_empty() || calls_eval;
+        let creates_context =
+            !state.slot_names.is_empty() || !state.block_slots.is_empty() || calls_eval;
         debug_assert_eq!(
             creates_context,
             self.facts.creates_context.contains(&fid),
             "context predicate desynced from the slot layout"
         );
         Layout {
-            register_count: next_reg,
+            register_count: state.max_reg,
             this_slot,
             arguments_slot,
             new_target_slot,
             this_function_slot,
             creates_context,
-            slot_names,
-            block_slots,
-            hole_fills,
+            slot_names: state.slot_names,
+            block_slots: state.block_slots,
+            hole_fills: state.hole_fills,
         }
     }
+
+    fn assign_scope_bindings(&mut self, state: &mut SlotState, sid: ScopeId, is_root: bool) {
+        if !is_root
+            && self
+                .facts
+                .for_heads
+                .get(&sid)
+                .is_some_and(|head| head.creates_context())
+        {
+            return;
+        }
+        for sym in self.scoping.iter_bindings_in(sid) {
+            if self.slots.contains_key(&sym) {
+                continue;
+            }
+            let flags = self.scoping.symbol_flags(sym);
+            let block_context = self.facts.block_contexts.contains(&sid)
+                && flags.intersects(SymbolFlags::BlockScopedVariable | SymbolFlags::Class);
+            match root_binding(self.facts.mode, self.facts.root, sid, flags) {
+                Some(RootBinding::GlobalObject) => {
+                    self.slots.insert(sym, Slot::Global);
+                    continue;
+                }
+                Some(RootBinding::GlobalLexical) => {
+                    let slot = state.next_ctx;
+                    state.next_ctx += 1;
+                    state.slot_names.push(ScopeLocal {
+                        name: self.scoping.symbol_name(sym).as_bytes().into(),
+                        info: self.scope_local_info(sym) | INFO_GLOBAL as u32,
+                    });
+                    let slot = if self.facts.mode == Mode::Repl {
+                        Slot::Repl
+                    } else {
+                        Slot::Ctx {
+                            slot,
+                            hole_check: true,
+                        }
+                    };
+                    self.slots.insert(sym, slot);
+                    continue;
+                }
+                None => {}
+            }
+            let is_param = self.facts.param_symbols.contains_key(&sym);
+            let is_pattern_param = self.facts.pattern_params.contains(&sym);
+            let hole_check = if is_pattern_param {
+                true
+            } else if is_param {
+                state.non_simple
+            } else {
+                flags.intersects(SymbolFlags::BlockScopedVariable | SymbolFlags::Class)
+            };
+            let mapped_param = is_param && self.facts.arguments_mapped.contains(&state.fid);
+            let forced = state.calls_eval || self.facts.captured.contains(&sym) || mapped_param;
+            let slot = if block_context {
+                let slot = *state.block_next.entry(sid).or_default();
+                state.block_next.insert(sid, slot + 1);
+                state.block_slots.entry(sid).or_default().push(ScopeLocal {
+                    name: self.scoping.symbol_name(sym).as_bytes().into(),
+                    info: self.scope_local_info(sym),
+                });
+                Slot::CtxAt { slot, hole_check }
+            } else if is_param && !is_pattern_param && !forced {
+                Slot::Param {
+                    index: self.facts.param_symbols[&sym],
+                    hole_check,
+                }
+            } else if forced {
+                let slot = state.next_ctx;
+                state.next_ctx += 1;
+                state.slot_names.push(ScopeLocal {
+                    name: self.scoping.symbol_name(sym).as_bytes().into(),
+                    info: self.scope_local_info(sym),
+                });
+                Slot::Ctx { slot, hole_check }
+            } else {
+                let reg = state.next_reg;
+                state.next_reg += 1;
+                state.max_reg = state.max_reg.max(state.next_reg);
+                if hole_check {
+                    state.hole_fills.entry(sid).or_default().push(reg);
+                }
+                Slot::Local { reg, hole_check }
+            };
+            self.slots.insert(sym, slot);
+        }
+    }
+
+    /// Pin non-root locals that are not overwritten on scope entry (e.g.
+    /// sloppy block function declarations) so they never alias sibling blocks.
+    fn pin_non_reusable_locals(&mut self, state: &mut SlotState, sid: ScopeId) {
+        for i in 0..self.scope_children[sid.index()].len() {
+            let child = self.scope_children[sid.index()][i];
+            if self.facts.fn_scope_to_fid.contains_key(&child)
+                || self.facts.class_of_scope.contains_key(&child)
+            {
+                continue;
+            }
+            let skip = self
+                .facts
+                .for_heads
+                .get(&child)
+                .is_some_and(|head| head.creates_context());
+            if !skip {
+                for sym in self.scoping.iter_bindings_in(child) {
+                    let flags = self.scoping.symbol_flags(sym);
+                    let reusable = flags.intersects(
+                        SymbolFlags::BlockScopedVariable
+                            | SymbolFlags::Class
+                            | SymbolFlags::CatchVariable,
+                    );
+                    if !reusable && !state.calls_eval && !self.facts.captured.contains(&sym) {
+                        let reg = state.next_reg;
+                        state.next_reg += 1;
+                        state.max_reg = state.max_reg.max(state.next_reg);
+                        self.slots.insert(
+                            sym,
+                            Slot::Local {
+                                reg,
+                                hole_check: false,
+                            },
+                        );
+                    }
+                }
+            }
+            self.pin_non_reusable_locals(state, child);
+        }
+    }
+
+    fn assign_child_scopes(&mut self, state: &mut SlotState, sid: ScopeId) {
+        for i in 0..self.scope_children[sid.index()].len() {
+            let child = self.scope_children[sid.index()][i];
+            if self.facts.fn_scope_to_fid.contains_key(&child)
+                || self.facts.class_of_scope.contains_key(&child)
+            {
+                continue;
+            }
+            let saved_reg = state.next_reg;
+            self.assign_scope_bindings(state, child, false);
+            self.assign_child_scopes(state, child);
+            state.next_reg = saved_reg;
+        }
+    }
+}
+
+struct SlotState {
+    fid: Fid,
+    non_simple: bool,
+    calls_eval: bool,
+    next_reg: u32,
+    max_reg: u32,
+    next_ctx: u32,
+    slot_names: Vec<ScopeLocal>,
+    block_slots: HashMap<ScopeId, Vec<ScopeLocal>>,
+    block_next: HashMap<ScopeId, u32>,
+    hole_fills: HashMap<ScopeId, Vec<u32>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -984,22 +1008,31 @@ struct FunctionGen<'c, 'a, 'p> {
     /// script completion-value register (scripts/eval only)
     completion: Option<Reg>,
     breakables: Vec<Breakable>,
-    /// labels forwarded into an enclosing loop/switch by LabeledStatements
-    nested_labels: Vec<String>,
-    /// Active runtime context chain, outermost first. The function frame
-    /// context is present when the prologue created one; block / class /
-    /// for-head / object-home contexts are pushed and popped around their
-    /// construct. Declaration stores use this to find the hosting depth.
-    contexts: Vec<ContextHost>,
-    /// save registers parallel to `contexts`
-    context_saves: Vec<Reg>,
+    finalizers: Vec<FinallyFrame>,
+    /// Active runtime context chain, outermost first, paired with each
+    /// context's save register. The function frame context is present when
+    /// the prologue created one; block / class / for-head / object-home
+    /// contexts are pushed and popped around their construct. Declaration
+    /// stores use this to find the hosting depth.
+    contexts: Vec<(ContextHost, Reg)>,
 }
 
-/// Token for a pushed structural context; pass to `pop_context` on exit.
-#[must_use]
-struct ContextScope {
-    save: Reg,
-    host: ContextHost,
+impl AsMut<FnBuilder> for FunctionGen<'_, '_, '_> {
+    fn as_mut(&mut self) -> &mut FnBuilder {
+        &mut self.b
+    }
+}
+
+impl<'c, 'a, 'p> AsMut<FunctionGen<'c, 'a, 'p>> for FunctionGen<'c, 'a, 'p> {
+    fn as_mut(&mut self) -> &mut FunctionGen<'c, 'a, 'p> {
+        self
+    }
+}
+
+impl<'c, 'a, 'p> AsMut<FunctionGen<'c, 'a, 'p>> for TempScope<'_, FunctionGen<'c, 'a, 'p>> {
+    fn as_mut(&mut self) -> &mut FunctionGen<'c, 'a, 'p> {
+        self
+    }
 }
 
 impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
@@ -1013,9 +1046,8 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             frame_context: false,
             completion: None,
             breakables: Vec::new(),
-            nested_labels: Vec::new(),
+            finalizers: Vec::new(),
             contexts: Vec::new(),
-            context_saves: Vec::new(),
         }
     }
 
@@ -1083,21 +1115,13 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
 
     // -- staging helpers ----------------------------------------------------
 
-    fn with_temps<F, T>(&mut self, f: F) -> Result<T, CompileError>
-    where
-        F: FnOnce(&mut Self, &TempScope) -> Result<T, CompileError>,
-    {
-        let temps = self.b.temp_scope();
-        f(self, &temps)
-    }
-
     /// Push the function's own frame context. Unlike structural contexts this
     /// has one entry and many runtime exits (every `return`), so it cannot be
     /// a scoped guard; [`Self::pop_frame_context`] is its single exit path.
     fn push_frame_context(&mut self) {
         self.b.push_context(self.ctx_save);
-        self.contexts.push(ContextHost::Function(self.fid));
-        self.context_saves.push(self.ctx_save);
+        self.contexts
+            .push((ContextHost::Function(self.fid), self.ctx_save));
     }
 
     /// Leave the function-context frame, if the prologue pushed one.
@@ -1107,45 +1131,81 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         }
     }
 
-    fn context_scope(&mut self, save: Reg, host: ContextHost) -> ContextScope {
-        self.b.push_context(save);
-        self.contexts.push(host);
-        self.context_saves.push(save);
-        ContextScope { save, host }
+    fn with_context<T: AsMut<Self>, R>(
+        g: &mut T,
+        save: Reg,
+        host: ContextHost,
+        f: impl FnOnce(&mut T) -> Result<R, CompileError>,
+    ) -> Result<R, CompileError> {
+        {
+            let fg = g.as_mut();
+            fg.b.push_context(save);
+            fg.contexts.push((host, save));
+        }
+        let result = f(g);
+        {
+            let fg = g.as_mut();
+            debug_assert_eq!(
+                fg.contexts.last().map(|(h, _)| *h),
+                Some(host),
+                "context guards must drop in LIFO order"
+            );
+            fg.b.pop_context(save);
+            fg.contexts.pop().expect("context stack underflow");
+        }
+        result
     }
 
-    fn enter_block_context(&mut self, scope: Option<ScopeId>, save: Reg) -> Option<ContextScope> {
-        let scope = scope?;
-        let locals = self.c.layouts[self.fid.0 as usize]
+    fn with_block_context<R>(
+        g: &mut TempScope<'_, Self>,
+        scope: Option<ScopeId>,
+        f: impl FnOnce(&mut TempScope<'_, Self>) -> Result<R, CompileError>,
+    ) -> Result<R, CompileError> {
+        let Some(scope) = scope else {
+            return f(g);
+        };
+        let Some(locals) = g.c.layouts[g.fid.0 as usize]
             .block_slots
-            .get(&scope)?
-            .clone();
-        let idx = self.b.constant(Constant::ScopeInfo(ScopeLayout {
+            .get(&scope)
+            .cloned()
+        else {
+            return f(g);
+        };
+        let idx = g.b.constant(Constant::ScopeInfo(ScopeLayout {
             locals: locals.into_boxed_slice(),
             flags: 0,
         }));
-        self.b.create_function_context(idx);
-        Some(self.context_scope(save, ContextHost::Block(scope)))
+        g.b.create_function_context(idx);
+        let save = g.temp();
+        Self::with_context(g, save, ContextHost::Block(scope), f)
     }
 
-    fn pop_context(&mut self, scope: Option<ContextScope>) {
-        if let Some(scope) = scope {
-            self.pop_context_checked(scope.save, scope.host);
+    fn with_breakable<T: AsMut<Self>, R>(
+        g: &mut T,
+        labels: Vec<String>,
+        has_continue: bool,
+        f: impl FnOnce(&mut T, JumpTarget, Option<Label>) -> Result<R, CompileError>,
+    ) -> Result<R, CompileError> {
+        let (breaks, continues) = {
+            let fg = g.as_mut();
+            let breaks = fg.b.new_label();
+            let continues = has_continue.then(|| fg.b.new_label());
+            let context_depth = fg.contexts.len();
+            fg.breakables.push(Breakable {
+                labels,
+                breaks: breaks.target(),
+                continues: continues.as_ref().map(Label::target),
+                context_depth,
+            });
+            (breaks, continues)
+        };
+        let result = f(g, breaks.target(), continues);
+        let fg = g.as_mut();
+        fg.breakables.pop().expect("breakable state");
+        if result.is_ok() {
+            fg.b.bind(breaks);
         }
-    }
-
-    /// Drop-time half of [`Self::context_scope`].
-    fn pop_context_checked(&mut self, save: Reg, host: ContextHost) {
-        debug_assert_eq!(
-            self.contexts.last(),
-            Some(&host),
-            "context guards must drop in LIFO order"
-        );
-        self.b.pop_context(save);
-        self.contexts.pop().expect("context stack underflow");
-        self.context_saves
-            .pop()
-            .expect("context save stack underflow");
+        result
     }
 
     /// Replace the guarded context with a fresh sibling. The logical chain
@@ -1157,7 +1217,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         slots: u32,
         save_into: Option<Reg>,
     ) {
-        debug_assert_eq!(self.contexts.last(), Some(&host));
+        debug_assert_eq!(self.contexts.last().map(|(h, _)| *h), Some(host));
         self.b.pop_context(save);
         self.b.create_block_context(slots);
         if let Some(reg) = save_into {
@@ -1284,7 +1344,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         self.contexts
             .iter()
             .rev()
-            .position(|&ctx| ctx == host)
+            .position(|&(ctx, _)| ctx == host)
             .unwrap_or_else(|| {
                 panic!(
                     "declaration host {host:?} is not on the active context chain {:?}",
@@ -1581,10 +1641,10 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
 
     fn emit_not(&mut self) {
         let is_truthy = self.b.new_label();
-        self.b.jump_if_truthy(is_truthy);
+        self.b.jump_if_truthy(&is_truthy);
         self.b.load_true();
         let end = self.b.new_label();
-        self.b.jump(end);
+        self.b.jump(&end);
         self.b.bind(is_truthy);
         self.b.load_false();
         self.b.bind(end);
@@ -1604,14 +1664,10 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
     /// Load `this` of `owner`. Inside a derived constructor the value may
     /// still be the hole: every access must throw "super not called".
     fn emit_this_for(&mut self, owner: Fid, depth: u32) {
-        if owner != self.fid {
-            let slot = self.c.layouts[owner.0 as usize]
-                .this_slot
-                .expect("owner captures this");
+        if let Some(slot) = self.c.layouts[owner.0 as usize].this_slot {
             self.b.load_context_slot(slot, depth);
-        } else if let Some(slot) = self.c.layouts[self.fid.0 as usize].this_slot {
-            self.b.load_context_slot(slot, 0);
         } else {
+            assert_eq!(owner, self.fid, "owner captures this");
             self.b.load(self.b.this_reg());
         }
         if self.c.facts.functions[owner.0 as usize]
@@ -1622,21 +1678,35 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         }
     }
 
+    /// Load the `this` value at `node` (script root uses GlobalObject,
+    /// arrows resolve to their enclosing function's captured `this`).
+    fn emit_caller_this(&mut self, node: NodeId) {
+        if self.fid == Fid(0) && !matches!(self.c.facts.mode, Mode::Eval | Mode::EvalStrict) {
+            let idx = self.b.constant(Constant::GlobalObject);
+            self.b.load_constant(idx);
+        } else if let Some(Special::This { owner, depth }) =
+            self.c.facts.special.get(&node).copied()
+        {
+            self.emit_this_for(owner, depth);
+        } else {
+            self.emit_this_load_own();
+            if self.is_derived_ctor() {
+                self.emit_this_initialized_check();
+            }
+        }
+    }
+
     // -- expressions ------------------------------------------------------------
 
     fn expr(&mut self, e: &Expression<'_>) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
         match e {
             Expression::NumericLiteral(n) => {
-                // (2^53 − 1: largest exactly-representable integer)
+                // 2^53 - 1: largest exactly-representable integer
                 const MAX_EXACT_INT: f64 = 9007199254740991.0;
                 let f = n.value;
                 let is_int = f.fract() == 0.0 && !(f == 0.0 && f.is_sign_negative());
-                if is_int && f >= i16::MIN as f64 && f <= i16::MAX as f64 {
-                    self.b.load_smi(f as i32);
-                } else if is_int && f.abs() <= MAX_EXACT_INT {
-                    let c = self.b.constant(Constant::Smi(f as i64));
-                    self.b.load_constant(c);
+                if is_int && f.abs() <= MAX_EXACT_INT {
+                    self.b.load_i64(f as i64);
                 } else {
                     let c = self.b.constant(Constant::Float(f));
                     self.b.load_constant(c);
@@ -1664,16 +1734,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             }
             Expression::Identifier(i) => self.emit_identifier(i),
             Expression::ThisExpression(t) => {
-                if self.fid == Fid(0) && !matches!(self.c.facts.mode, Mode::Eval | Mode::EvalStrict)
-                {
-                    let idx = self.b.constant(Constant::GlobalObject);
-                    self.b.load_constant(idx);
-                } else {
-                    match self.c.facts.special.get(&t.node_id.get()) {
-                        Some(Special::This { owner, depth }) => self.emit_this_for(*owner, *depth),
-                        _ => self.emit_this_for(self.fid, 0),
-                    }
-                }
+                self.emit_caller_this(t.node_id.get());
                 Ok(())
             }
             Expression::UnaryExpression(u) => self.emit_unary(u),
@@ -1682,10 +1743,10 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             Expression::LogicalExpression(l) => self.emit_logical(l),
             Expression::ConditionalExpression(c) => {
                 let else_l = self.b.new_label();
-                self.emit_branch(&c.test, false, else_l)?;
+                self.emit_branch(&c.test, false, &else_l)?;
                 self.expr(&c.consequent)?;
                 let end = self.b.new_label();
-                self.b.jump(end);
+                self.b.jump(&end);
                 self.b.bind(else_l);
                 self.expr(&c.alternate)?;
                 self.b.bind(end);
@@ -1742,14 +1803,12 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             }
             Expression::ImportMeta(_) => self.err(e.span(), "import.meta"),
             Expression::PrivateInExpression(p) => {
-                // `#x in obj`: (key, obj) -> bool — key rides the top slot
-                let base = temps.reserve(2);
-                self.emit_private_key_load(p.left.node_id.get(), p.left.span)?;
-                self.b.store(Reg::new(base.index() + 1));
-                self.expr(&p.right)?;
-                self.b.store(base);
-                self.b
-                    .call_native(self.c.ids.private_in, RegList::new(base, 2));
+                let mut g = TempScope::new(self);
+                g.emit_private_key_load(p.left.node_id.get(), p.left.span)?;
+                let key = g.stage_acc();
+                g.expr(&p.right)?;
+                let id = g.c.ids.private_in;
+                g.b.call_native_staged(id, &[RtArg::Reg(key), RtArg::Acc]);
                 Ok(())
             }
             Expression::ParenthesizedExpression(_) => {
@@ -1768,7 +1827,6 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
     }
 
     fn emit_unary(&mut self, u: &UnaryExpression<'_>) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
         match u.operator {
             UnaryOperator::LogicalNot => {
                 self.expr(&u.argument)?;
@@ -1783,9 +1841,9 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             UnaryOperator::UnaryPlus => {
                 // ToNumber(arg) via `arg - 0`
                 self.expr(&u.argument)?;
-                let arg = self.b.stage_acc(&temps);
-                self.b.load_zero();
-                self.b.raw(Opcode::Sub, &[arg.operand()]);
+                let mut b = self.b.temp_scope();
+                let arg = b.stage_acc();
+                b.sub_immediate(arg, 0);
                 Ok(())
             }
             UnaryOperator::Typeof => {
@@ -1815,20 +1873,19 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
     }
 
     fn emit_delete(&mut self, u: &UnaryExpression<'_>) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
         match &u.argument {
             e if MemberRef::of(e).is_some_and(is_super_member) => {
                 let m = MemberRef::of(e).unwrap();
                 // ReferenceError in both language modes (ES 13.5.1.2 step
                 // 4.c); reference evaluation runs first
-                let Some(store) = self.prepare_super_parts(m, &temps)? else {
-                    return self.err(u.span, "super property");
-                };
-                drop(store);
-                self.b.call_native(
-                    self.c.ids.delete_super_property,
-                    RegList::new(self.b.this_reg(), 0),
-                );
+                {
+                    let mut g = TempScope::new(self);
+                    if Self::prepare_super_parts(&mut g, m)?.is_none() {
+                        return g.err(u.span, "super property");
+                    }
+                }
+                self.b
+                    .call_native_staged(self.c.ids.delete_super_property, &[]);
                 Ok(())
             }
             e if MemberRef::of(e).is_some() => {
@@ -1841,23 +1898,20 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                     MemberRef::Computed(c) => &c.object,
                     MemberRef::Private(_) => unreachable!(),
                 };
-                self.expr(object)?;
-                let base = temps.reserve(2);
-                self.b.store(Reg::new(base.index() + 1));
-                match m {
-                    MemberRef::Static(s) => {
-                        let idx = self.b.name(s.property.name.as_bytes());
-                        self.b.load_constant(idx);
-                    }
+                let mut g = TempScope::new(self);
+                g.expr(object)?;
+                let obj = g.stage_acc();
+                let key = match m {
+                    MemberRef::Static(s) => RtArg::Const(g.b.name(s.property.name.as_bytes())),
                     MemberRef::Computed(c) => {
-                        self.expr(&c.expression)?;
+                        g.expr(&c.expression)?;
+                        RtArg::Acc
                     }
                     MemberRef::Private(_) => unreachable!(),
-                }
-                self.b.store(base);
+                };
                 // sloppy returns false on a refused delete, strict throws
-                self.b
-                    .call_native(self.c.ids.delete_property_operator, RegList::new(base, 2));
+                let id = g.c.ids.delete_property_operator;
+                g.b.call_native_staged(id, &[RtArg::Reg(obj), key]);
                 Ok(())
             }
             Expression::Identifier(i) => {
@@ -1867,11 +1921,9 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                 match self.identifier_resolution(i)? {
                     IdRes::Global | IdRes::Dynamic => {
                         let idx = self.b.name(i.name.as_bytes());
-                        self.b.load_constant(idx);
-                        let name = self.b.stage_acc(&temps);
-                        self.b.call_native(
+                        self.b.call_native_staged(
                             self.c.ids.delete_identifier_sloppy,
-                            RegList::new(name, 1),
+                            &[RtArg::Const(idx)],
                         );
                     }
                     _ => self.b.load_false(),
@@ -1894,8 +1946,9 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         &mut self,
         expr: &Expression<'_>,
         jump_on_true: bool,
-        target: Label,
+        target: impl Into<JumpTarget>,
     ) -> Result<(), CompileError> {
+        let target = target.into();
         match expr {
             Expression::ParenthesizedExpression(p) => {
                 self.emit_branch(&p.expression, jump_on_true, target)
@@ -1914,14 +1967,14 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                 }
                 (LogicalOperator::And, true) => {
                     let skip = self.b.new_label();
-                    self.emit_branch(&l.left, false, skip)?;
+                    self.emit_branch(&l.left, false, &skip)?;
                     self.emit_branch(&l.right, true, target)?;
                     self.b.bind(skip);
                     Ok(())
                 }
                 (LogicalOperator::Or, false) => {
                     let skip = self.b.new_label();
-                    self.emit_branch(&l.left, true, skip)?;
+                    self.emit_branch(&l.left, true, &skip)?;
                     self.emit_branch(&l.right, false, target)?;
                     self.b.bind(skip);
                     Ok(())
@@ -1997,7 +2050,6 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
     }
 
     fn emit_binary(&mut self, b: &BinaryExpression<'_>) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
         use BinaryOperator as Op;
         match b.operator {
             Op::StrictInequality => {
@@ -2013,23 +2065,22 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             Op::Instanceof => {
                 // acc = lhs instanceof rhs: the left operand is evaluated
                 // (and read) before the right one
-                self.expr(&b.left)?;
-                let l = self.b.stage_acc(&temps);
-                self.expr(&b.right)?;
-                let r = self.b.stage_acc(&temps);
-                self.b.load(l);
-                self.b.instance_of(r);
+                let mut g = TempScope::new(self);
+                g.expr(&b.left)?;
+                let l = g.stage_acc();
+                g.expr(&b.right)?;
+                let r = g.stage_acc();
+                g.b.load(l);
+                g.b.instance_of(r);
                 Ok(())
             }
             Op::In => {
-                // `key in obj`: (key, obj) -> bool — key rides the top slot
-                let base = temps.reserve(2);
-                self.expr(&b.left)?;
-                self.b.store(Reg::new(base.index() + 1));
-                self.expr(&b.right)?;
-                self.b.store(base);
-                self.b
-                    .call_native(self.c.ids.has_property, RegList::new(base, 2));
+                let mut g = TempScope::new(self);
+                g.expr(&b.left)?;
+                let key = g.stage_acc();
+                g.expr(&b.right)?;
+                let id = g.c.ids.has_property;
+                g.b.call_native_staged(id, &[RtArg::Reg(key), RtArg::Acc]);
                 Ok(())
             }
             _ => {
@@ -2060,26 +2111,26 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
     }
 
     fn emit_logical(&mut self, l: &LogicalExpression<'_>) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
         let truthy = match l.operator {
             LogicalOperator::And => false,
             LogicalOperator::Or => true,
             LogicalOperator::Coalesce => return self.err(l.span, "nullish coalescing"),
         };
-        self.expr(&l.left)?;
-        let t = self.b.stage_acc(&temps);
-        let short = self.b.new_label();
+        let mut g = TempScope::new(self);
+        g.expr(&l.left)?;
+        let t = g.stage_acc();
+        let short = g.b.new_label();
         if truthy {
-            self.b.jump_if_truthy(short);
+            g.b.jump_if_truthy(&short);
         } else {
-            self.b.jump_if_falsy(short);
+            g.b.jump_if_falsy(&short);
         }
-        self.expr(&l.right)?;
-        let end = self.b.new_label();
-        self.b.jump(end);
-        self.b.bind(short);
-        self.b.load(t);
-        self.b.bind(end);
+        g.expr(&l.right)?;
+        let end = g.b.new_label();
+        g.b.jump(&end);
+        g.b.bind(short);
+        g.b.load(t);
+        g.b.bind(end);
         Ok(())
     }
 
@@ -2165,80 +2216,79 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         rhs: &Expression<'_>,
         op: Opcode,
     ) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
-        if let Some(imm_op) = immediate_variant(op) {
+        let mut g = TempScope::new(self);
+        if has_immediate(op) {
             // `reg OP imm`
-            if let Some(l) = self.simple_register(lhs)
+            if let Some(l) = g.simple_register(lhs)
                 && let Some(imm) = int_literal(rhs)
             {
-                self.b.raw(imm_op, &[l.operand(), imm as u32]);
+                emit_imm_op(&mut g.b, op, l, imm);
                 return Ok(());
             }
             // `lhs` is already a register: keep it as the register operand
             // and evaluate `rhs` into the accumulator. Evaluation order
             // (lhs then rhs) is preserved because a simple register has no
             // side effects.
-            if let Some(l) = self.simple_register(lhs)
+            if let Some(l) = g.simple_register(lhs)
                 && rhs_cannot_clobber_locals(rhs)
             {
-                self.expr(rhs)?;
-                self.b.raw(op, &[l.operand()]);
+                g.expr(rhs)?;
+                emit_reg_op(&mut g.b, op, l);
                 return Ok(());
             }
             // `imm OP reg` for a commutative operator == `reg OP imm`
             if is_commutative(op)
                 && let Some(imm) = int_literal(lhs)
-                && let Some(r) = self.simple_register(rhs)
+                && let Some(r) = g.simple_register(rhs)
             {
-                self.b.raw(imm_op, &[r.operand(), imm as u32]);
+                emit_imm_op(&mut g.b, op, r, imm);
                 return Ok(());
             }
             // complex `lhs`, immediate `rhs`: stage lhs, then `reg OP imm`
             if let Some(imm) = int_literal(rhs) {
-                self.expr(lhs)?;
-                let t = self.b.stage_acc(&temps);
-                self.b.raw(imm_op, &[t.operand(), imm as u32]);
+                g.expr(lhs)?;
+                let t = g.stage_acc();
+                emit_imm_op(&mut g.b, op, t, imm);
                 return Ok(());
             }
             // general: `lhs` -> temp register, `rhs` -> accumulator
-            self.expr(lhs)?;
-            let t = self.b.stage_acc(&temps);
-            self.expr(rhs)?;
-            self.b.raw(op, &[t.operand()]);
+            g.expr(lhs)?;
+            let t = g.stage_acc();
+            g.expr(rhs)?;
+            emit_reg_op(&mut g.b, op, t);
             return Ok(());
         }
         // non-arithmetic operator (`acc OP reg`): comparisons/tests. When
         // the right operand is a plain register there is nothing to stage.
-        if let Some(r) = self.simple_register(rhs) {
-            self.expr(lhs)?;
-            self.b.raw(op, &[r.operand()]);
+        if let Some(r) = g.simple_register(rhs) {
+            g.expr(lhs)?;
+            emit_reg_op(&mut g.b, op, r);
             return Ok(());
         }
         // `==` and `===` are observably commutative in JS: keep `lhs` in a
         // register and evaluate `rhs` directly into `acc` without staging `rhs`.
         if matches!(op, Opcode::Equal | Opcode::EqualStrict) {
-            if let Some(l) = self.stable_register(lhs) {
-                self.expr(rhs)?;
-                self.b.raw(op, &[l.operand()]);
+            if let Some(l) = g.stable_register(lhs) {
+                g.expr(rhs)?;
+                emit_reg_op(&mut g.b, op, l);
                 return Ok(());
             }
-            self.expr(lhs)?;
-            let a = self.b.stage_acc(&temps);
-            self.expr(rhs)?;
-            self.b.raw(op, &[a.operand()]);
+            g.expr(lhs)?;
+            let a = g.stage_acc();
+            g.expr(rhs)?;
+            emit_reg_op(&mut g.b, op, a);
             return Ok(());
         }
-        self.expr(lhs)?;
-        let a = self.b.stage_acc(&temps);
-        self.expr(rhs)?;
-        let b = self.b.stage_acc(&temps);
-        self.b.load(a);
-        self.b.raw(op, &[b.operand()]);
+        g.expr(lhs)?;
+        let a = g.stage_acc();
+        g.expr(rhs)?;
+        let b = g.stage_acc();
+        g.b.load(a);
+        emit_reg_op(&mut g.b, op, b);
         Ok(())
     }
 
     fn emit_assign(&mut self, a: &AssignmentExpression<'_>) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
         if a.operator.is_assign()
             && matches!(
                 &a.left,
@@ -2248,10 +2298,11 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         {
             // destructuring assignment (ES 14.13.3): the RHS value, then
             // the pattern against it; the expression evaluates to the value
-            self.expr(&a.right)?;
-            let v = self.b.stage_acc(&temps);
-            self.emit_assign_target_pattern(&a.left, v)?;
-            self.b.load(v);
+            let mut g = TempScope::new(self);
+            g.expr(&a.right)?;
+            let v = g.stage_acc();
+            g.emit_assign_target_pattern(&a.left, v)?;
+            g.b.load(v);
             return Ok(());
         }
         if let Some(op) = a.operator.to_logical_operator() {
@@ -2278,12 +2329,11 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         value: &Expression<'_>,
         op: LogicalOperator,
     ) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
         let short = self.b.new_label();
         match target {
             AssignmentTarget::AssignmentTargetIdentifier(i) => {
                 self.emit_identifier(i)?;
-                self.emit_logical_skip(op, short);
+                self.emit_logical_skip(op, &short);
                 self.expr(value)?;
                 // NamedEvaluation: `a &&= function () {}` names the closure "a"
                 if self.is_anon_function(value) {
@@ -2293,25 +2343,21 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             }
             t if assign_member_ref(t).is_some() => {
                 let m = assign_member_ref(t).unwrap();
+                let mut g = TempScope::new(self);
                 if is_this_member(m) {
-                    self.b.note_this_property();
+                    g.b.note_this_property();
                 }
-                let store = if is_super_member(m) {
-                    self.prepare_super_store(m, &temps)?
-                } else {
-                    self.prepare_property_store(m)?
-                };
-                self.emit_property_load_of(&store);
-                self.emit_logical_skip(op, short);
-                self.expr(value)?;
+                let store = Self::prepare_store(&mut g, m)?;
+                g.emit_property_load_of(&store);
+                g.emit_logical_skip(op, &short);
+                g.expr(value)?;
                 if let StoreTarget::Named { name_idx, .. } = &store
-                    && self.is_anon_function(value)
+                    && g.is_anon_function(value)
                 {
                     let name_idx = *name_idx;
-                    self.emit_set_name_by_const(name_idx);
+                    g.emit_set_name_by_const(name_idx);
                 }
-                self.emit_property_store(&store);
-                drop(store);
+                g.emit_property_store(&store);
             }
             _ => return self.err(target.span(), "assignment target"),
         }
@@ -2322,7 +2368,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
     /// Jump to `short` when the accumulator already decides a logical
     /// assignment; `??=` falls through to the right-hand side via a local
     /// target, keeping the old value in the accumulator otherwise.
-    fn emit_logical_skip(&mut self, op: LogicalOperator, short: Label) {
+    fn emit_logical_skip(&mut self, op: LogicalOperator, short: impl Into<JumpTarget>) {
         match op {
             LogicalOperator::And => self.b.jump_if_falsy(short),
             LogicalOperator::Or => self.b.jump_if_truthy(short),
@@ -2335,7 +2381,6 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         target: &AssignmentTarget<'_>,
         value: &Expression<'_>,
     ) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
         match target {
             AssignmentTarget::AssignmentTargetIdentifier(i) => {
                 if let Some(dst) = self.simple_identifier_register(i)
@@ -2365,24 +2410,20 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             }
             t if assign_member_ref(t).is_some() => {
                 let m = assign_member_ref(t).unwrap();
+                let mut g = TempScope::new(self);
                 if is_this_member(m) {
-                    self.b.note_this_property();
+                    g.b.note_this_property();
                 }
-                let store = if is_super_member(m) {
-                    self.prepare_super_store(m, &temps)?
-                } else {
-                    self.prepare_property_store(m)?
-                };
-                self.expr(value)?;
+                let store = Self::prepare_store(&mut g, m)?;
+                g.expr(value)?;
                 // NamedEvaluation: `a.b = function () {}` names the closure "b"
                 if let StoreTarget::Named { name_idx, .. } = &store
-                    && self.is_anon_function(value)
+                    && g.is_anon_function(value)
                 {
                     let name_idx = *name_idx;
-                    self.emit_set_name_by_const(name_idx);
+                    g.emit_set_name_by_const(name_idx);
                 }
-                self.emit_property_store(&store);
-                drop(store);
+                g.emit_property_store(&store);
                 Ok(())
             }
             _ => self.err(target.span(), "assignment target"),
@@ -2395,7 +2436,6 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         value: &Expression<'_>,
         op: Opcode,
     ) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
         match target {
             AssignmentTarget::AssignmentTargetIdentifier(i) => {
                 if let (Some(dst), Some(src)) = (
@@ -2415,55 +2455,31 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                         _ => {}
                     }
                 }
-                self.emit_identifier(i)?;
-                let orig = self.b.stage_acc(&temps);
-                self.expr(value)?;
-                self.b.raw(op, &[orig.operand()]);
-                self.store_name(i)?;
+                let mut g = TempScope::new(self);
+                g.emit_identifier(i)?;
+                let orig = g.stage_acc();
+                g.expr(value)?;
+                emit_reg_op(&mut g.b, op, orig);
+                g.store_name(i)?;
                 Ok(())
             }
             t if assign_member_ref(t).is_some() => {
                 let m = assign_member_ref(t).unwrap();
-                let store = if is_super_member(m) {
-                    self.prepare_super_store(m, &temps)?
-                } else {
-                    self.prepare_property_store(m)?
-                };
-                self.emit_property_load_of(&store);
-                let orig = self.b.stage_acc(&temps);
-                self.expr(value)?;
-                self.b.raw(op, &[orig.operand()]);
-                self.emit_property_store(&store);
-                drop(store);
+                let mut g = TempScope::new(self);
+                let store = Self::prepare_store(&mut g, m)?;
+                g.emit_property_load_of(&store);
+                let orig = g.stage_acc();
+                g.expr(value)?;
+                emit_reg_op(&mut g.b, op, orig);
+                g.emit_property_store(&store);
                 Ok(())
             }
             _ => self.err(target.span(), "assignment target"),
         }
     }
 
-    /// With the old value staged in `orig` and the step in `d`: replace
-    /// the accumulator with `ToNumber(orig) ± d` (`orig - 0` performs the
-    /// ToNumber, ES 13.5.6.2).
-    fn emit_add_delta(&mut self, arith: Opcode, orig: Reg, d: Reg) {
-        let temps = self.b.temp_scope();
-        // acc = ToNumber(orig) OP d
-        self.b.load(orig);
-        let t = self.b.stage_acc(&temps);
-        self.b.load_zero();
-        self.b.raw(Opcode::Sub, &[t.operand()]);
-        let lhs = self.b.stage_acc(&temps);
-        self.b.load(d);
-        self.b.raw(arith, &[lhs.operand()]);
-    }
-
     fn emit_update(&mut self, u: &UpdateExpression<'_>) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
-        let delta: i32 = match u.operator {
-            UpdateOperator::Increment => 1,
-            UpdateOperator::Decrement => -1,
-        };
-        let arith = if delta > 0 { Opcode::Add } else { Opcode::Sub };
-        let delta = delta.unsigned_abs();
+        let inc = u.operator == UpdateOperator::Increment;
 
         if let SimpleAssignmentTarget::AssignmentTargetIdentifier(i) = &u.argument {
             // a plain local updates in place: `IncLoc`/`DecLoc` do the
@@ -2471,43 +2487,48 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             if !self.is_immutable_ident(i)
                 && let Some(reg) = self.simple_identifier_register(i)
             {
-                let op = match u.operator {
-                    UpdateOperator::Increment => Opcode::IncLoc,
-                    UpdateOperator::Decrement => Opcode::DecLoc,
-                };
-                self.b.raw(op, &[reg.operand()]);
+                if inc {
+                    self.b.inc_loc(reg);
+                } else {
+                    self.b.dec_loc(reg);
+                }
                 if u.prefix {
                     self.b.load(reg);
                 }
                 return Ok(());
             }
-            self.emit_identifier(i)?;
-            let orig = self.b.stage_acc(&temps);
-            self.b.load_smi(delta as i32);
-            let d = self.b.stage_acc(&temps);
-            self.emit_add_delta(arith, orig, d);
-            self.store_name(i)?;
-            if !u.prefix {
-                self.b.load(orig);
+            let mut g = TempScope::new(self);
+            g.emit_identifier(i)?;
+            let val = g.stage_acc();
+            if inc {
+                g.b.inc_loc(val);
+            } else {
+                g.b.dec_loc(val);
+            }
+            let old = (!u.prefix).then(|| g.stage_acc());
+            g.b.load(val);
+            g.store_name(i)?;
+            if let Some(old) = old {
+                g.b.load(old);
             }
             return Ok(());
         }
         if let Some(m) = simple_member_ref(&u.argument) {
-            let store = if is_super_member(m) {
-                self.prepare_super_store(m, &temps)?
+            let mut g = TempScope::new(self);
+            let store = Self::prepare_store(&mut g, m)?;
+            g.emit_property_load_of(&store);
+            let val = g.stage_acc();
+            if inc {
+                g.b.inc_loc(val);
             } else {
-                self.prepare_property_store(m)?
-            };
-            self.emit_property_load_of(&store);
-            let orig = self.b.stage_acc(&temps);
-            self.b.load_smi(delta as i32);
-            let d = self.b.stage_acc(&temps);
-            self.emit_add_delta(arith, orig, d);
-            self.emit_property_store(&store);
-            if !u.prefix {
-                self.b.load(orig);
+                g.b.dec_loc(val);
             }
-            drop(store);
+            let old = (!u.prefix).then(|| g.stage_acc());
+            g.b.load(val);
+            g.emit_property_store(&store);
+            if let Some(old) = old {
+                g.b.load(old);
+            }
             return Ok(());
         }
         self.err(u.span, "update target")
@@ -2554,71 +2575,60 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         value_reg: Reg,
         binding: bool,
     ) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
+        let mut g = TempScope::new(self);
         // RequireObjectCoercible runs even for the empty pattern
-        self.b.call_native(
-            self.c.ids.require_object_coercible,
-            RegList::new(value_reg, 1),
-        );
-        self.b.store(value_reg);
+        let req_id = g.c.ids.require_object_coercible;
+        g.b.call_native(req_id, RegList::new(value_reg, 1));
+        g.b.store(value_reg);
         let has_rest = matches!(props.last(), Some(PatProperty::Rest(_)));
         // with a rest property, every earlier key stays live in contiguous
         // registers as the CopyDataProperties exclusion set
         let mut excl_base: Option<Reg> = None;
         let mut excluded = 0u32;
         for prop in &props {
-            // With a rest target, keys are staged in the outer scope because
-            // the exclusion set must outlive the property. Without one, all
-            // per-property temps can be released each iteration.
-            let prop_temps = (!has_rest).then(|| self.b.temp_scope());
             match prop {
                 PatProperty::Named {
                     name,
                     target,
                     default,
                 } => {
-                    let name_idx = self.b.name(name);
+                    let name_idx = g.b.name(name);
                     if has_rest {
-                        self.b.load_constant(name_idx);
-                        let r = self.b.stage_acc(&temps);
+                        g.b.load_constant(name_idx);
+                        let r = g.stage_acc();
                         excl_base.get_or_insert(r);
                         excluded += 1;
                     }
-                    let feedback = self.b.new_feedback();
-                    self.b.load_named_property(value_reg, name_idx, feedback);
-                    self.emit_pattern_element(
-                        *target,
-                        *default,
-                        binding,
-                        NameHint::Const(name_idx),
-                    )?;
+                    let feedback = g.b.new_feedback();
+                    g.b.load_named_property(value_reg, name_idx, feedback);
+                    g.emit_pattern_element(*target, *default, binding, NameHint::Const(name_idx))?;
                 }
                 PatProperty::Rest(target) => {
-                    // native layout: (excluded..., target, source) — element
+                    // native layout: (excluded..., target, source) -- element
                     // 0 (the first excluded key) rides the top slot
-                    self.b.create_empty_object_literal();
-                    let rest_obj = self.b.stage_acc(&temps);
-                    self.b.load(value_reg);
-                    self.b.stage_acc(&temps);
+                    g.b.create_empty_object_literal();
+                    let rest_obj = g.stage_acc();
+                    g.b.load(value_reg);
+                    g.stage_acc();
                     let base = excl_base.unwrap_or(rest_obj);
                     let count = excluded + 2;
                     // restage the window in element order: excluded keys
                     // ride the top (excluded[0] highest), then the target,
                     // the source at the bottom slot
-                    let w = temps.reserve(count);
+                    let w = g.reserve(count);
                     let top = w.index() + (count - 1) as i32;
                     for k in 0..excluded {
-                        self.b.load(Reg::new(base.index() + k as i32));
-                        self.b.store(Reg::new(top - k as i32));
+                        g.b.load(Reg::new(base.index() + k as i32));
+                        g.b.store(Reg::new(top - k as i32));
                     }
-                    self.b.load(rest_obj);
-                    self.b.store(Reg::new(w.index() + 1));
-                    self.b.load(Reg::new(base.index() + excluded as i32 + 1));
-                    self.b.store(w);
-                    self.b
-                        .call_native(self.c.ids.copy_data_properties, RegList::new(w, count));
-                    self.b.store(rest_obj);
-                    self.emit_pattern_leaf(*target, rest_obj, binding)?;
+                    g.b.load(rest_obj);
+                    g.b.store(Reg::new(w.index() + 1));
+                    g.b.load(Reg::new(base.index() + excluded as i32 + 1));
+                    g.b.store(w);
+                    let copy_id = g.c.ids.copy_data_properties;
+                    g.b.call_native(copy_id, RegList::new(w, count));
+                    g.b.store(rest_obj);
+                    g.emit_pattern_leaf(*target, rest_obj, binding)?;
                 }
                 PatProperty::Prop {
                     key,
@@ -2626,53 +2636,57 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                     target,
                     default,
                 } => {
-                    let key_temps = if has_rest {
-                        &temps
-                    } else {
-                        prop_temps
-                            .as_ref()
-                            .expect("no-rest patterns own prop temps")
-                    };
-                    let key_reg = self.stage_key(key, *computed, key_temps)?;
-                    let name_hint = match key_reg {
-                        Some(r) => NameHint::Reg(r),
-                        None => NameHint::Const(self.name_constant(key)?),
-                    };
-                    if has_rest {
-                        match key_reg {
-                            Some(r) => {
-                                excl_base.get_or_insert(r);
-                                excluded += 1;
-                            }
-                            None => {
-                                // materialize the constant key for the
-                                // exclusion set
-                                if let NameHint::Const(idx) = name_hint {
-                                    self.b.load_constant(idx);
-                                    let r = self.b.stage_acc(&temps);
+                    // With a rest target, keys are staged in the outer scope because
+                    // the exclusion set must outlive the property. Without one, all
+                    // per-property temps release each iteration.
+                    let mut emit_prop = |pg: &mut TempScope<'_, Self>| -> Result<(), CompileError> {
+                        let key_reg = Self::stage_key(pg, key, *computed)?;
+                        let name_hint = match key_reg {
+                            Some(r) => NameHint::Reg(r),
+                            None => NameHint::Const(pg.name_constant(key)?),
+                        };
+                        if has_rest {
+                            match key_reg {
+                                Some(r) => {
                                     excl_base.get_or_insert(r);
                                     excluded += 1;
                                 }
+                                None => {
+                                    // materialize the constant key for the
+                                    // exclusion set
+                                    if let NameHint::Const(idx) = name_hint {
+                                        pg.b.load_constant(idx);
+                                        let r = pg.stage_acc();
+                                        excl_base.get_or_insert(r);
+                                        excluded += 1;
+                                    }
+                                }
                             }
                         }
-                    }
-                    // v = GetV(value, P); computed keys read the value
-                    // straight from their register via the accumulator
-                    match key_reg {
-                        Some(k) => {
-                            self.b.load(k);
-                            let feedback = self.b.new_feedback();
-                            self.b.load_keyed_property(value_reg, feedback);
+                        // v = GetV(value, P); computed keys read the value
+                        // straight from their register via the accumulator
+                        match key_reg {
+                            Some(k) => {
+                                pg.b.load(k);
+                                let feedback = pg.b.new_feedback();
+                                pg.b.load_keyed_property(value_reg, feedback);
+                            }
+                            None => {
+                                let NameHint::Const(name_idx) = name_hint else {
+                                    unreachable!("constant keys have a constant hint")
+                                };
+                                let feedback = pg.b.new_feedback();
+                                pg.b.load_named_property(value_reg, name_idx, feedback);
+                            }
                         }
-                        None => {
-                            let NameHint::Const(name_idx) = name_hint else {
-                                unreachable!("constant keys have a constant hint")
-                            };
-                            let feedback = self.b.new_feedback();
-                            self.b.load_named_property(value_reg, name_idx, feedback);
-                        }
+                        pg.emit_pattern_element(*target, *default, binding, name_hint)
+                    };
+                    if has_rest {
+                        emit_prop(&mut g)?;
+                    } else {
+                        let mut prop_g = g.temp_scope();
+                        emit_prop(&mut prop_g)?;
                     }
-                    self.emit_pattern_element(*target, *default, binding, name_hint)?;
                 }
             }
         }
@@ -2686,70 +2700,69 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         value_reg: Reg,
         binding: bool,
     ) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
+        let mut g = TempScope::new(self);
         // iterator = GetIterator(value)
-        self.b
-            .call_native(self.c.ids.get_iterator, RegList::new(value_reg, 1));
-        let iter = self.b.stage_acc(&temps);
+        let get_iter_id = g.c.ids.get_iterator;
+        g.b.call_native(get_iter_id, RegList::new(value_reg, 1));
+        let iter = g.stage_acc();
         // done flag (ES 8.5.9: once done, later elements read undefined
         // without calling next again)
-        self.b.load_zero();
-        let done = self.b.stage_acc(&temps);
+        g.b.load_zero();
+        let done = g.stage_acc();
         let mut rest: Option<PatTarget<'_, '_>> = None;
         for el in &elements {
             match el {
                 PatElement::Hole => {
                     // elision still consumes one iterator step
-                    self.b.load(done);
-                    let skip = self.b.new_label();
-                    self.b.jump_if_truthy(skip);
-                    self.b
-                        .call_native(self.c.ids.iterator_next, RegList::new(iter, 1));
-                    self.b.bind(skip);
+                    g.b.load(done);
+                    let skip = g.b.new_label();
+                    g.b.jump_if_truthy(&skip);
+                    let next_id = g.c.ids.iterator_next;
+                    g.b.call_native(next_id, RegList::new(iter, 1));
+                    g.b.bind(skip);
                 }
                 PatElement::Rest(target) => {
                     rest = Some(*target);
                 }
                 PatElement::Item { target, default } => {
-                    self.emit_iterator_element(*target, *default, iter, done, binding)?;
+                    g.emit_iterator_element(*target, *default, iter, done, binding)?;
                 }
             }
         }
         if let Some(target) = rest {
-            // array ← remaining values (loop while !done)
-            self.b.create_empty_array_literal();
-            let arr = self.b.stage_acc(&temps);
-            self.b.load_zero();
-            let idx = self.b.stage_acc(&temps);
-            let back = self.b.new_label();
-            self.b.bind(back); // loop head
-            self.b.load(done);
-            let exit = self.b.new_label();
-            self.b.jump_if_truthy(exit);
-            self.b
-                .call_native(self.c.ids.iterator_next, RegList::new(iter, 1));
-            let result = self.b.stage_acc(&temps);
-            self.b
-                .call_native(self.c.ids.iterator_done, RegList::new(result, 1));
-            let have = self.b.new_label();
-            self.b.jump_if_falsy(have);
-            self.b.load_smi(1);
-            self.b.store(done);
-            let after = self.b.new_label();
-            self.b.jump(after);
-            self.b.bind(have);
-            self.b
-                .call_native(self.c.ids.iterator_value, RegList::new(result, 1));
-            let feedback = self.b.new_feedback();
-            self.b.store_keyed_property_no_shadow(arr, idx, feedback);
-            self.b.raw(Opcode::AddImmediate, &[idx.operand(), 1]); // acc = idx + 1
-            self.b.store(idx);
-            self.b.jump_loop(back);
-            self.b.bind(after);
+            // array <- remaining values (loop while !done)
+            g.b.create_empty_array_literal();
+            let arr = g.stage_acc();
+            g.b.load_zero();
+            let idx = g.stage_acc();
+            let back = g.b.bind_here();
+            g.b.load(done);
+            let exit = g.b.new_label();
+            g.b.jump_if_truthy(&exit);
+            let next_id = g.c.ids.iterator_next;
+            g.b.call_native(next_id, RegList::new(iter, 1));
+            let result = g.stage_acc();
+            let done_id = g.c.ids.iterator_done;
+            g.b.call_native(done_id, RegList::new(result, 1));
+            let have = g.b.new_label();
+            g.b.jump_if_falsy(&have);
+            g.b.load_smi(1);
+            g.b.store(done);
+            let after = g.b.new_label();
+            g.b.jump(&after);
+            g.b.bind(have);
+            let val_id = g.c.ids.iterator_value;
+            g.b.call_native(val_id, RegList::new(result, 1));
+            let feedback = g.b.new_feedback();
+            g.b.store_keyed_property_no_shadow(arr, idx, feedback);
+            g.b.add_immediate(idx, 1);
+            g.b.store(idx);
+            g.b.jump_loop(back);
+            g.b.bind(after);
             // both loop exits converge here
-            self.b.bind(exit);
-            self.b.load(arr);
-            self.emit_pattern_leaf(target, arr, binding)?;
+            g.b.bind(exit);
+            g.b.load(arr);
+            g.emit_pattern_leaf(target, arr, binding)?;
         }
         Ok(())
     }
@@ -2771,19 +2784,18 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
     /// into a register, numeric literal keys load their literal; string
     /// keys stay pooled (`None`, addressed by name).
     fn stage_key(
-        &mut self,
+        g: &mut TempScope<'_, Self>,
         key: &PropertyKey<'_>,
         computed: bool,
-        temps: &TempScope,
     ) -> Result<Option<Reg>, CompileError> {
         if computed {
             if let Some(e) = key.as_expression() {
-                self.expr(e)?;
+                g.expr(e)?;
             }
-            Ok(Some(self.b.stage_acc(temps)))
+            Ok(Some(g.stage_acc()))
         } else if matches!(key, PropertyKey::NumericLiteral(_)) {
-            self.emit_number_key(key);
-            Ok(Some(self.b.stage_acc(temps)))
+            g.emit_number_key(key);
+            Ok(Some(g.stage_acc()))
         } else {
             Ok(None)
         }
@@ -2799,29 +2811,29 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         done: Reg,
         binding: bool,
     ) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
-        self.b.load_undefined();
-        let v = self.b.stage_acc(&temps);
-        self.b.load(done);
-        let skip_next = self.b.new_label();
-        self.b.jump_if_truthy(skip_next);
-        self.b
-            .call_native(self.c.ids.iterator_next, RegList::new(iter, 1));
-        let result = self.b.stage_acc(&temps);
-        self.b
-            .call_native(self.c.ids.iterator_done, RegList::new(result, 1));
-        let have = self.b.new_label();
-        self.b.jump_if_falsy(have);
-        self.b.load_smi(1);
-        self.b.store(done);
-        let after = self.b.new_label();
-        self.b.jump(after);
-        self.b.bind(have);
-        self.b
-            .call_native(self.c.ids.iterator_value, RegList::new(result, 1));
-        self.b.store(v);
-        self.b.bind(after);
-        self.b.bind(skip_next);
+        let mut g = TempScope::new(self);
+        g.b.load_undefined();
+        let v = g.stage_acc();
+        g.b.load(done);
+        let skip_next = g.b.new_label();
+        g.b.jump_if_truthy(&skip_next);
+        let next_id = g.c.ids.iterator_next;
+        g.b.call_native(next_id, RegList::new(iter, 1));
+        let result = g.stage_acc();
+        let done_id = g.c.ids.iterator_done;
+        g.b.call_native(done_id, RegList::new(result, 1));
+        let have = g.b.new_label();
+        g.b.jump_if_falsy(&have);
+        g.b.load_smi(1);
+        g.b.store(done);
+        let after = g.b.new_label();
+        g.b.jump(&after);
+        g.b.bind(have);
+        let val_id = g.c.ids.iterator_value;
+        g.b.call_native(val_id, RegList::new(result, 1));
+        g.b.store(v);
+        g.b.bind(after);
+        g.b.bind(skip_next);
         // array-element defaults name anonymous functions after the
         // binding identifier (ES 8.6.2: NamedEvaluation with bindingName)
         let bind_name: Option<Vec<u8>> = match target {
@@ -2834,13 +2846,13 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             _ => None,
         };
         let hint = if let Some(name) = &bind_name
-            && default.is_some_and(|d| self.is_anon_function(d))
+            && default.is_some_and(|d| g.is_anon_function(d))
         {
-            NameHint::Const(self.b.name(name))
+            NameHint::Const(g.b.name(name))
         } else {
             NameHint::None
         };
-        self.emit_pattern_element_with(target, default, v, binding, hint)?;
+        g.emit_pattern_element_with(target, default, v, binding, hint)?;
         Ok(())
     }
 
@@ -2857,7 +2869,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         if let Some(default) = default {
             self.b.load(v);
             let skip = self.b.new_label();
-            self.b.jump_if_not_undefined(skip);
+            self.b.jump_if_not_undefined(&skip);
             self.expr(default)?;
             // NamedEvaluation: `{a = function(){}} = x` names the closure
             // after the property key / array index (ES 8.4.3). Binding
@@ -2894,10 +2906,9 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         binding: bool,
         name_hint: NameHint,
     ) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
-        let v = self.b.stage_acc(&temps);
-        self.emit_pattern_element_with(target, default, v, binding, name_hint)?;
-        Ok(())
+        let mut g = TempScope::new(self);
+        let v = g.stage_acc();
+        g.emit_pattern_element_with(target, default, v, binding, name_hint)
     }
 
     /// Store the value in the accumulator into one pattern leaf: a
@@ -2908,7 +2919,6 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         value_reg: Reg,
         binding: bool,
     ) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
         match target {
             PatTarget::Binding(BindingPattern::BindingIdentifier(b)) => {
                 let Some(sym) = b.symbol_id.get() else {
@@ -2922,15 +2932,11 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             PatTarget::AssignIdent(i) => self.store_name(i),
             PatTarget::Assign(t) if assign_member_ref(t).is_some() => {
                 let m = assign_member_ref(t).unwrap();
-                let value = self.b.stage_acc(&temps);
-                let store = if is_super_member(m) {
-                    self.prepare_super_store(m, &temps)?
-                } else {
-                    self.prepare_property_store(m)?
-                };
-                self.b.load(value);
-                self.emit_property_store(&store);
-                drop(store);
+                let mut g = TempScope::new(self);
+                let value = g.stage_acc();
+                let store = Self::prepare_store(&mut g, m)?;
+                g.b.load(value);
+                g.emit_property_store(&store);
                 Ok(())
             }
             PatTarget::Binding(BindingPattern::ObjectPattern(o)) => {
@@ -2952,36 +2958,26 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
     // -- property stores ------------------------------------------------------
 
     fn emit_property_store(&mut self, store: &StoreTarget) {
-        let temps = self.b.temp_scope();
         match store {
-            StoreTarget::Named { obj, name_idx, .. } => {
+            StoreTarget::Named { obj, name_idx } => {
                 let feedback = self.b.new_feedback();
                 self.b.store_named_property(*obj, *name_idx, feedback);
             }
-            StoreTarget::Keyed { obj, key, .. } => {
+            StoreTarget::Keyed { obj, key } => {
                 let feedback = self.b.new_feedback();
                 self.b.store_keyed_property(*obj, *key, feedback);
             }
-            StoreTarget::PrivateKeyed { obj, .. } => {
-                // (obj, key, value): obj rides the top slot, the key one
-                // above the pre-staged obj was staged by the target
-                // preparation, the value is the accumulator
-                let key = Reg::new(obj.index() + 1);
-                let base = temps.reserve(3);
-                self.b.store(base);
-                self.b.load(key);
-                self.b.store(Reg::new(base.index() + 1));
-                self.b.load(*obj);
-                self.b.store(Reg::new(base.index() + 2));
-                self.b
-                    .call_native(self.c.ids.private_set, RegList::new(base, 3));
+            StoreTarget::PrivateKeyed { obj, key } => {
+                self.b.call_native_staged(
+                    self.c.ids.private_set,
+                    &[RtArg::Reg(*obj), RtArg::Reg(*key), RtArg::Acc],
+                );
             }
             // runtime(home, recv, key, value = acc, semantics: shadow)
             StoreTarget::SuperNamed {
                 recv,
                 home,
                 name_idx,
-                ..
             } => {
                 self.b.call_native_staged(
                     self.c.ids.super_set_property,
@@ -2994,9 +2990,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                     ],
                 );
             }
-            StoreTarget::SuperKeyed {
-                recv, home, key, ..
-            } => {
+            StoreTarget::SuperKeyed { recv, home, key } => {
                 self.b.call_native_staged(
                     self.c.ids.super_set_property,
                     &[
@@ -3012,34 +3006,26 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
     }
 
     fn emit_property_load_of(&mut self, store: &StoreTarget) {
-        let temps = self.b.temp_scope();
         match store {
-            StoreTarget::Named { obj, name_idx, .. } => {
+            StoreTarget::Named { obj, name_idx } => {
                 let feedback = self.b.new_feedback();
                 self.b.load_named_property(*obj, *name_idx, feedback);
             }
-            StoreTarget::Keyed { obj, key, .. } => {
+            StoreTarget::Keyed { obj, key } => {
                 let feedback = self.b.new_feedback();
                 self.b.load_keyed_property_reg(*obj, *key, feedback);
             }
-            StoreTarget::PrivateKeyed { obj, key, .. } => {
-                // (obj, key): obj rides the top slot — restaged into a
-                // fresh window (the prep stages obj below the key, the
-                // old layout's order)
-                let base = temps.reserve(2);
-                self.b.load(*key);
-                self.b.store(base);
-                self.b.load(*obj);
-                self.b.store(Reg::new(base.index() + 1));
-                self.b
-                    .call_native(self.c.ids.private_get, RegList::new(base, 2));
+            StoreTarget::PrivateKeyed { obj, key } => {
+                self.b.call_native_staged(
+                    self.c.ids.private_get,
+                    &[RtArg::Reg(*obj), RtArg::Reg(*key)],
+                );
             }
             // runtime(home, recv, key) -> value
             StoreTarget::SuperNamed {
                 recv,
                 home,
                 name_idx,
-                ..
             } => {
                 self.b.call_native_staged(
                     self.c.ids.super_get_property,
@@ -3050,9 +3036,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                     ],
                 );
             }
-            StoreTarget::SuperKeyed {
-                recv, home, key, ..
-            } => {
+            StoreTarget::SuperKeyed { recv, home, key } => {
                 self.b.call_native_staged(
                     self.c.ids.super_get_property,
                     &[RtArg::Reg(*home), RtArg::Reg(*recv), RtArg::Reg(*key)],
@@ -3061,58 +3045,79 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         }
     }
 
-    fn prepare_property_store(&mut self, m: MemberRef<'_>) -> Result<StoreTarget, CompileError> {
-        let temps = self.b.temp_scope();
+    fn prepare_store(
+        g: &mut TempScope<'_, Self>,
+        m: MemberRef<'_>,
+    ) -> Result<StoreTarget, CompileError> {
+        if is_super_member(m) {
+            return Self::prepare_super_parts(g, m)?
+                .ok_or_else(|| CompileError::new(m.span(), "super assignment target"));
+        }
         match m {
             MemberRef::Private(p) => {
-                self.expr(&p.object)?;
-                let obj = self.b.stage_acc(&temps);
-                self.emit_private_key_load(p.field.node_id.get(), p.field.span)?;
-                let k = self.b.stage_acc(&temps);
-                Ok(StoreTarget::PrivateKeyed {
-                    obj,
-                    key: k,
-                    _temps: temps,
-                })
+                g.expr(&p.object)?;
+                let obj = g.stage_acc();
+                g.emit_private_key_load(p.field.node_id.get(), p.field.span)?;
+                let k = g.stage_acc();
+                Ok(StoreTarget::PrivateKeyed { obj, key: k })
             }
             MemberRef::Static(s) => {
-                let name_idx = self.b.name(s.property.name.as_bytes());
-                if let Some(obj) = self.this_operand_reg(&s.object) {
-                    return Ok(StoreTarget::Named {
-                        obj,
-                        name_idx,
-                        _temps: temps,
-                    });
+                let name_idx = g.b.name(s.property.name.as_bytes());
+                if let Some(obj) = g.this_operand_reg(&s.object) {
+                    return Ok(StoreTarget::Named { obj, name_idx });
                 }
-                self.expr(&s.object)?;
-                let obj = self.b.stage_acc(&temps);
-                Ok(StoreTarget::Named {
-                    obj,
-                    name_idx,
-                    _temps: temps,
-                })
+                g.expr(&s.object)?;
+                let obj = g.stage_acc();
+                Ok(StoreTarget::Named { obj, name_idx })
             }
             MemberRef::Computed(c) => {
-                self.expr(&c.object)?;
-                let obj = self.b.stage_acc(&temps);
-                self.expr(&c.expression)?;
-                let k = self.b.stage_acc(&temps);
-                Ok(StoreTarget::Keyed {
-                    obj,
-                    key: k,
-                    _temps: temps,
-                })
+                g.expr(&c.object)?;
+                let obj = g.stage_acc();
+                g.expr(&c.expression)?;
+                let k = g.stage_acc();
+                Ok(StoreTarget::Keyed { obj, key: k })
             }
         }
     }
 
-    /// The receiver and home-object registers of a `super.x` reference
-    /// (assignment target or compound-access base). The receiver is staged
-    /// in the caller's `temps` so it can outlive the home/key parts.
-    fn prepare_super_parts(
-        &mut self,
+    fn prepare_super_home_and_key(
+        g: &mut TempScope<'_, Self>,
         m: MemberRef<'_>,
-        temps: &TempScope,
+        recv: Reg,
+        home: Home,
+        depth: u32,
+    ) -> Result<StoreTarget, CompileError> {
+        let (home_slot, home_depth) = match home {
+            Home::Class(_, slot) => (slot, depth),
+            Home::Object(_) => (0, depth),
+        };
+        match m {
+            MemberRef::Computed(c) => {
+                g.expr(&c.expression)?;
+                let k = g.stage_acc();
+                g.b.load_context_slot(home_slot, home_depth);
+                let home = g.stage_acc();
+                Ok(StoreTarget::SuperKeyed { recv, home, key: k })
+            }
+            MemberRef::Static(s) => {
+                let name_idx = g.b.name(s.property.name.as_bytes());
+                g.b.load_context_slot(home_slot, home_depth);
+                let home = g.stage_acc();
+                Ok(StoreTarget::SuperNamed {
+                    recv,
+                    home,
+                    name_idx,
+                })
+            }
+            MemberRef::Private(p) => g.err(p.span, "private fields may not be accessed on 'super'"),
+        }
+    }
+
+    /// Stage the receiver, home object, and optional key of a `super.x`
+    /// reference into `g`.
+    fn prepare_super_parts(
+        g: &mut TempScope<'_, Self>,
+        m: MemberRef<'_>,
     ) -> Result<Option<StoreTarget>, CompileError> {
         let node = m.node_id();
         let Some(Special::Super {
@@ -3120,111 +3125,67 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             depth,
             this_owner,
             this_depth,
-        }) = self.c.facts.special.get(&node).copied()
+        }) = g.c.facts.special.get(&node).copied()
         else {
             return Ok(None);
         };
-        self.emit_this_for(this_owner, this_depth);
-        let recv = self.b.stage_acc(temps);
-        let parts = self.b.temp_scope();
-        let (home_slot, home_depth) = match home {
-            Home::Class(_, slot) => (slot, depth),
-            Home::Object(_) => (0, depth),
-        };
-        match m {
-            MemberRef::Computed(c) => {
-                self.expr(&c.expression)?;
-                let k = self.b.stage_acc(&parts);
-                self.b.load_context_slot(home_slot, home_depth);
-                let home = self.b.stage_acc(&parts);
-                Ok(Some(StoreTarget::SuperKeyed {
-                    recv,
-                    home,
-                    key: k,
-                    _temps: parts,
-                }))
-            }
-            MemberRef::Static(s) => {
-                let name_idx = self.b.name(s.property.name.as_bytes());
-                self.b.load_context_slot(home_slot, home_depth);
-                let home = self.b.stage_acc(&parts);
-                Ok(Some(StoreTarget::SuperNamed {
-                    recv,
-                    home,
-                    name_idx,
-                    _temps: parts,
-                }))
-            }
-            MemberRef::Private(p) => {
-                self.err(p.span, "private fields may not be accessed on 'super'")
-            }
-        }
-    }
-
-    fn prepare_super_store(
-        &mut self,
-        m: MemberRef<'_>,
-        temps: &TempScope,
-    ) -> Result<StoreTarget, CompileError> {
-        self.prepare_super_parts(m, temps)?
-            .ok_or_else(|| CompileError::new(m.span(), "super assignment target"))
+        g.emit_this_for(this_owner, this_depth);
+        let recv = g.stage_acc();
+        Self::prepare_super_home_and_key(g, m, recv, home, depth).map(Some)
     }
 
     fn emit_property_load(&mut self, m: MemberRef<'_>) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
+        let mut g = TempScope::new(self);
         if is_super_member(m) {
-            let Some(store) = self.prepare_super_parts(m, &temps)? else {
-                return self.err(m.span(), "super property");
+            let Some(store) = Self::prepare_super_parts(&mut g, m)? else {
+                return g.err(m.span(), "super property");
             };
-            self.emit_property_load_of(&store);
-            drop(store);
+            g.emit_property_load_of(&store);
             return Ok(());
         }
         match m {
             MemberRef::Private(p) => {
-                // PrivateGet: `obj.#x` — own private field or TypeError
-                let base = temps.reserve(2);
-                self.emit_private_key_load(p.field.node_id.get(), p.field.span)?;
-                self.b.store(base);
-                self.expr(&p.object)?;
-                self.b.store(Reg::new(base.index() + 1));
-                self.b
-                    .call_native(self.c.ids.private_get, RegList::new(base, 2));
+                // PrivateGet: `obj.#x` -- own private field or TypeError
+                g.emit_private_key_load(p.field.node_id.get(), p.field.span)?;
+                let key = g.stage_acc();
+                g.expr(&p.object)?;
+                let id = g.c.ids.private_get;
+                g.b.call_native_staged(id, &[RtArg::Acc, RtArg::Reg(key)]);
                 Ok(())
             }
             MemberRef::Computed(c) => {
-                let feedback = self.b.new_feedback();
+                let feedback = g.b.new_feedback();
                 if let (Some(obj), Some(key)) = (
-                    self.simple_register(&c.object),
-                    self.simple_register(&c.expression),
+                    g.simple_register(&c.object),
+                    g.simple_register(&c.expression),
                 ) {
-                    self.b.load_keyed_property_reg(obj, key, feedback);
+                    g.b.load_keyed_property_reg(obj, key, feedback);
                     return Ok(());
                 }
-                self.expr(&c.object)?;
-                let obj = self.b.stage_acc(&temps);
-                if let Some(key) = self.simple_register(&c.expression) {
-                    self.b.load_keyed_property_reg(obj, key, feedback);
+                g.expr(&c.object)?;
+                let obj = g.stage_acc();
+                if let Some(key) = g.simple_register(&c.expression) {
+                    g.b.load_keyed_property_reg(obj, key, feedback);
                 } else {
-                    self.expr(&c.expression)?;
-                    self.b.load_keyed_property(obj, feedback);
+                    g.expr(&c.expression)?;
+                    g.b.load_keyed_property(obj, feedback);
                 }
                 Ok(())
             }
             MemberRef::Static(s) => {
-                let name_idx = self.b.name(s.property.name.as_bytes());
-                let feedback = self.b.new_feedback();
-                if let Some(obj) = self.this_operand_reg(&s.object) {
-                    self.b.load_named_property(obj, name_idx, feedback);
+                let name_idx = g.b.name(s.property.name.as_bytes());
+                let feedback = g.b.new_feedback();
+                if let Some(obj) = g.this_operand_reg(&s.object) {
+                    g.b.load_named_property(obj, name_idx, feedback);
                     return Ok(());
                 }
-                if let Some(obj) = self.simple_register(&s.object) {
-                    self.b.load_named_property(obj, name_idx, feedback);
+                if let Some(obj) = g.simple_register(&s.object) {
+                    g.b.load_named_property(obj, name_idx, feedback);
                     return Ok(());
                 }
-                self.expr(&s.object)?;
-                let obj = self.b.stage_acc(&temps);
-                self.b.load_named_property(obj, name_idx, feedback);
+                g.expr(&s.object)?;
+                let obj = g.stage_acc();
+                g.b.load_named_property(obj, name_idx, feedback);
                 Ok(())
             }
         }
@@ -3239,202 +3200,146 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         }
     }
 
-    /// Stage a method-call window: `[recv, args..., callee]` with the
-    /// receiver already staged and the callee in the accumulator.
-    /// Returns `(callee, args_base, argc + 1, base_mark)` — callers drop
-    /// back to `base_mark` (the depth before the window) after the call.
-    /// A method call `recv.<method>(args...)`: `load_method` evaluates and
-    /// stages the receiver, loads the method into the accumulator, and
-    /// returns the receiver's register. The callee then sits in a fixed
-    /// slot above the contiguous `[recv, args...]` window.
-    fn emit_method_call(
-        &mut self,
-        c: &CallExpression<'_>,
-        load_method: impl FnOnce(&mut Self, &TempScope) -> Result<Reg, CompileError>,
-    ) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
-        let argc = c.arguments.len();
-        // zero to two arguments: the call opcode takes callee, receiver and
-        // arguments as independent registers, so no window is built and the
-        // receiver is never copied
-        if argc <= 2 {
-            let recv = load_method(self, &temps)?;
-            let callee = self.b.stage_acc(&temps);
-            let mut args = [Reg::new(0); 2];
-            for (i, arg) in c.arguments.iter().enumerate() {
-                // a plain local/parameter is already in a register: read it
-                // in place instead of `Load`+`Store` through the
-                // accumulator. The last argument needs no stability (nothing
-                // evaluates after it); earlier ones must survive sibling
-                // evaluation, which `stable_register` guarantees.
-                let direct = match arg.as_expression() {
-                    Some(inner) if i + 1 == argc => self.simple_register(inner),
-                    Some(inner) => self.stable_register(inner),
-                    None => None,
-                };
-                if let Some(reg) = direct {
-                    args[i] = reg;
-                } else {
-                    self.call_argument(arg)?;
-                    args[i] = self.b.stage_acc(&temps);
-                }
-            }
-            match argc {
-                0 => {
-                    let fb = self.b.new_feedback();
-                    self.b.call_method0(callee, recv, fb)
-                }
-                1 => {
-                    let fb = self.b.new_feedback();
-                    self.b.call_method1(callee, recv, args[0], fb)
-                }
-                _ => {
-                    let fb = self.b.new_feedback();
-                    self.b.call_method2(callee, recv, args[0], args[1], fb)
-                }
-            }
-            return Ok(());
-        }
-        let argc = argc as u32;
-        let recv = load_method(self, &temps)?;
-        // the window is [args_base .. args_base+argc]: element 0 (the
-        // receiver) rides the top slot, argument i sits argc-1-i slots in,
-        // the callee rides above
-        let args_base = temps.reserve(argc + 2);
-        let top = args_base.index() + argc as i32;
-        let callee = Reg::new(top + 1);
-        self.b.store(callee);
-        for (i, arg) in c.arguments.iter().enumerate() {
+    /// Evaluate `arguments` into registers, reusing stable local/param
+    /// registers in place (the last argument only needs `simple_register`).
+    fn stage_call_args(
+        g: &mut TempScope<'_, Self>,
+        arguments: &[Argument<'_>],
+    ) -> Result<Vec<Reg>, CompileError> {
+        let argc = arguments.len();
+        let mut regs = Vec::with_capacity(argc);
+        for (i, arg) in arguments.iter().enumerate() {
             let direct = match arg.as_expression() {
-                Some(inner) if i + 1 == argc as usize => self.simple_register(inner),
-                Some(inner) => self.stable_register(inner),
+                Some(inner) if i + 1 == argc => g.simple_register(inner),
+                Some(inner) => g.stable_register(inner),
                 None => None,
             };
             if let Some(reg) = direct {
-                self.b.move_reg(Reg::new(top - 1 - i as i32), reg);
+                regs.push(reg);
             } else {
-                self.call_argument(arg)?;
-                self.b.store(Reg::new(top - 1 - i as i32));
+                g.call_argument(arg)?;
+                regs.push(g.stage_acc());
             }
         }
-        self.b.move_reg(Reg::new(top), recv);
-        let fb = self.b.new_feedback();
-        self.b.call(callee, RegList::new(args_base, argc + 1), fb);
+        Ok(regs)
+    }
+
+    /// Stage `arguments` into a contiguous reverse-order window with
+    /// argument `0` at `Reg::new(top)` and argument `i` at `Reg::new(top - i)`.
+    fn stage_window_args(
+        g: &mut TempScope<'_, Self>,
+        arguments: &[Argument<'_>],
+        top: i32,
+    ) -> Result<(), CompileError> {
+        let argc = arguments.len();
+        for (i, arg) in arguments.iter().enumerate() {
+            let direct = match arg.as_expression() {
+                Some(inner) if i + 1 == argc => g.simple_register(inner),
+                Some(inner) => g.stable_register(inner),
+                None => None,
+            };
+            let dst = Reg::new(top - i as i32);
+            if let Some(reg) = direct {
+                g.b.move_reg(dst, reg);
+            } else {
+                g.call_argument(arg)?;
+                g.b.store(dst);
+            }
+        }
         Ok(())
     }
 
-    fn emit_direct_eval_call(&mut self, c: &CallExpression<'_>) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
-        let argc = c.arguments.len();
+    /// Emit a call to `callee` with optional `recv` and `arguments`.
+    /// Uses `CallMethod0/1/2` / `CallFunction0/1/2` with stack storage for up
+    /// to 2 args, and stages 3+ args directly into a contiguous `Call` window.
+    fn emit_call_with_args(
+        g: &mut TempScope<'_, Self>,
+        callee: Reg,
+        recv: Option<Reg>,
+        arguments: &[Argument<'_>],
+    ) -> Result<(), CompileError> {
+        let fb = g.b.new_feedback();
+        let argc = arguments.len();
         if argc <= 2 {
-            self.expr(&c.callee)?;
-            let original = self.b.stage_acc(&temps);
-            let callee = temps.temp();
-            self.b.load(original);
-            self.b.store(callee);
-            let mut args = [Reg::new(0); 2];
-            for (i, arg) in c.arguments.iter().enumerate() {
+            let mut small = [callee; 2];
+            for (i, arg) in arguments.iter().enumerate() {
                 let direct = match arg.as_expression() {
-                    Some(inner) if i + 1 == argc => self.simple_register(inner),
-                    Some(inner) => self.stable_register(inner),
+                    Some(inner) if i + 1 == argc => g.simple_register(inner),
+                    Some(inner) => g.stable_register(inner),
                     None => None,
                 };
-                if let Some(reg) = direct {
-                    args[i] = reg;
-                } else {
-                    self.call_argument(arg)?;
-                    args[i] = self.b.stage_acc(&temps);
-                }
+                small[i] = match direct {
+                    Some(reg) => reg,
+                    None => {
+                        g.call_argument(arg)?;
+                        g.stage_acc()
+                    }
+                };
             }
-            let source = if argc == 0 {
-                self.b.load_undefined();
-                self.b.stage_acc(&temps)
-            } else {
-                args[0]
-            };
-            self.b.call_native_staged(
-                self.c.ids.resolve_direct_eval,
-                &[RtArg::Reg(callee), RtArg::Reg(source)],
-            );
-            self.b.store(callee);
-            let plain = self.b.new_label();
-            let end = self.b.new_label();
-            self.b.load(original);
-            self.b.equal_strict(callee);
-            self.b.jump_if_truthy(plain);
-            // the eval code's `this` is the caller's; a script root's
-            // ThisBinding is the global object
-            if self.fid == Fid(0) && !matches!(self.c.facts.mode, Mode::Eval | Mode::EvalStrict) {
-                let idx = self.b.constant(Constant::GlobalObject);
-                self.b.load_constant(idx);
-            } else if let Some(Special::This { owner, depth }) =
-                self.c.facts.special.get(&c.node_id.get())
-            {
-                // inside an arrow, `this` belongs to the enclosing function
-                self.emit_this_for(*owner, *depth);
-            } else {
-                self.emit_this_for(self.fid, 0);
+            match recv {
+                Some(r) => g.b.call_method_regs(callee, r, &small[..argc], fb),
+                None => g.b.call_function_regs(callee, &small[..argc], fb),
             }
-            let this = self.b.stage_acc(&temps);
-            let fb = self.b.new_feedback();
-            match argc {
-                0 => self.b.call_method0(callee, this, fb),
-                1 => self.b.call_method1(callee, this, args[0], fb),
-                _ => self.b.call_method2(callee, this, args[0], args[1], fb),
-            }
-            self.b.jump(end);
-            self.b.bind(plain);
-            let fb = self.b.new_feedback();
-            match argc {
-                0 => self.b.call_function0(callee, fb),
-                1 => self.b.call_function1(callee, args[0], fb),
-                _ => self.b.call_function2(callee, args[0], args[1], fb),
-            }
-            self.b.bind(end);
             return Ok(());
         }
-
-        self.expr(&c.callee)?;
-        let original = self.b.stage_acc(&temps);
-        let argc = argc as u32;
-        let args_base = temps.reserve(argc + 2);
-        let top = args_base.index() + argc as i32;
-        let callee = Reg::new(top + 1);
-        self.b.load(original);
-        self.b.store(callee);
-        self.b.load_undefined();
-        self.b.store(Reg::new(top));
-        for (i, arg) in c.arguments.iter().enumerate() {
-            let direct = match arg.as_expression() {
-                Some(inner) if i + 1 == argc as usize => self.simple_register(inner),
-                Some(inner) => self.stable_register(inner),
-                None => None,
-            };
-            if let Some(reg) = direct {
-                self.b.move_reg(Reg::new(top - 1 - i as i32), reg);
-            } else {
-                self.call_argument(arg)?;
-                self.b.store(Reg::new(top - 1 - i as i32));
+        let base = g.reserve(argc as u32 + 1);
+        let top = base.index() + argc as i32;
+        match recv {
+            Some(r) => g.b.move_reg(Reg::new(top), r),
+            None => {
+                g.b.load_undefined();
+                g.b.store(Reg::new(top));
             }
         }
-        self.b.load(Reg::new(top - 1));
-        let source = self.b.stage_acc(&temps);
-        self.b.call_native_staged(
-            self.c.ids.resolve_direct_eval,
-            &[RtArg::Reg(callee), RtArg::Reg(source)],
-        );
-        self.b.store(callee);
-        let plain = self.b.new_label();
-        self.b.load(original);
-        self.b.equal_strict(callee);
-        self.b.jump_if_truthy(plain);
-        self.emit_this_for(self.fid, 0);
-        let this = self.b.stage_acc(&temps);
-        self.b.load(this);
-        self.b.store(Reg::new(top));
-        self.b.bind(plain);
-        let fb = self.b.new_feedback();
-        self.b.call(callee, RegList::new(args_base, argc + 1), fb);
+        Self::stage_window_args(g, arguments, top - 1)?;
+        g.b.call(callee, RegList::new(base, argc as u32 + 1), fb);
+        Ok(())
+    }
+
+    /// A method call `recv.<method>(args...)`: `load_method` evaluates and
+    /// stages the receiver, loads the method into the accumulator, and
+    /// returns the receiver's register.
+    fn emit_method_call(
+        &mut self,
+        c: &CallExpression<'_>,
+        load_method: impl FnOnce(&mut TempScope<'_, Self>) -> Result<Reg, CompileError>,
+    ) -> Result<(), CompileError> {
+        let mut g = TempScope::new(self);
+        let recv = load_method(&mut g)?;
+        let callee = g.stage_acc();
+        Self::emit_call_with_args(&mut g, callee, Some(recv), &c.arguments)
+    }
+
+    fn emit_direct_eval_call(&mut self, c: &CallExpression<'_>) -> Result<(), CompileError> {
+        let mut g = TempScope::new(self);
+        g.expr(&c.callee)?;
+        let original = g.stage_acc();
+        let callee = g.temp();
+        g.b.move_reg(callee, original);
+        let args = Self::stage_call_args(&mut g, &c.arguments)?;
+        let source = if let Some(&first) = args.first() {
+            first
+        } else {
+            g.b.load_undefined();
+            g.stage_acc()
+        };
+        let resolve_id = g.c.ids.resolve_direct_eval;
+        g.b.call_native_staged(resolve_id, &[RtArg::Reg(callee), RtArg::Reg(source)]);
+        g.b.store(callee);
+        let plain = g.b.new_label();
+        let end = g.b.new_label();
+        g.b.load(original);
+        g.b.equal_strict(callee);
+        g.b.jump_if_truthy(&plain);
+        g.emit_caller_this(c.node_id.get());
+        let this = g.stage_acc();
+        let fb = g.b.new_feedback();
+        g.b.call_method_regs(callee, this, &args, fb);
+        g.b.jump(&end);
+        g.b.bind(plain);
+        let fb = g.b.new_feedback();
+        g.b.call_function_regs(callee, &args, fb);
+        g.b.bind(end);
         Ok(())
     }
 
@@ -3445,7 +3350,6 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         {
             return self.emit_direct_eval_call(c);
         }
-        let temps = self.b.temp_scope();
         // super.m(...): the method comes from the home-object chain and
         // runs with the current `this`
         if let Some(m) = MemberRef::of(&c.callee)
@@ -3460,12 +3364,12 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         // list (evaluation order: receiver, property get, then arguments)
         if let Expression::StaticMemberExpression(s) = &c.callee {
             let name_idx = self.b.name(s.property.name.as_bytes());
-            return self.emit_method_call(c, |g, temps| {
+            return self.emit_method_call(c, |g| {
                 let recv = match g.stable_register(&s.object) {
                     Some(r) => r,
                     None => {
                         g.expr(&s.object)?;
-                        g.b.stage_acc(temps)
+                        g.stage_acc()
                     }
                 };
                 let feedback = g.b.new_feedback();
@@ -3474,12 +3378,12 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             });
         }
         if let Expression::ComputedMemberExpression(cm) = &c.callee {
-            return self.emit_method_call(c, |g, temps| {
+            return self.emit_method_call(c, |g| {
                 let recv = match g.stable_register(&cm.object) {
                     Some(r) => r,
                     None => {
                         g.expr(&cm.object)?;
-                        g.b.stage_acc(temps)
+                        g.stage_acc()
                     }
                 };
                 g.expr(&cm.expression)?;
@@ -3491,69 +3395,11 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         if let Expression::PrivateFieldExpression(p) = &c.callee {
             return self.err(p.span, "calling a private method");
         }
-        // plain call: receiver = undefined (slot 0), callee evaluated
-        // first, then arguments
-        let argc = c.arguments.len();
-        if argc <= 2 {
-            self.expr(&c.callee)?;
-            let callee = self.b.stage_acc(&temps);
-            let mut args = [Reg::new(0); 2];
-            for (i, arg) in c.arguments.iter().enumerate() {
-                // see `emit_method_call`: read a plain local/parameter
-                // argument in place rather than copying through the
-                // accumulator.
-                let direct = match arg.as_expression() {
-                    Some(inner) if i + 1 == argc => self.simple_register(inner),
-                    Some(inner) => self.stable_register(inner),
-                    None => None,
-                };
-                if let Some(reg) = direct {
-                    args[i] = reg;
-                } else {
-                    self.call_argument(arg)?;
-                    args[i] = self.b.stage_acc(&temps);
-                }
-            }
-            match argc {
-                0 => {
-                    let fb = self.b.new_feedback();
-                    self.b.call_function0(callee, fb)
-                }
-                1 => {
-                    let fb = self.b.new_feedback();
-                    self.b.call_function1(callee, args[0], fb)
-                }
-                _ => {
-                    let fb = self.b.new_feedback();
-                    self.b.call_function2(callee, args[0], args[1], fb)
-                }
-            }
-            return Ok(());
-        }
-        let argc = argc as u32;
-        self.expr(&c.callee)?;
-        let args_base = temps.reserve(argc + 2);
-        let top = args_base.index() + argc as i32;
-        let callee = Reg::new(top + 1);
-        self.b.store(callee);
-        self.b.load_undefined();
-        self.b.store(Reg::new(top));
-        for (i, arg) in c.arguments.iter().enumerate() {
-            let direct = match arg.as_expression() {
-                Some(inner) if i + 1 == argc as usize => self.simple_register(inner),
-                Some(inner) => self.stable_register(inner),
-                None => None,
-            };
-            if let Some(reg) = direct {
-                self.b.move_reg(Reg::new(top - 1 - i as i32), reg);
-            } else {
-                self.call_argument(arg)?;
-                self.b.store(Reg::new(top - 1 - i as i32));
-            }
-        }
-        let fb = self.b.new_feedback();
-        self.b.call(callee, RegList::new(args_base, argc + 1), fb);
-        Ok(())
+        // plain call: receiver = undefined, callee evaluated first, then args
+        let mut g = TempScope::new(self);
+        g.expr(&c.callee)?;
+        let callee = g.stage_acc();
+        Self::emit_call_with_args(&mut g, callee, None, &c.arguments)
     }
 
     fn emit_super_method_call(
@@ -3561,69 +3407,58 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         c: &CallExpression<'_>,
         m: MemberRef<'_>,
     ) -> Result<(), CompileError> {
-        self.emit_method_call(c, |g, temps| {
-            let Some(store) = g.prepare_super_parts(m, temps)? else {
+        self.emit_method_call(c, |g| {
+            let Some(Special::Super {
+                home,
+                depth,
+                this_owner,
+                this_depth,
+            }) = g.c.facts.special.get(&m.node_id()).copied()
+            else {
                 return Err(CompileError::new(c.span, "super method call"));
             };
-            g.emit_property_load_of(&store);
-            let recv = match &store {
-                StoreTarget::SuperNamed { recv, .. } => *recv,
-                StoreTarget::SuperKeyed { recv, .. } => *recv,
-                _ => unreachable!("super store parts"),
-            };
-            // the home/key parts above the receiver are dead once the
-            // method is loaded; dropping the store's scope leaves the
-            // receiver as the top temp so the call window stays contiguous.
-            drop(store);
+            g.emit_this_for(this_owner, this_depth);
+            let recv = g.stage_acc();
+            {
+                // home/key parts are dead once the method is loaded; dropping
+                // `parts` leaves `recv` as the top temp for the call window.
+                let mut parts = g.temp_scope();
+                let store = Self::prepare_super_home_and_key(&mut parts, m, recv, home, depth)?;
+                parts.emit_property_load_of(&store);
+            }
             Ok(recv)
         })
     }
 
     fn emit_new(&mut self, n: &NewExpression<'_>) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
+        let mut g = TempScope::new(self);
         let argc = n.arguments.len() as u32;
-        self.expr(&n.callee)?;
+        g.expr(&n.callee)?;
         // window [args...] with argument 0 at the top slot, callee above
-        let args_base = temps.reserve(argc + 1);
+        let args_base = g.reserve(argc + 1);
         let top = args_base.index() + argc as i32 - 1;
         let callee = Reg::new(top + 1);
-        self.b.store(callee);
-        for (i, arg) in n.arguments.iter().enumerate() {
-            // like the call paths: a plain local/parameter is already in a
-            // register, so move it directly instead of routing through the
-            // accumulator; earlier arguments must survive sibling
-            // evaluation (`stable_register`), the last needs no stability.
-            let direct = match arg.as_expression() {
-                Some(inner) if i + 1 == argc as usize => self.simple_register(inner),
-                Some(inner) => self.stable_register(inner),
-                None => None,
-            };
-            if let Some(reg) = direct {
-                self.b.move_reg(Reg::new(top - i as i32), reg);
-            } else {
-                self.call_argument(arg)?;
-                self.b.store(Reg::new(top - i as i32));
-            }
-        }
-        self.b.construct(callee, RegList::new(args_base, argc));
+        g.b.store(callee);
+        Self::stage_window_args(&mut g, &n.arguments, top)?;
+        g.b.construct(callee, RegList::new(args_base, argc));
         Ok(())
     }
 
     /// `super(...)`: construct the superclass with the constructor's
     /// new.target and initialize `this` with the result (ES 15.4.3).
     fn emit_super_call(&mut self, c: &CallExpression<'_>) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
+        let mut g = TempScope::new(self);
         let argc = c.arguments.len() as u32;
-        let (owner, owner_depth) = match self.c.facts.special.get(&c.node_id.get()) {
+        let (owner, owner_depth) = match g.c.facts.special.get(&c.node_id.get()) {
             Some(Special::SuperCall { owner, depth }) => (*owner, *depth),
-            _ => (self.fid, 0),
+            _ => (g.fid, 0),
         };
-        let direct = owner == self.fid;
+        let direct = owner == g.fid;
         let this_slot = if direct {
-            self.c.layouts[self.fid.0 as usize].this_slot
+            g.c.layouts[g.fid.0 as usize].this_slot
         } else {
             Some(
-                self.c.layouts[owner.0 as usize]
+                g.c.layouts[owner.0 as usize]
                     .this_slot
                     .expect("delegated super() forces the this slot"),
             )
@@ -3632,31 +3467,19 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         // reserve arguments + result (+ closure/new.target registers for
         // the delegated variant) so nested temps land above
         let reserved = argc + 1 + u32::from(!direct) * 2;
-        let arg_base = temps.reserve(reserved);
+        let arg_base = g.reserve(reserved);
         // the delegated window is (args..., closure, new_target): args
         // ride the top, closure/new.target the two bottom slots
         let arg_top = arg_base.index() + argc as i32 + i32::from(!direct) * 2 - 1;
-        for (i, arg) in c.arguments.iter().enumerate() {
-            let direct_reg = match arg.as_expression() {
-                Some(inner) if i + 1 == argc as usize => self.simple_register(inner),
-                Some(inner) => self.stable_register(inner),
-                None => None,
-            };
-            if let Some(reg) = direct_reg {
-                self.b.move_reg(Reg::new(arg_top - i as i32), reg);
-            } else {
-                self.call_argument(arg)?;
-                self.b.store(Reg::new(arg_top - i as i32));
-            }
-        }
+        Self::stage_window_args(&mut g, &c.arguments, arg_top)?;
         if direct {
-            self.b
-                .call_native(self.c.ids.construct_super, RegList::new(arg_base, argc));
+            let id = g.c.ids.construct_super;
+            g.b.call_native(id, RegList::new(arg_base, argc));
         } else {
             // .this_function and .new.target of the owning constructor
             // (runtime ABI: (args..., closure, new_target))
             let (this_function_slot, new_target_slot) = {
-                let l = &self.c.layouts[owner.0 as usize];
+                let l = &g.c.layouts[owner.0 as usize];
                 (
                     l.this_function_slot
                         .expect("delegated super() forces the closure slot"),
@@ -3666,72 +3489,49 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             };
             let new_target_reg = arg_base;
             let closure_reg = Reg::new(arg_base.index() + 1);
-            self.b.load_context_slot(this_function_slot, owner_depth);
-            self.b.store(closure_reg);
-            self.b.load_context_slot(new_target_slot, owner_depth);
-            self.b.store(new_target_reg);
-            self.b.call_native(
-                self.c.ids.construct_super_via,
-                RegList::new(arg_base, argc + 2),
-            );
+            g.b.load_context_slot(this_function_slot, owner_depth);
+            g.b.store(closure_reg);
+            g.b.load_context_slot(new_target_slot, owner_depth);
+            g.b.store(new_target_reg);
+            let id = g.c.ids.construct_super_via;
+            g.b.call_native(id, RegList::new(arg_base, argc + 2));
         }
         // the constructed instance lands above the (contiguous) runtime
         // argument window
         let result = Reg::new(arg_base.index() + argc as i32 + i32::from(!direct) * 2);
-        self.b.store(result);
+        g.b.store(result);
         // InitializeThisBinding: this must still be uninitialized
-        let super_once_check = |g: &mut Self| {
-            let t = g.b.stage_acc(&temps);
-            g.b.call_native(
-                g.c.ids.throw_super_already_called_if_not_hole,
-                RegList::new(t, 1),
-            );
-        };
+        let once_id = g.c.ids.throw_super_already_called_if_not_hole;
         match this_slot {
             Some(slot) => {
-                let depth = if direct { 0 } else { owner_depth };
-                self.b.load_context_slot(slot, depth);
-                super_once_check(self);
-                self.b.load(result);
-                self.b.store_context_slot(slot, depth);
+                g.b.load_context_slot(slot, owner_depth);
+                g.b.call_native_staged(once_id, &[RtArg::Acc]);
+                g.b.load(result);
+                g.b.store_context_slot(slot, owner_depth);
                 if direct {
                     // mirror the bound `this` into the frame register: the
                     // interpreter's [[Construct]] return fixup reads it
-                    let this = self.b.this_reg();
-                    self.b.load(result);
-                    self.b.store(this);
+                    let this = g.b.this_reg();
+                    g.b.load(result);
+                    g.b.store(this);
                 }
             }
             None => {
-                let this = self.b.this_reg();
-                self.b.load(this);
-                super_once_check(self);
-                self.b.load(result);
-                self.b.store(this);
+                let this = g.b.this_reg();
+                g.b.load(this);
+                g.b.call_native_staged(once_id, &[RtArg::Acc]);
+                g.b.load(result);
+                g.b.store(this);
             }
         }
         // InitializeInstanceElements (ES 7.3.33): the derived
         // constructor's own fields are defined on the freshly bound
         // instance (for arrow-delegated super(), the owner is the ctor)
-        let field_owner = if direct { self.fid } else { owner };
-        if self.fn_has_instance_fields(field_owner) {
-            // (ctor, instance): ctor rides the top slot
-            self.b.load(result);
-            let instance = self.b.stage_acc(&temps);
-            let ctor = temps.temp();
-            if direct {
-                self.b.load_current_closure();
-            } else {
-                let slot = self.c.layouts[owner.0 as usize]
-                    .this_function_slot
-                    .expect("delegated super() forces the closure slot");
-                self.b.load_context_slot(slot, owner_depth);
-            }
-            self.b.store(ctor);
-            self.b
-                .call_native(self.c.ids.init_instance_fields, RegList::new(instance, 2));
+        let field_owner = if direct { g.fid } else { owner };
+        if g.fn_has_instance_fields(field_owner) {
+            g.emit_init_instance_fields(result, (!direct).then_some((owner, owner_depth)));
         }
-        self.b.load(result);
+        g.b.load(result);
         Ok(())
     }
 
@@ -3741,352 +3541,333 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
     /// per-member emission. Leaves the class constructor in the
     /// accumulator.
     fn emit_class(&mut self, idx: ClassIdx) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
-        let slot_count = self.c.facts.classes[idx.0 as usize].slot_count;
-        let ctor = self.c.facts.classes[idx.0 as usize].ctor;
-        let uses_super = self.c.facts.classes[idx.0 as usize].uses_super;
-        let name_slot = self.c.facts.classes[idx.0 as usize].name_slot;
-        let is_decl = self.c.facts.classes[idx.0 as usize].is_decl;
-        let superclass = self.c.facts.classes[idx.0 as usize].superclass;
-        let has_instance_fields = self.c.facts.classes[idx.0 as usize].has_instance_fields;
-        let member_count = self.c.facts.classes[idx.0 as usize].members.len();
-        let decl_symbol = self.c.facts.classes[idx.0 as usize].decl_symbol.clone();
+        if let Some((span, feature)) = self.c.facts.classes[idx.0 as usize].unsupported_element {
+            return self.err(span, feature);
+        }
+        let mut g = TempScope::new(self);
+        let slot_count = g.c.facts.classes[idx.0 as usize].slot_count;
+        let ctor = g.c.facts.classes[idx.0 as usize].ctor;
+        let uses_super = g.c.facts.classes[idx.0 as usize].uses_super;
+        let name_slot = g.c.facts.classes[idx.0 as usize].name_slot;
+        let is_decl = g.c.facts.classes[idx.0 as usize].is_decl;
+        let superclass = g.c.facts.classes[idx.0 as usize].superclass;
+        let has_instance_fields = g.c.facts.classes[idx.0 as usize].has_instance_fields;
+        let member_count = g.c.facts.classes[idx.0 as usize].members.len();
+        let decl_symbol = g.c.facts.classes[idx.0 as usize].decl_symbol.clone();
 
         // class inner context: the name binding (TDZ until the class value
         // exists) and the super home objects; captured by member closures.
         // Pushed before the superclass evaluation (ES 15.7.14 step 8).
-        let ctx_guard = if slot_count > 0 {
-            self.b.create_block_context(slot_count);
-            let save = temps.temp();
-            Some(self.context_scope(save, ContextHost::Class(idx)))
-        } else {
-            None
-        };
+        let emit_body = |g: &mut TempScope<'_, Self>| -> Result<Reg, CompileError> {
+            // private names: one fresh Symbol per private name per class
+            // evaluation, stored into the class context before any element
+            // evaluates (methods and initializers reference them by slot)
+            let privates = g.c.facts.classes[idx.0 as usize].privates.clone();
+            let private_slots = g.c.facts.classes[idx.0 as usize].private_slots.clone();
+            for (name, slot) in privates.iter().zip(&private_slots) {
+                let desc = g.b.name(name.as_bytes());
+                let id = g.c.ids.create_private_name;
+                g.b.call_native_staged(id, &[RtArg::Const(desc)]);
+                g.b.store_context_slot(*slot, 0);
+            }
 
-        // private names: one fresh Symbol per private name per class
-        // evaluation, stored into the class context before any element
-        // evaluates (methods and initializers reference them by slot)
-        let privates = self.c.facts.classes[idx.0 as usize].privates.clone();
-        let private_slots = self.c.facts.classes[idx.0 as usize].private_slots.clone();
-        for (name, slot) in privates.iter().zip(&private_slots) {
-            let private_temps = self.b.temp_scope();
-            let desc = self.b.name(name.as_bytes());
-            self.b.load_constant(desc);
-            let desc_reg = self.b.stage_acc(&private_temps);
-            self.b
-                .call_native(self.c.ids.create_private_name, RegList::new(desc_reg, 1));
-            self.b.store_context_slot(*slot, 0);
-        }
-
-        // superclass: must be null or a constructor
-        let sup = if let Some(sup) = superclass {
-            self.expr(sup)?;
-            let sup = self.b.stage_acc(&temps);
-            self.b.call_native_staged(
-                self.c.ids.throw_if_not_constructor_or_null,
-                &[RtArg::Reg(sup)],
-            );
-            Some(sup)
-        } else {
-            None
-        };
-
-        // prototype/constructor parents; defaults are the no-extends case
-        let obj_proto = self.b.constant(Constant::ObjectPrototype);
-        self.b.load_constant(obj_proto);
-        let pp = self.b.stage_acc(&temps);
-        let fn_proto = self.b.constant(Constant::FunctionPrototype);
-        self.b.load_constant(fn_proto);
-        let cp = self.b.stage_acc(&temps);
-        if let Some(sup) = sup {
-            // null superclass → null-proto prototype; ctor parent stays
-            // %Function.prototype% (objects are always truthy, so the
-            // falsy test identifies null)
-            self.b.load(sup);
-            let null_extends = self.b.new_label();
-            self.b.jump_if_falsy(null_extends);
-            // protoParent = Get(superCtor, "prototype") (full [[Get]])
-            let proto_name = self.b.name(b"prototype");
-            let feedback = self.b.new_feedback();
-            self.b.load_named_property(sup, proto_name, feedback);
-            self.b.store(pp);
-            self.b
-                .call_native_staged(self.c.ids.throw_if_not_object_or_null, &[RtArg::Reg(pp)]);
-            self.b.load(sup);
-            self.b.store(cp);
-            let done = self.b.new_label();
-            self.b.jump(done);
-            self.b.bind(null_extends);
-            self.b.load_null();
-            self.b.store(pp);
-            self.b.bind(done);
-        }
-
-        // prototype: a fresh ordinary object with protoParent
-        self.b.create_empty_object_literal();
-        let proto = self.b.stage_acc(&temps);
-        self.b.call_native_staged(
-            self.c.ids.set_prototype,
-            &[RtArg::Reg(proto), RtArg::Reg(pp)],
-        );
-
-        // constructor closure
-        let ctor_idx = self.b.constant(Constant::Callable(FunctionId(ctor.0)));
-        self.b.create_closure(ctor_idx);
-        let ctor = self.b.stage_acc(&temps);
-
-        // wiring before member installation (ES 15.7.14 steps 17–18
-        // precede the element loop): computed `['constructor']` members
-        // overwrite proto.constructor, computed static `['prototype']`
-        // defines fail against the non-configurable ctor.prototype
-        // proto.constructor → the class {w+, e−, c+}
-        let ctor_name = self.b.name(b"constructor");
-        let define_fb = self.b.new_feedback();
-        self.b.load(ctor);
-        self.b.define_named_own_property(
-            proto,
-            ctor_name,
-            PropertyFlags::DontEnum.bits(),
-            define_fb,
-        );
-        // ctor.prototype → the prototype {w+, e−, c−}
-        let proto_name = self.b.name(b"prototype");
-        let define_fb = self.b.new_feedback();
-        self.b.load(proto);
-        self.b.define_named_own_property(
-            ctor,
-            proto_name,
-            PropertyFlags::DontEnum.bits() | PropertyFlags::DontDelete.bits(),
-            define_fb,
-        );
-        // the class itself inherits from the superclass constructor
-        self.b.call_native_staged(
-            self.c.ids.set_prototype,
-            &[RtArg::Reg(ctor), RtArg::Reg(cp)],
-        );
-
-        // instance field list: a JS array [key0, init0, key1, init1, ...]
-        // attached to the constructor (its hidden fields slot)
-        let fields_arr = if has_instance_fields {
-            self.b.create_empty_array_literal();
-            Some(self.b.stage_acc(&temps))
-        } else {
-            None
-        };
-        let mut field_index = 0u32;
-        // static field keys (evaluated in element order) stay live until
-        // the deferred initializer calls after the class is complete
-        // (closure register, key register, constant-key name index)
-        let mut static_fields: Vec<(Reg, Option<Reg>, Option<ConstIdx>)> = Vec::new();
-
-        // members in declaration order; the constructor is already installed
-        for mi in 0..member_count {
-            let (kind, is_static, computed, fid, key) = {
-                let m = &self.c.facts.classes[idx.0 as usize].members[mi];
-                (m.kind, m.is_static, m.computed, m.fid, m.key)
-            };
-            // Static field keys/closures must outlive the member loop (they
-            // run after the class is complete), so they use the outer scope.
-            // Everything else is local to this member.
-            let member_temps = if kind == MemberKind::Field && is_static {
-                None
+            // superclass: must be null or a constructor
+            let sup = if let Some(sup) = superclass {
+                g.expr(sup)?;
+                let sup = g.stage_acc();
+                let id = g.c.ids.throw_if_not_constructor_or_null;
+                g.b.call_native_staged(id, &[RtArg::Reg(sup)]);
+                Some(sup)
             } else {
-                Some(self.b.temp_scope())
+                None
             };
-            if kind == MemberKind::Field {
-                let key_temps = if is_static {
-                    &temps
-                } else {
-                    member_temps
-                        .as_ref()
-                        .expect("instance fields own member temps")
+
+            // prototype/constructor parents; defaults are the no-extends case
+            let obj_proto = g.b.constant(Constant::ObjectPrototype);
+            g.b.load_constant(obj_proto);
+            let pp = g.stage_acc();
+            let fn_proto = g.b.constant(Constant::FunctionPrototype);
+            g.b.load_constant(fn_proto);
+            let cp = g.stage_acc();
+            if let Some(sup) = sup {
+                // null superclass -> null-proto prototype; ctor parent stays
+                // %Function.prototype% (objects are always truthy, so the
+                // falsy test identifies null)
+                g.b.load(sup);
+                let null_extends = g.b.new_label();
+                g.b.jump_if_falsy(&null_extends);
+                // protoParent = Get(superCtor, "prototype") (full [[Get]])
+                let proto_name = g.b.name(b"prototype");
+                let feedback = g.b.new_feedback();
+                g.b.load_named_property(sup, proto_name, feedback);
+                g.b.store(pp);
+                let id = g.c.ids.throw_if_not_object_or_null;
+                g.b.call_native_staged(id, &[RtArg::Reg(pp)]);
+                g.b.load(sup);
+                g.b.store(cp);
+                let done = g.b.new_label();
+                g.b.jump(&done);
+                g.b.bind(null_extends);
+                g.b.load_null();
+                g.b.store(pp);
+                g.b.bind(done);
+            }
+
+            // prototype: a fresh ordinary object with protoParent
+            g.b.create_empty_object_literal();
+            let proto = g.stage_acc();
+            let set_proto_id = g.c.ids.set_prototype;
+            g.b.call_native_staged(set_proto_id, &[RtArg::Reg(proto), RtArg::Reg(pp)]);
+
+            // constructor closure
+            let ctor_idx = g.b.constant(Constant::Callable(FunctionId(ctor.0)));
+            g.b.create_closure(ctor_idx);
+            let ctor = g.stage_acc();
+
+            // wiring before member installation (ES 15.7.14 steps 17-18
+            // precede the element loop): computed `['constructor']` members
+            // overwrite proto.constructor, computed static `['prototype']`
+            // defines fail against the non-configurable ctor.prototype
+            // proto.constructor -> the class {w+, e-, c+}
+            let ctor_name = g.b.name(b"constructor");
+            let define_fb = g.b.new_feedback();
+            g.b.load(ctor);
+            g.b.define_named_own_property(
+                proto,
+                ctor_name,
+                PropertyFlags::DontEnum.bits(),
+                define_fb,
+            );
+            // ctor.prototype -> the prototype {w+, e-, c-}
+            let proto_name = g.b.name(b"prototype");
+            let define_fb = g.b.new_feedback();
+            g.b.load(proto);
+            g.b.define_named_own_property(
+                ctor,
+                proto_name,
+                PropertyFlags::DontEnum.bits() | PropertyFlags::DontDelete.bits(),
+                define_fb,
+            );
+            // the class itself inherits from the superclass constructor
+            g.b.call_native_staged(set_proto_id, &[RtArg::Reg(ctor), RtArg::Reg(cp)]);
+
+            // instance field list: a JS array [key0, init0, key1, init1, ...]
+            // attached to the constructor (its hidden fields slot)
+            let fields_arr = if has_instance_fields {
+                g.b.create_empty_array_literal();
+                Some(g.stage_acc())
+            } else {
+                None
+            };
+            let mut field_index = 0u32;
+            // static field keys (evaluated in element order) stay live until
+            // the deferred initializer calls after the class is complete
+            // (closure register, key register, constant-key name index)
+            let mut static_fields: Vec<(Reg, Option<Reg>, Option<ConstIdx>)> = Vec::new();
+
+            // members in declaration order; the constructor is already installed
+            for mi in 0..member_count {
+                let (kind, is_static, computed, fid, key) = {
+                    let m = &g.c.facts.classes[idx.0 as usize].members[mi];
+                    (m.kind, m.is_static, m.computed, m.fid, m.key)
                 };
-                // field key: evaluated in element order (ES 15.7.14 step 27)
-                let key_reg = if matches!(key, PropertyKey::PrivateIdentifier(_)) {
-                    if let PropertyKey::PrivateIdentifier(p) = key {
-                        self.emit_private_key_load(p.node_id.get(), p.span)?;
-                    }
-                    Some(self.b.stage_acc(key_temps))
-                } else {
-                    self.stage_key(key, computed, key_temps)?
-                };
-                let fn_idx = self.b.constant(Constant::Callable(FunctionId(fid.0)));
-                self.b.create_closure(fn_idx);
-                if is_static {
-                    let closure = self.b.stage_acc(&temps);
+                // Static field keys/closures must outlive the member loop (they
+                // run after the class is complete), so they use the outer scope.
+                // Everything else is local to this member.
+                if kind == MemberKind::Field && is_static {
+                    // field key: evaluated in element order (ES 15.7.14 step 27)
+                    let key_reg = if matches!(key, PropertyKey::PrivateIdentifier(_)) {
+                        if let PropertyKey::PrivateIdentifier(p) = key {
+                            g.emit_private_key_load(p.node_id.get(), p.span)?;
+                        }
+                        Some(g.stage_acc())
+                    } else {
+                        Self::stage_key(g, key, computed)?
+                    };
+                    let fn_idx = g.b.constant(Constant::Callable(FunctionId(fid.0)));
+                    g.b.create_closure(fn_idx);
+                    let closure = g.stage_acc();
                     let name_idx = match key_reg {
                         Some(_) => None,
-                        None => Some(self.name_constant(key)?),
+                        None => Some(g.name_constant(key)?),
                     };
                     static_fields.push((closure, key_reg, name_idx));
-                } else {
-                    let member_temps = member_temps
-                        .as_ref()
-                        .expect("instance fields own member temps");
+                    continue;
+                }
+                let mut mg = g.temp_scope();
+                if kind == MemberKind::Field {
+                    // field key: evaluated in element order (ES 15.7.14 step 27)
+                    let key_reg = if matches!(key, PropertyKey::PrivateIdentifier(_)) {
+                        if let PropertyKey::PrivateIdentifier(p) = key {
+                            mg.emit_private_key_load(p.node_id.get(), p.span)?;
+                        }
+                        Some(mg.stage_acc())
+                    } else {
+                        Self::stage_key(&mut mg, key, computed)?
+                    };
+                    let fn_idx = mg.b.constant(Constant::Callable(FunctionId(fid.0)));
+                    mg.b.create_closure(fn_idx);
                     // append [key, initializer] to the instance field list
                     let arr = fields_arr.expect("instance fields allocate the list");
-                    let closure = self.b.stage_acc(member_temps);
-                    self.b.load_smi(field_index as i32);
-                    let i = self.b.stage_acc(member_temps);
+                    let closure = mg.stage_acc();
+                    mg.b.load_smi(field_index as i32);
+                    let i = mg.stage_acc();
                     match key_reg {
                         Some(k) => {
-                            self.b.load(k);
-                            let feedback = self.b.new_feedback();
-                            self.b.store_keyed_property_no_shadow(arr, i, feedback);
+                            mg.b.load(k);
+                            let feedback = mg.b.new_feedback();
+                            mg.b.store_keyed_property_no_shadow(arr, i, feedback);
                         }
                         None => {
-                            let name_idx = self.name_constant(key)?;
-                            self.b.load_constant(name_idx);
-                            let feedback = self.b.new_feedback();
-                            self.b.store_keyed_property_no_shadow(arr, i, feedback);
+                            let name_idx = mg.name_constant(key)?;
+                            mg.b.load_constant(name_idx);
+                            let feedback = mg.b.new_feedback();
+                            mg.b.store_keyed_property_no_shadow(arr, i, feedback);
                         }
                     }
                     // initializer at the next slot
-                    self.b.load_smi(field_index as i32 + 1);
-                    self.b.store(i);
-                    self.b.load(closure);
-                    let feedback = self.b.new_feedback();
-                    self.b.store_keyed_property_no_shadow(arr, i, feedback);
+                    mg.b.load_smi(field_index as i32 + 1);
+                    mg.b.store(i);
+                    mg.b.load(closure);
+                    let feedback = mg.b.new_feedback();
+                    mg.b.store_keyed_property_no_shadow(arr, i, feedback);
                     field_index += 2;
+                    continue;
                 }
-                continue;
-            }
-            let target = if is_static { ctor } else { proto };
-            let member_temps = member_temps
-                .as_ref()
-                .expect("non-static-field members own member temps");
-            // non-computed keys are strings or numbers; numbers go through
-            // the keyed define with the literal loaded into a register
-            let key_reg = self.stage_key(key, computed, member_temps)?;
-            let fn_idx = self.b.constant(Constant::Callable(FunctionId(fid.0)));
-            self.b.create_closure(fn_idx);
-            // computed keys name the member after their ToPropertyKey value
-            if let Some(k) = key_reg {
-                let prefix = match kind {
-                    MemberKind::Get => 1,
-                    MemberKind::Set => 2,
-                    _ => 0,
-                };
-                self.emit_set_name_by_reg(k, prefix);
-            }
-            let name_idx = match key_reg {
-                Some(_) => None,
-                None => Some(self.name_constant(key)?),
-            };
-            match kind {
-                MemberKind::Method => {
-                    // {w+, e−, c+}: define the closure as an own property
-                    let define_fb = self.b.new_feedback();
-                    match key_reg {
-                        Some(k) => self.b.define_keyed_own_property(
-                            target,
-                            k,
-                            PropertyFlags::DontEnum.bits(),
-                            define_fb,
-                        ),
-                        None => self.b.define_named_own_property(
-                            target,
-                            name_idx.unwrap(),
-                            PropertyFlags::DontEnum.bits(),
-                            define_fb,
-                        ),
-                    }
-                }
-                MemberKind::Get | MemberKind::Set => {
-                    // one accessor half; merges with an existing pair:
-                    // runtime(target, key, closure = acc, flags)
-                    let mut flags = PropertyFlags::DontEnum.bits();
-                    if kind == MemberKind::Get {
-                        flags |= 1;
-                    }
-                    let key = match key_reg {
-                        Some(k) => RtArg::Reg(k),
-                        None => RtArg::Const(name_idx.unwrap()),
+                let target = if is_static { ctor } else { proto };
+                // non-computed keys are strings or numbers; numbers go through
+                // the keyed define with the literal loaded into a register
+                let key_reg = Self::stage_key(&mut mg, key, computed)?;
+                let fn_idx = mg.b.constant(Constant::Callable(FunctionId(fid.0)));
+                mg.b.create_closure(fn_idx);
+                // computed keys name the member after their ToPropertyKey value
+                if let Some(k) = key_reg {
+                    let prefix = match kind {
+                        MemberKind::Get => 1,
+                        MemberKind::Set => 2,
+                        _ => 0,
                     };
-                    self.b.call_native_staged(
-                        self.c.ids.install_accessor,
-                        &[RtArg::Reg(target), key, RtArg::Acc, RtArg::Smi(flags)],
-                    );
+                    mg.emit_set_name_by_reg(k, prefix);
                 }
-                MemberKind::Field => unreachable!("fields handled above"),
+                let name_idx = match key_reg {
+                    Some(_) => None,
+                    None => Some(mg.name_constant(key)?),
+                };
+                match kind {
+                    MemberKind::Method => {
+                        // {w+, e-, c+}: define the closure as an own property
+                        let define_fb = mg.b.new_feedback();
+                        match key_reg {
+                            Some(k) => mg.b.define_keyed_own_property(
+                                target,
+                                k,
+                                PropertyFlags::DontEnum.bits(),
+                                define_fb,
+                            ),
+                            None => mg.b.define_named_own_property(
+                                target,
+                                name_idx.unwrap(),
+                                PropertyFlags::DontEnum.bits(),
+                                define_fb,
+                            ),
+                        }
+                    }
+                    MemberKind::Get | MemberKind::Set => {
+                        // one accessor half; merges with an existing pair:
+                        // runtime(target, key, closure = acc, flags)
+                        let mut flags = PropertyFlags::DontEnum.bits();
+                        if kind == MemberKind::Get {
+                            flags |= 1;
+                        }
+                        let key = match key_reg {
+                            Some(k) => RtArg::Reg(k),
+                            None => RtArg::Const(name_idx.unwrap()),
+                        };
+                        let id = mg.c.ids.install_accessor;
+                        mg.b.call_native_staged(
+                            id,
+                            &[RtArg::Reg(target), key, RtArg::Acc, RtArg::Smi(flags)],
+                        );
+                    }
+                    MemberKind::Field => unreachable!("fields handled above"),
+                }
             }
-        }
 
-        // home objects and the inner class-name binding
-        if uses_super {
-            let (home_slot, static_home_slot) = {
-                let c = &self.c.facts.classes[idx.0 as usize];
-                (c.home_slot.unwrap(), c.static_home_slot.unwrap())
-            };
-            // the class context is pushed here: zero hops
-            self.b.load(proto);
-            self.b.store_context_slot(home_slot, 0);
-            self.b.load(ctor);
-            self.b.store_context_slot(static_home_slot, 0);
-        }
-        if let Some(slot) = name_slot {
-            self.b.load(ctor);
-            self.b.store_context_slot(slot, 0);
-        }
+            // home objects and the inner class-name binding
+            if uses_super {
+                let (home_slot, static_home_slot) = {
+                    let c = &g.c.facts.classes[idx.0 as usize];
+                    (c.home_slot.unwrap(), c.static_home_slot.unwrap())
+                };
+                // the class context is pushed here: zero hops
+                g.b.load(proto);
+                g.b.store_context_slot(home_slot, 0);
+                g.b.load(ctor);
+                g.b.store_context_slot(static_home_slot, 0);
+            }
+            if let Some(slot) = name_slot {
+                g.b.load(ctor);
+                g.b.store_context_slot(slot, 0);
+            }
 
-        // static fields: each initializer runs with the constructor as
-        // `this` and its result is [[DefineOwnProperty]]'d on it, in
-        // declaration order (ES 15.7.14 step 33)
-        for (closure, key_reg, name_idx) in &static_fields {
-            self.b.load(*closure);
-            let fb = self.b.new_feedback();
-            self.b.call(*closure, RegList::new(ctor, 1), fb);
-            // define the field value as an own property on the constructor
-            let define_fb = self.b.new_feedback();
-            match (key_reg, name_idx) {
-                (Some(k), _) => self.b.define_keyed_own_property(ctor, *k, 0, define_fb),
-                (None, Some(name_idx)) => self
-                    .b
-                    .define_named_own_property(ctor, *name_idx, 0, define_fb),
-                (None, None) => unreachable!("static field keys are reg or const"),
-            };
-        }
-        // attach the instance field list to the constructor
-        if let Some(arr) = fields_arr {
-            // (ctor, fields): ctor rides the top slot
-            self.b.load(arr);
-            let arr_reg = self.b.stage_acc(&temps);
-            let ctor_reg = temps.temp();
-            self.b.load(ctor);
-            self.b.store(ctor_reg);
-            self.b
-                .call_native(self.c.ids.set_class_fields, RegList::new(arr_reg, 2));
-        }
-
-        // pop the class context; member closures already captured it
-        self.pop_context(ctx_guard);
+            // static fields: each initializer runs with the constructor as
+            // `this` and its result is [[DefineOwnProperty]]'d on it, in
+            // declaration order (ES 15.7.14 step 33)
+            for (closure, key_reg, name_idx) in &static_fields {
+                g.b.load(*closure);
+                let fb = g.b.new_feedback();
+                g.b.call(*closure, RegList::new(ctor, 1), fb);
+                // define the field value as an own property on the constructor
+                let define_fb = g.b.new_feedback();
+                match (key_reg, name_idx) {
+                    (Some(k), _) => g.b.define_keyed_own_property(ctor, *k, 0, define_fb),
+                    (None, Some(name_idx)) => {
+                        g.b.define_named_own_property(ctor, *name_idx, 0, define_fb)
+                    }
+                    (None, None) => unreachable!("static field keys are reg or const"),
+                };
+            }
+            // attach the instance field list to the constructor
+            if let Some(arr) = fields_arr {
+                let id = g.c.ids.set_class_fields;
+                g.b.call_native_staged(id, &[RtArg::Reg(ctor), RtArg::Reg(arr)]);
+            }
+            Ok(ctor)
+        };
+        let ctor = if slot_count > 0 {
+            g.b.create_block_context(slot_count);
+            let save = g.temp();
+            Self::with_context(&mut g, save, ContextHost::Class(idx), emit_body)?
+        } else {
+            emit_body(&mut g)?
+        };
 
         // outer binding for declarations (the class value in acc)
-        self.b.load(ctor);
+        g.b.load(ctor);
         if is_decl && let Some((sym, name)) = decl_symbol {
-            self.store_declaration(sym, &name)?;
+            g.store_declaration(sym, &name)?;
         }
 
         // LIFO: ctor, proto, cp, pp, superclass
-        self.b.load(ctor);
+        g.b.load(ctor);
         Ok(())
     }
 
     // -- literals -----------------------------------------------------------------
 
     fn emit_array_literal(&mut self, a: &ArrayExpression<'_>) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
+        let mut g = TempScope::new(self);
         if a.elements.is_empty() {
-            self.b.create_empty_array_literal();
+            g.b.create_empty_array_literal();
         } else {
             // pre-size the backing store with the store-growth policy's
             // slack: element stores then append within headroom
             // (IC-fast, no reallocation)
             let len = a.elements.len();
             let capacity = len + (len >> 1) + 8;
-            self.b.create_sized_array_literal(capacity as u32);
+            g.b.create_sized_array_literal(capacity as u32);
         }
-        let arr = self.b.stage_acc(&temps);
+        let arr = g.stage_acc();
         let mut i = 0u32;
         for el in &a.elements {
             match el {
@@ -4094,13 +3875,13 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                 // nothing (the gap grow/holes below fill it in)
                 ArrayExpressionElement::Elision(_) => i += 1,
                 ArrayExpressionElement::SpreadElement(_) => {
-                    return self.err(a.span, "spread in array literals");
+                    return g.err(a.span, "spread in array literals");
                 }
                 other => {
                     let x = other.as_expression().expect("elision/spread handled");
-                    self.expr(x)?;
-                    let feedback = self.b.new_feedback();
-                    self.b.store_in_array_literal(arr, i, feedback);
+                    g.expr(x)?;
+                    let feedback = g.b.new_feedback();
+                    g.b.store_in_array_literal(arr, i, feedback);
                     i += 1;
                 }
             }
@@ -4109,28 +3890,21 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         // elements store cannot do it (nothing is stored), so set it
         // explicitly (`length` is the array accessor)
         if matches!(a.elements.last(), Some(ArrayExpressionElement::Elision(_))) {
-            self.b.load_smi(a.elements.len() as i32);
-            let name = self.b.name(b"length");
-            let feedback = self.b.new_feedback();
-            self.b.store_named_property(arr, name, feedback);
+            g.b.load_smi(a.elements.len() as i32);
+            let name = g.b.name(b"length");
+            let feedback = g.b.new_feedback();
+            g.b.store_named_property(arr, name, feedback);
         }
-        self.b.load(arr);
+        g.b.load(arr);
         Ok(())
     }
 
     fn emit_object_literal(&mut self, o: &ObjectExpression<'_>) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
+        let mut g = TempScope::new(self);
         // methods using `super` capture a per-literal home-object context
         // (the literal itself), mirroring class scopes
         let node = o.node_id.get();
-        let needs_home = self.c.facts.obj_lit_home.contains(&node);
-        let ctx_guard = if needs_home {
-            self.b.create_block_context(1);
-            let save = temps.temp();
-            Some(self.context_scope(save, ContextHost::Object(node)))
-        } else {
-            None
-        };
+        let needs_home = g.c.facts.obj_lit_home.contains(&node);
 
         // A fixed-shape literal can reuse its final map on later runs: the
         // create hook clones the shape and pre-sizes the slot store, and the
@@ -4145,114 +3919,130 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                     && !matches!(p.key, PropertyKey::NumericLiteral(_))
                     && !(!p.shorthand && is_proto_literal_key(&p.key))
             });
-        let lit_fb = cacheable.then(|| self.b.new_feedback());
-        match lit_fb {
-            Some(fb) => self.b.create_object_literal(fb),
-            None => self.b.create_empty_object_literal(),
-        }
-        let obj = self.b.stage_acc(&temps);
-        for p in &o.properties {
-            let prop_temps = self.b.temp_scope();
-            let ObjectPropertyKind::ObjectProperty(p) = p else {
-                return self.err(o.span, "spread in object literals");
-            };
-            // B.3.1 / ES 13.2.5.7: a non-computed `__proto__: value` sets
-            // the literal's [[Prototype]] when value is an object or null
-            // and is ignored otherwise; it never defines an own property.
-            if p.kind == PropertyKind::Init
-                && !p.computed
-                && !p.shorthand
-                && is_proto_literal_key(&p.key)
-            {
-                self.expr(&p.value)?;
-                self.b
-                    .call_native_staged(self.c.ids.set_prototype, &[RtArg::Reg(obj), RtArg::Acc]);
-                continue;
+        let lit_fb = cacheable.then(|| g.b.new_feedback());
+
+        let emit_body = |g: &mut TempScope<'_, Self>| -> Result<Reg, CompileError> {
+            match lit_fb {
+                Some(fb) => g.b.create_object_literal(fb),
+                None => g.b.create_empty_object_literal(),
             }
-            // numeric literal keys ({ 1: x }) use the keyed path
-            let key_reg = self.stage_key(&p.key, p.computed, &prop_temps)?;
-            let is_method = p.method;
-            match p.kind {
-                PropertyKind::Init if !is_method => {
-                    self.expr(&p.value)?;
-                    match key_reg {
-                        None => {
-                            // NamedEvaluation: { m: function () {} }
-                            let name_idx = self.name_constant(&p.key)?;
-                            if self.is_anon_function(&p.value) {
-                                self.emit_set_name_by_const(name_idx);
+            let obj = g.stage_acc();
+            for p in &o.properties {
+                let mut prop_g = g.temp_scope();
+                let ObjectPropertyKind::ObjectProperty(p) = p else {
+                    return prop_g.err(o.span, "spread in object literals");
+                };
+                // B.3.1 / ES 13.2.5.7: a non-computed `__proto__: value` sets
+                // the literal's [[Prototype]] when value is an object or null
+                // and is ignored otherwise; it never defines an own property.
+                if p.kind == PropertyKind::Init
+                    && !p.computed
+                    && !p.shorthand
+                    && is_proto_literal_key(&p.key)
+                {
+                    prop_g.expr(&p.value)?;
+                    let id = prop_g.c.ids.set_prototype;
+                    prop_g
+                        .b
+                        .call_native_staged(id, &[RtArg::Reg(obj), RtArg::Acc]);
+                    continue;
+                }
+                // numeric literal keys ({ 1: x }) use the keyed path
+                let key_reg = Self::stage_key(&mut prop_g, &p.key, p.computed)?;
+                let is_method = p.method;
+                match p.kind {
+                    PropertyKind::Init if !is_method => {
+                        prop_g.expr(&p.value)?;
+                        match key_reg {
+                            None => {
+                                // NamedEvaluation: { m: function () {} }
+                                let name_idx = prop_g.name_constant(&p.key)?;
+                                if prop_g.is_anon_function(&p.value) {
+                                    prop_g.emit_set_name_by_const(name_idx);
+                                }
+                                // literal properties are own data properties,
+                                // never stores through an inherited setter
+                                let define_fb = prop_g.b.new_feedback();
+                                prop_g
+                                    .b
+                                    .define_named_own_property(obj, name_idx, 0, define_fb);
                             }
-                            // literal properties are own data properties,
-                            // never stores through an inherited setter
-                            let define_fb = self.b.new_feedback();
-                            self.b
+                            Some(k) => {
+                                if prop_g.is_anon_function(&p.value) {
+                                    prop_g.emit_set_name_by_reg(k, 0);
+                                }
+                                let define_fb = prop_g.b.new_feedback();
+                                prop_g.b.define_keyed_own_property(obj, k, 0, define_fb);
+                            }
+                        }
+                    }
+                    PropertyKind::Init => {
+                        // method shorthand `{ foo() {} }`: the closure is named
+                        // after its key
+                        prop_g.expr(&p.value)?;
+                        if let Some(k) = key_reg {
+                            prop_g.emit_set_name_by_reg(k, 0);
+                            let define_fb = prop_g.b.new_feedback();
+                            prop_g.b.define_keyed_own_property(obj, k, 0, define_fb);
+                        } else {
+                            let name_idx = prop_g.name_constant(&p.key)?;
+                            let define_fb = prop_g.b.new_feedback();
+                            prop_g
+                                .b
                                 .define_named_own_property(obj, name_idx, 0, define_fb);
                         }
-                        Some(k) => {
-                            if self.is_anon_function(&p.value) {
-                                self.emit_set_name_by_reg(k, 0);
-                            }
-                            let define_fb = self.b.new_feedback();
-                            self.b.define_keyed_own_property(obj, k, 0, define_fb);
+                    }
+                    PropertyKind::Get | PropertyKind::Set => {
+                        // enumerable accessor halves, merged pairs; bit 0 marks
+                        // the getter half
+                        let prefix = match p.kind {
+                            PropertyKind::Get => 1u32,
+                            _ => 2,
+                        };
+                        prop_g.expr(&p.value)?;
+                        if let Some(k) = key_reg {
+                            prop_g.emit_set_name_by_reg(k, prefix);
                         }
+                        let flags: u32 = match p.kind {
+                            PropertyKind::Get => 1,
+                            _ => 0,
+                        };
+                        let name_idx = match key_reg {
+                            Some(_) => None,
+                            None => Some(prop_g.name_constant(&p.key)?),
+                        };
+                        let key = match key_reg {
+                            Some(k) => RtArg::Reg(k),
+                            None => RtArg::Const(name_idx.unwrap()),
+                        };
+                        let id = prop_g.c.ids.install_accessor;
+                        prop_g.b.call_native_staged(
+                            id,
+                            &[RtArg::Reg(obj), key, RtArg::Acc, RtArg::Smi(flags)],
+                        );
                     }
-                }
-                PropertyKind::Init => {
-                    // method shorthand `{ foo() {} }`: the closure is named
-                    // after its key
-                    self.expr(&p.value)?;
-                    if let Some(k) = key_reg {
-                        self.emit_set_name_by_reg(k, 0);
-                        let define_fb = self.b.new_feedback();
-                        self.b.define_keyed_own_property(obj, k, 0, define_fb);
-                    } else {
-                        let name_idx = self.name_constant(&p.key)?;
-                        let define_fb = self.b.new_feedback();
-                        self.b
-                            .define_named_own_property(obj, name_idx, 0, define_fb);
-                    }
-                }
-                PropertyKind::Get | PropertyKind::Set => {
-                    // enumerable accessor halves, merged pairs; bit 0 marks
-                    // the getter half
-                    let prefix = match p.kind {
-                        PropertyKind::Get => 1u32,
-                        _ => 2,
-                    };
-                    self.expr(&p.value)?;
-                    if let Some(k) = key_reg {
-                        self.emit_set_name_by_reg(k, prefix);
-                    }
-                    let flags: u32 = match p.kind {
-                        PropertyKind::Get => 1,
-                        _ => 0,
-                    };
-                    let name_idx = match key_reg {
-                        Some(_) => None,
-                        None => Some(self.name_constant(&p.key)?),
-                    };
-                    let key = match key_reg {
-                        Some(k) => RtArg::Reg(k),
-                        None => RtArg::Const(name_idx.unwrap()),
-                    };
-                    self.b.call_native_staged(
-                        self.c.ids.install_accessor,
-                        &[RtArg::Reg(obj), key, RtArg::Acc, RtArg::Smi(flags)],
-                    );
                 }
             }
-        }
-        // the home object is the literal itself; methods already captured
-        // the context, so the store is visible to them
-        if needs_home {
-            self.b.load(obj);
-            self.b.store_context_slot(0, 0);
-        }
-        self.pop_context(ctx_guard);
+            // the home object is the literal itself; methods already captured
+            // the context, so the store is visible to them
+            if needs_home {
+                g.b.load(obj);
+                g.b.store_context_slot(0, 0);
+            }
+            Ok(obj)
+        };
+
+        let obj = if needs_home {
+            g.b.create_block_context(1);
+            let save = g.temp();
+            Self::with_context(&mut g, save, ContextHost::Object(node), emit_body)?
+        } else {
+            emit_body(&mut g)?
+        };
         if let Some(fb) = lit_fb {
-            self.b.finalize_object_literal(obj, fb);
+            g.b.finalize_object_literal(obj, fb);
         }
-        self.b.load(obj);
+        g.b.load(obj);
         Ok(())
     }
 }
@@ -4310,23 +4100,23 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             }
             Statement::VariableDeclaration(d) => self.emit_var_decl(d),
             Statement::BlockStatement(b) => {
-                let temps = self.b.temp_scope();
-                let guard = self.enter_block_context(b.scope_id.get(), temps.temp());
-                self.emit_scope_hole_fills(b.scope_id.get());
-                for s in &b.body {
-                    self.stmt(s)?;
-                }
-                self.pop_context(guard);
-                Ok(())
+                let mut g = TempScope::new(self);
+                Self::with_block_context(&mut g, b.scope_id.get(), |g| {
+                    g.emit_scope_hole_fills(b.scope_id.get());
+                    for s in &b.body {
+                        g.stmt(s)?;
+                    }
+                    Ok(())
+                })
             }
             Statement::IfStatement(s) => {
                 let else_l = self.b.new_label();
-                self.emit_branch(&s.test, false, else_l)?;
+                self.emit_branch(&s.test, false, &else_l)?;
                 self.stmt(&s.consequent)?;
                 match &s.alternate {
                     Some(e) => {
                         let end = self.b.new_label();
-                        self.b.jump(end);
+                        self.b.jump(&end);
                         self.b.bind(else_l);
                         self.stmt(e)?;
                         self.b.bind(end);
@@ -4337,16 +4127,10 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                 }
                 Ok(())
             }
-            Statement::WhileStatement(s) => {
-                let labels = self.take_labels();
-                self.emit_while(&s.test, &s.body, labels)
-            }
-            Statement::DoWhileStatement(s) => {
-                let labels = self.take_labels();
-                self.emit_do_while(&s.test, &s.body, labels)
-            }
-            Statement::ForStatement(s) => self.emit_for(s),
-            Statement::ForInStatement(s) => self.emit_for_in(s),
+            Statement::WhileStatement(s) => self.emit_while(&s.test, &s.body, Vec::new()),
+            Statement::DoWhileStatement(s) => self.emit_do_while(&s.test, &s.body, Vec::new()),
+            Statement::ForStatement(s) => self.emit_for(s, Vec::new()),
+            Statement::ForInStatement(s) => self.emit_for_in(s, Vec::new()),
             // TODO: for-of only needs the iterator protocol here; the
             // ForHead per-iteration context and assignment paths are shared
             // with for-in.
@@ -4354,16 +4138,16 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             Statement::ReturnStatement(s) => {
                 // derived constructors: `return v` returns v only when it
                 // is an object; `undefined` (and fallthrough) return `this`
-                // (ES 9.2.2.1)
-                if self.is_derived_ctor() {
+                // (ES 9.2.2.1). When inside `finally`, defer the check until
+                // after all finalizers run (a finalizer may call `super()`).
+                if self.is_derived_ctor() && self.finalizers.is_empty() {
                     return self.emit_derived_return(s.argument.as_ref());
                 }
                 match &s.argument {
                     Some(v) => self.expr(v)?,
                     None => self.b.load_undefined(),
                 }
-                self.pop_frame_context();
-                self.b.ret();
+                self.emit_return_acc();
                 Ok(())
             }
             Statement::ThrowStatement(s) => {
@@ -4371,8 +4155,8 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                 self.b.throw();
                 Ok(())
             }
-            Statement::TryStatement(s) => self.emit_try_catch(s),
-            Statement::SwitchStatement(s) => self.emit_switch(s),
+            Statement::TryStatement(s) => self.emit_try(s),
+            Statement::SwitchStatement(s) => self.emit_switch(s, Vec::new()),
             Statement::FunctionDeclaration(f) => {
                 // direct-body declarations were hoisted into the prologue;
                 // block-level ones initialize at their position
@@ -4396,15 +4180,15 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                         .iter()
                         .any(|(s, _)| *s == sym);
                     if sloppy_block_function {
-                        let temps = self.b.temp_scope();
-                        self.b.create_closure(idx);
-                        let value = self.b.stage_acc(&temps);
-                        self.b.load(value);
-                        self.store_symbol(sym, id.name.as_ref())?;
-                        self.b.load(value);
-                        let name_idx = self.b.name(id.name.as_bytes());
-                        let feedback = self.b.new_feedback();
-                        self.b.store_global(name_idx, feedback);
+                        let mut g = TempScope::new(self);
+                        g.b.create_closure(idx);
+                        let value = g.stage_acc();
+                        g.b.load(value);
+                        g.store_symbol(sym, id.name.as_ref())?;
+                        g.b.load(value);
+                        let name_idx = g.b.name(id.name.as_bytes());
+                        let feedback = g.b.new_feedback();
+                        g.b.store_global(name_idx, feedback);
                     } else {
                         self.b.create_closure(idx);
                         self.store_symbol(sym, id.name.as_ref())?;
@@ -4430,43 +4214,22 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         }
     }
 
-    /// Outer labels (from enclosing LabeledStatements) forwarded to the
-    /// innermost loop/switch.
-    fn take_labels(&mut self) -> Vec<String> {
-        let mut labels = std::mem::take(&mut self.nested_labels);
-        labels.reverse(); // outermost first
-        labels
-    }
-
-    /// Labeled statements around loops forward their label set into the
-    /// loop emitter; anything else is a break-only breakable (ES 14.13).
+    /// Peel contiguous labels and forward them into an enclosing loop or
+    /// switch; anything else gets a break-only breakable (ES 14.13).
     fn emit_labeled(&mut self, s: &LabeledStatement<'_>) -> Result<(), CompileError> {
-        let label = s.label.name.to_string();
-        match &s.body {
-            Statement::WhileStatement(_)
-            | Statement::DoWhileStatement(_)
-            | Statement::ForStatement(_)
-            | Statement::ForInStatement(_)
-            | Statement::SwitchStatement(_)
-            | Statement::LabeledStatement(_) => {
-                self.nested_labels.push(label);
-                let r = self.stmt(&s.body);
-                self.nested_labels.pop();
-                r
-            }
-            _ => {
-                let breaks = self.b.new_label();
-                self.breakables.push(Breakable {
-                    labels: vec![label],
-                    breaks,
-                    continues: None,
-                    context_depth: self.contexts.len(),
-                });
-                let result = self.stmt(&s.body);
-                let (breaks, _) = self.end_breakable();
-                self.b.bind(breaks);
-                result
-            }
+        let mut labels = vec![s.label.name.to_string()];
+        let mut inner = &s.body;
+        while let Statement::LabeledStatement(next) = inner {
+            labels.push(next.label.name.to_string());
+            inner = &next.body;
+        }
+        match inner {
+            Statement::WhileStatement(w) => self.emit_while(&w.test, &w.body, labels),
+            Statement::DoWhileStatement(d) => self.emit_do_while(&d.test, &d.body, labels),
+            Statement::ForStatement(f) => self.emit_for(f, labels),
+            Statement::ForInStatement(f) => self.emit_for_in(f, labels),
+            Statement::SwitchStatement(sw) => self.emit_switch(sw, labels),
+            _ => Self::with_breakable(self, labels, false, |g, _, _| g.stmt(inner)),
         }
     }
 
@@ -4474,14 +4237,13 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         for decl in &d.declarations {
             match &decl.id {
                 BindingPattern::ObjectPattern(_) | BindingPattern::ArrayPattern(_) => {
-                    let decl_temps = self.b.temp_scope();
+                    let mut g = TempScope::new(self);
                     let Some(init) = &decl.init else {
-                        return self
-                            .err(decl.span, "destructuring declaration needs an initializer");
+                        return g.err(decl.span, "destructuring declaration needs an initializer");
                     };
-                    self.expr(init)?;
-                    let value = self.b.stage_acc(&decl_temps);
-                    self.emit_binding_pattern(&decl.id, value)?;
+                    g.expr(init)?;
+                    let value = g.stage_acc();
+                    g.emit_binding_pattern(&decl.id, value)?;
                 }
                 BindingPattern::BindingIdentifier(b) => {
                     let Some(sym) = b.symbol_id.get() else {
@@ -4521,7 +4283,11 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
     /// enumerate nothing, and the loop pulls one key per iteration from
     /// the hidden enumerator. The assignment target re-evaluates per
     /// iteration.
-    fn emit_for_in(&mut self, s: &ForInStatement<'_>) -> Result<(), CompileError> {
+    fn emit_for_in(
+        &mut self,
+        s: &ForInStatement<'_>,
+        labels: Vec<String>,
+    ) -> Result<(), CompileError> {
         let node = s.node_id.get();
         let per_iteration = self.c.facts.per_iteration.contains(&node);
         let slots = self
@@ -4529,130 +4295,91 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             .facts
             .for_head(s.scope_id.get())
             .map_or(0, |head| head.slots);
-        let labels = self.take_labels();
-        self.with_temps(|g, temps| {
-            // lexical head bindings re-enter their TDZ on every execution of
-            // the loop statement
-            g.emit_scope_hole_fills(s.scope_id.get());
-            // lexical heads (`for (let/const k in …)`) own a block
-            // context; captured heads get a fresh copy per iteration so
-            // closures in the body capture per-iteration bindings
-            let mut loop_ctx: Option<Reg> = None;
-            let ctx_guard = if slots > 0 {
-                g.b.create_block_context(slots);
-                let save = temps.temp();
-                let lc = temps.temp();
-                g.b.store(lc);
-                let guard = g.context_scope(save, ContextHost::For(node));
-                loop_ctx = Some(lc);
-                Some(guard)
-            } else {
-                None
-            };
-            // head: subject → enumerator (undefined for nullish subjects;
+        let mut g = TempScope::new(self);
+        // lexical head bindings re-enter their TDZ on every execution of
+        // the loop statement
+        g.emit_scope_hole_fills(s.scope_id.get());
+        let emit_body = |g: &mut TempScope<'_, Self>,
+                         ctx: Option<(Reg, ContextHost, Reg)>|
+         -> Result<(), CompileError> {
+            // head: subject -> enumerator (undefined for nullish subjects;
             // ForInNext(undefined) is immediately done)
             g.expr(&s.right)?;
-            let subject = g.b.stage_acc(temps);
-            g.b.call_native(g.c.ids.for_in_enumerate, RegList::new(subject, 1));
-            let enumerator = g.b.stage_acc(temps);
+            let enum_id = g.c.ids.for_in_enumerate;
+            g.b.call_native_staged(enum_id, &[RtArg::Acc]);
+            let enumerator = g.stage_acc();
 
             // loop: next key or undefined
-            let back = g.b.new_label();
-            g.b.bind(back); // loop head
-            let breaks = g.b.new_label();
-            let continues = g.b.new_label();
-            g.breakables.push(Breakable {
-                labels,
-                breaks,
-                continues: Some(continues),
-                context_depth: g.contexts.len(),
-            });
-            g.b.call_native(g.c.ids.for_in_next, RegList::new(enumerator, 1));
-            let have_key = g.b.new_label();
-            g.b.jump_if_not_undefined(have_key);
-            g.b.jump(breaks);
-            g.b.bind(have_key);
-            let key = g.b.stage_acc(temps);
+            let back = g.b.bind_here();
+            Self::with_breakable(g, labels, true, |g, breaks, continues| {
+                let continues = continues.expect("for-in has continue");
+                let next_id = g.c.ids.for_in_next;
+                g.b.call_native(next_id, RegList::new(enumerator, 1));
+                let have_key = g.b.new_label();
+                g.b.jump_if_not_undefined(&have_key);
+                g.b.jump(breaks);
+                g.b.bind(have_key);
+                let key = g.stage_acc();
 
-            // per iteration with a lexical head: replace the context with
-            // a fresh sibling (same outer) and initialize the binding
-            // there — a fresh binding per iteration
-            if per_iteration {
-                let guard = ctx_guard
-                    .as_ref()
-                    .expect("per-iteration loops own a context");
-                g.replace_context_block(guard.save, guard.host, slots, None);
-            }
+                // per iteration with a lexical head: replace the context with
+                // a fresh sibling (same outer) and initialize the binding
+                // there -- a fresh binding per iteration
+                if per_iteration {
+                    let (save, host, _) = ctx.expect("per-iteration loops own a context");
+                    g.replace_context_block(save, host, slots, None);
+                }
 
-            // assign the key to the target (per iteration), then the body
-            g.emit_for_in_assign(&s.left, key)?;
-            g.stmt(&s.body)?;
+                // assign the key to the target (per iteration), then the body
+                g.emit_for_in_assign(&s.left, key)?;
+                g.stmt(&s.body)?;
 
-            let continues = g.breakables.last().unwrap().continues.unwrap();
-            g.b.bind(continues);
-            // absolute restore: a labelled continue may arrive from a
-            // nested construct still holding its context (per-iteration
-            // heads self-heal at the top of the next iteration)
-            if !per_iteration && let Some(lc) = loop_ctx {
-                g.b.pop_context(lc);
-            }
-            g.b.jump_loop(back);
-            // absolute restore: break may arrive from arbitrary context
-            // depth (labelled jumps past nested loop pops)
-            let (breaks, _) = g.end_breakable();
-            g.b.bind(breaks);
-            g.pop_context(ctx_guard);
-
-            Ok(())
-        })
+                g.b.bind(continues);
+                // absolute restore: a labelled continue may arrive from a
+                // nested construct still holding its context (per-iteration
+                // heads self-heal at the top of the next iteration)
+                if !per_iteration && let Some((_, _, lc)) = ctx {
+                    g.b.pop_context(lc);
+                }
+                g.b.jump_loop(back);
+                Ok(())
+            })
+        };
+        // lexical heads (`for (let/const k in ...)`) own a block
+        // context; captured heads get a fresh copy per iteration so
+        // closures in the body capture per-iteration bindings
+        if slots > 0 {
+            g.b.create_block_context(slots);
+            let save = g.temp();
+            let lc = g.temp();
+            g.b.store(lc);
+            let host = ContextHost::For(node);
+            Self::with_context(&mut g, save, host, |g| emit_body(g, Some((save, host, lc))))
+        } else {
+            emit_body(&mut g, None)
+        }
     }
 
     /// Store the enumeration key (in register `key`) into the for-in
-    /// assignment target. Declaration heads assign their single binding
-    /// (patterns destructure); expression targets are stored through the
-    /// normal assignment machinery.
+    /// assignment target.
     fn emit_for_in_assign(
         &mut self,
         left: &ForStatementLeft<'_>,
         key: Reg,
     ) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
+        self.b.load(key);
         match left {
             ForStatementLeft::VariableDeclaration(d) => {
                 let [declarator] = d.declarations.as_slice() else {
                     return self.err(d.span, "for-in declarator");
                 };
-                match &declarator.id {
-                    BindingPattern::BindingIdentifier(b) => {
-                        self.b.load(key);
-                        let Some(sym) = b.symbol_id.get() else {
-                            return self.err(b.span, "for-in binding");
-                        };
-                        self.store_symbol(sym, b.name.as_ref())
-                    }
-                    BindingPattern::ObjectPattern(_) | BindingPattern::ArrayPattern(_) => {
-                        self.emit_binding_pattern(&declarator.id, key)
-                    }
-                    _ => self.err(d.span, "for-in binding pattern"),
-                }
+                self.emit_pattern_leaf(PatTarget::Binding(&declarator.id), key, true)
             }
-            ForStatementLeft::AssignmentTargetIdentifier(i) => {
-                self.b.load(key);
-                self.store_name(i)
-            }
-            t if assign_member_ref_for_left(t).is_some() => {
-                let m = assign_member_ref_for_left(t).unwrap();
-                let store = if is_super_member(m) {
-                    self.prepare_super_store(m, &temps)?
-                } else {
-                    self.prepare_property_store(m)?
+            other => {
+                let Some(target) = other.as_assignment_target() else {
+                    return self.err(left.span(), "for-in assignment target");
                 };
-                self.b.load(key);
-                self.emit_property_store(&store);
-                drop(store);
-                Ok(())
+                self.emit_pattern_leaf(PatTarget::Assign(target), key, false)
             }
-            _ => self.err(left.span(), "for-in assignment target"),
         }
     }
 
@@ -4663,24 +4390,15 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         labels: Vec<String>,
     ) -> Result<(), CompileError> {
         // head: cond; JumpIfFalsy breaks; body; continues; back-edge
-        let back = self.b.new_label();
-        self.b.bind(back); // loop head
-        let breaks = self.b.new_label();
-        let continues = self.b.new_label();
-        self.breakables.push(Breakable {
-            labels,
-            breaks,
-            continues: Some(continues),
-            context_depth: self.contexts.len(),
-        });
-        self.emit_branch(test, false, breaks)?;
-        self.stmt(body)?;
-        let continues = self.breakables.last().unwrap().continues.unwrap();
-        self.b.bind(continues);
-        self.b.jump_loop(back);
-        let (breaks, _) = self.end_breakable();
-        self.b.bind(breaks);
-        Ok(())
+        let back = self.b.bind_here();
+        Self::with_breakable(self, labels, true, |g, breaks, continues| {
+            let continues = continues.expect("while loop has continue");
+            g.emit_branch(test, false, breaks)?;
+            g.stmt(body)?;
+            g.b.bind(continues);
+            g.b.jump_loop(back);
+            Ok(())
+        })
     }
 
     /// `do body while (test)`: the body runs once before the first test;
@@ -4692,30 +4410,21 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         body: &Statement<'_>,
         labels: Vec<String>,
     ) -> Result<(), CompileError> {
-        let back = self.b.new_label();
-        self.b.bind(back); // loop head, entered without a test
-        let breaks = self.b.new_label();
-        let continues = self.b.new_label();
-        self.breakables.push(Breakable {
-            labels,
-            breaks,
-            continues: Some(continues),
-            context_depth: self.contexts.len(),
-        });
-        self.stmt(body)?;
-        let continues = self.breakables.last().unwrap().continues.unwrap();
-        self.b.bind(continues);
-        self.emit_branch(test, false, breaks)?;
-        self.b.jump_loop(back);
-        let (breaks, _) = self.end_breakable();
-        self.b.bind(breaks);
-        Ok(())
+        let back = self.b.bind_here();
+        Self::with_breakable(self, labels, true, |g, breaks, continues| {
+            let continues = continues.expect("do-while loop has continue");
+            g.stmt(body)?;
+            g.b.bind(continues);
+            g.emit_branch(test, false, breaks)?;
+            g.b.jump_loop(back);
+            Ok(())
+        })
     }
 
     /// `for (init; cond; next) body`: lexical heads own a block context;
     /// captured bindings require a fresh environment per iteration with
     /// the values copied forward (ES 14.7.5.4).
-    fn emit_for(&mut self, s: &ForStatement<'_>) -> Result<(), CompileError> {
+    fn emit_for(&mut self, s: &ForStatement<'_>, labels: Vec<String>) -> Result<(), CompileError> {
         let node = s.node_id.get();
         let per_iteration = self.c.facts.per_iteration.contains(&node);
         let slots = self
@@ -4723,23 +4432,13 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             .facts
             .for_head(s.scope_id.get())
             .map_or(0, |head| head.slots);
-        let labels = self.take_labels();
-        self.with_temps(|g, temps| {
-            // lexical head bindings re-enter their TDZ on every execution of
-            // the loop statement
-            g.emit_scope_hole_fills(s.scope_id.get());
-            let mut loop_ctx: Option<Reg> = None;
-            let ctx_guard = if slots > 0 {
-                g.b.create_block_context(slots);
-                let save = temps.temp();
-                let lc = temps.temp();
-                g.b.store(lc);
-                let guard = g.context_scope(save, ContextHost::For(node));
-                loop_ctx = Some(lc);
-                Some(guard)
-            } else {
-                None
-            };
+        let mut g = TempScope::new(self);
+        // lexical head bindings re-enter their TDZ on every execution of
+        // the loop statement
+        g.emit_scope_hole_fills(s.scope_id.get());
+        let emit_body = |g: &mut TempScope<'_, Self>,
+                         ctx: Option<(Reg, ContextHost, Reg)>|
+         -> Result<(), CompileError> {
             match &s.init {
                 Some(ForStatementInit::VariableDeclaration(d)) => g.emit_var_decl(d)?,
                 Some(other) => {
@@ -4749,71 +4448,57 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             }
             // per-iteration state: copy registers for the head bindings
             // and the current iteration's context (merge points restore
-            // absolutely — a labelled continue may bypass the pops of
+            // absolutely -- a labelled continue may bypass the pops of
             // nested loops still holding contexts)
             let copies: Vec<Reg>;
             let mut iter_ctx: Option<Reg> = None;
             if per_iteration {
-                copies = (0..slots).map(|_| temps.temp()).collect();
-                let iter_ctx_reg = temps.temp();
+                copies = (0..slots).map(|_| g.temp()).collect();
+                let iter_ctx_reg = g.temp();
+                let (save, host, _) = ctx.expect("per-iteration loops own a context");
                 // the first iteration starts from a copy of the head
                 // context: values copied out, fresh sibling pushed
-                g.emit_iteration_context_copy(
-                    ctx_guard
-                        .as_ref()
-                        .expect("per-iteration loops own a context"),
-                    Some(iter_ctx_reg),
-                    slots,
-                    &copies,
-                );
+                g.emit_iteration_context_copy(save, host, Some(iter_ctx_reg), slots, &copies);
                 iter_ctx = Some(iter_ctx_reg);
             } else {
                 copies = Vec::new();
             }
             // head: cond?; JumpIfFalsy breaks; body; continues; update; back-edge
-            let back = g.b.new_label();
-            g.b.bind(back); // loop head
-            let breaks = g.b.new_label();
-            let continues = g.b.new_label();
-            g.breakables.push(Breakable {
-                labels,
-                breaks,
-                continues: Some(continues),
-                context_depth: g.contexts.len(),
-            });
-            if let Some(cond) = &s.test {
-                g.emit_branch(cond, false, breaks)?;
-            }
-            g.stmt(&s.body)?;
-            let continues = g.breakables.last().unwrap().continues.unwrap();
-            g.b.bind(continues);
-            if let Some(iter_ctx) = iter_ctx {
-                // absolute restore to this iteration's context, then copy
-                // its values into a fresh sibling for the next iteration
-                // (ES 14.7.5.4: the copy precedes the update)
-                g.b.pop_context(iter_ctx);
-                g.emit_iteration_context_copy(
-                    ctx_guard
-                        .as_ref()
-                        .expect("per-iteration loops own a context"),
-                    Some(iter_ctx),
-                    slots,
-                    &copies,
-                );
-            } else if let Some(lc) = loop_ctx {
-                g.b.pop_context(lc);
-            }
-            if let Some(next) = &s.update {
-                g.expr(next)?;
-            }
-            g.b.jump_loop(back);
-            // absolute restore: break may arrive from arbitrary context
-            // depth (labelled jumps past nested loop pops)
-            let (breaks, _) = g.end_breakable();
-            g.b.bind(breaks);
-            g.pop_context(ctx_guard);
-            Ok(())
-        })
+            let back = g.b.bind_here();
+            Self::with_breakable(g, labels, true, |g, breaks, continues| {
+                let continues = continues.expect("for loop has continue");
+                if let Some(cond) = &s.test {
+                    g.emit_branch(cond, false, breaks)?;
+                }
+                g.stmt(&s.body)?;
+                g.b.bind(continues);
+                if let Some(iter_ctx) = iter_ctx {
+                    // absolute restore to this iteration's context, then copy
+                    // its values into a fresh sibling for the next iteration
+                    // (ES 14.7.5.4: the copy precedes the update)
+                    g.b.pop_context(iter_ctx);
+                    let (save, host, _) = ctx.expect("per-iteration loops own a context");
+                    g.emit_iteration_context_copy(save, host, Some(iter_ctx), slots, &copies);
+                } else if let Some((_, _, lc)) = ctx {
+                    g.b.pop_context(lc);
+                }
+                if let Some(next) = &s.update {
+                    g.expr(next)?;
+                }
+                g.b.jump_loop(back);
+                Ok(())
+            })
+        };
+        if slots > 0 {
+            g.b.create_block_context(slots);
+            let save = g.temp();
+            let lc = g.temp();
+            g.b.store(lc);
+            let host = ContextHost::For(node);
+            Self::with_context(&mut g, save, host, |g| emit_body(g, Some((save, host, lc))))
+        } else {
+            emit_body(&mut g, None)
+        }
     }
 
     /// Copy a loop head's bindings into a fresh sibling context: read the
@@ -4821,7 +4506,8 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
     /// fresh sibling (holes) and write the values back in.
     fn emit_iteration_context_copy(
         &mut self,
-        guard: &ContextScope,
+        save: Reg,
+        host: ContextHost,
         iter_ctx: Option<Reg>,
         count: u32,
         copies: &[Reg],
@@ -4830,16 +4516,84 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             self.b.load_context_slot(slot, 0);
             self.b.store(copies[slot as usize]);
         }
-        self.replace_context_block(guard.save, guard.host, count, iter_ctx);
+        self.replace_context_block(save, host, count, iter_ctx);
         for slot in 0..count {
             self.b.load(copies[slot as usize]);
             self.b.store_context_slot(slot, 0);
         }
     }
 
-    fn end_breakable(&mut self) -> (Label, Option<Label>) {
-        let state = self.breakables.pop().expect("breakable state");
-        (state.breaks, state.continues)
+    fn emit_return_acc(&mut self) {
+        if let Some(frame) = self.finalizers.last_mut() {
+            let token = match frame
+                .deferred
+                .iter()
+                .position(|e| *e == DeferredExit::Return)
+            {
+                Some(idx) => idx + 2,
+                None => {
+                    frame.deferred.push(DeferredExit::Return);
+                    frame.deferred.len() + 1
+                }
+            };
+            let value_reg = frame.value_reg;
+            let token_reg = frame.token_reg;
+            let finally_entry = frame.finally_entry;
+            let depth = frame.context_depth;
+            self.b.store(value_reg);
+            for &(_, save) in self.contexts[depth..].iter().rev() {
+                self.b.pop_context(save);
+            }
+            self.b.load_smi(token as i32);
+            self.b.store(token_reg);
+            self.b.jump(finally_entry);
+            return;
+        }
+        if self.is_derived_ctor() {
+            self.emit_derived_return_acc();
+            return;
+        }
+        self.pop_frame_context();
+        self.b.ret();
+    }
+
+    fn emit_jump_to_breakable(&mut self, idx: usize, is_break: bool) {
+        if let Some(frame) = self.finalizers.last_mut()
+            && idx < frame.breakable_depth
+        {
+            let exit = if is_break {
+                DeferredExit::Break(idx)
+            } else {
+                DeferredExit::Continue(idx)
+            };
+            let token = match frame.deferred.iter().position(|e| *e == exit) {
+                Some(pos) => pos + 2,
+                None => {
+                    frame.deferred.push(exit);
+                    frame.deferred.len() + 1
+                }
+            };
+            let token_reg = frame.token_reg;
+            let finally_entry = frame.finally_entry;
+            let depth = frame.context_depth;
+            for &(_, save) in self.contexts[depth..].iter().rev() {
+                self.b.pop_context(save);
+            }
+            self.b.load_smi(token as i32);
+            self.b.store(token_reg);
+            self.b.jump(finally_entry);
+            return;
+        }
+        let depth = self.breakables[idx].context_depth;
+        for &(_, save) in self.contexts[depth..].iter().rev() {
+            self.b.pop_context(save);
+        }
+        let target = if is_break {
+            self.breakables[idx].breaks
+        } else {
+            self.breakables[idx].continues.unwrap()
+        };
+        self.b.jump(target);
     }
 
     fn emit_break_continue(
@@ -4859,12 +4613,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             let Some(idx) = idx else {
                 return self.err(span, "break outside a breakable statement");
             };
-            let depth = self.breakables[idx].context_depth;
-            for i in (depth..self.contexts.len()).rev() {
-                self.b.pop_context(self.context_saves[i]);
-            }
-            let target = self.breakables[idx].breaks;
-            self.b.jump(target);
+            self.emit_jump_to_breakable(idx, true);
             return Ok(());
         }
         let idx = match label {
@@ -4877,144 +4626,258 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         let Some(idx) = idx else {
             return self.err(span, "continue outside a loop");
         };
-        let depth = self.breakables[idx].context_depth;
-        for i in (depth..self.contexts.len()).rev() {
-            self.b.pop_context(self.context_saves[i]);
-        }
-        let target = self.breakables[idx].continues.unwrap();
-        self.b.jump(target);
+        self.emit_jump_to_breakable(idx, false);
         Ok(())
     }
 
-    fn emit_switch(&mut self, s: &SwitchStatement<'_>) -> Result<(), CompileError> {
+    fn emit_switch(
+        &mut self,
+        s: &SwitchStatement<'_>,
+        labels: Vec<String>,
+    ) -> Result<(), CompileError> {
         // all case clauses share one lexical scope; its bindings restart in
         // the TDZ on each execution of the switch
         self.emit_scope_hole_fills(s.scope_id.get());
-        let temps = self.b.temp_scope();
-        let labels = self.take_labels();
+        let mut g = TempScope::new(self);
         // evaluate the discriminant once into a temp
-        self.expr(&s.discriminant)?;
-        let d = self.b.stage_acc(&temps);
-        let guard = self.enter_block_context(s.scope_id.get(), temps.temp());
-        let breaks = self.b.new_label();
-        self.breakables.push(Breakable {
-            labels,
-            breaks,
-            continues: None,
-            context_depth: self.contexts.len(),
+        g.expr(&s.discriminant)?;
+        let d = g.stage_acc();
+        Self::with_block_context(&mut g, s.scope_id.get(), |g| {
+            Self::with_breakable(g, labels, false, |g, breaks, _| {
+                let cases = &s.cases;
+                let bodies: Vec<Label> = (0..cases.len()).map(|_| g.b.new_label()).collect();
+                let mut default_idx = None;
+
+                for (i, case) in cases.iter().enumerate() {
+                    match &case.test {
+                        Some(test) => {
+                            let mut case_g = g.temp_scope();
+                            case_g.expr(test)?;
+                            let t = case_g.stage_acc();
+                            case_g.b.load(d);
+                            case_g.b.equal_strict(t);
+                            case_g.b.jump_if_truthy(&bodies[i]);
+                        }
+                        None => default_idx = Some(i),
+                    }
+                }
+
+                // no case matched: the default body, or out of the switch (via the
+                // break label, which owns the context pop)
+                match default_idx {
+                    Some(i) => g.b.jump(&bodies[i]),
+                    None => g.b.jump(breaks),
+                }
+
+                // bodies execute in order; fallthrough is just sequential layout
+                for (case, body) in cases.iter().zip(bodies) {
+                    g.b.bind(body);
+                    for st in &case.consequent {
+                        g.stmt(st)?;
+                    }
+                }
+                Ok(())
+            })
+        })
+    }
+
+    fn emit_try(&mut self, s: &TryStatement<'_>) -> Result<(), CompileError> {
+        let Some(finalizer) = &s.finalizer else {
+            return self.emit_try_catch(s);
+        };
+        let mut g = TempScope::new(self);
+        let try_ctx = g.temp();
+        g.b.load_context();
+        g.b.store(try_ctx);
+        let token_reg = g.temp();
+        let value_reg = g.temp();
+        let saved_completion = g.completion.map(|_| g.temp());
+        let finally_entry = g.b.new_label();
+        let after_finally = g.b.new_label();
+
+        let open_finally = g.b.begin_finally();
+        let context_depth = g.contexts.len();
+        let breakable_depth = g.breakables.len();
+        g.finalizers.push(FinallyFrame {
+            finally_entry: finally_entry.target(),
+            token_reg,
+            value_reg,
+            context_depth,
+            breakable_depth,
+            deferred: Vec::new(),
         });
 
-        let cases = &s.cases;
-        let bodies: Vec<Label> = (0..cases.len()).map(|_| self.b.new_label()).collect();
-        let mut default_idx = None;
-
-        for (i, case) in cases.iter().enumerate() {
-            match &case.test {
-                Some(test) => {
-                    let case_temps = self.b.temp_scope();
-                    self.expr(test)?;
-                    let t = self.b.stage_acc(&case_temps);
-                    self.b.load(d);
-                    self.b.equal_strict(t);
-                    self.b.jump_if_truthy(bodies[i]);
+        if s.handler.is_some() {
+            g.emit_try_catch(s)?;
+        } else {
+            if let Some(comp) = g.completion {
+                g.b.load_undefined();
+                g.b.store(comp);
+            }
+            Self::with_block_context(&mut g, s.block.scope_id.get(), |g| {
+                g.emit_scope_hole_fills(s.block.scope_id.get());
+                for st in &s.block.body {
+                    g.stmt(st)?;
                 }
-                None => default_idx = Some(i),
+                Ok(())
+            })?;
+        }
+
+        let frame = g.finalizers.pop().expect("balanced finally frame");
+        let ended_finally = g.b.end_try(open_finally);
+        if g.b.is_live() {
+            g.b.load_smi(0);
+            g.b.store(token_reg);
+            g.b.jump(&finally_entry);
+        }
+
+        // Exception or targeted unwind entry: save payload, restore context, run finally.
+        g.b.handler_entry(ended_finally);
+        g.b.store(value_reg);
+        g.b.pop_context(try_ctx);
+        g.b.load_smi(1);
+        g.b.store(token_reg);
+
+        g.b.bind(finally_entry);
+        // Normal completion of `finally` preserves the try/catch completion value;
+        // an abrupt completion inside `finally` uses UpdateEmpty(F, undefined) (ES 14.15.3).
+        if let (Some(comp), Some(saved)) = (g.completion, saved_completion) {
+            g.b.load(comp);
+            g.b.store(saved);
+            g.b.load_undefined();
+            g.b.store(comp);
+        }
+        Self::with_block_context(&mut g, finalizer.scope_id.get(), |g| {
+            g.emit_scope_hole_fills(finalizer.scope_id.get());
+            for st in &finalizer.body {
+                g.stmt(st)?;
+            }
+            Ok(())
+        })?;
+
+        if g.b.is_live() {
+            if let (Some(comp), Some(saved)) = (g.completion, saved_completion) {
+                g.b.load(saved);
+                g.b.store(comp);
+            }
+            if frame.deferred.is_empty() {
+                g.b.load(token_reg);
+                g.b.jump_if_falsy(&after_finally);
+                g.b.load(value_reg);
+                g.b.resume_unwind();
+            } else {
+                let resume_label = g.b.new_label();
+                let deferred_labels: Vec<Label> =
+                    (0..frame.deferred.len()).map(|_| g.b.new_label()).collect();
+                let mut cases = Vec::with_capacity(frame.deferred.len() + 1);
+                cases.push((1i64, resume_label.target()));
+                for (index, label) in deferred_labels.iter().enumerate() {
+                    cases.push(((index + 2) as i64, label.target()));
+                }
+                if g.b
+                    .switch_int(token_reg, 1, &cases, after_finally.target())
+                    .is_err()
+                {
+                    return Err(CompileError::new(s.span, "finally dispatch table"));
+                }
+                g.b.bind(resume_label);
+                g.b.load(value_reg);
+                g.b.resume_unwind();
+                for (exit, label) in frame.deferred.into_iter().zip(deferred_labels) {
+                    g.b.bind(label);
+                    match exit {
+                        DeferredExit::Return => {
+                            g.b.load(value_reg);
+                            g.emit_return_acc();
+                        }
+                        DeferredExit::Break(idx) => g.emit_jump_to_breakable(idx, true),
+                        DeferredExit::Continue(idx) => g.emit_jump_to_breakable(idx, false),
+                    }
+                }
             }
         }
-
-        // no case matched: the default body, or out of the switch (via the
-        // break label, which owns the context pop)
-        match default_idx {
-            Some(i) => self.b.jump(bodies[i]),
-            None => self.b.jump(breaks),
-        }
-
-        // bodies execute in order; fallthrough is just sequential layout
-        for (i, case) in cases.iter().enumerate() {
-            self.b.bind(bodies[i]);
-            for st in &case.consequent {
-                self.stmt(st)?;
-            }
-        }
-
-        let (breaks, _) = self.end_breakable();
-        self.b.bind(breaks);
-        self.pop_context(guard);
+        g.b.bind(after_finally);
         Ok(())
     }
 
     fn emit_try_catch(&mut self, s: &TryStatement<'_>) -> Result<(), CompileError> {
-        if s.finalizer.is_some() {
-            return self.err(s.span, "finally blocks");
+        if let Some(comp) = self.completion {
+            self.b.load_undefined();
+            self.b.store(comp);
         }
         if s.block.body.is_empty() {
             return Ok(());
         }
-        self.with_temps(|g, temps| {
-            // snapshot the current context: an exception may unwind out of
-            // context-owning constructs (lexical loop heads, class
-            // evaluation) whose PushContext the handler entry bypasses;
-            // the handler restores absolutely so the catch block's
-            // context-slot accesses see the context of the enclosing
-            // statement
-            let try_ctx = temps.temp();
-            g.b.load_context();
-            g.b.store(try_ctx);
-            // try-block lexicals restart in the TDZ on every execution; a
-            // captured one needs its own block context, popped before the
-            // handler (which restores `try_ctx` absolutely)
-            let try_guard = g.enter_block_context(s.block.scope_id.get(), temps.temp());
+        let mut g = TempScope::new(self);
+        // snapshot the current context: an exception may unwind out of
+        // context-owning constructs (lexical loop heads, class
+        // evaluation) whose PushContext the handler entry bypasses;
+        // the handler restores absolutely so the catch block's
+        // context-slot accesses see the context of the enclosing
+        // statement
+        let try_ctx = g.temp();
+        g.b.load_context();
+        g.b.store(try_ctx);
+        // try-block lexicals restart in the TDZ on every execution; a
+        // captured one needs its own block context, popped before the
+        // handler (which restores `try_ctx` absolutely)
+        let ended = Self::with_block_context(&mut g, s.block.scope_id.get(), |g| {
             g.emit_scope_hole_fills(s.block.scope_id.get());
             let t = g.b.begin_try();
             for st in &s.block.body {
                 g.stmt(st)?;
             }
-            g.b.end_try(t);
-            g.pop_context(try_guard);
+            Ok(g.b.end_try(t))
+        })?;
 
-            let end = g.b.new_label();
-            g.b.jump(end);
+        let end = g.b.new_label();
+        g.b.jump(&end);
 
-            // handler entry: the exception arrives in the accumulator
-            g.b.handler_entry(t);
-            let thrown = g.b.stage_acc(temps);
-            g.b.pop_context(try_ctx);
-            if let Some(h) = &s.handler {
-                let catch_guard = g.enter_block_context(h.scope_id.get(), temps.temp());
-                let body_scope = h.body.scope_id.get();
-                let body_guard = if body_scope != h.scope_id.get() {
-                    g.enter_block_context(body_scope, temps.temp())
-                } else {
-                    None
-                };
-                // catch bindings restart in the TDZ on every catch
-                g.emit_scope_hole_fills(body_scope);
-                if let Some(param) = &h.param {
-                    g.b.load(thrown);
-                    match &param.pattern {
-                        BindingPattern::ObjectPattern(_) | BindingPattern::ArrayPattern(_) => {
-                            let value = g.b.stage_acc(temps);
-                            g.emit_binding_pattern(&param.pattern, value)?;
-                        }
-                        BindingPattern::BindingIdentifier(b) => {
-                            let Some(sym) = b.symbol_id.get() else {
-                                return Err(CompileError::new(b.span, "catch param declared"));
-                            };
-                            g.store_symbol(sym, b.name.as_ref())?;
-                        }
-                        _ => return g.err(param.span, "catch parameter"),
+        // handler entry: the exception arrives in the accumulator
+        g.b.handler_entry(ended);
+        let thrown = g.stage_acc();
+        g.b.pop_context(try_ctx);
+        if let Some(comp) = g.completion {
+            g.b.load_undefined();
+            g.b.store(comp);
+        }
+        if let Some(h) = &s.handler {
+            let catch_scope = h.scope_id.get();
+            let body_scope = h.body.scope_id.get();
+            let body_ctx_scope = body_scope.filter(|&bs| Some(bs) != catch_scope);
+            Self::with_block_context(&mut g, catch_scope, |g| {
+                Self::with_block_context(g, body_ctx_scope, |g| {
+                    // catch bindings restart in the TDZ on every catch
+                    g.emit_scope_hole_fills(catch_scope);
+                    if body_scope != catch_scope {
+                        g.emit_scope_hole_fills(body_scope);
                     }
-                }
-                for st in &h.body.body {
-                    g.stmt(st)?;
-                }
-                g.pop_context(body_guard);
-                g.pop_context(catch_guard);
-            }
+                    if let Some(param) = &h.param {
+                        g.b.load(thrown);
+                        match &param.pattern {
+                            BindingPattern::ObjectPattern(_) | BindingPattern::ArrayPattern(_) => {
+                                let value = g.stage_acc();
+                                g.emit_binding_pattern(&param.pattern, value)?;
+                            }
+                            BindingPattern::BindingIdentifier(b) => {
+                                let Some(sym) = b.symbol_id.get() else {
+                                    return Err(CompileError::new(b.span, "catch param declared"));
+                                };
+                                g.store_symbol(sym, b.name.as_ref())?;
+                            }
+                            _ => return g.err(param.span, "catch parameter"),
+                        }
+                    }
+                    for st in &h.body.body {
+                        g.stmt(st)?;
+                    }
+                    Ok(())
+                })
+            })?;
+        }
 
-            g.b.bind(end);
-            Ok(())
-        })
+        g.b.bind(end);
+        Ok(())
     }
 
     // -- function body ---------------------------------------------------------
@@ -5036,9 +4899,36 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
     /// receiver register.
     fn emit_this_load_own(&mut self) {
         match self.c.layouts[self.fid.0 as usize].this_slot {
-            Some(slot) => self.b.load_context_slot(slot, 0),
+            Some(slot) => {
+                let depth = self
+                    .contexts
+                    .iter()
+                    .rev()
+                    .position(|&(h, _)| h == ContextHost::Function(self.fid))
+                    .expect("own function context is on the active context chain")
+                    as u32;
+                self.b.load_context_slot(slot, depth);
+            }
             None => self.b.load(self.b.this_reg()),
         }
+    }
+
+    /// Run `InitializeInstanceElements` (ES 7.3.33) on `instance`, loading
+    /// the constructor closure from `owner`'s context slot when delegated.
+    fn emit_init_instance_fields(&mut self, instance: Reg, owner: Option<(Fid, u32)>) {
+        match owner {
+            Some((owner_fid, depth)) => {
+                let slot = self.c.layouts[owner_fid.0 as usize]
+                    .this_function_slot
+                    .expect("delegated super() forces the closure slot");
+                self.b.load_context_slot(slot, depth);
+            }
+            None => self.b.load_current_closure(),
+        }
+        self.b.call_native_staged(
+            self.c.ids.init_instance_fields,
+            &[RtArg::Acc, RtArg::Reg(instance)],
+        );
     }
 
     /// `return [expr]` inside a derived constructor: an object result
@@ -5047,9 +4937,8 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
     /// 9.2.2.1 — the primitive escapes and the Construct opcode rejects
     /// it).
     fn emit_derived_return(&mut self, value: Option<&Expression<'_>>) -> Result<(), CompileError> {
-        let temps = self.b.temp_scope();
         let Some(v) = value else {
-            // `return;` → return this (loaded while the frame context is
+            // `return;` -> return this (loaded while the frame context is
             // still pushed: the captured-this slot lives in it)
             self.emit_this_load_own();
             self.emit_this_initialized_check();
@@ -5057,25 +4946,31 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             self.b.ret();
             return Ok(());
         };
-        self.expr(v)?;
-        let t = self.b.stage_acc(&temps);
-        // acc === undefined → return this
-        self.b.load_undefined();
-        let u = self.b.stage_acc(&temps);
-        self.b.load(t);
-        self.b.equal_strict(u);
-        let is_obj = self.b.new_label();
-        self.b.jump_if_falsy(is_obj);
-        // undefined → return this (context still pushed for the slot read)
-        self.emit_this_load_own();
-        self.emit_this_initialized_check();
-        self.pop_frame_context();
-        self.b.ret();
-        self.b.bind(is_obj);
-        self.b.load(t);
-        self.pop_frame_context();
-        self.b.ret();
+        let mut g = TempScope::new(self);
+        g.expr(v)?;
+        g.emit_derived_return_acc();
         Ok(())
+    }
+
+    fn emit_derived_return_acc(&mut self) {
+        let mut g = TempScope::new(self);
+        let t = g.stage_acc();
+        // acc === undefined -> return this
+        g.b.load_undefined();
+        let u = g.stage_acc();
+        g.b.load(t);
+        g.b.equal_strict(u);
+        let is_obj = g.b.new_label();
+        g.b.jump_if_falsy(&is_obj);
+        // undefined -> return this (context still pushed for the slot read)
+        g.emit_this_load_own();
+        g.emit_this_initialized_check();
+        g.pop_frame_context();
+        g.b.ret();
+        g.b.bind(is_obj);
+        g.b.load(t);
+        g.pop_frame_context();
+        g.b.ret();
     }
 
     /// Fill the register-resident lexical bindings belonging to `scope` with
@@ -5208,60 +5103,56 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                 .iter()
                 .map(|p| (PatTarget::Binding(p.pattern), p.default, p.rest))
                 .collect();
-        let non_simple = params.iter().any(|(t, d, rest)| {
-            *rest
-                || d.is_some()
-                || !matches!(t, PatTarget::Binding(BindingPattern::BindingIdentifier(_)))
-        });
+        let non_simple = !self.c.facts.functions[self.fid.0 as usize].has_simple_params;
         if non_simple {
-            let param_temps = self.b.temp_scope();
+            let mut g = TempScope::new(self);
             let n = params.len() as u32;
-            let staged_base = param_temps.reserve(n);
+            let staged_base = g.reserve(n);
             // stage the incoming arguments (missing ones arrive as
             // undefined through frame padding)
             for i in 0..n {
-                let param = self.b.param(i);
-                self.b.load(param);
-                self.b.store(Reg::new(staged_base.index() + i as i32));
+                let param = g.b.param(i);
+                g.b.load(param);
+                g.b.store(Reg::new(staged_base.index() + i as i32));
             }
-            // rest arrays capture the frame's raw argument list — build
+            // rest arrays capture the frame's raw argument list -- build
             // them before the registers are hole-filled
             for (i, (_, _, rest)) in params.iter().enumerate() {
                 if *rest {
                     let i = i as u32;
-                    self.b.create_rest_parameter(i);
-                    self.b.store(Reg::new(staged_base.index() + i as i32));
+                    g.b.create_rest_parameter(i);
+                    g.b.store(Reg::new(staged_base.index() + i as i32));
                 }
             }
             // parameters start in their TDZ
             for i in 0..n {
-                let param = self.b.param(i);
-                self.b.load_hole();
-                self.b.store(param);
+                let param = g.b.param(i);
+                g.b.load_hole();
+                g.b.store(param);
             }
             // left-to-right initialization
             for (i, (target, default, _)) in params.iter().enumerate() {
-                let reg = self.b.param(i as u32);
+                let reg = g.b.param(i as u32);
                 let staged = Reg::new(staged_base.index() + i as i32);
                 if let Some(default) = default {
-                    self.b.load(staged);
-                    let skip = self.b.new_label();
-                    self.b.jump_if_not_undefined(skip);
-                    self.expr(default)?;
-                    self.b.store(staged);
-                    self.b.bind(skip);
+                    g.b.load(staged);
+                    let skip = g.b.new_label();
+                    g.b.jump_if_not_undefined(&skip);
+                    g.expr(default)?;
+                    g.b.store(staged);
+                    g.b.bind(skip);
                 }
                 // InitializeBinding: the register (and, when captured, the
                 // context slot) receives the value
-                self.b.load(staged);
-                self.b.store(reg);
+                g.b.load(staged);
+                g.b.store(reg);
                 if let PatTarget::Binding(BindingPattern::BindingIdentifier(b)) = target
                     && let Some(sym) = b.symbol_id.get()
-                    && let Some(Slot::Ctx { slot, .. }) = self.c.slots.get(&sym)
+                    && let Some(Slot::Ctx { slot, .. }) = g.c.slots.get(&sym)
                 {
                     let slot = *slot;
-                    self.b.load(reg);
-                    self.b.store_context_slot(slot, 0);
+                    g.b.load(reg);
+                    g.b.store_context_slot(slot, 0);
                 }
                 // pattern parameters destructure the bound value
                 if matches!(
@@ -5269,7 +5160,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                     PatTarget::Binding(BindingPattern::ArrayPattern(_))
                         | PatTarget::Binding(BindingPattern::ObjectPattern(_))
                 ) {
-                    self.emit_binding_pattern(
+                    g.emit_binding_pattern(
                         match target {
                             PatTarget::Binding(p) => p,
                             _ => unreachable!(),
@@ -5329,24 +5220,14 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         // the synthesized default derived constructor forwards every
         // argument to super() and returns the bound this (ES 15.7.13)
         if kind == FnKind::DefaultDerivedCtor {
-            self.b.call_native(
-                self.c.ids.construct_super_all_args,
-                RegList::new(self.b.this_reg(), 0),
-            );
+            self.b
+                .call_native_staged(self.c.ids.construct_super_all_args, &[]);
             self.b.store(self.b.this_reg());
             if self.fn_has_instance_fields(self.fid) {
-                // InitializeInstanceElements on the bound this:
-                // native(ctor, instance)
-                self.with_temps(|g, temps| {
-                    // (ctor, instance): ctor rides the top slot
-                    g.emit_this_load_own();
-                    let instance = g.b.stage_acc(temps);
-                    g.b.load_current_closure();
-                    let ctor = temps.temp();
-                    g.b.store(ctor);
-                    g.b.call_native(g.c.ids.init_instance_fields, RegList::new(instance, 2));
-                    Ok(())
-                })?;
+                let mut g = TempScope::new(self);
+                g.emit_this_load_own();
+                let instance = g.stage_acc();
+                g.emit_init_instance_fields(instance, None);
             }
             self.pop_frame_context();
             self.b.load(self.b.this_reg());
@@ -5357,16 +5238,10 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         // base class constructors run their instance field initializers
         // right after the receiver exists (ES 7.3.33, before the body)
         if kind == FnKind::BaseClassCtor && self.fn_has_instance_fields(self.fid) {
-            self.with_temps(|g, temps| {
-                // (ctor, instance): ctor rides the top slot
-                g.emit_this_load_own();
-                let instance = g.b.stage_acc(temps);
-                g.b.load_current_closure();
-                let ctor = temps.temp();
-                g.b.store(ctor);
-                g.b.call_native(g.c.ids.init_instance_fields, RegList::new(instance, 2));
-                Ok(())
-            })?;
+            let mut g = TempScope::new(self);
+            g.emit_this_load_own();
+            let instance = g.stage_acc();
+            g.emit_init_instance_fields(instance, None);
         }
 
         let root_script =

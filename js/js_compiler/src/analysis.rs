@@ -106,6 +106,7 @@ pub struct FuncInfo<'a> {
     pub name: Option<String>,
     pub params: Vec<ParamData<'a>>,
     pub formal_length: u32,
+    pub has_simple_params: bool,
     pub kind: FnKind,
     pub strict: bool,
     pub body: FnBody<'a>,
@@ -159,6 +160,8 @@ pub struct ClassInfo<'a> {
     pub has_instance_fields: bool,
     /// class declarations: the outer binding to store the ctor into
     pub decl_symbol: Option<(SymbolId, String)>,
+    /// first unsupported class element (static block or accessor property)
+    pub unsupported_element: Option<(Span, &'static str)>,
 }
 
 /// The single record for a lexical for-head scope: its loop node and
@@ -187,12 +190,9 @@ pub struct Facts<'a> {
     /// function node id (Function / ArrowFunctionExpression /
     /// PropertyDefinition field-init) → fid
     pub fn_of_node: HashMap<NodeId, Fid>,
-    /// class node id → index
+    /// class node id -> index
     pub class_of_node: HashMap<NodeId, ClassIdx>,
-    /// oxc scope → owning function (class / for contexts excluded: they
-    /// have their own slot spaces)
-    pub scope_owner: HashMap<ScopeId, Fid>,
-    /// oxc function scope → fid
+    /// oxc function scope -> fid
     pub fn_scope_to_fid: HashMap<ScopeId, Fid>,
     /// oxc class scope → class index
     pub class_of_scope: HashMap<ScopeId, ClassIdx>,
@@ -338,6 +338,7 @@ impl<'a, 'p> Collector<'a, 'p> {
                 name: None,
                 params: Vec::new(),
                 formal_length: 0,
+                has_simple_params: true,
                 kind: FnKind::Script,
                 strict: matches!(mode, Mode::EvalStrict)
                     || scoping.root_scope_flags().contains(ScopeFlags::StrictMode),
@@ -491,7 +492,6 @@ impl<'a, 'p> Collector<'a, 'p> {
             classes: self.classes,
             fn_of_node: self.fn_of_node,
             class_of_node: self.class_of_node,
-            scope_owner,
             fn_scope_to_fid: self.fn_scope_to_fid,
             class_of_scope: self.class_of_scope,
             special,
@@ -535,11 +535,17 @@ impl<'a, 'p> Collector<'a, 'p> {
         class: Option<ClassIdx>,
     ) -> Fid {
         let fid = Fid(self.functions.len() as u32);
+        let has_simple_params = params.iter().all(|p| {
+            !p.rest
+                && p.default.is_none()
+                && matches!(p.pattern, BindingPattern::BindingIdentifier(_))
+        });
         self.functions.push(FuncInfo {
             span,
             name,
             params,
             formal_length,
+            has_simple_params,
             kind,
             strict,
             body,
@@ -776,6 +782,7 @@ impl<'a, 'p> Visit<'a> for Collector<'a, 'p> {
         let mut members: Vec<MemberInfo<'a>> = Vec::new();
         let mut has_instance_fields = false;
         let mut explicit_ctor: Option<&'a MethodDefinition<'a>> = None;
+        let mut unsupported_element: Option<(Span, &'static str)> = None;
         for el in &it.body.body {
             match el {
                 ClassElement::MethodDefinition(m) => {
@@ -864,6 +871,12 @@ impl<'a, 'p> Visit<'a> for Collector<'a, 'p> {
                         fid,
                     });
                 }
+                ClassElement::StaticBlock(b) => {
+                    unsupported_element.get_or_insert((b.span, "class static blocks"));
+                }
+                ClassElement::AccessorProperty(p) => {
+                    unsupported_element.get_or_insert((p.span, "class accessor properties"));
+                }
                 _ => {}
             }
         }
@@ -904,6 +917,7 @@ impl<'a, 'p> Visit<'a> for Collector<'a, 'p> {
                     name: it.id.as_ref().map(|i| i.name.to_string()),
                     params: Vec::new(),
                     formal_length: 0,
+                    has_simple_params: true,
                     kind,
                     strict: true,
                     body: FnBody::Empty,
@@ -934,6 +948,7 @@ impl<'a, 'p> Visit<'a> for Collector<'a, 'p> {
                 .id
                 .as_ref()
                 .and_then(|id| id.symbol_id.get().map(|sym| (sym, id.name.to_string()))),
+            unsupported_element,
         });
 
         // walk: heritage evaluates inside the class context
@@ -963,6 +978,14 @@ impl<'a, 'p> Visit<'a> for Collector<'a, 'p> {
                 ClassElement::StaticBlock(b) => {
                     for stmt in &b.body {
                         self.visit_statement(stmt);
+                    }
+                }
+                ClassElement::AccessorProperty(p) => {
+                    if p.computed {
+                        self.visit_property_key(&p.key);
+                    }
+                    if let Some(v) = &p.value {
+                        self.visit_expression(v);
                     }
                 }
                 _ => {}
@@ -1161,20 +1184,20 @@ impl<'a, 'p, 'f> Deriver<'a, 'p, 'f> {
             let id = node.id();
             let owner_node = match node.kind() {
                 AstKind::ThisExpression(_) | AstKind::NewTarget(_) => {
-                    self.nearest_function(id, false)
+                    self.enclosing_function(id, false)
                 }
                 AstKind::CallExpression(c)
                     if matches!(c.callee, Expression::Super(_)) || Self::is_direct_eval(c) =>
                 {
-                    self.nearest_function(id, false)
+                    self.enclosing_function(id, false)
                 }
                 AstKind::StaticMemberExpression(e) if matches!(e.object, Expression::Super(_)) => {
-                    self.nearest_function(id, false)
+                    self.enclosing_function(id, false)
                 }
                 AstKind::ComputedMemberExpression(e)
                     if matches!(e.object, Expression::Super(_)) =>
                 {
-                    self.nearest_function(id, false)
+                    self.enclosing_function(id, false)
                 }
                 _ => None,
             };
@@ -1296,25 +1319,32 @@ impl<'a, 'p, 'f> Deriver<'a, 'p, 'f> {
     }
 
     fn fn_owner_and_depth(&self, node: NodeId) -> Option<(Fid, u32)> {
-        let owner = self.nearest_function(node, false)?;
+        let owner = self.enclosing_function(node, false)?;
         let fid = *self.fn_of_node.get(&owner)?;
-        Some((fid, self.ctx_hops_until(node, owner)))
+        let (_, depth) = self
+            .ctx_hops(node, |id| id == owner)
+            .expect("owner is an ancestor of the use site");
+        Some((fid, depth))
     }
 
-    /// The function directly containing `node` (any kind).
+    /// The runtime function directly containing `node` (any kind; computed
+    /// field keys skip the synthesized initializer frame).
     fn current_fn_of(&self, node: NodeId) -> Fid {
-        let fn_node = self
-            .nearest_function(node, true)
-            .expect("code always sits inside a function");
-        self.fn_of_node[&fn_node]
+        self.enclosing_function(node, true)
+            .map_or(Fid(0), |fn_node| self.fn_of_node[&fn_node])
     }
 
-    /// Walk parents to the nearest enclosing function node. With
-    /// `any = false`, arrow functions are transparent (their receiver /
-    /// new.target / super belong to the enclosing non-arrow function).
-    fn nearest_function(&self, node: NodeId, any: bool) -> Option<NodeId> {
+    /// Walk parents to the nearest enclosing function node, skipping
+    /// synthesized field-initializer frames for computed field keys. With
+    /// `include_arrows = false`, arrow functions are transparent (their
+    /// receiver / new.target / super belong to the enclosing non-arrow).
+    fn enclosing_function(&self, node: NodeId, include_arrows: bool) -> Option<NodeId> {
+        let ref_span = GetSpan::span(self.nodes.get_node(node));
         for anc in self.nodes.ancestors(node) {
-            if !any && matches!(anc.kind(), AstKind::ArrowFunctionExpression(_)) {
+            if self.transparent_field_key(anc.kind(), ref_span) {
+                continue;
+            }
+            if !include_arrows && matches!(anc.kind(), AstKind::ArrowFunctionExpression(_)) {
                 continue;
             }
             if self.fn_of_node.contains_key(&anc.id()) {
@@ -1430,18 +1460,23 @@ impl<'a, 'p, 'f> Deriver<'a, 'p, 'f> {
         }
     }
 
-    fn ctx_hops_until(&self, node: NodeId, target: NodeId) -> u32 {
-        // depth = index of the target context in the use site's context
-        // chain (innermost = 0)
+    /// Walk `node`'s ancestors, counting runtime contexts (innermost = 0),
+    /// until `stop` matches. Skips synthesized field-initializer frames for
+    /// computed field keys and `switch` block contexts for the discriminant.
+    fn ctx_hops(
+        &self,
+        node: NodeId,
+        mut stop: impl FnMut(NodeId) -> bool,
+    ) -> Option<(NodeId, u32)> {
+        let ref_span = GetSpan::span(self.nodes.get_node(node));
         let mut passed_use = false;
         let mut hops = 0u32;
         let mut prev: Option<NodeId> = Some(node);
         for anc in self.nodes.ancestors(node) {
-            if anc.id() == target {
-                if self.node_creates_ctx(anc.id()) && passed_use {
-                    hops += 1;
-                }
-                return hops;
+            let anc_id = anc.id();
+            if self.transparent_field_key(anc.kind(), ref_span) {
+                prev = Some(anc_id);
+                continue;
             }
             // a switch pushes its case-block context after the discriminant
             // is evaluated, so references inside it count one hop less
@@ -1450,16 +1485,22 @@ impl<'a, 'p, 'f> Deriver<'a, 'p, 'f> {
                 AstKind::SwitchStatement(switch)
                     if prev == Some(switch.discriminant.node_id())
             );
-            if !in_discriminant && self.node_creates_ctx(anc.id()) {
+            if stop(anc_id) {
+                if !in_discriminant && self.node_creates_ctx(anc_id) && passed_use {
+                    hops += 1;
+                }
+                return Some((anc_id, hops));
+            }
+            if !in_discriminant && self.node_creates_ctx(anc_id) {
                 if !passed_use {
                     passed_use = true;
                 } else {
                     hops += 1;
                 }
             }
-            prev = Some(anc.id());
+            prev = Some(anc_id);
         }
-        unreachable!("target is an ancestor of the use site")
+        None
     }
 
     /// The nearest non-arrow function scope owning `arguments` for a use
@@ -1506,18 +1547,14 @@ impl<'a, 'p, 'f> Deriver<'a, 'p, 'f> {
         {
             return false;
         }
-        let mut has_param_exprs = false;
         for param in &func.params {
-            has_param_exprs |= param.rest
-                || param.default.is_some()
-                || !matches!(param.pattern, BindingPattern::BindingIdentifier(_));
             for sym in collect_binding_symbols(param.pattern) {
                 if self.scoping.symbol_name(sym) == "arguments" {
                     return false;
                 }
             }
         }
-        if !has_param_exprs {
+        if func.has_simple_params {
             // function declarations are VarDeclaredNames; top-level lexical
             // declarations are LexicallyDeclaredNames (ES 10.2.11)
             for raw in 0..self.scoping.scopes_len() {
@@ -1616,12 +1653,7 @@ impl<'a, 'p, 'f> Deriver<'a, 'p, 'f> {
         let needed: Vec<Fid> = self.arguments_needed.iter().copied().collect();
         for fid in needed {
             let func = &self.functions[fid.0 as usize];
-            let simple = !func.params.iter().any(|param| {
-                param.rest
-                    || param.default.is_some()
-                    || !matches!(param.pattern, BindingPattern::BindingIdentifier(_))
-            });
-            if !func.strict && simple {
+            if !func.strict && func.has_simple_params {
                 self.arguments_mapped.insert(fid);
             }
         }
@@ -1835,49 +1867,32 @@ impl<'a, 'p, 'f> Deriver<'a, 'p, 'f> {
         if this_owner != self.current_fn_of(node) {
             self.captures_this.insert(this_owner);
         }
-        let mut home = None;
-        let mut depth = 0u32;
-        let mut passed_use = false;
-        let mut hops = 0u32;
-        for anc in self.nodes.ancestors(node) {
-            if !self.node_creates_ctx(anc.id()) {
-                continue;
+        let Some((home_node, depth)) = self.ctx_hops(node, |id| self.is_home_owner(id)) else {
+            return;
+        };
+        let home = match self.nodes.get_node(home_node).kind() {
+            AstKind::Class(c) => {
+                let idx = self.class_of_node[&c.node_id.get()];
+                let slot = if is_static {
+                    self.classes[idx.0 as usize].static_home_slot
+                } else {
+                    self.classes[idx.0 as usize].home_slot
+                }
+                .expect("uses_super classes declare home slots");
+                Home::Class(idx, slot)
             }
-            if !passed_use {
-                passed_use = true;
-            } else {
-                hops += 1;
-            }
-            if self.is_home_owner(anc.id()) {
-                home = Some(match anc.kind() {
-                    AstKind::Class(c) => {
-                        let idx = self.class_of_node[&c.node_id.get()];
-                        let slot = if is_static {
-                            self.classes[idx.0 as usize].static_home_slot
-                        } else {
-                            self.classes[idx.0 as usize].home_slot
-                        }
-                        .expect("uses_super classes declare home slots");
-                        Home::Class(idx, slot)
-                    }
-                    AstKind::ObjectExpression(o) => Home::Object(o.node_id.get()),
-                    _ => unreachable!(),
-                });
-                depth = hops;
-                break;
-            }
-        }
-        if let Some(home) = home {
-            self.special.insert(
-                node,
-                Special::Super {
-                    home,
-                    depth,
-                    this_owner,
-                    this_depth,
-                },
-            );
-        }
+            AstKind::ObjectExpression(o) => Home::Object(o.node_id.get()),
+            _ => unreachable!(),
+        };
+        self.special.insert(
+            node,
+            Special::Super {
+                home,
+                depth,
+                this_owner,
+                this_depth,
+            },
+        );
     }
 
     fn resolve_private(&mut self, name: &str, ident_node: NodeId, use_node: NodeId) {
@@ -1887,7 +1902,9 @@ impl<'a, 'p, 'f> Deriver<'a, 'p, 'f> {
                 let info = &self.classes[idx.0 as usize];
                 if let Some(i) = info.privates.iter().position(|n| n == name) {
                     let slot = info.private_slots[i];
-                    let depth = self.ctx_hops_until(use_node, anc.id());
+                    let (_, depth) = self
+                        .ctx_hops(use_node, |id| id == anc.id())
+                        .expect("class is an ancestor of the private use");
                     self.special
                         .insert(ident_node, Special::Private { slot, depth });
                     return;
@@ -1898,7 +1915,7 @@ impl<'a, 'p, 'f> Deriver<'a, 'p, 'f> {
     }
 
     /// Captured-ness: a symbol referenced from a function other than its
-    /// owning one is context-allocated. Attribution uses node ancestry —
+    /// owning one is context-allocated. Attribution uses node ancestry --
     /// synthesized field-initializer frames count as functions, even
     /// though oxc scopes their references to the class.
     fn scan_captures(&mut self) {
@@ -1909,7 +1926,7 @@ impl<'a, 'p, 'f> Deriver<'a, 'p, 'f> {
                 continue;
             };
             let decl_owner = self.scope_owner(self.scoping.symbol_scope_id(symbol));
-            let use_owner = self.use_function_of(reference.node_id());
+            let use_owner = self.current_fn_of(reference.node_id());
             if decl_owner != use_owner {
                 self.captured.insert(symbol);
             }
@@ -1927,22 +1944,6 @@ impl<'a, 'p, 'f> Deriver<'a, 'p, 'f> {
             }
             _ => false,
         }
-    }
-
-    /// The runtime function a reference executes in, node-ancestry based
-    /// (synthesized field-initializer frames count; computed keys are
-    /// transparent to them).
-    fn use_function_of(&self, node: NodeId) -> Fid {
-        let ref_span = GetSpan::span(self.nodes.get_node(node));
-        for anc in self.nodes.ancestors(node) {
-            if self.transparent_field_key(anc.kind(), ref_span) {
-                continue;
-            }
-            if let Some(&fid) = self.fn_of_node.get(&anc.id()) {
-                return fid;
-            }
-        }
-        Fid(0)
     }
 
     /// ContextObject hops for every resolved reference: the hosting context's
@@ -2001,7 +2002,11 @@ impl<'a, 'p, 'f> Deriver<'a, 'p, 'f> {
             let Some(host) = self.hosting_node(decl_scope) else {
                 continue;
             };
-            let depth = self.ctx_hops_from_ref(reference.node_id(), host);
+            // Synthesized catch/eval frames can sit outside the AST host's
+            // subtree even though codegen has already pushed its context.
+            let depth = self
+                .ctx_hops(reference.node_id(), |id| id == host)
+                .map_or(0, |(_, d)| d);
             self.ref_depth.insert(rid, depth);
         }
         let arguments: Vec<(ReferenceId, Fid)> = self
@@ -2011,51 +2016,14 @@ impl<'a, 'p, 'f> Deriver<'a, 'p, 'f> {
             .collect();
         for (rid, fid) in arguments {
             let reference = self.scoping.get_reference(rid);
-            let Some(host) = self.fid_node.get(&fid) else {
+            let Some(&host) = self.fid_node.get(&fid) else {
                 continue;
             };
-            let depth = self.ctx_hops_from_ref(reference.node_id(), *host);
+            let depth = self
+                .ctx_hops(reference.node_id(), |id| id == host)
+                .map_or(0, |(_, d)| d);
             self.arguments_ref_depth.insert(rid, depth);
         }
-    }
-
-    /// The AST node of the context hosting a declaration scope's slots.
-    /// Like [`ctx_hops_until`], but field computed keys skip the
-    /// synthesized initializer frame.
-    fn ctx_hops_from_ref(&self, node: NodeId, target: NodeId) -> u32 {
-        let ref_span = GetSpan::span(self.nodes.get_node(node));
-        let mut passed_use = false;
-        let mut hops = 0u32;
-        let mut prev: Option<NodeId> = Some(node);
-        for anc in self.nodes.ancestors(node) {
-            if self.transparent_field_key(anc.kind(), ref_span) {
-                continue;
-            }
-            if anc.id() == target {
-                if passed_use {
-                    hops += 1;
-                }
-                return hops;
-            }
-            // a switch pushes its case-block context after the discriminant
-            // is evaluated, so references inside it count one hop less
-            let in_discriminant = matches!(
-                anc.kind(),
-                AstKind::SwitchStatement(switch)
-                    if prev == Some(switch.discriminant.node_id())
-            );
-            if !in_discriminant && self.node_creates_ctx(anc.id()) {
-                if !passed_use {
-                    passed_use = true;
-                } else {
-                    hops += 1;
-                }
-            }
-            prev = Some(anc.id());
-        }
-        // Synthesized catch/eval frames can sit outside the AST host's
-        // subtree even though codegen has already pushed its context.
-        0
     }
 
     fn hosting_node(&self, decl_scope: ScopeId) -> Option<NodeId> {

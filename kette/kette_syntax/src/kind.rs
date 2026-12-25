@@ -74,7 +74,6 @@ pub enum SyntaxKind {
     SelfContext,
     Try,
     Catch,
-    Throw,
     LetStar,
     Ellipsis,
     PlusEq,
@@ -117,8 +116,16 @@ pub enum SyntaxKind {
     ReturnStmt,
     BreakStmt,
     ContinueStmt,
-    ThrowExpr,
+    SignalExpr,
     TryExpr,
+    TryHandlerClause,
+    TrySignalArm,
+    TryCatchArm,
+    TryRestartClause,
+    RestartArm,
+    RestartReport,
+    RestartGuard,
+    TryFinallyClause,
     IfExpr,
     WhileExpr,
     ForExpr,
@@ -217,7 +224,6 @@ impl SyntaxKind {
         Self::SelfContext,
         Self::Try,
         Self::Catch,
-        Self::Throw,
         Self::LetStar,
         Self::Ellipsis,
         Self::PlusEq,
@@ -259,8 +265,16 @@ impl SyntaxKind {
         Self::ReturnStmt,
         Self::BreakStmt,
         Self::ContinueStmt,
-        Self::ThrowExpr,
+        Self::SignalExpr,
         Self::TryExpr,
+        Self::TryHandlerClause,
+        Self::TrySignalArm,
+        Self::TryCatchArm,
+        Self::TryRestartClause,
+        Self::RestartArm,
+        Self::RestartReport,
+        Self::RestartGuard,
+        Self::TryFinallyClause,
         Self::IfExpr,
         Self::WhileExpr,
         Self::ForExpr,
@@ -318,7 +332,6 @@ impl SyntaxKind {
                 | Self::SelfContext
                 | Self::Try
                 | Self::Catch
-                | Self::Throw
                 | Self::Match
                 | Self::Use
         )

@@ -155,7 +155,7 @@ let makeInternal = |children| {
     let embeds = 0
     children.forEach(|child| {
         if child == null {
-            throw "btree internal child is null"
+            signal "btree internal child is null"
         }
         units = units + child.units
         lines = lines + child.lines
@@ -211,7 +211,7 @@ let splitNode = |node| {
 
 let mergeNodes = |a, b| {
     if a.height != b.height {
-        throw "btree merge height mismatch"
+        signal "btree merge height mismatch"
     }
     if a.height == 0 {
         let merged = makeLeaf(concatArrays(a.pieces, b.pieces))
@@ -621,7 +621,7 @@ let BTreeTraits = {
 
     insertStyled: |pos, text, style| {
         if pos < 0 or pos > self.units or !self.isBoundary(pos) {
-            throw "btree insert position out of range"
+            signal "btree insert position out of range"
         }
         if text == null or text.size() == 0 {
             return self
@@ -650,10 +650,10 @@ let BTreeTraits = {
 
     insertEmbedStyled: |pos, embed, style| {
         if pos < 0 or pos > self.units or !self.isBoundary(pos) {
-            throw "btree insert position out of range"
+            signal "btree insert position out of range"
         }
         if embed == null {
-            throw "btree embed is null"
+            signal "btree embed is null"
         }
         let parts = insertNode(self.root, pos, pieceFromEmbed(embed, style))
         let root = if parts.length == 1 { parts[0] } else { makeInternal(parts) }
@@ -663,7 +663,7 @@ let BTreeTraits = {
     remove: |start, end| {
         if start < 0 or end < start or end > self.units or
             !self.isBoundary(start) or !self.isBoundary(end) {
-            throw "btree remove range out of range"
+            signal "btree remove range out of range"
         }
         if start == end or self.root == null {
             return self
@@ -681,7 +681,7 @@ let BTreeTraits = {
 
     forEach: |start, end, sink| {
         if start < 0 or end < start or end > self.units {
-            throw "btree range out of range"
+            signal "btree range out of range"
         }
         forEachNode(self.root, start, end, sink)
         self
@@ -713,7 +713,7 @@ let BTreeTraits = {
 
     lineOf: |pos| {
         if pos < 0 or pos > self.units {
-            throw "btree position out of range"
+            signal "btree position out of range"
         }
         if self.root == null or pos <= 0 {
             return 0
@@ -724,7 +724,7 @@ let BTreeTraits = {
 
     lineStart: |line| {
         if line < 0 {
-            throw "btree line out of range"
+            signal "btree line out of range"
         }
         if self.root == null {
             return 0
@@ -738,7 +738,7 @@ let BTreeTraits = {
 
     lineEnd: |line| {
         if line < 0 {
-            throw "btree line out of range"
+            signal "btree line out of range"
         }
         if self.root == null {
             return 0

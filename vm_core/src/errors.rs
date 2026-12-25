@@ -155,6 +155,9 @@ vm_errors! {
     ProxySetPrototypeOfFalse => Type, "proxy setPrototypeOf trap returned false";
     ProxyRevoked => Type, "cannot perform '%' on a proxy that has been revoked";
     ProxyTrapNotFunction => Type, "proxy trap is not a function";
+    CannotResume => Type, "cannot resume outside of a resumable signal handler";
+    CannotAbort => Type, "cannot abort outside of a signal handler";
+    NoActiveRestart => Type, "no active restart '%'";
 }
 
 /// Namespace for materializing VM errors as ECMAScript error objects.

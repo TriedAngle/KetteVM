@@ -24,6 +24,18 @@
   cargo run -- kette/examples/mailbox.ktt
   ```
 
+- `actor.ktt`: trait-based actors (`ActorTraits`), crash supervision (`Supervisor`), and `Task.async`/`await`.
+
+  ```sh
+  cargo run -- kette/examples/actor.ktt
+  ```
+
+- `condition_system.ktt`: `try`/`catch`, non-unwinding `on` handlers (`resume`, `abort`, non-local `return`), `finally`, Smalltalk `defaultAction`, and Common Lisp named `restart`s.
+
+  ```sh
+  cargo run -- kette/examples/condition_system.ktt
+  ```
+
 - `modules_live.ktt`: demonstrates modules, extensions, and hot reload while preserving identity.
 
   ```sh

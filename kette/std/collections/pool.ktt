@@ -1,113 +1,7 @@
 use std.atomic { AtomicI64 }
-use std.collections.delay_scheduler { DelayScheduler }
 use std.poller { Poller }
 use std.sync { Mutex }
-use std.threads { Thread }
-
-let WorkQueueTraits = {
-    new: {
-        let capacity = 64
-        let queue = self.clone()
-        queue.items = []
-        queue.items[capacity - 1] = null
-        queue.head = 0
-        queue.count = 0
-        queue.capacity = capacity
-        queue.guard = AtomicI64.new(0)
-        queue.closed = AtomicI64.new(0)
-        queue.workers = []
-        queue.wakeIndex = AtomicI64.new(0)
-        queue
-    }
-    lock: {
-        while self.guard.compareExchange(0, 1) != 0 {
-            Thread.yield()
-        }
-    }
-    unlock: { self.guard.store(0) }
-    grow: {
-        let capacity = self.capacity * 2
-        let items = []
-        items[capacity - 1] = null
-        let index = 0
-        while index < self.count {
-            items[index] = self.items[(self.head + index) % self.capacity]
-            index = index + 1
-        }
-        self.items = items
-        self.head = 0
-        self.capacity = capacity
-    }
-    wakeOne: {
-        let workers = self.workers
-        if workers.length > 0 {
-            let index = self.wakeIndex.add(1) % workers.length
-            workers[index].unpark()
-        }
-    }
-    push: |thread| {
-        self.lock()
-        if self.closed.load() != 0 {
-            self.unlock()
-            return false
-        }
-        if self.count == self.capacity {
-            self.grow()
-        }
-        let index = (self.head + self.count) % self.capacity
-        self.items[index] = thread
-        self.count = self.count + 1
-        self.unlock()
-        self.wakeOne()
-        true
-    }
-    tryTake: {
-        self.lock()
-        if self.count > 0 {
-            let thread = self.items[self.head]
-            self.items[self.head] = null
-            self.head = (self.head + 1) % self.capacity
-            self.count = self.count - 1
-            self.unlock()
-            return thread
-        }
-        self.unlock()
-        null
-    }
-    take: {
-        while true {
-            let thread = self.tryTake()
-            if thread != null {
-                return thread
-            }
-            if self.closed.load() != 0 {
-                return null
-            }
-            Thread.park()
-        }
-    }
-    close: {
-        self.closed.store(1)
-        let index = 0
-        while index < self.workers.length {
-            self.workers[index].unpark()
-            index = index + 1
-        }
-        self
-    }
-}
-
-let WorkQueue = {
-    traits*: WorkQueueTraits
-    items: null,
-    head: null,
-    count: null,
-    capacity: null,
-    guard: null,
-    closed: null,
-    workers: null,
-    wakeIndex: null,
-}
+use std.threads { Thread, WakePort }
 
 let ThreadPoolTraits = {
     disposable*: Disposable
@@ -119,25 +13,19 @@ let ThreadPoolTraits = {
         let pool = self.clone()
         pool.size = if workers < 1 { 1 } else { workers }
         pool.driver = driver
-        pool.workQueue = WorkQueue.new()
-        pool.scheduler = DelayScheduler.new()
+        pool.port = WakePort.new()
         pool.threads = []
         pool.poller = null
         pool.pollerLock = Mutex.new()
         pool.pollerReady = AtomicI64.new(0)
         pool.polling = AtomicI64.new(0)
-        pool.workQueue.workers = pool.threads
-        pool.closed = false
-        let startWorker = |name| {
-            let thread = Thread.newPlatform(name, {
+        let index = 0
+        while index < pool.size {
+            let thread = Thread.newPlatform("pool-worker-" + index, {
                 pool.work()
             })
             pool.threads.push(thread)
             thread.start()
-        }
-        let index = 0
-        while index < pool.size {
-            startWorker("pool-worker-" + index)
             index = index + 1
         }
         pool
@@ -146,63 +34,54 @@ let ThreadPoolTraits = {
         self.spawnNamed("task", target)
     }
     spawnNamed: |name, target| {
-        let thread = Thread.newVirtual(name, target)
+        let thread = Thread.newVirtual(name, target, self.port)
         thread.scheduler = self
         thread.start()
-        self.enqueue(thread)
+        self.port.push(thread)
         thread
     }
     enqueue: |thread| {
-        let pushed = self.workQueue.push(thread)
-        if pushed and self.driver == :inline and self.polling.load() != 0 and self.poller != null {
-            self.poller.wake()
-        }
+        self.port.push(thread)
     }
     work: {
         while true {
-            let thread = self.workQueue.tryTake()
+            let thread = self.port.tryTake()
             if thread == null {
-                if self.closed {
+                if self.port.isClosed() {
                     return 0
                 }
                 if self.driver == :inline {
                     let poller = self.ensurePoller()
                     if poller.failed.load() != 0 {
-                        thread = self.workQueue.take()
+                        thread = self.port.take()
                     } else if self.polling.compareExchange(0, 1) == 0 {
-                        thread = self.workQueue.tryTake()
-                        if thread == null and !self.closed {
+                        thread = self.port.tryTake()
+                        if thread == null and !self.port.isClosed() {
                             poller.poll(0)
-                            thread = self.workQueue.tryTake()
-                            if thread == null and !self.closed {
+                            thread = self.port.tryTake()
+                            if thread == null and !self.port.isClosed() {
                                 poller.poll(-1)
-                                thread = self.workQueue.tryTake()
+                                thread = self.port.tryTake()
                             }
                         }
                         self.polling.store(0)
                     } else {
-                        thread = self.workQueue.take()
+                        thread = self.port.take()
                     }
                 } else {
-                    thread = self.workQueue.take()
+                    thread = self.port.take()
                 }
             }
             if thread == null {
-                if self.closed {
+                if self.port.isClosed() {
                     return 0
                 }
                 continue
             }
-            if thread.isReady() and thread.mount() {
-                self.enqueue(thread)
+            if thread.mount() == :yielded {
+                self.port.push(thread)
             }
         }
-    }
-    parkNanos: |nanos| {
-        self.scheduler.parkNanos(nanos)
-    }
-    sleep: |nanos| {
-        self.scheduler.sleep(nanos)
     }
     ensurePoller: {
         if self.pollerReady.load() != 0 {
@@ -210,22 +89,21 @@ let ThreadPoolTraits = {
         }
         self.pollerLock.lock()
         if self.poller == null {
-            self.poller = if self.driver == :inline { Poller.newInline() } else { Poller.new() }
+            let poller = if self.driver == :inline { Poller.newInline() } else { Poller.new() }
+            if self.driver == :inline {
+                self.port.setWakeFd(poller.fd, poller.wakeFd)
+            }
+            self.poller = poller
             self.pollerReady.store(1)
         }
         let poller = self.poller
         self.pollerLock.unlock()
         poller
     }
-    isClosed: { self.closed }
+    isClosed: { self.port.isClosed() }
     shutdown: {
-        if !self.closed {
-            self.closed = true
-            self.workQueue.close()
-            if self.poller != null {
-                self.poller.wake()
-            }
-            self.scheduler.shutdown()
+        if !self.port.isClosed() {
+            self.port.close()
         }
         let index = 0
         while index < self.threads.length {
@@ -233,6 +111,7 @@ let ThreadPoolTraits = {
             index = index + 1
         }
         if self.poller != null {
+            self.port.clearWakeFd()
             self.poller.close()
             self.poller = null
             self.pollerReady.store(0)
@@ -246,14 +125,12 @@ let ThreadPool = {
     traits*: ThreadPoolTraits
     size: null,
     driver: null,
-    workQueue: null,
-    scheduler: null,
+    port: null,
     threads: null,
     poller: null,
     pollerLock: null,
     pollerReady: null,
     polling: null,
-    closed: null,
 }
 
 

@@ -1,9 +1,9 @@
 use crate::{
     CallableKind, Opcode, Operand, Scale, emit, program::AtomSwitchTable, program::Constant,
-    program::Function, program::HandlerEntry, program::SourceEntry, program::SourceEntryKind,
-    program::SourceSpan, program::SwitchTable,
+    program::Function, program::HandlerEntry, program::HandlerKind, program::SourceEntry,
+    program::SourceEntryKind, program::SourceSpan, program::SwitchTable,
 };
-use core::cell::Cell;
+use core::ops::{Deref, DerefMut};
 use std::{collections::HashMap, sync::atomic::AtomicU32, sync::atomic::Ordering};
 
 /// One staged argument of a runtime call: where the value for a window
@@ -26,31 +26,36 @@ impl FnBuilder {
     /// slot 2, then calls.
     pub fn call_native_staged(&mut self, f: impl Into<u32>, args: &[RtArg]) {
         let f = f.into();
-        let temps = self.temp_scope();
-        let base = temps.reserve(args.len() as u32);
+        if args.is_empty() {
+            self.call_native(f, RegList::new(self.this_reg(), 0));
+            return;
+        }
+        let mut b = self.temp_scope();
+        let base = b.reserve(args.len() as u32);
         let slot = |i: usize| Reg::new(base.index() + (args.len() - 1 - i) as i32);
-        if let Some(i) = args.iter().position(|a| matches!(a, RtArg::Acc)) {
-            self.store(slot(i));
+        for (i, arg) in args.iter().enumerate() {
+            if matches!(arg, RtArg::Acc) {
+                b.store(slot(i));
+            }
         }
         for (i, arg) in args.iter().enumerate() {
             let dst = slot(i);
             match arg {
                 RtArg::Acc => {}
                 RtArg::Reg(r) => {
-                    self.load(*r);
-                    self.store(dst);
+                    b.move_reg(dst, *r);
                 }
                 RtArg::Const(c) => {
-                    self.load_constant(*c);
-                    self.store(dst);
+                    b.load_constant(*c);
+                    b.store(dst);
                 }
                 RtArg::Smi(v) => {
-                    self.load_smi(*v as i32);
-                    self.store(dst);
+                    b.load_smi(*v as i32);
+                    b.store(dst);
                 }
             }
         }
-        self.call_native(f, RegList::new(base, args.len() as u32));
+        b.call_native(f, RegList::new(base, args.len() as u32));
     }
 }
 
@@ -95,8 +100,17 @@ macro_rules! acc_reg_op {
     };
 }
 
+/// Emits `acc = r <op> imm`.
+macro_rules! acc_imm_op {
+    ($name:ident, $opcode:ident) => {
+        pub fn $name(&mut self, r: Reg, imm: i32) {
+            self.emit_tracked(Opcode::$opcode, &[r.operand(), imm as u32]);
+        }
+    };
+}
+
 /// The register file's first slot
-pub const REGISTER_FILE_START: i32 = -8;
+pub const REGISTER_FILE_START: i32 = -9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Reg(i32);
@@ -122,8 +136,6 @@ impl Reg {
 /// Constant-pool index handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConstIdx(u32);
-
-impl ConstIdx {}
 
 /// Feedback-slot handle: the base of one `[state, handler]` inline-cache pair
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -153,19 +165,69 @@ impl RegList {
     }
 }
 
-/// A not-yet-known bytecode position: jump targets are bound with
-/// [`FnBuilder::bind`] and resolved during [`FnBuilder::finish`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// An unbound bytecode position: must be bound once via [`FnBuilder::bind`],
+/// which consumes it and returns a [`BoundLabel`]. Forward jumps borrow it via
+/// `&label` or [`Label::target`].
+#[must_use = "labels must be bound with FnBuilder::bind"]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Label {
     id: u32,
     origin: u32,
 }
 
-/// A try/catch range under construction: [`FnBuilder::begin_try`] anchors
-/// the region start, [`FnBuilder::end_try`] its exclusive end, and
-/// [`FnBuilder::handler_entry`] the pc the exception transfers to.
+impl Label {
+    pub fn target(&self) -> JumpTarget {
+        JumpTarget {
+            id: self.id,
+            origin: self.origin,
+        }
+    }
+}
+
+/// A bytecode position already anchored at an earlier PC (returned by
+/// [`FnBuilder::bind`] or [`FnBuilder::bind_here`]); valid for [`FnBuilder::jump_loop`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TryBlock {
+pub struct BoundLabel {
+    id: u32,
+    origin: u32,
+}
+
+/// A copyable jump destination derived from either an unbound `&Label` or a [`BoundLabel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JumpTarget {
+    id: u32,
+    origin: u32,
+}
+
+impl From<&Label> for JumpTarget {
+    fn from(label: &Label) -> Self {
+        label.target()
+    }
+}
+
+impl From<BoundLabel> for JumpTarget {
+    fn from(label: BoundLabel) -> Self {
+        Self {
+            id: label.id,
+            origin: label.origin,
+        }
+    }
+}
+
+/// An open try region returned by [`FnBuilder::begin_try`]; must be closed
+/// with [`FnBuilder::end_try`].
+#[must_use = "try blocks must be ended with FnBuilder::end_try"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct OpenTry {
+    id: u32,
+    origin: u32,
+}
+
+/// A closed try region returned by [`FnBuilder::end_try`]; must bind its
+/// catch entry with [`FnBuilder::handler_entry`].
+#[must_use = "try blocks must bind their handler with FnBuilder::handler_entry"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct EndedTry {
     id: u32,
     origin: u32,
 }
@@ -233,10 +295,10 @@ enum Acc {
 #[derive(Debug)]
 struct SwitchRec {
     /// Label anchored at the switch instruction.
-    at: Label,
+    at: BoundLabel,
     const_idx: u32,
-    /// One label per target, with the default last.
-    labels: Vec<Label>,
+    /// One target per case, with the default last.
+    labels: Vec<JumpTarget>,
 }
 
 #[derive(Debug)]
@@ -284,41 +346,6 @@ fn fused_compare_kind(op: Opcode, jump_if_falsy: bool) -> u32 {
     cmp * 2 + u32::from(jump_if_falsy)
 }
 
-/// Write one operand's narrow/wide stream bytes (the shared encoding of
-/// [`emit`], for jump patching in `layout`).
-fn push_operand_bytes(out: &mut Vec<u8>, kind: Operand, v: u32, scale: Scale) {
-    if kind.is_signed() {
-        let x = v as i32;
-        match scale {
-            Scale::Byte1 => {
-                assert!(
-                    (i8::MIN as i32..=i8::MAX as i32).contains(&x),
-                    "signed operand {x} does not fit in 1 byte"
-                );
-                out.push(x as i8 as u8);
-            }
-            Scale::Byte2 => {
-                assert!(
-                    (i16::MIN as i32..=i16::MAX as i32).contains(&x),
-                    "signed operand {x} does not fit in 2 bytes"
-                );
-                out.extend_from_slice(&(x as i16).to_le_bytes());
-            }
-        }
-    } else {
-        match scale {
-            Scale::Byte1 => {
-                assert!(v <= u8::MAX as u32, "operand {v} does not fit in 1 byte");
-                out.push(v as u8);
-            }
-            Scale::Byte2 => {
-                assert!(v <= u16::MAX as u32, "operand {v} does not fit in 2 bytes");
-                out.extend_from_slice(&(v as u16).to_le_bytes());
-            }
-        }
-    }
-}
-
 #[derive(Debug, Default)]
 struct LabelRec {
     bind: Option<usize>,
@@ -329,6 +356,9 @@ struct HandlerRec {
     try_start: usize,
     try_end: Option<usize>,
     handler_pc: Option<usize>,
+    kind: HandlerKind,
+    const_idx: u32,
+    reg: Option<i32>,
 }
 
 /// Layout event: a position whose final offset must be known
@@ -351,44 +381,78 @@ struct SourceEntryRec {
 
 static BUILDER_GEN: AtomicU32 = AtomicU32::new(1);
 
-/// RAII temp scope: releases every temp allocated since creation on drop,
-/// including on `?` and early return.
-pub struct TempScope {
-    depth: *const Cell<u32>,
-    base: u32,
+/// RAII temp scope: borrows the builder (or frontend wrapper) for its lifetime
+/// and releases every temp allocated since creation on drop, including on `?`.
+pub struct TempScope<'a, T: AsMut<FnBuilder>> {
+    owner: &'a mut T,
     mark: u32,
 }
 
-impl TempScope {
-    fn depth(&self) -> &Cell<u32> {
-        // SAFETY: the guard drops before the builder (see `TempScope`).
-        unsafe { &*self.depth }
+impl<'a, T: AsMut<FnBuilder>> TempScope<'a, T> {
+    /// Open a temp scope borrowing `owner`.
+    pub fn new(owner: &'a mut T) -> Self {
+        let mark = owner.as_mut().temp_depth;
+        Self { owner, mark }
+    }
+
+    /// Open a nested temp scope whose allocations release before this scope.
+    pub fn temp_scope(&mut self) -> TempScope<'_, T> {
+        let mark = self.owner.as_mut().temp_depth;
+        TempScope {
+            owner: self.owner,
+            mark,
+        }
     }
 
     /// Allocate the next temporary register.
-    pub fn temp(&self) -> Reg {
-        let depth = self.depth();
-        let index = depth.get();
-        depth.set(index + 1);
-        Reg(self.base as i32 + index as i32)
+    pub fn temp(&mut self) -> Reg {
+        let b = self.owner.as_mut();
+        let index = b.temp_depth;
+        b.temp_depth = index + 1;
+        Reg(b.temp_base as i32 + index as i32)
     }
 
     /// Allocate `n` consecutive temporaries and return the first.
-    pub fn reserve(&self, n: u32) -> Reg {
-        let base = self.temp();
-        for _ in 1..n {
-            self.temp();
-        }
-        base
+    pub fn reserve(&mut self, n: u32) -> Reg {
+        let b = self.owner.as_mut();
+        let index = b.temp_depth;
+        b.temp_depth = index + n;
+        Reg(b.temp_base as i32 + index as i32)
+    }
+
+    /// Store the accumulator into a fresh temporary in this scope.
+    pub fn stage_acc(&mut self) -> Reg {
+        let t = self.temp();
+        self.owner.as_mut().store(t);
+        t
     }
 }
 
-impl Drop for TempScope {
+impl<T: AsMut<FnBuilder>> Deref for TempScope<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.owner
+    }
+}
+
+impl<T: AsMut<FnBuilder>> DerefMut for TempScope<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.owner
+    }
+}
+
+impl<T: AsMut<FnBuilder>> AsMut<FnBuilder> for TempScope<'_, T> {
+    fn as_mut(&mut self) -> &mut FnBuilder {
+        self.owner.as_mut()
+    }
+}
+
+impl<T: AsMut<FnBuilder>> Drop for TempScope<'_, T> {
     fn drop(&mut self) {
-        let depth = self.depth();
-        let current = depth.get();
-        debug_assert!(current >= self.mark, "temp scopes must drop LIFO");
-        depth.set(current.min(self.mark));
+        let b = self.owner.as_mut();
+        debug_assert!(b.temp_depth >= self.mark, "temp scopes must drop LIFO");
+        b.temp_depth = self.mark;
     }
 }
 
@@ -424,10 +488,15 @@ pub struct FnBuilder {
 
     // register allocation
     temp_base: u32,
-    /// [`TempScope`] points here; the builder must not move while a scope lives.
-    temp_depth: Cell<u32>,
+    temp_depth: u32,
     /// Most negative register operand emitted (deepest local).
     min_slot: i32,
+}
+
+impl AsMut<FnBuilder> for FnBuilder {
+    fn as_mut(&mut self) -> &mut FnBuilder {
+        self
+    }
 }
 
 impl FnBuilder {
@@ -452,15 +521,15 @@ impl FnBuilder {
             acc: Acc::Dead,
             last: LastOp::None,
             temp_base: 0,
-            temp_depth: Cell::new(0),
+            temp_depth: 0,
             min_slot: REGISTER_FILE_START + 1,
         }
     }
 
-    /// The first register index handed out by [`FnBuilder::temp`]: set this
+    /// The first register index handed out by [`TempScope::temp`]: set this
     /// to one past the frontend's own locals so temps never collide.
     pub fn set_temp_base(&mut self, base: u32) {
-        debug_assert_eq!(self.temp_depth.get(), 0, "temp base set with temps live");
+        debug_assert_eq!(self.temp_depth, 0, "temp base set with temps live");
         self.temp_base = base;
     }
 
@@ -521,12 +590,15 @@ impl FnBuilder {
     }
 
     /// Current bytecode position, for a source entry recorded after emission.
-    pub fn source_position(&self) -> usize {
+    /// Clears pending fusion so a later rewind cannot cross this anchor.
+    pub fn source_position(&mut self) -> usize {
+        self.last = LastOp::None;
         self.code.len()
     }
 
     /// Record a source range anchored at `pos`.
     pub fn record_source_at(&mut self, pos: usize, span: SourceSpan, kind: SourceEntryKind) {
+        self.last = LastOp::None;
         self.source_entries.push(SourceEntryRec { pos, span, kind });
     }
 
@@ -538,20 +610,8 @@ impl FnBuilder {
     }
 
     /// Open a [`TempScope`], the only way to allocate temps.
-    pub fn temp_scope(&self) -> TempScope {
-        TempScope {
-            // SAFETY: see the `TempScope` contract.
-            depth: &self.temp_depth as *const Cell<u32>,
-            base: self.temp_base,
-            mark: self.temp_depth.get(),
-        }
-    }
-
-    /// Store the accumulator into a fresh temporary from `temps`.
-    pub fn stage_acc(&mut self, temps: &TempScope) -> Reg {
-        let t = temps.temp();
-        self.store(t);
-        t
+    pub fn temp_scope(&mut self) -> TempScope<'_, Self> {
+        TempScope::new(self)
     }
 
     /// Whether the fall-through path is still reachable: false after
@@ -573,27 +633,70 @@ impl FnBuilder {
         }
     }
 
-    /// Fix `label` at the next instruction's position. Every path into a
-    /// bound label joins here, so accumulator knowledge is discarded.
-    pub fn bind(&mut self, label: Label) {
-        self.check_label(label);
+    /// Fix `label` at the next instruction's position, consuming it so it
+    /// cannot be bound twice. Every path into a bound label joins here, so
+    /// accumulator knowledge is discarded.
+    pub fn bind(&mut self, label: Label) -> BoundLabel {
+        self.check_target(label.target());
         let rec = &mut self.labels[label.id as usize];
         debug_assert!(rec.bind.is_none(), "label bound twice");
         rec.bind = Some(self.code.len());
         self.acc = Acc::Unknown;
         self.last = LastOp::None;
+        BoundLabel {
+            id: label.id,
+            origin: label.origin,
+        }
     }
 
-    /// Anchor the start of a try region at the next instruction.
-    pub fn begin_try(&mut self) -> TryBlock {
+    /// Create and immediately bind a label at the current bytecode position.
+    pub fn bind_here(&mut self) -> BoundLabel {
+        let label = self.new_label();
+        self.bind(label)
+    }
+
+    pub fn begin_try(&mut self) -> OpenTry {
+        self.begin_handler(HandlerKind::Catch, 0, None)
+    }
+
+    pub fn begin_finally(&mut self) -> OpenTry {
+        self.begin_handler(HandlerKind::Finally, 0, None)
+    }
+
+    pub fn begin_signal(&mut self, fn_const: ConstIdx, tag_reg: Option<Reg>) -> OpenTry {
+        if let Some(r) = tag_reg {
+            self.track_operand(r.operand() as i32);
+        }
+        self.begin_handler(
+            HandlerKind::Signal,
+            fn_const.0,
+            tag_reg.map(|r| r.operand() as i32),
+        )
+    }
+
+    pub fn begin_restart(&mut self, meta_const: ConstIdx, cond_reg: Option<Reg>) -> OpenTry {
+        if let Some(r) = cond_reg {
+            self.track_operand(r.operand() as i32);
+        }
+        self.begin_handler(
+            HandlerKind::Restart,
+            meta_const.0,
+            cond_reg.map(|r| r.operand() as i32),
+        )
+    }
+
+    fn begin_handler(&mut self, kind: HandlerKind, const_idx: u32, reg: Option<i32>) -> OpenTry {
         let id = self.handlers.len() as u32;
         self.handlers.push(HandlerRec {
             try_start: self.code.len(),
             try_end: None,
             handler_pc: None,
+            kind,
+            const_idx,
+            reg,
         });
         self.last = LastOp::None;
-        TryBlock {
+        OpenTry {
             id,
             origin: self.origin,
         }
@@ -601,18 +704,22 @@ impl FnBuilder {
 
     /// Anchor the exclusive end of a try region. Exceptions raised at pcs
     /// in `[try_start, try_end)` transfer to the handler.
-    pub fn end_try(&mut self, t: TryBlock) {
-        self.check_try(t);
+    pub fn end_try(&mut self, t: OpenTry) -> EndedTry {
+        self.check_try(t.id, t.origin);
         let rec = &mut self.handlers[t.id as usize];
         debug_assert!(rec.try_end.is_none(), "try range ended twice");
         rec.try_end = Some(self.code.len());
         self.last = LastOp::None;
+        EndedTry {
+            id: t.id,
+            origin: t.origin,
+        }
     }
 
     /// Anchor the handler entry: control resumes here with the exception
     /// in the accumulator.
-    pub fn handler_entry(&mut self, t: TryBlock) {
-        self.check_try(t);
+    pub fn handler_entry(&mut self, t: EndedTry) {
+        self.check_try(t.id, t.origin);
         let rec = &mut self.handlers[t.id as usize];
         debug_assert!(rec.handler_pc.is_none(), "handler anchored twice");
         rec.handler_pc = Some(self.code.len());
@@ -628,10 +735,12 @@ impl FnBuilder {
         self.acc = Acc::Reg(r.operand() as i32);
     }
 
-    /// Load a Smi; values beyond the (widened) 16-bit operand range ride
-    /// the constant pool instead.
+    /// Load a Smi; `0` emits `LoadZero`, values in `i16::MIN..=i16::MAX` emit
+    /// `LoadSmi`, and wider values ride the constant pool.
     pub fn load_smi(&mut self, v: i32) {
-        if v >= i16::MIN as i32 && v <= i16::MAX as i32 {
+        if v == 0 {
+            self.load_zero();
+        } else if v >= i16::MIN as i32 && v <= i16::MAX as i32 {
             if self.acc == Acc::Smi(v) {
                 return;
             }
@@ -639,6 +748,25 @@ impl FnBuilder {
             self.acc = Acc::Smi(v);
         } else {
             let idx = self.constant(Constant::Smi(v as i64));
+            self.load_constant(idx);
+        }
+    }
+
+    /// Load an integer using the narrowest representation: `LoadZero` for `0`,
+    /// `LoadSmi` for 16-bit signed values, `Constant::Smi` for 63-bit signed
+    /// Smi values, or `Constant::Float` otherwise.
+    pub fn load_i64(&mut self, v: i64) {
+        const SMI_MAX: i64 = i64::MAX >> 1;
+        const SMI_MIN: i64 = !SMI_MAX;
+        if v == 0 {
+            self.load_zero();
+        } else if (i16::MIN as i64..=i16::MAX as i64).contains(&v) {
+            self.load_smi(v as i32);
+        } else if (SMI_MIN..=SMI_MAX).contains(&v) {
+            let idx = self.constant(Constant::Smi(v));
+            self.load_constant(idx);
+        } else {
+            let idx = self.constant(Constant::Float(v as f64));
             self.load_constant(idx);
         }
     }
@@ -853,6 +981,56 @@ impl FnBuilder {
         self.emit_tracked(Opcode::Call, &[callee.operand(), base, count, fb.0]);
     }
 
+    pub fn call_no_feedback(&mut self, callee: Reg, args: RegList) {
+        let [base, count] = args.operands();
+        self.emit_tracked(Opcode::CallNoFeedback, &[callee.operand(), base, count]);
+    }
+
+    /// Call `callee` with receiver `recv` and staged argument registers `args`.
+    /// Uses `CallMethod0/1/2` for up to 2 arguments; otherwise stages a
+    /// contiguous `Call` window in a temporary scope.
+    pub fn call_method_regs(&mut self, callee: Reg, recv: Reg, args: &[Reg], fb: Feedback) {
+        match args {
+            [] => self.call_method0(callee, recv, fb),
+            [arg0] => self.call_method1(callee, recv, *arg0, fb),
+            [arg0, arg1] => self.call_method2(callee, recv, *arg0, *arg1, fb),
+            _ => {
+                let count = args.len() as u32;
+                let mut b = self.temp_scope();
+                let base = b.reserve(count + 1);
+                let top = base.index() + count as i32;
+                b.move_reg(Reg::new(top), recv);
+                for (i, &arg) in args.iter().enumerate() {
+                    b.move_reg(Reg::new(top - 1 - i as i32), arg);
+                }
+                b.call(callee, RegList::new(base, count + 1), fb);
+            }
+        }
+    }
+
+    /// Call `callee` with an `undefined` receiver and staged argument
+    /// registers `args`. Uses `CallFunction0/1/2` for up to 2 arguments;
+    /// otherwise stages a contiguous `Call` window in a temporary scope.
+    pub fn call_function_regs(&mut self, callee: Reg, args: &[Reg], fb: Feedback) {
+        match args {
+            [] => self.call_function0(callee, fb),
+            [arg0] => self.call_function1(callee, *arg0, fb),
+            [arg0, arg1] => self.call_function2(callee, *arg0, *arg1, fb),
+            _ => {
+                let count = args.len() as u32;
+                let mut b = self.temp_scope();
+                let base = b.reserve(count + 1);
+                let top = base.index() + count as i32;
+                b.load_undefined();
+                b.store(Reg::new(top));
+                for (i, &arg) in args.iter().enumerate() {
+                    b.move_reg(Reg::new(top - 1 - i as i32), arg);
+                }
+                b.call(callee, RegList::new(base, count + 1), fb);
+            }
+        }
+    }
+
     pub fn tail_guard(&mut self, callee: Reg) {
         self.emit_tracked(Opcode::TailGuard, &[callee.operand()]);
     }
@@ -945,6 +1123,7 @@ impl FnBuilder {
         self.emit_tracked(Opcode::CreateClosure, &[template.0]);
     }
 
+    acc_reg_op!(add, Add);
     acc_reg_op!(sub, Sub);
     acc_reg_op!(mul, Mul);
     acc_reg_op!(div, Div);
@@ -956,6 +1135,29 @@ impl FnBuilder {
     acc_reg_op!(shift_left, ShiftLeft);
     acc_reg_op!(shift_right, ShiftRight);
     acc_reg_op!(shift_right_logical, ShiftRightLogical);
+
+    acc_imm_op!(add_immediate, AddImmediate);
+    acc_imm_op!(sub_immediate, SubImmediate);
+    acc_imm_op!(mul_immediate, MulImmediate);
+    acc_imm_op!(div_immediate, DivImmediate);
+    acc_imm_op!(mod_immediate, ModImmediate);
+    acc_imm_op!(exp_immediate, ExpImmediate);
+    acc_imm_op!(bitwise_or_immediate, BitwiseOrImmediate);
+    acc_imm_op!(bitwise_xor_immediate, BitwiseXorImmediate);
+    acc_imm_op!(bitwise_and_immediate, BitwiseAndImmediate);
+    acc_imm_op!(shift_left_immediate, ShiftLeftImmediate);
+    acc_imm_op!(shift_right_immediate, ShiftRightImmediate);
+    acc_imm_op!(shift_right_logical_immediate, ShiftRightLogicalImmediate);
+
+    /// `r = ToNumeric(r) + 1` in place; acc = old numeric value.
+    pub fn inc_loc(&mut self, r: Reg) {
+        self.emit_tracked(Opcode::IncLoc, &[r.operand()]);
+    }
+
+    /// `r = ToNumeric(r) - 1` in place; acc = old numeric value.
+    pub fn dec_loc(&mut self, r: Reg) {
+        self.emit_tracked(Opcode::DecLoc, &[r.operand()]);
+    }
 
     /// `dst = dst + src` in place; acc = the result.
     pub fn add_loc(&mut self, dst: Reg, src: Reg) {
@@ -983,14 +1185,15 @@ impl FnBuilder {
 
     // -- control flow -----------------------------------------------------------------
 
-    pub fn jump(&mut self, target: Label) {
-        self.emit_jump_op(Opcode::Jump, target);
+    pub fn jump(&mut self, target: impl Into<JumpTarget>) {
+        self.emit_jump_op(Opcode::Jump, target.into());
     }
 
     /// Backward loop edge: like [`FnBuilder::jump`], but the interpreter
-    /// polls GC safepoints before transferring. Must target an earlier pc.
-    pub fn jump_loop(&mut self, target: Label) {
-        self.emit_jump_op(Opcode::JumpLoop, target);
+    /// polls GC safepoints before transferring. Requires a [`BoundLabel`] so
+    /// forward loop jumps are impossible.
+    pub fn jump_loop(&mut self, target: BoundLabel) {
+        self.emit_jump_op(Opcode::JumpLoop, target.into());
     }
 
     /// Emit a dense integer switch. `cases` must be unique and within
@@ -1003,13 +1206,17 @@ impl FnBuilder {
         &mut self,
         value: Reg,
         min: i64,
-        cases: &[(i64, Label)],
-        default: Label,
+        cases: &[(i64, JumpTarget)],
+        default: impl Into<JumpTarget>,
     ) -> Result<(), BuildError> {
-        self.check_label(default);
+        let default = default.into();
+        self.check_target(default);
         let mut max = min;
         for &(case, label) in cases {
-            self.check_label(label);
+            self.check_target(label);
+            if case < min {
+                return Err(BuildError::SwitchTooLarge);
+            }
             max = max.max(case);
         }
         let range = max
@@ -1019,28 +1226,21 @@ impl FnBuilder {
         if range <= 0 || range > 0x1_0000 {
             return Err(BuildError::SwitchTooLarge);
         }
+        let mut seen = vec![false; range as usize];
         let mut labels = vec![default; range as usize + 1];
         for &(case, label) in cases {
-            debug_assert!(min <= case && case <= max);
-            debug_assert_eq!(labels[(case - min) as usize], default);
-            labels[(case - min) as usize] = label;
+            let slot = (case - min) as usize;
+            if seen[slot] {
+                return Err(BuildError::SwitchTooLarge);
+            }
+            seen[slot] = true;
+            labels[slot] = label;
         }
-        labels[range as usize] = default;
-        let const_idx = self.constants.len() as u32;
-        self.constants.push(Constant::SwitchTable(SwitchTable {
+        let table = Constant::SwitchTable(SwitchTable {
             min,
             targets: vec![0i32; range as usize + 1].into_boxed_slice(),
-        }));
-        let at = self.new_label();
-        self.bind(at);
-        self.emit_tracked(Opcode::SwitchInt, &[value.operand(), const_idx]);
-        self.acc = Acc::Dead;
-        self.last = LastOp::None;
-        self.switch_tables.push(SwitchRec {
-            at,
-            const_idx,
-            labels,
         });
+        self.emit_switch(Opcode::SwitchInt, value, table, labels);
         Ok(())
     }
 
@@ -1049,27 +1249,32 @@ impl FnBuilder {
     pub fn switch_atom(
         &mut self,
         value: Reg,
-        cases: &[(Box<[u8]>, Label)],
-        default: Label,
+        cases: &[(Box<[u8]>, JumpTarget)],
+        default: impl Into<JumpTarget>,
     ) -> Result<(), BuildError> {
-        self.check_label(default);
+        let default = default.into();
+        self.check_target(default);
         let mut labels = Vec::with_capacity(cases.len() + 1);
         let mut atoms = Vec::with_capacity(cases.len());
         for (atom, label) in cases {
-            self.check_label(*label);
+            self.check_target(*label);
             atoms.push(atom.clone());
             labels.push(*label);
         }
         labels.push(default);
+        let table = Constant::AtomSwitchTable(AtomSwitchTable {
+            atoms: atoms.into_boxed_slice(),
+            targets: vec![0i32; labels.len()].into_boxed_slice(),
+        });
+        self.emit_switch(Opcode::SwitchAtom, value, table, labels);
+        Ok(())
+    }
+
+    fn emit_switch(&mut self, op: Opcode, value: Reg, table: Constant, labels: Vec<JumpTarget>) {
         let const_idx = self.constants.len() as u32;
-        self.constants
-            .push(Constant::AtomSwitchTable(AtomSwitchTable {
-                atoms: atoms.into_boxed_slice(),
-                targets: vec![0i32; labels.len()].into_boxed_slice(),
-            }));
-        let at = self.new_label();
-        self.bind(at);
-        self.emit_tracked(Opcode::SwitchAtom, &[value.operand(), const_idx]);
+        self.constants.push(table);
+        let at = self.bind_here();
+        self.emit_tracked(op, &[value.operand(), const_idx]);
         self.acc = Acc::Dead;
         self.last = LastOp::None;
         self.switch_tables.push(SwitchRec {
@@ -1077,21 +1282,20 @@ impl FnBuilder {
             const_idx,
             labels,
         });
-        Ok(())
     }
 
-    pub fn jump_if_truthy(&mut self, target: Label) {
-        self.emit_cond_jump(Opcode::JumpIfTruthy, target);
+    pub fn jump_if_truthy(&mut self, target: impl Into<JumpTarget>) {
+        self.emit_cond_jump(Opcode::JumpIfTruthy, target.into());
     }
 
-    pub fn jump_if_falsy(&mut self, target: Label) {
-        self.emit_cond_jump(Opcode::JumpIfFalsy, target);
+    pub fn jump_if_falsy(&mut self, target: impl Into<JumpTarget>) {
+        self.emit_cond_jump(Opcode::JumpIfFalsy, target.into());
     }
 
     /// A conditional jump fuses with a directly preceding comparison
     /// into [`Opcode::CompareJump`].
-    fn emit_cond_jump(&mut self, plain: Opcode, target: Label) {
-        self.check_label(target);
+    fn emit_cond_jump(&mut self, plain: Opcode, target: JumpTarget) {
+        self.check_target(target);
         if plain.reads_acc() {
             debug_assert!(
                 self.acc != Acc::Dead,
@@ -1108,16 +1312,16 @@ impl FnBuilder {
         self.emit_jump_op(plain, target);
     }
 
-    pub fn jump_if_not_undefined(&mut self, target: Label) {
-        self.emit_jump_op(Opcode::JumpIfNotUndefined, target);
+    pub fn jump_if_not_undefined(&mut self, target: impl Into<JumpTarget>) {
+        self.emit_jump_op(Opcode::JumpIfNotUndefined, target.into());
     }
 
-    pub fn jump_if_nullish(&mut self, target: Label) {
-        self.emit_jump_op(Opcode::JumpIfNullish, target);
+    pub fn jump_if_nullish(&mut self, target: impl Into<JumpTarget>) {
+        self.emit_jump_op(Opcode::JumpIfNullish, target.into());
     }
 
-    pub fn jump_if_not_nullish(&mut self, target: Label) {
-        self.emit_jump_op(Opcode::JumpIfNotNullish, target);
+    pub fn jump_if_not_nullish(&mut self, target: impl Into<JumpTarget>) {
+        self.emit_jump_op(Opcode::JumpIfNotNullish, target.into());
     }
 
     // -- exceptions ----------------------------------------------------------------------
@@ -1130,28 +1334,12 @@ impl FnBuilder {
 
     acc_terminal!(throw, Throw);
 
-    // -- escape hatch ----------------------------------------------------------------------
-
-    /// Emit an instruction by raw opcode and operands, with generic
-    /// accumulator/register tracking only. Jumps and `Wide` are rejected:
-    /// they need label bookkeeping the raw path cannot provide.
-    pub fn raw(&mut self, op: Opcode, operands: &[u32]) {
-        debug_assert!(
-            !matches!(
-                op,
-                Opcode::Wide
-                    | Opcode::Jump
-                    | Opcode::JumpLoop
-                    | Opcode::JumpIfTruthy
-                    | Opcode::JumpIfFalsy
-                    | Opcode::JumpIfNotUndefined
-                    | Opcode::JumpIfNullish
-                    | Opcode::JumpIfNotNullish
-            ),
-            "{op:?} must go through the label/jump methods"
-        );
-        self.emit_tracked(op, operands);
+    pub fn signal(&mut self) {
+        self.emit_tracked(Opcode::Signal, &[]);
+        self.acc = Acc::Unknown;
     }
+
+    acc_terminal!(resume_unwind, ResumeUnwind);
 
     /// Record one `this.<name> = ...` store seen in the body: a hint for
     /// how many property slots a constructed instance will need.
@@ -1162,7 +1350,7 @@ impl FnBuilder {
     /// Resolve labels, lay out the final code (widening long jumps), and
     /// freeze the function.
     pub fn finish(mut self, meta: FunctionMeta) -> Result<Function, BuildError> {
-        if self.temp_depth.get() != 0 {
+        if self.temp_depth != 0 {
             return Err(BuildError::UnbalancedTemps);
         }
         for jump in &self.jumps {
@@ -1208,16 +1396,33 @@ impl FnBuilder {
             }
         }
 
-        let handlers = self
+        let mut keyed_handlers: Vec<(usize, HandlerEntry)> = self
             .handlers
             .iter()
             .enumerate()
-            .map(|(i, _)| HandlerEntry {
-                try_start: handler_out[i][0],
-                try_end: handler_out[i][1],
-                handler_pc: handler_out[i][2],
+            .filter_map(|(i, rec)| {
+                let [try_start, try_end, handler_pc] = handler_out[i];
+                (try_start < try_end).then_some((
+                    i,
+                    HandlerEntry {
+                        try_start,
+                        try_end,
+                        handler_pc,
+                        kind: rec.kind,
+                        const_idx: rec.const_idx,
+                        reg: rec.reg,
+                    },
+                ))
             })
             .collect();
+        // Sort innermost-first so linear scan visits covering handlers in exact nesting order.
+        keyed_handlers.sort_by(|(i1, a), (i2, b)| {
+            b.try_start
+                .cmp(&a.try_start)
+                .then_with(|| a.try_end.cmp(&b.try_end))
+                .then_with(|| i2.cmp(i1))
+        });
+        let handlers = keyed_handlers.into_iter().map(|(_, h)| h).collect();
 
         Ok(Function {
             code,
@@ -1289,13 +1494,7 @@ impl FnBuilder {
                     .iter()
                     .zip(&jump.prefix)
                     .take(jump.prefix_len as usize)
-                    .any(|(kind, &operand)| {
-                        if kind.is_signed() {
-                            !(i8::MIN as i32..=i8::MAX as i32).contains(&(operand as i32))
-                        } else {
-                            operand > u8::MAX as u32
-                        }
-                    });
+                    .any(|(&kind, &operand)| !kind.fits(operand, Scale::Byte1));
                 if needs_wide {
                     jump.op.size(Scale::Byte2) + 1 - jump.op.size(Scale::Byte1)
                 } else {
@@ -1367,15 +1566,15 @@ impl FnBuilder {
                     .zip(&jump.prefix)
                     .take(jump.prefix_len as usize)
                 {
-                    push_operand_bytes(&mut out, kind, operand, scale);
+                    kind.encode(&mut out, operand, scale);
                 }
-                match scale {
-                    Scale::Byte2 => {
-                        let off = i16::try_from(offset).map_err(|_| BuildError::JumpOutOfRange)?;
-                        out.extend_from_slice(&off.to_le_bytes());
-                    }
-                    Scale::Byte1 => out.push(offset as i8 as u8),
+                let offset_kind = kinds[jump.prefix_len as usize];
+                let offset_u32 =
+                    i32::try_from(offset).map_err(|_| BuildError::JumpOutOfRange)? as u32;
+                if !offset_kind.fits(offset_u32, scale) {
+                    return Err(BuildError::JumpOutOfRange);
                 }
+                offset_kind.encode(&mut out, offset_u32, scale);
                 pos = epos + jump.op.size(Scale::Byte1); // skip the placeholder
             } else {
                 pos = epos;
@@ -1444,6 +1643,7 @@ impl FnBuilder {
         emit(&mut self.code, op, operands);
         self.last = match (op, operands.first().copied()) {
             (Opcode::LoadSmi, Some(v)) => LastOp::LoadSmi { at, imm: v as i32 },
+            (Opcode::LoadZero, _) => LastOp::LoadSmi { at, imm: 0 },
             (
                 Opcode::Equal
                 | Opcode::EqualStrict
@@ -1461,15 +1661,15 @@ impl FnBuilder {
         };
     }
 
-    fn emit_jump_op(&mut self, op: Opcode, target: Label) {
+    fn emit_jump_op(&mut self, op: Opcode, target: JumpTarget) {
         self.emit_jump_with_prefix(op, &[], target);
     }
 
     /// Emit a jump whose operands are `prefix..` followed by the final
     /// offset (a label fixup, widened at finish). The placeholder is the
     /// narrow encoding with a zero offset.
-    fn emit_jump_with_prefix(&mut self, op: Opcode, prefix: &[u32], target: Label) {
-        self.check_label(target);
+    fn emit_jump_with_prefix(&mut self, op: Opcode, prefix: &[u32], target: JumpTarget) {
+        self.check_target(target);
         if op.reads_acc() {
             debug_assert!(
                 self.acc != Acc::Dead,
@@ -1482,6 +1682,11 @@ impl FnBuilder {
             prefix.len() + 1,
             "jump ops take prefix operands plus the final offset"
         );
+        for (&kind, &operand) in kinds.iter().zip(prefix) {
+            if kind == Operand::Register {
+                self.track_operand(operand as i32);
+            }
+        }
         let at = self.code.len();
         self.code.push(op as u8);
         self.code.resize(at + op.size(Scale::Byte1), 0); // narrow placeholder, patched at finish
@@ -1501,25 +1706,236 @@ impl FnBuilder {
         self.last = LastOp::None;
     }
 
-    fn check_label(&self, label: Label) {
+    fn check_target(&self, target: JumpTarget) {
         debug_assert_eq!(
-            label.origin, self.origin,
+            target.origin, self.origin,
             "label created by a different FnBuilder"
         );
         debug_assert!(
-            (label.id as usize) < self.labels.len(),
+            (target.id as usize) < self.labels.len(),
             "label id out of range"
         );
     }
 
-    fn check_try(&self, t: TryBlock) {
+    fn check_try(&self, id: u32, origin: u32) {
         debug_assert_eq!(
-            t.origin, self.origin,
+            origin, self.origin,
             "try block created by a different FnBuilder"
         );
         debug_assert!(
-            (t.id as usize) < self.handlers.len(),
+            (id as usize) < self.handlers.len(),
             "try block id out of range"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{try_decode, validate_function};
+
+    fn decode_all(code: &[u8]) -> Vec<(Opcode, Vec<u32>)> {
+        let mut out = Vec::new();
+        let mut pc = 0;
+        while pc < code.len() {
+            let (op, ops, next) = try_decode(code, pc).expect("valid instruction");
+            let vals = (0..op.operands().len()).map(|i| ops.uimm(i)).collect();
+            out.push((op, vals));
+            pc = next;
+        }
+        out
+    }
+
+    #[test]
+    fn load_zero_and_load_smi_zero_elide_and_fuse() {
+        let mut b = FnBuilder::new(0);
+        b.load_smi(0);
+        b.load_zero();
+        b.load_smi(0);
+        b.ret();
+        let f = b.finish(FunctionMeta::default()).unwrap();
+        assert_eq!(validate_function(&f, 0), Ok(()));
+        let ops = decode_all(&f.code);
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].0, Opcode::LoadZero);
+        assert_eq!(ops[1].0, Opcode::Return);
+
+        // Fusion into LoadElementImm 0 from both load_smi(0) and load_zero()
+        let mut b2 = FnBuilder::new(0);
+        let obj = b2.this_reg();
+        let fb = b2.new_feedback();
+        b2.load_smi(0);
+        b2.load_keyed_property(obj, fb);
+        let fb2 = b2.new_feedback();
+        b2.load_zero();
+        b2.load_keyed_property(obj, fb2);
+        b2.ret();
+        let f2 = b2.finish(FunctionMeta::default()).unwrap();
+        assert_eq!(validate_function(&f2, 0), Ok(()));
+        let ops2 = decode_all(&f2.code);
+        assert_eq!(ops2[0].0, Opcode::LoadElementImm);
+        assert_eq!(ops2[0].1[1], 0);
+        assert_eq!(ops2[1].0, Opcode::LoadElementImm);
+        assert_eq!(ops2[1].1[1], 0);
+    }
+
+    #[test]
+    fn load_i64_selects_narrowest_representation() {
+        const SMI_MAX: i64 = i64::MAX >> 1;
+        const SMI_MIN: i64 = !SMI_MAX;
+
+        let mut b = FnBuilder::new(0);
+        b.load_i64(0);
+        b.load_i64(42);
+        b.load_i64(i16::MIN as i64);
+        b.load_i64(i16::MAX as i64 + 1);
+        b.load_i64(SMI_MAX);
+        b.load_i64(SMI_MIN);
+        b.load_i64(i64::MAX);
+        b.load_i64(i64::MIN);
+        b.ret();
+        let f = b.finish(FunctionMeta::default()).unwrap();
+        assert_eq!(validate_function(&f, 0), Ok(()));
+        let ops = decode_all(&f.code);
+        assert_eq!(ops[0].0, Opcode::LoadZero);
+        assert_eq!(ops[1].0, Opcode::LoadSmi);
+        assert_eq!(ops[2].0, Opcode::LoadSmi);
+        assert_eq!(ops[3].0, Opcode::LoadConstant);
+        assert_eq!(ops[4].0, Opcode::LoadConstant);
+        assert_eq!(ops[5].0, Opcode::LoadConstant);
+        assert_eq!(ops[6].0, Opcode::LoadConstant);
+        assert_eq!(ops[7].0, Opcode::LoadConstant);
+        assert_eq!(
+            f.constants,
+            vec![
+                Constant::Smi(i16::MAX as i64 + 1),
+                Constant::Smi(SMI_MAX),
+                Constant::Smi(SMI_MIN),
+                Constant::Float(i64::MAX as f64),
+                Constant::Float(i64::MIN as f64),
+            ]
+        );
+    }
+
+    #[test]
+    fn call_method_and_function_regs_layout() {
+        let mut b = FnBuilder::new(4);
+        let recv = b.this_reg();
+        let callee = b.param(0);
+        let a0 = b.param(1);
+        let a1 = b.param(2);
+        let a2 = b.param(3);
+
+        let fb0 = b.new_feedback();
+        b.call_method_regs(callee, recv, &[], fb0);
+        let fb1 = b.new_feedback();
+        b.call_method_regs(callee, recv, &[a0], fb1);
+        let fb2 = b.new_feedback();
+        b.call_method_regs(callee, recv, &[a0, a1], fb2);
+        let fb3 = b.new_feedback();
+        b.call_method_regs(callee, recv, &[a0, a1, a2], fb3);
+
+        let fb4 = b.new_feedback();
+        b.call_function_regs(callee, &[], fb4);
+        let fb5 = b.new_feedback();
+        b.call_function_regs(callee, &[a0], fb5);
+        let fb6 = b.new_feedback();
+        b.call_function_regs(callee, &[a0, a1], fb6);
+        let fb7 = b.new_feedback();
+        b.call_function_regs(callee, &[a0, a1, a2], fb7);
+        b.ret();
+
+        let f = b.finish(FunctionMeta::default()).unwrap();
+        assert_eq!(validate_function(&f, 0), Ok(()));
+        let ops = decode_all(&f.code);
+        assert_eq!(ops[0].0, Opcode::CallMethod0);
+        assert_eq!(ops[1].0, Opcode::CallMethod1);
+        assert_eq!(ops[2].0, Opcode::CallMethod2);
+        // 3-arg method call: Move recv -> Reg(3), Move a0->Reg(2), a1->Reg(1), a2->Reg(0), Call(callee, Reg(0), 4, fb3)
+        assert_eq!(
+            ops[3],
+            (Opcode::Move, vec![Reg::new(3).operand(), recv.operand()])
+        );
+        assert_eq!(
+            ops[4],
+            (Opcode::Move, vec![Reg::new(2).operand(), a0.operand()])
+        );
+        assert_eq!(
+            ops[5],
+            (Opcode::Move, vec![Reg::new(1).operand(), a1.operand()])
+        );
+        assert_eq!(
+            ops[6],
+            (Opcode::Move, vec![Reg::new(0).operand(), a2.operand()])
+        );
+        assert_eq!(
+            ops[7],
+            (
+                Opcode::Call,
+                vec![callee.operand(), Reg::new(0).operand(), 4, fb3.index()]
+            )
+        );
+        assert_eq!(ops[8].0, Opcode::CallFunction0);
+        assert_eq!(ops[9].0, Opcode::CallFunction1);
+        assert_eq!(ops[10].0, Opcode::CallFunction2);
+        // 3-arg function call: LoadUndefined, Store Reg(3), Move a0..a2, Call(callee, Reg(0), 4, fb7)
+        assert_eq!(ops[11].0, Opcode::LoadUndefined);
+        assert_eq!(ops[12], (Opcode::Store, vec![Reg::new(3).operand()]));
+        assert_eq!(
+            ops[16],
+            (
+                Opcode::Call,
+                vec![callee.operand(), Reg::new(0).operand(), 4, fb7.index()]
+            )
+        );
+    }
+
+    #[test]
+    fn typed_arith_immediate_inc_dec_and_call_no_feedback() {
+        let mut b = FnBuilder::new(1);
+        let r = b.param(0);
+        b.load(r);
+        b.add(r);
+        b.add_immediate(r, 1);
+        b.sub_immediate(r, -2);
+        b.mul_immediate(r, 3);
+        b.div_immediate(r, 4);
+        b.mod_immediate(r, 5);
+        b.exp_immediate(r, 6);
+        b.bitwise_or_immediate(r, 7);
+        b.bitwise_xor_immediate(r, 8);
+        b.bitwise_and_immediate(r, 9);
+        b.shift_left_immediate(r, 1);
+        b.shift_right_immediate(r, 1);
+        b.shift_right_logical_immediate(r, 1);
+        b.inc_loc(r);
+        b.dec_loc(r);
+        b.call_no_feedback(r, RegList::new(b.this_reg(), 1));
+        b.ret();
+        let f = b.finish(FunctionMeta::default()).unwrap();
+        assert_eq!(validate_function(&f, 0), Ok(()));
+    }
+
+    #[test]
+    fn switch_int_rejects_out_of_range_and_duplicate_cases() {
+        let mut b = FnBuilder::new(1);
+        let r = b.param(0);
+        let l0 = b.new_label();
+        let def = b.new_label();
+        assert_eq!(
+            b.switch_int(r, 5, &[(4, l0.target())], &def),
+            Err(BuildError::SwitchTooLarge)
+        );
+        assert_eq!(
+            b.switch_int(r, 0, &[(1, l0.target()), (1, l0.target())], &def),
+            Err(BuildError::SwitchTooLarge)
+        );
+        // Duplicate matching default target must also be rejected
+        assert_eq!(
+            b.switch_int(r, 0, &[(0, def.target()), (0, def.target())], &def),
+            Err(BuildError::SwitchTooLarge)
+        );
+        let _ = b.bind(l0);
+        let _ = b.bind(def);
     }
 }

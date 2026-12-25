@@ -11,7 +11,7 @@ let splitPath = |name| {
     while i < name.size() {
         if name[i] == '.' {
             if i == start {
-                throw "invalid package path: " + name
+                signal "invalid package path: " + name
             }
             parts.push(name.byteSlice(start, i))
             start = i + 1
@@ -19,7 +19,7 @@ let splitPath = |name| {
         i = i + 1
     }
     if start == name.size() {
-        throw "invalid package path: " + name
+        signal "invalid package path: " + name
     }
     parts.push(name.byteSlice(start, name.size()))
     parts
@@ -92,7 +92,7 @@ let packages = {
         let first = parts[0]
         let root = self.roots[first]
         if root == null {
-            throw "unknown package root: " + first
+            signal "unknown package root: " + first
         }
         {
             name,
@@ -115,19 +115,19 @@ let packages = {
 
     validate: |name, manifest| {
         if manifest == null or !Object.isPlain(manifest) {
-            throw "package " + name + " must return a manifest object"
+            signal "package " + name + " must return a manifest object"
         }
         let allowed = ["requires", "units", "init", "target", "open"]
         Object.getOwnPropertyNames(manifest).forEach(|key| {
             if !allowed.includes(key) {
-                throw "unknown package manifest field: " + key
+                signal "unknown package manifest field: " + key
             }
         })
         if manifest.requires != null and !Array.isArray(manifest.requires) {
-            throw "package requires must be an array: " + name
+            signal "package requires must be an array: " + name
         }
         if manifest.units != null and !Array.isArray(manifest.units) {
-            throw "package units must be an array: " + name
+            signal "package units must be an array: " + name
         }
     }
 
@@ -145,7 +145,7 @@ let packages = {
         names.forEach(|name| {
             let existing = owner[name]
             if existing != null and existing != file and !open {
-                throw "package definition conflict: " + targetPath + "." + name
+                signal "package definition conflict: " + targetPath + "." + name
             }
             owner[name] = file
             target[name] = values[name]
@@ -253,10 +253,10 @@ let packages = {
             if manifest.init != null {
                 manifest.init()
             }
-        } catch (error) {
+        } catch { error => {
             self.loading[name] = null
-            throw error
-        }
+            signal error
+        } }
 
         self.loading[name] = null
         self.loaded[name] = target

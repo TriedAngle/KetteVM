@@ -733,7 +733,7 @@ let run = |options| {
     })
     let { width, height, ... } = window.framebufferSize()
     if width <= 0 or height <= 0 {
-        throw "window has no framebuffer"
+        signal "window has no framebuffer"
     }
 
     window.focus()
@@ -818,15 +818,11 @@ let run = |options| {
     let native_font = null
     let font_index = 0
     while font_index < font_paths.length and native_font == null {
-        try {
-            native_font = tgpu.NativeFont.load(font_paths[font_index], 0, 24, 4, 256, 4096)
-        } catch (error) {
-            native_font = null
-        }
+        native_font = try tgpu.NativeFont.load(font_paths[font_index], 0, 24, 4, 256, 4096) catch { _ => null }
         font_index = font_index + 1
     }
     if native_font == null {
-        throw "no usable font found"
+        signal "no usable font found"
     }
     app.font = native_font
 
@@ -1148,12 +1144,10 @@ let run = |options| {
     }
     makeLayer(width, height)
 
-    let space = try {
-        loadScene(width, height)
-    } catch (error) {
+    let space = try loadScene(width, height) catch { error => {
         sceneError(error)
         failedScene(width, height)
-    }
+    } }
     app.space = space
     let fps = {
         node: null
@@ -1253,16 +1247,16 @@ let run = |options| {
     }
 
     let reload = {
-        let next = null
-        try {
+        let next = try {
             let saved_font = app.font
             std.packages.reload("app")
             app.font = saved_font
             let size = window.framebufferSize()
-            next = loadScene(size.width, size.height)
-        } catch (error) {
+            loadScene(size.width, size.height)
+        } catch { error => {
             sceneError(error)
-        }
+            null
+        } }
         if next != null {
             space = next
             app.space = space

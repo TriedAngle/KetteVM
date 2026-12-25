@@ -1,20 +1,15 @@
 extern crate self as vm_core;
 
-use core::{
-    cell::{Cell as StdCell, RefCell},
-    marker::PhantomData,
-    ops::Deref,
-};
+use conditions::{ConditionState, UnwindMode};
+use core::cell::{Cell as StdCell, Ref, RefCell};
 use handle::{HandleData, RootRegistry};
 use mailbox::{LocalMailbox, OuterMailbox};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::{
     sync::Arc,
-    sync::Condvar,
     sync::Mutex,
-    sync::OnceLock,
     sync::Weak,
     sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering},
 };
@@ -24,6 +19,7 @@ pub mod api;
 pub mod bootstrap;
 pub mod cloning;
 pub mod compare;
+pub mod conditions;
 pub mod convert;
 pub mod errors;
 pub mod exotic;
@@ -47,6 +43,7 @@ pub mod realm;
 pub mod source;
 pub mod stack;
 pub mod stub_cache;
+pub mod sync;
 pub mod threading;
 pub mod tools;
 pub mod transition;
@@ -66,6 +63,7 @@ pub use api::{
 pub use bootstrap::{WellKnown, WellKnownStrings};
 pub use cloning::{CloneError, Cloner};
 pub use compare::Compare;
+pub use conditions::{ActiveRestart, Conditions, SignalAction};
 pub use convert::{Convert, Hint, WrapperKind};
 pub use errors::{ErrorKind, Errors, VmError};
 pub use handle::{GlobalHandle, Handle, HandleScope, HandleSlice, WeakHandle};
@@ -109,7 +107,7 @@ pub use lookup::{
     Hit, LoadFeedback, Lookup, LookupMode, PropertyHit, PropertyKind, PropertyLocation,
     StoreFeedback, StoreOutcome,
 };
-pub use mailbox::{IntoSharedValue, Mailbox, SendTarget, WaitOutcome};
+pub use mailbox::{IntoSharedValue, Mailbox, SendTarget};
 pub use native::{CallInfo, HostCtx, NativeFn, NativeIndex, NativeRegistry};
 pub use objects::{
     AccessorInfo, AccessorInfoInit, AccessorPair, AccessorPairInit, Alloc, ArgumentsCreate, Array,
@@ -127,15 +125,20 @@ pub use objects::{
     NumberDictionaryInit, Object, ObjectInit, ObjectVtable, PrototypeInfo, PrototypeInfoInit,
     ProxyInit, ProxyObject, RefMode, RefTypes, Rooted, ScopeFlags, ScopeInfo, ScopeInfoInit,
     ScriptContextTable, ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags, StringData,
-    StringOwn, StringRef, Symbol, SymbolInit, ThreadKind, ThreadObject, ThreadObjectInit,
-    ThreadStatus, TransitionArray, TypedArrayInit, Utf8String, Utf8StringInit, WeakFixedArray,
-    gc_object,
+    StringOwn, StringRef, Symbol, SymbolInit, ThreadKind, ThreadLifecycle, ThreadObject,
+    ThreadObjectInit, TransitionArray, TypedArrayInit, Utf8String, Utf8StringInit, WakePortObject,
+    WakePortObjectInit, WeakFixedArray, gc_object,
 };
 pub use prototype::{ChainGuard, Prototype};
 pub use proxy::Proxy;
 pub use realm::{PrimitiveKind, Realm};
 pub use source::{SourceFunction, SourceUnit};
 pub use stack::{Args, Callee, FrameMeta, MAX_STACK_SLOTS, RUST_STACK_BUDGET, Stack};
+pub use sync::{
+    ActiveWait, ExecState, FutexTable, MonitorEntry, MountOutcome, MountedTask, RegisterOutcome,
+    SyncState, TimerService, WaitKind, WaitResult, WaitSource, WakeClaim, WakePortRegistry,
+    WakePortState,
+};
 pub use tools::{KetteTools, Termination};
 pub use transition::{Edit, Resolved, Row, Slots, Transition};
 pub use value::{
@@ -215,6 +218,8 @@ pub struct SharedVM {
     heap: GlobalHeap,
     known: WellKnown,
     threads: ThreadRegistry,
+    timers: Arc<TimerService>,
+    futex: FutexTable,
     interner: StringInterner,
     natives: NativeRegistry,
     // Indexed by RuntimeId.
@@ -229,9 +234,6 @@ pub struct SharedVM {
     // Informational flag; actual cancels live on safepoint nodes.
     shutdown_requested: AtomicBool,
     exit_code: AtomicI32,
-    // Notifies host-blocked mutators on thread lifecycle events.
-    thread_event_lock: Mutex<()>,
-    thread_event: Condvar,
     execute: EntryFn,
     resume: ResumeFn,
 }
@@ -242,39 +244,8 @@ pub struct VM {
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum ParkRequest {
-    Park,
     Retry,
     Yield,
-}
-
-#[derive(Default)]
-struct ParkState {
-    permit: bool,
-    blocked: bool,
-    parked: bool,
-    timed_out: bool,
-    // Nested park blocking on the carrier's own stack.
-    pinned: bool,
-}
-
-/// Atomic root slot for passing a `ThreadObject` across threads.
-pub struct ThreadRoot(GcSlot<Option<ThreadObject>>);
-
-// Safety: accessed only atomically while rooted in SyncState/ThreadRegistry.
-unsafe impl Send for ThreadRoot {}
-
-impl ThreadRoot {
-    pub fn new(_heap: &Heap, thread: HeapRef<'_, ThreadObject>) -> Self {
-        Self(unsafe { GcSlot::from_raw(thread.raw()) })
-    }
-
-    pub fn load<'h>(&self, heap: &'h Heap) -> Option<HeapRef<'h, ThreadObject>> {
-        self.0.get_acquire(heap)
-    }
-
-    pub fn as_raw(&self) -> &RawCell {
-        self.0.as_raw()
-    }
 }
 
 // Fast non-cryptographic hash for internal u64 thread IDs.
@@ -314,15 +285,14 @@ impl ThreadId {
     }
 }
 
-type StateMap = HashMap<ThreadId, Arc<TaskSlot>, BuildHasherDefault<FxU64Hasher>>;
+type StateMap = HashMap<ThreadId, Arc<SyncState>, BuildHasherDefault<FxU64Hasher>>;
 
 #[derive(Default)]
 struct ThreadRegistry {
     states: Mutex<StateMap>,
     next_id: AtomicUsize,
-    attached: Mutex<HashMap<std::thread::ThreadId, Arc<TaskSlot>>>,
-    wake_queue: Mutex<Vec<ThreadRoot>>,
-    wake_event: Condvar,
+    attached: Mutex<HashMap<std::thread::ThreadId, Arc<SyncState>>>,
+    wake_ports: WakePortRegistry,
 }
 
 impl ThreadRegistry {
@@ -330,57 +300,61 @@ impl ThreadRegistry {
         ThreadId(self.next_id.fetch_add(1, Ordering::Relaxed) as u64)
     }
 
-    fn create_registered(&self, heap: &Heap, id: ThreadId) -> Arc<TaskSlot> {
-        let slot = TaskSlot::new(heap, id);
-        self.states.lock().unwrap().insert(id, Arc::clone(&slot));
-        slot
+    fn create_registered(
+        &self,
+        heap: &Heap,
+        id: ThreadId,
+        initial_state: ExecState,
+    ) -> Arc<SyncState> {
+        let sync = SyncState::new_for_heap(heap, id, initial_state);
+        self.states.lock().unwrap().insert(id, Arc::clone(&sync));
+        sync
     }
 
-    fn create_pending(&self, id: ThreadId) -> Arc<TaskSlot> {
-        let slot = TaskSlot::pending(id);
-        self.states.lock().unwrap().insert(id, Arc::clone(&slot));
-        slot
+    fn create_pending(&self, id: ThreadId) -> Arc<SyncState> {
+        let sync = SyncState::new(id, ExecState::Runnable);
+        self.states.lock().unwrap().insert(id, Arc::clone(&sync));
+        sync
     }
 
     fn mount_bootstrap(&self) -> MountedTask {
         let zero = Smi::new(0).into_value();
-        let slot = TaskSlot::with_fill(zero, zero, ThreadId::BOOTSTRAP);
+        let sync = SyncState::with_fill(zero, zero, ThreadId::BOOTSTRAP, ExecState::Runnable);
         self.states
             .lock()
             .unwrap()
-            .insert(ThreadId::BOOTSTRAP, Arc::clone(&slot));
-        slot.try_mount().expect("fresh bootstrap slot is unmounted")
+            .insert(ThreadId::BOOTSTRAP, Arc::clone(&sync));
+        sync.try_mount_for_run()
+            .expect("fresh bootstrap task is runnable")
     }
 
     fn mount_attached(&self, heap: &Heap) -> MountedTask {
         let tid = std::thread::current().id();
-        let slot = {
+        let sync = {
             let mut attached = self.attached.lock().unwrap();
             match attached.get(&tid) {
-                Some(slot) => Arc::clone(slot),
+                Some(sync) => Arc::clone(sync),
                 None => {
                     let id = self.next_id();
-                    let slot = self.create_registered(heap, id);
-                    attached.insert(tid, Arc::clone(&slot));
-                    slot
+                    let sync = self.create_registered(heap, id, ExecState::Runnable);
+                    attached.insert(tid, Arc::clone(&sync));
+                    sync
                 }
             }
         };
-        slot.try_mount()
+        sync.try_mount_for_run()
             .expect("OS thread is already attached to this VM")
     }
 
     fn sync_for(&self, id: ThreadId) -> Option<Arc<SyncState>> {
-        self.states
-            .lock()
-            .unwrap()
-            .get(&id)
-            .map(|slot| Arc::clone(slot.sync()))
+        self.states.lock().unwrap().get(&id).cloned()
     }
 
-    fn try_mount(&self, id: ThreadId) -> Option<MountedTask> {
-        let slot = self.states.lock().unwrap().get(&id).cloned()?;
-        slot.try_mount()
+    fn try_mount_for_run(&self, id: ThreadId) -> Result<MountedTask, MountOutcome> {
+        let Some(sync) = self.states.lock().unwrap().get(&id).cloned() else {
+            return Err(MountOutcome::Busy);
+        };
+        sync.try_mount_for_run()
     }
 
     fn remove_mounted(&self, task: MountedTask) {
@@ -391,389 +365,28 @@ impl ThreadRegistry {
 
     fn remove_unmounted(&self, id: ThreadId) {
         let mut states = self.states.lock().unwrap();
-        if let Some(slot) = states.remove(&id) {
+        if let Some(sync) = states.remove(&id) {
             assert!(
-                !slot.is_mounted(),
-                "cannot remove a TaskSlot that is still mounted"
+                !sync.is_mounted(),
+                "cannot remove a task that is still mounted"
             );
         }
     }
 
-    fn push_wake(&self, heap: &Heap, thread: HeapRef<'_, ThreadObject>) {
-        let mut queue = self.wake_queue.lock().unwrap();
-        queue.push(ThreadRoot::new(heap, thread));
-        self.wake_event.notify_all();
-    }
-
-    fn wait_wake(&self) {
-        let mut queue = self.wake_queue.lock().unwrap();
-        while queue.is_empty() {
-            queue = self.wake_event.wait(queue).unwrap();
-        }
-    }
-
-    fn try_take_wake(&self) -> Vec<ThreadRoot> {
-        let mut queue = self.wake_queue.lock().unwrap();
-        core::mem::take(&mut *queue)
-    }
-
-    fn notify_all_mailboxes(&self) {
-        let states = self.states.lock().unwrap();
-        for slot in states.values() {
-            slot.sync().notify_mailbox();
+    fn cancel_all(&self) {
+        self.wake_ports.close_all();
+        let syncs: Vec<Arc<SyncState>> = self.states.lock().unwrap().values().cloned().collect();
+        for sync in syncs {
+            sync.cancel(true);
         }
     }
 
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        for slot in self.states.lock().unwrap().values() {
+        for sync in self.states.lock().unwrap().values() {
             // Safety: called during STW GC.
-            unsafe { slot.visit_edges(visitor) };
+            unsafe { sync.visit_edges(visitor) };
         }
-        for slot in self.wake_queue.lock().unwrap().iter() {
-            visitor.visit(slot.as_raw());
-        }
-    }
-}
-
-/// Cross-thread join, park, and mailbox synchronization for a task.
-pub struct SyncState {
-    id: ThreadId,
-    finished: Mutex<bool>,
-    finished_flag: AtomicBool,
-    finished_event: Condvar,
-    interrupted: AtomicBool,
-    waiters: Mutex<Vec<ThreadRoot>>,
-    park_state: Mutex<ParkState>,
-    park_event: Condvar,
-    mailbox: OnceLock<OuterMailbox>,
-}
-
-impl SyncState {
-    fn new(id: ThreadId) -> Self {
-        Self {
-            id,
-            finished: Mutex::new(false),
-            finished_flag: AtomicBool::new(false),
-            finished_event: Condvar::new(),
-            interrupted: AtomicBool::new(false),
-            waiters: Mutex::new(Vec::new()),
-            park_state: Mutex::new(ParkState::default()),
-            park_event: Condvar::new(),
-            mailbox: OnceLock::new(),
-        }
-    }
-
-    pub fn id(&self) -> ThreadId {
-        self.id
-    }
-
-    pub fn is_finished(&self) -> bool {
-        self.finished_flag.load(Ordering::Acquire)
-    }
-
-    pub fn is_interrupted(&self) -> bool {
-        self.interrupted.load(Ordering::Acquire)
-    }
-
-    pub fn set_interrupted(&self, interrupted: bool) {
-        self.interrupted.store(interrupted, Ordering::Release);
-        if interrupted {
-            self.notify_mailbox();
-        }
-    }
-
-    pub fn mailbox(&self) -> Option<&OuterMailbox> {
-        self.mailbox.get()
-    }
-
-    pub fn mailbox_or_init(&self) -> &OuterMailbox {
-        self.mailbox.get_or_init(OuterMailbox::new)
-    }
-
-    pub fn notify_mailbox(&self) {
-        if let Some(mailbox) = self.mailbox.get() {
-            mailbox.notify_all();
-        }
-    }
-
-    fn wait_finished(&self, heap: &mut Heap) {
-        heap.enter_syscall(|| {
-            let mut finished = self.finished.lock().unwrap();
-            while !*finished {
-                finished = self.finished_event.wait(finished).unwrap();
-            }
-        });
-    }
-
-    fn after_mount(&self) -> bool {
-        let mut park = self.park_state.lock().unwrap();
-        if !park.blocked {
-            return true;
-        }
-        park.parked = true;
-        if park.permit {
-            park.permit = false;
-            park.blocked = false;
-            park.parked = false;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn pin_park(&self, heap: &mut Heap, request: ParkRequest) {
-        if request == ParkRequest::Yield {
-            return;
-        }
-        heap.enter_syscall(|| {
-            let mut park = self.park_state.lock().unwrap();
-            if !park.blocked {
-                return;
-            }
-            park.pinned = true;
-            while park.blocked {
-                if park.permit {
-                    park.permit = false;
-                    park.blocked = false;
-                    break;
-                }
-                park = self.park_event.wait(park).unwrap();
-            }
-            park.pinned = false;
-        });
-    }
-
-    fn unpark(&self) -> bool {
-        let mut park = self.park_state.lock().unwrap();
-        let woke = if park.pinned {
-            park.blocked = false;
-            park.parked = false;
-            park.permit = false;
-            park.timed_out = false;
-            false
-        } else if park.blocked && park.parked {
-            park.blocked = false;
-            park.parked = false;
-            park.timed_out = false;
-            true
-        } else {
-            park.permit = true;
-            false
-        };
-        drop(park);
-        self.park_event.notify_one();
-        woke
-    }
-
-    fn finish(&self) -> Vec<ThreadRoot> {
-        let mut finished = self.finished.lock().unwrap();
-        *finished = true;
-        self.finished_flag.store(true, Ordering::SeqCst);
-        self.finished_event.notify_all();
-        drop(finished);
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if let Some(mailbox) = self.mailbox.get() {
-            mailbox.close();
-        }
-        core::mem::take(&mut *self.waiters.lock().unwrap())
-    }
-
-    fn try_add_waiter(&self, heap: &Heap, waiter: HeapRef<'_, ThreadObject>) -> bool {
-        let finished = self.finished.lock().unwrap();
-        if *finished {
-            return false;
-        }
-        self.waiters
-            .lock()
-            .unwrap()
-            .push(ThreadRoot::new(heap, waiter));
-        true
-    }
-
-    fn park_virtual(&self, thread: HeapRef<'_, ThreadObject>) -> bool {
-        let mut park = self.park_state.lock().unwrap();
-        park.timed_out = false;
-        park.parked = false;
-        if park.permit {
-            park.permit = false;
-            return false;
-        }
-        park.blocked = true;
-        thread.as_ref().set_state(ThreadStatus::Blocked);
-        true
-    }
-
-    fn park_timed_virtual(&self, heap: &mut Heap, duration: Duration) -> bool {
-        let mut park = self.park_state.lock().unwrap();
-        park.timed_out = false;
-        if park.permit {
-            park.permit = false;
-            return false;
-        }
-        if duration.is_zero() {
-            park.timed_out = true;
-            return true;
-        }
-        drop(park);
-        heap.enter_syscall(|| std::thread::sleep(duration));
-        true
-    }
-
-    fn wait_platform_park(&self, heap: &mut Heap, timeout: Option<Duration>) -> bool {
-        // Do not hold `park_state` across `enter_syscall` to avoid deadlocking with GC/unpark.
-        heap.enter_syscall(|| {
-            let mut park = self.park_state.lock().unwrap();
-            let timed_out = match timeout {
-                Some(duration) => {
-                    let deadline = Instant::now() + duration;
-                    loop {
-                        if !park.blocked {
-                            break false;
-                        }
-                        let now = Instant::now();
-                        if now >= deadline {
-                            park.timed_out = true;
-                            park.blocked = false;
-                            break true;
-                        }
-                        let (next, _) = self.park_event.wait_timeout(park, deadline - now).unwrap();
-                        park = next;
-                    }
-                }
-                None => {
-                    while park.blocked {
-                        park = self.park_event.wait(park).unwrap();
-                    }
-                    false
-                }
-            };
-            park.blocked = false;
-            park.parked = false;
-            park.permit = false;
-            timed_out
-        })
-    }
-
-    fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        for waiter in self.waiters.lock().unwrap().iter() {
-            visitor.visit(waiter.as_raw());
-        }
-        if let Some(mailbox) = self.mailbox.get() {
-            mailbox.visit_edges(visitor);
-        }
-    }
-}
-
-/// Registered task slot enforcing single-carrier mounting of `ThreadState`.
-struct TaskSlot {
-    sync: Arc<SyncState>,
-    mounted: AtomicBool,
-    state: OnceLock<ThreadState>,
-}
-
-// Safety: `state` is exclusively accessed via `MountedTask` (CAS on `mounted`) or STW GC.
-unsafe impl Send for TaskSlot {}
-unsafe impl Sync for TaskSlot {}
-
-impl TaskSlot {
-    fn new(heap: &Heap, id: ThreadId) -> Arc<Self> {
-        let the_hole = heap.known().the_hole.get(heap).erase();
-        let undefined = heap.known().undefined.get(heap).erase();
-        Self::with_fill(the_hole, undefined, id)
-    }
-
-    fn pending(id: ThreadId) -> Arc<Self> {
-        Arc::new(Self {
-            sync: Arc::new(SyncState::new(id)),
-            mounted: AtomicBool::new(false),
-            state: OnceLock::new(),
-        })
-    }
-
-    fn with_fill(fill: Value<'_>, undefined: Value<'_>, id: ThreadId) -> Arc<Self> {
-        let sync = Arc::new(SyncState::new(id));
-        let state = OnceLock::new();
-        let _ = state.set(ThreadState::with_fill(fill, undefined, Arc::clone(&sync)));
-        Arc::new(Self {
-            state,
-            sync,
-            mounted: AtomicBool::new(false),
-        })
-    }
-
-    fn id(&self) -> ThreadId {
-        self.sync.id()
-    }
-
-    fn sync(&self) -> &Arc<SyncState> {
-        &self.sync
-    }
-
-    fn is_mounted(&self) -> bool {
-        self.mounted.load(Ordering::Acquire)
-    }
-
-    fn try_mount(self: &Arc<Self>) -> Option<MountedTask> {
-        if self.state.get().is_none() {
-            return None;
-        }
-        self.mounted
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()?;
-        Some(MountedTask {
-            slot: Arc::clone(self),
-            _not_send_sync: PhantomData,
-        })
-    }
-
-    fn mount_or_init(self: &Arc<Self>, heap: &Heap) -> MountedTask {
-        self.state.get_or_init(|| {
-            let the_hole = heap.known().the_hole.get(heap).erase();
-            let undefined = heap.known().undefined.get(heap).erase();
-            ThreadState::with_fill(the_hole, undefined, Arc::clone(&self.sync))
-        });
-        self.try_mount()
-            .expect("cannot attach a task slot that is already mounted")
-    }
-
-    /// # Safety
-    /// Must only be called during STW GC.
-    unsafe fn visit_edges(&self, visitor: &mut dyn Visitor) {
-        self.sync.visit_edges(visitor);
-        if let Some(state) = self.state.get() {
-            state.visit_edges(visitor);
-        }
-    }
-}
-
-/// Exclusive mount guard for a `TaskSlot` (pinned to one carrier thread).
-struct MountedTask {
-    slot: Arc<TaskSlot>,
-    _not_send_sync: PhantomData<*mut ()>,
-}
-
-impl MountedTask {
-    fn id(&self) -> ThreadId {
-        self.slot.id()
-    }
-
-    fn state(&self) -> &ThreadState {
-        self.slot.state.get().expect("mounted task state")
-    }
-}
-
-impl Deref for MountedTask {
-    type Target = ThreadState;
-
-    #[inline(always)]
-    fn deref(&self) -> &ThreadState {
-        self.state()
-    }
-}
-
-impl Drop for MountedTask {
-    fn drop(&mut self) {
-        self.slot.mounted.store(false, Ordering::Release);
+        self.wake_ports.visit_edges(visitor);
     }
 }
 
@@ -788,29 +401,38 @@ pub struct ThreadState {
     rust_stack_base: StdCell<usize>,
     // 5-slot entries: [closure(weak), fn_map, proto, proto_slot(Smi), initial_map].
     construct_cache: Register<Option<WeakFixedArray>>,
-    thread_object: Register<Option<ThreadObject>>,
-    sync: Arc<SyncState>,
+    sync: Weak<SyncState>,
+    id: ThreadId,
     resume_pc: StdCell<usize>,
     // Active interpreter recursion depth; depth > 1 pins the carrier on park.
     execute_depth: StdCell<usize>,
     task_base: StdCell<usize>,
     frame_active: StdCell<bool>,
+    host_pc: StdCell<usize>,
     has_pending_exception: StdCell<bool>,
     // Set when a guest FFI callback throws; re-raised after the C call returns.
     callback_threw: StdCell<bool>,
     termination: StdCell<Option<Termination>>,
     park_request: StdCell<Option<ParkRequest>>,
-    park_pending: StdCell<bool>,
+    park_pending: StdCell<Option<ParkRequest>>,
+    active_wait: RefCell<Option<ActiveWait>>,
     mailbox: RefCell<Option<Box<LocalMailbox>>>,
+    conditions: RefCell<ConditionState>,
 }
 
 impl ThreadState {
-    fn with_fill(fill: Value<'_>, undefined: Value<'_>, sync: Arc<SyncState>) -> Self {
-        // Safety: every `ThreadState` lives inside a `TaskSlot` registered in
+    pub fn with_fill(
+        fill: Value<'_>,
+        undefined: Value<'_>,
+        id: ThreadId,
+        sync: Weak<SyncState>,
+    ) -> Self {
+        // Safety: every `ThreadState` lives inside a `SyncState` registered in
         // `ThreadRegistry`, which visits it on every STW GC.
         unsafe {
             Self {
                 sync,
+                id,
                 handles: HandleData::new(fill),
                 stack: Stack::new(undefined),
                 park_request: StdCell::new(None),
@@ -818,27 +440,35 @@ impl ThreadState {
                 frame_active: StdCell::new(false),
                 acc: Register::from_value(undefined),
                 pending_exception: Register::from_value(fill),
+                host_pc: StdCell::new(0),
                 has_pending_exception: StdCell::new(false),
                 callback_threw: StdCell::new(false),
                 termination: StdCell::new(None),
                 rust_stack_base: StdCell::new(0),
                 resume_pc: StdCell::new(0),
-                park_pending: StdCell::new(false),
+                park_pending: StdCell::new(None),
+                active_wait: RefCell::new(None),
                 execute_depth: StdCell::new(0),
                 task_base: StdCell::new(0),
                 construct_cache: Register::new_none(),
-                thread_object: Register::new_none(),
                 mailbox: RefCell::new(None),
+                conditions: RefCell::new(ConditionState::new()),
             }
         }
     }
 
     pub fn id(&self) -> ThreadId {
-        self.sync.id()
+        self.id
     }
 
-    pub fn sync(&self) -> &SyncState {
-        &self.sync
+    pub fn sync_arc(&self) -> Arc<SyncState> {
+        self.sync
+            .upgrade()
+            .expect("mounted ThreadState has live SyncState")
+    }
+
+    pub fn reset_rust_stack_base(&self) {
+        self.rust_stack_base.set(0);
     }
 
     pub fn mailbox_cell(&self) -> &RefCell<Option<Box<LocalMailbox>>> {
@@ -850,52 +480,51 @@ impl ThreadState {
         &self.stack
     }
 
-    fn sync_arc(&self) -> Arc<SyncState> {
-        Arc::clone(&self.sync)
+    pub fn can_unmount(&self, heap: &Heap) -> bool {
+        self.thread_object(heap)
+            .is_some_and(|thread| thread.is_virtual())
+            && self.execute_depth() <= 1
+            && self.is_frame_active()
     }
 
-    /// Publishes a park after yield; returns true if the carrier should resubmit the task.
-    pub fn after_mount(&self) -> bool {
-        self.sync.after_mount()
+    pub fn has_active_wait(&self) -> bool {
+        self.active_wait.borrow().is_some()
     }
 
-    /// Parks the current task until unparked.
-    pub fn park(&self, heap: &mut Heap) {
-        let is_virtual = match self.thread_object(heap) {
-            Some(thread) => thread.is_virtual(heap),
-            None => return,
-        };
-        if !self.is_frame_active() {
+    pub fn set_active_wait(&self, wait: ActiveWait) {
+        *self.active_wait.borrow_mut() = Some(wait);
+    }
+
+    pub fn take_active_wait(&self) -> Option<ActiveWait> {
+        self.active_wait.borrow_mut().take()
+    }
+
+    /// Cleans up any registered wait source and timer when a task is torn down.
+    pub fn cancel_active_wait(&self, vm: &VM) {
+        let Some(active) = self.take_active_wait() else {
             return;
-        }
-        if !is_virtual {
-            self.park_platform(heap, None);
-            return;
-        }
-        let thread = self.thread_object(heap).expect("thread object");
-        if self.sync.park_virtual(thread) {
-            self.park_request.set(Some(ParkRequest::Park));
-        }
-    }
-
-    pub fn park_for_retry(&self, heap: &mut Heap) -> bool {
-        let Some(thread) = self.thread_object(heap) else {
-            return false;
         };
-        if !thread.is_virtual(heap) || !self.is_frame_active() {
-            return false;
+        let sync = self.sync_arc();
+        if active.has_timer {
+            vm.timers().cancel(&sync);
         }
-        if self.sync.park_virtual(thread) {
-            self.park_request.set(Some(ParkRequest::Retry));
-            true
-        } else {
-            false
+        match active.kind {
+            WaitKind::Futex => {
+                vm.futex().remove_waiter(&sync);
+            }
+            WaitKind::Mailbox => {
+                if let Some(outer) = sync.mailbox() {
+                    outer.clear_waiter();
+                }
+            }
+            WaitKind::Join(target) => target.remove_joiner(&sync),
+            WaitKind::Sleep => {}
         }
     }
 
-    /// Blocks the carrier thread until unpark for a nested (un-unwindable) park.
-    pub fn pin_park(&self, heap: &mut Heap, request: ParkRequest) {
-        self.sync.pin_park(heap, request);
+    #[inline(always)]
+    pub fn request_retry(&self) {
+        self.park_request.set(Some(ParkRequest::Retry));
     }
 
     #[inline(always)]
@@ -920,7 +549,7 @@ impl ThreadState {
 
     #[inline(always)]
     pub fn park_pending(&self) -> bool {
-        self.park_pending.get()
+        self.park_pending.get().is_some()
     }
 
     #[inline(always)]
@@ -929,26 +558,22 @@ impl ThreadState {
     }
 
     #[inline(always)]
-    pub fn set_park_pending(&self, pending: bool) {
-        self.park_pending.set(pending);
-    }
-
-    #[inline(always)]
-    pub fn take_park_pending(&self) -> bool {
-        self.park_pending.replace(false)
+    pub fn take_park_pending(&self) -> Option<ParkRequest> {
+        self.park_pending.take()
     }
 
     #[cold]
     #[inline(never)]
     pub fn suspend_for_park(&self, pc: usize, next_pc: usize, acc: Value<'_>) {
-        let resume = if self.take_park_request() == Some(ParkRequest::Retry) {
+        let req = self.take_park_request();
+        let resume = if req == Some(ParkRequest::Retry) {
             pc
         } else {
             next_pc
         };
         self.set_resume_pc(resume);
         self.acc.store(acc);
-        self.set_park_pending(true);
+        self.park_pending.set(req);
     }
 
     #[inline(always)]
@@ -975,41 +600,6 @@ impl ThreadState {
     #[inline(always)]
     pub fn set_task_base(&self, base: usize) {
         self.task_base.set(base);
-    }
-
-    pub fn park_timed(&self, heap: &mut Heap, duration: Duration) -> bool {
-        let Some(thread) = self.thread_object(heap) else {
-            return false;
-        };
-        if !self.is_frame_active() {
-            return false;
-        }
-        if !thread.is_virtual(heap) {
-            return self.park_platform(heap, Some(duration));
-        }
-        self.sync.park_timed_virtual(heap, duration)
-    }
-
-    fn park_platform(&self, heap: &mut Heap, timeout: Option<Duration>) -> bool {
-        {
-            let thread = self
-                .thread_object(heap)
-                .expect("platform park requires a thread object");
-            let mut park = self.sync.park_state.lock().unwrap();
-            park.timed_out = false;
-            if park.permit {
-                park.permit = false;
-                return false;
-            }
-            park.blocked = true;
-            park.parked = true;
-            thread.set_state(ThreadStatus::Blocked);
-        }
-        self.sync.wait_platform_park(heap, timeout)
-    }
-
-    fn finish(&self) -> Vec<ThreadRoot> {
-        self.sync.finish()
     }
 
     #[inline(always)]
@@ -1131,6 +721,21 @@ impl ThreadState {
     pub fn set_pending_exception<'h>(&self, value: impl Into<Value<'h>>) {
         self.pending_exception.store(value);
         self.has_pending_exception.set(true);
+        let needs_clear = {
+            let cond = self.conditions.borrow();
+            cond.unwind_mode != UnwindMode::Exception || cond.exception_signaled
+        };
+        if needs_clear {
+            self.conditions.borrow_mut().clear_unwind_mode();
+        }
+    }
+
+    pub fn set_unwind_target<'h>(&self, mode: UnwindMode, value: impl Into<Value<'h>>) {
+        self.pending_exception.store(value);
+        self.has_pending_exception.set(true);
+        let mut cond = self.conditions.borrow_mut();
+        cond.unwind_mode = mode;
+        cond.exception_signaled = true;
     }
 
     pub fn has_pending_exception(&self) -> bool {
@@ -1139,6 +744,7 @@ impl ThreadState {
 
     pub fn clear_pending_exception(&self) {
         self.has_pending_exception.set(false);
+        self.conditions.borrow_mut().clear_unwind_mode();
     }
 
     pub fn take_pending_exception_value<'h>(&self, heap: &'h Heap) -> Option<Value<'h>> {
@@ -1148,6 +754,36 @@ impl ThreadState {
         } else {
             None
         }
+    }
+
+    #[inline(always)]
+    pub fn host_pc(&self) -> usize {
+        self.host_pc.get()
+    }
+
+    #[inline(always)]
+    pub fn set_host_pc(&self, pc: usize) {
+        self.host_pc.set(pc);
+    }
+
+    pub fn conditions(&self) -> Ref<'_, ConditionState> {
+        self.conditions.borrow()
+    }
+
+    pub fn with_conditions<R>(&self, f: impl FnOnce(&mut ConditionState) -> R) -> R {
+        f(&mut self.conditions.borrow_mut())
+    }
+
+    pub fn resume_saved_unwind<'h>(&self, frame_base: usize, value: impl Into<Value<'h>>) -> bool {
+        let Some(saved) = self.conditions.borrow_mut().pop_saved_unwind(frame_base) else {
+            return false;
+        };
+        self.pending_exception.store(value);
+        self.has_pending_exception.set(true);
+        let mut cond = self.conditions.borrow_mut();
+        cond.unwind_mode = saved.mode;
+        cond.exception_signaled = saved.signaled;
+        true
     }
 
     #[inline(always)]
@@ -1166,11 +802,11 @@ impl ThreadState {
     }
 
     pub fn thread_object<'h>(&self, heap: &'h Heap) -> Option<HeapRef<'h, ThreadObject>> {
-        self.thread_object.get(heap)
+        self.sync_arc().thread_object(heap)
     }
 
     pub fn set_thread_object(&self, object: HeapRef<'_, ThreadObject>) {
-        self.thread_object.set_some(object);
+        self.sync_arc().set_thread_object(object);
     }
 
     #[inline(always)]
@@ -1227,6 +863,7 @@ impl SharedVM {
             state.visit_edges(visitor);
         }
         self.threads.visit_edges(visitor);
+        self.futex.visit_edges(visitor);
         #[cfg(feature = "jit")]
         self.jit.visit_roots(visitor);
     }
@@ -1282,7 +919,6 @@ impl EdgeVisitable for ThreadState {
         visitor.visit_root(self.acc.as_cell());
         visitor.visit_root(self.pending_exception.as_cell());
         visitor.visit_root(self.construct_cache.as_cell());
-        visitor.visit_root(self.thread_object.as_cell());
         if let Some(mailbox) = self.mailbox.borrow().as_deref() {
             mailbox.visit_edges(visitor);
         }
@@ -1313,7 +949,7 @@ impl Thread {
     }
 
     pub fn mailbox(&self) -> Mailbox {
-        Mailbox::from_sync(self.vm.clone(), &self.task.sync)
+        Mailbox::from_sync(self.task.sync())
     }
 
     pub fn mailbox_len(&self) -> usize {
@@ -1377,20 +1013,20 @@ impl Thread {
             let object = state.thread_object(heap).ok_or(Thrown)?;
             let target = object.as_ref().target(heap);
             let callable = scope.cast::<Object>(heap, target).ok_or(Thrown)?;
-            vm.execute_top(heap, state, callable, HandleSlice::EMPTY, runtime)?;
+            let value =
+                scope.handle(vm.execute_top(heap, state, callable, HandleSlice::EMPTY, runtime)?);
+            if !state.sync_arc().is_cancelled()
+                && let Some(object) = state.thread_object(heap)
+            {
+                object.as_ref().set_outcome(heap, value.get(heap));
+            }
             Ok(())
         })
     }
 
-    fn finish_and_detach(self) {
-        let Thread { vm, heap, task } = self;
-        if let Some(object) = task.thread_object(&heap) {
-            object.set_state(ThreadStatus::Terminated);
-        }
-        let waiters = task.finish();
-        vm.wake_waiters(&heap, waiters);
-        vm.remove_mounted(task);
-        vm.notify_thread_event();
+    fn finish_and_detach(self, lifecycle: ThreadLifecycle) {
+        let Thread { vm, mut heap, task } = self;
+        vm.finish_mounted(&mut heap, task, lifecycle);
         drop(heap);
     }
 
@@ -1552,7 +1188,7 @@ impl<'a, 's> ThreadScope<'a, 's> {
     }
 
     pub fn mailbox(&self) -> Mailbox {
-        Mailbox::from_sync(self.vm.clone(), &self.state.sync)
+        Mailbox::from_sync(&self.state.sync_arc())
     }
 
     pub fn mailbox_len(&self) -> usize {
@@ -1648,7 +1284,7 @@ impl<'a, 's> ThreadScope<'a, 's> {
         let Some(sync) = target.resolve_sync(self.vm, self.heap) else {
             return Ok(false);
         };
-        Mailbox::send_to_sync(self.heap, self.scope, self.vm, &sync, value.erase())
+        Mailbox::send_to_sync(self.heap, self.scope, &sync, value.erase())
     }
 
     /// Zero-copy send for `Send + Sync` values.
@@ -1656,7 +1292,7 @@ impl<'a, 's> ThreadScope<'a, 's> {
         let Some(sync) = target.resolve_sync(self.vm, self.heap) else {
             return false;
         };
-        Mailbox::send_ref_to_sync(self.vm, self.heap, &sync, value)
+        Mailbox::send_ref_to_sync(self.heap, &sync, value)
     }
 
     /// # Safety
@@ -1669,9 +1305,7 @@ impl<'a, 's> ThreadScope<'a, 's> {
         let Some(sync) = target.resolve_sync(self.vm, self.heap) else {
             return false;
         };
-        unsafe {
-            Mailbox::send_moved_to_sync(self.vm, self.heap, &sync, value.erase().get(self.heap))
-        }
+        unsafe { Mailbox::send_moved_to_sync(&sync, value.erase().get(self.heap)) }
     }
 
     pub fn try_recv(&mut self) -> Option<Handle<'s, Dynamic>> {
@@ -1727,12 +1361,12 @@ fn execute_top<'h>(
             .expect("thread object must be installed");
         let object = scope.handle(object);
         debug_assert!(
-            !object.get(heap).is_virtual(heap),
+            !object.get(heap).is_virtual(),
             "execute_top runs on a platform thread"
         );
         debug_assert_eq!(object.get(heap).tid(), state.id());
         object.get(heap).set_runtime(runtime);
-        object.get(heap).set_state(ThreadStatus::Running);
+        object.get(heap).set_lifecycle(ThreadLifecycle::Started);
         state.set_thread_object(object.get(heap));
         let callable = scope.handle(callable.get(heap));
         let runtime_ref = vm.runtime_by_id(runtime);
@@ -1793,6 +1427,8 @@ impl VM {
             heap,
             known: WellKnown::default(),
             threads: ThreadRegistry::default(),
+            timers: TimerService::new(),
+            futex: FutexTable::default(),
             interner,
             natives: NativeRegistry::new(),
             runtimes: std::array::from_fn(|_| {
@@ -1807,8 +1443,6 @@ impl VM {
             next_unit: AtomicU32::new(1),
             shutdown_requested: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
-            thread_event_lock: Mutex::new(()),
-            thread_event: Condvar::new(),
             execute: I::EXECUTE,
             resume: I::RESUME,
         });
@@ -1865,8 +1499,8 @@ impl VM {
         self.shared
             .shutdown_requested
             .store(true, Ordering::Release);
-        self.shared.threads.notify_all_mailboxes();
-        self.notify_thread_event();
+        self.shared.timers.shutdown();
+        self.shared.threads.cancel_all();
     }
 
     pub fn set_exit_code(&self, code: i32) {
@@ -1877,15 +1511,16 @@ impl VM {
         self.shared.exit_code.load(Ordering::Acquire)
     }
 
-    pub fn notify_thread_event(&self) {
-        let _guard = self.shared.thread_event_lock.lock().unwrap();
-        self.shared.thread_event.notify_all();
+    pub fn timers(&self) -> &Arc<TimerService> {
+        &self.shared.timers
     }
 
-    /// Waits up to `timeout` for a thread event. Must run inside [`Heap::enter_syscall`].
-    pub fn wait_thread_event(&self, timeout: Duration) {
-        let guard = self.shared.thread_event_lock.lock().unwrap();
-        let _ = self.shared.thread_event.wait_timeout(guard, timeout);
+    pub fn futex(&self) -> &FutexTable {
+        &self.shared.futex
+    }
+
+    pub fn wake_ports(&self) -> &WakePortRegistry {
+        &self.shared.threads.wake_ports
     }
 
     pub fn known(&self) -> &WellKnown {
@@ -1998,9 +1633,9 @@ impl VM {
         }
     }
 
-    fn attach_with_slot(&self, slot: Arc<TaskSlot>) -> Thread {
+    fn attach_with_sync(&self, sync: Arc<SyncState>) -> Thread {
         let heap = self.shared.heap.new_local(&self.shared.known);
-        let task = slot.mount_or_init(&heap);
+        let task = sync.mount_or_init(&heap);
         Thread {
             vm: self.clone(),
             heap,
@@ -2012,8 +1647,15 @@ impl VM {
         self.shared.threads.next_id()
     }
 
-    fn create_registered_task(&self, heap: &Heap, id: ThreadId) -> Arc<TaskSlot> {
-        self.shared.threads.create_registered(heap, id)
+    fn create_registered_task(
+        &self,
+        heap: &Heap,
+        id: ThreadId,
+        initial_state: ExecState,
+    ) -> Arc<SyncState> {
+        self.shared
+            .threads
+            .create_registered(heap, id, initial_state)
     }
 
     pub fn sync_for(&self, id: ThreadId) -> Option<Arc<SyncState>> {
@@ -2022,7 +1664,7 @@ impl VM {
 
     pub fn mailbox(&self, id: ThreadId) -> Option<Mailbox> {
         let sync = self.sync_for(id)?;
-        Some(Mailbox::from_sync(self.clone(), &sync))
+        Some(Mailbox::from_sync(&sync))
     }
 
     pub fn send(
@@ -2035,48 +1677,125 @@ impl VM {
         let Some(sync) = self.sync_for(id) else {
             return Ok(false);
         };
-        Mailbox::send_to_sync(heap, scope, self, &sync, value)
+        Mailbox::send_to_sync(heap, scope, &sync, value)
     }
 
     pub fn send_ref(&self, heap: &Heap, id: ThreadId, value: impl IntoSharedValue) -> bool {
         let Some(sync) = self.sync_for(id) else {
             return false;
         };
-        Mailbox::send_ref_to_sync(self, heap, &sync, value)
+        Mailbox::send_ref_to_sync(heap, &sync, value)
     }
 
     /// # Safety
     /// Reachable mutable objects must be `Send`, uniquely owned, and unused after this call.
-    pub unsafe fn send_moved(&self, heap: &Heap, id: ThreadId, value: Value<'_>) -> bool {
+    pub unsafe fn send_moved(&self, id: ThreadId, value: Value<'_>) -> bool {
         let Some(sync) = self.sync_for(id) else {
             return false;
         };
-        unsafe { Mailbox::send_moved_to_sync(self, heap, &sync, value) }
+        unsafe { Mailbox::send_moved_to_sync(&sync, value) }
     }
 
-    pub fn push_wake_thread(&self, heap: &Heap, thread: HeapRef<'_, ThreadObject>) {
-        self.shared.threads.push_wake(heap, thread);
+    fn try_mount_for_run(&self, id: ThreadId) -> Result<MountedTask, MountOutcome> {
+        self.shared.threads.try_mount_for_run(id)
     }
 
-    fn try_mount_task(&self, id: ThreadId) -> Option<MountedTask> {
-        self.shared.threads.try_mount(id)
-    }
-
-    fn wake_waiters(&self, heap: &Heap, waiters: Vec<ThreadRoot>) {
-        for slot in waiters {
-            if let Some(waiter) = slot.load(heap) {
-                waiter.set_state(ThreadStatus::Ready);
-                self.shared.threads.push_wake(heap, waiter);
+    pub fn exit_reason_value<'s>(
+        heap: &mut Heap,
+        scope: &'s HandleScope<'_>,
+        lifecycle: ThreadLifecycle,
+        exception: Option<Handle<'_, Dynamic>>,
+    ) -> Handle<'s, Dynamic> {
+        let known = heap.known();
+        match lifecycle {
+            ThreadLifecycle::Normal | ThreadLifecycle::New | ThreadLifecycle::Started => {
+                known.atom_normal.get_handle(heap, scope).erase()
+            }
+            ThreadLifecycle::Cancelled => known.atom_cancelled.get_handle(heap, scope).erase(),
+            ThreadLifecycle::Exception => {
+                let tag = known.atom_exception.get_handle(heap, scope).erase();
+                let ex =
+                    exception.unwrap_or_else(|| known.undefined.get_handle(heap, scope).erase());
+                let staged = scope.stage(&[tag.get(heap), ex.get(heap)]);
+                scope.handle(Array::from_values(heap, scope, staged).erase())
             }
         }
     }
 
-    fn wait_wake(&self) {
-        self.shared.threads.wait_wake();
+    fn build_down_message<'s>(
+        heap: &mut Heap,
+        scope: &'s HandleScope<'_>,
+        reference: Handle<'_, Dynamic>,
+        target: Handle<'_, ThreadObject>,
+        reason: Handle<'_, Dynamic>,
+    ) -> Handle<'s, Dynamic> {
+        let down = heap.known().atom_down.get_handle(heap, scope).erase();
+        let staged = scope.stage(&[
+            down.get(heap),
+            reference.get(heap),
+            target.get(heap).erase(),
+            reason.get(heap),
+        ]);
+        let msg = scope.handle(Array::from_values(heap, scope, staged).erase());
+        if let Ok(cloned) = Cloner::deep(heap, scope, msg) {
+            return cloned;
+        }
+        let fallback = heap.known().atom_exception.get_handle(heap, scope).erase();
+        let staged = scope.stage(&[
+            down.get(heap),
+            reference.get(heap),
+            target.get(heap).erase(),
+            fallback.get(heap),
+        ]);
+        let msg = scope.handle(Array::from_values(heap, scope, staged).erase());
+        Cloner::deep(heap, scope, msg).expect("fallback :down message is always cloneable")
     }
 
-    fn try_take_wake(&self) -> Vec<ThreadRoot> {
-        self.shared.threads.try_take_wake()
+    pub fn deliver_down(
+        heap: &mut Heap,
+        scope: &HandleScope<'_>,
+        watcher: &SyncState,
+        reference: Handle<'_, Dynamic>,
+        target: Handle<'_, ThreadObject>,
+        reason: Handle<'_, Dynamic>,
+    ) {
+        let cloned = Self::build_down_message(heap, scope, reference, target, reason);
+        // Safety: `cloned` was deep-cloned for cross-thread delivery.
+        let _ = unsafe { Mailbox::send_moved_to_sync(watcher, cloned.get(heap)) };
+    }
+
+    fn finish_mounted(&self, heap: &mut Heap, task: MountedTask, lifecycle: ThreadLifecycle) {
+        task.cancel_active_wait(self);
+        task.handle_scope(|scope| {
+            let target = task.thread_object(heap).map(|obj| scope.handle(obj));
+            if let Some(target) = target {
+                target.get(heap).set_lifecycle(lifecycle);
+            }
+            let rooted = task.sync().snapshot_monitors_for_finish(heap, scope);
+            if let Some(target) = target
+                && !rooted.is_empty()
+            {
+                let exception = target.get(heap).exception(heap).map(|ex| scope.handle(ex));
+                let reason = Self::exit_reason_value(heap, scope, lifecycle, exception);
+                for (watcher, reference) in rooted {
+                    if let Some(watcher) = watcher.upgrade() {
+                        let cloned =
+                            Self::build_down_message(heap, scope, reference, target, reason);
+                        // Safety: `cloned` was deep-cloned for cross-thread delivery.
+                        unsafe {
+                            task.sync().deliver_monitor_if_active(
+                                heap,
+                                reference.get(heap),
+                                &watcher,
+                                cloned.get(heap),
+                            );
+                        }
+                    }
+                }
+            }
+            task.sync().finish();
+        });
+        self.remove_mounted(task);
     }
 
     fn remove_mounted(&self, task: MountedTask) {
@@ -2153,23 +1872,33 @@ impl VM {
         R: Send + 'static,
     {
         let id = self.next_thread_id();
-        let slot = self.shared.threads.create_pending(id);
-        let mailbox = Mailbox::from_sync(self.clone(), slot.sync());
+        let sync = self.shared.threads.create_pending(id);
+        let mailbox = Mailbox::from_sync(&sync);
         let vm = self.clone();
         let join = std::thread::spawn(move || {
-            struct DetachGuard(Option<Thread>);
-            impl Drop for DetachGuard {
-                fn drop(&mut self) {
-                    if let Some(thread) = self.0.take() {
-                        thread.finish_and_detach();
-                    }
-                }
-            }
-            let thread = vm.attach_with_slot(slot);
-            let mut guard = DetachGuard(Some(thread));
-            f(guard.0.as_mut().expect("attached thread"))
+            let thread = vm.attach_with_sync(sync);
+            let mut guard = DetachGuard {
+                thread: Some(thread),
+                lifecycle: ThreadLifecycle::Cancelled,
+            };
+            let result = f(guard.thread.as_mut().expect("attached thread"));
+            guard.lifecycle = ThreadLifecycle::Normal;
+            result
         });
         ThreadHandle { id, mailbox, join }
+    }
+}
+
+struct DetachGuard {
+    thread: Option<Thread>,
+    lifecycle: ThreadLifecycle,
+}
+
+impl Drop for DetachGuard {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            thread.finish_and_detach(self.lifecycle);
+        }
     }
 }
 

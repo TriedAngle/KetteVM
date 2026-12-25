@@ -1,35 +1,10 @@
 // Bootstrap: global helpers and the filesystem package loader.
 globalThis.Disposable = {
-    dispose: { throw "dispose is not implemented" }
+    dispose: { signal "dispose is not implemented" }
 }
 
 globalThis.with = |resource, block| {
-    let failed = false
-    let error = null
-    let result = null
-    try {
-        result = block(resource)
-    } catch (e) {
-        failed = true
-        error = e
-    }
-
-    let dispose_failed = false
-    let dispose_error = null
-    try {
-        resource.dispose()
-    } catch (e) {
-        dispose_failed = true
-        dispose_error = e
-    }
-
-    if failed {
-        throw error
-    }
-    if dispose_failed {
-        throw dispose_error
-    }
-    result
+    try block(resource) finally { resource.dispose() }
 }
 
 Object.addParent(Array.parent, "array", {

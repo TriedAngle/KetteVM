@@ -31,7 +31,7 @@ pub enum BindingKind {
     SelfParam,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Resolution {
     Local(BindingId),
     Upvar(BindingId),
@@ -293,10 +293,8 @@ impl<'a> Resolver<'a> {
                 }
             }
             Pattern::Type(pattern) => {
-                if let Some(token) = pattern.binding()
-                    && let Some(binding) = self.token_bindings[token.id().0 as usize]
-                {
-                    out.push(binding);
+                if let Some(inner) = pattern.pattern() {
+                    self.pattern_bindings(inner, out);
                 }
             }
             Pattern::BitString(bits) => {
@@ -448,8 +446,8 @@ impl<'a> Resolver<'a> {
                 }
             }
             Pattern::Type(pattern) => {
-                if let Some(token) = pattern.binding() {
-                    self.declare_token(scope, token, kind);
+                if let Some(inner) = pattern.pattern() {
+                    self.declare_pattern(scope, inner, kind);
                 }
             }
             Pattern::BitString(bits) => {
@@ -603,8 +601,8 @@ impl<'a> Resolver<'a> {
                 }
             }
             Pattern::Type(typed) => {
-                if let Some(token) = typed.binding() {
-                    out.push(token);
+                if let Some(inner) = typed.pattern() {
+                    self.pattern_binding_tokens(inner, out);
                 }
             }
             Pattern::Or(or) => {
@@ -663,8 +661,8 @@ impl<'a> Resolver<'a> {
                 }
             }
             Pattern::Type(typed) => {
-                if let Some(token) = typed.binding() {
-                    self.bind_alternative_token(scope, token, kind, by_name, used);
+                if let Some(inner) = typed.pattern() {
+                    self.declare_alternative(scope, inner, kind, by_name, used);
                 }
             }
             Pattern::Or(or) => {
@@ -813,7 +811,7 @@ impl<'a> Resolver<'a> {
                     }
                 }
             }
-            Expr::Throw(expr) => {
+            Expr::Signal(expr) => {
                 if let Some(value) = expr.value() {
                     self.collect_expr(value, false);
                 }
@@ -902,15 +900,106 @@ impl<'a> Resolver<'a> {
     }
 
     fn collect_try(&mut self, expr: TryExpr<'a>) {
-        if let Some(body) = expr.body() {
+        if let Some(body) = expr.body_block() {
             self.collect_object(body, false);
+        } else if let Some(body) = expr.body() {
+            self.collect_expr(body, false);
         }
-        let Some(handler) = expr.catch() else {
-            return;
-        };
-        let scope = self.collect_object(handler, false);
-        if let (Some(scope), Some(name)) = (scope, expr.catch_name()) {
-            self.declare_token(scope, name, BindingKind::CatchParam);
+
+        let arms: Vec<_> = expr.handler_arms().collect();
+        if !arms.is_empty() {
+            let handler_scope = self.push_scope(
+                ScopeKind::Function { owns_self: false },
+                expr.syntax().text_range().start,
+            );
+            self.node_scopes[expr.syntax().id().0 as usize] = Some(handler_scope);
+            for &arm in &arms {
+                if arm.is_signal() {
+                    let scope = self.push_scope(
+                        ScopeKind::Function { owns_self: false },
+                        arm.syntax().text_range().start,
+                    );
+                    self.node_scopes[arm.syntax().id().0 as usize] = Some(scope);
+                    if let Some(pattern) = arm.pattern() {
+                        self.declare_pattern(scope, pattern, BindingKind::Let);
+                    }
+                    if let Some(guard) = arm.guard() {
+                        self.collect_expr(guard, false);
+                    }
+                    if let Some(body) = arm.body() {
+                        self.collect_expr(body, false);
+                    }
+                    self.pop_scope();
+                }
+            }
+            self.pop_scope();
+
+            for &arm in &arms {
+                if !arm.is_signal() {
+                    let scope = self.push_scope(
+                        ScopeKind::Function { owns_self: false },
+                        arm.syntax().text_range().start,
+                    );
+                    self.node_scopes[arm.syntax().id().0 as usize] = Some(scope);
+                    if let Some(pattern) = arm.pattern() {
+                        self.declare_pattern(scope, pattern, BindingKind::Let);
+                    }
+                    if let Some(guard) = arm.guard() {
+                        self.collect_expr(guard, false);
+                    }
+                    if let Some(body) = arm.body() {
+                        self.collect_expr(body, false);
+                    }
+                    self.pop_scope();
+                }
+            }
+        }
+
+        for arm in expr.restart_arms() {
+            if let Some(report) = arm.report()
+                && report.string_literal().is_none()
+                && let Some(value) = report.value()
+            {
+                let report_scope = self.push_scope(
+                    ScopeKind::Function { owns_self: false },
+                    report.syntax().text_range().start,
+                );
+                self.node_scopes[report.syntax().id().0 as usize] = Some(report_scope);
+                self.collect_expr(value, false);
+                self.pop_scope();
+            }
+            if let Some(guard) = arm.guard() {
+                let guard_scope = self.push_scope(
+                    ScopeKind::Function { owns_self: false },
+                    guard.syntax().text_range().start,
+                );
+                self.node_scopes[guard.syntax().id().0 as usize] = Some(guard_scope);
+                if let Some(cond) = guard.condition() {
+                    self.collect_expr(cond, false);
+                }
+                self.pop_scope();
+            }
+            let body_scope = self.push_scope(
+                ScopeKind::Function { owns_self: false },
+                arm.syntax().text_range().start,
+            );
+            self.node_scopes[arm.syntax().id().0 as usize] = Some(body_scope);
+            if let Some(params) = arm.params() {
+                for param in params.params() {
+                    self.declare_token(body_scope, param, BindingKind::Let);
+                }
+                if let Some(rest) = params.rest() {
+                    self.declare_token(body_scope, rest, BindingKind::Let);
+                }
+            }
+            if let Some(body) = arm.body() {
+                self.collect_expr(body, false);
+            }
+            self.pop_scope();
+        }
+
+        if let Some(finally) = expr.finally_body() {
+            self.collect_object(finally, false);
         }
     }
 
@@ -1159,7 +1248,7 @@ impl<'a> Resolver<'a> {
                     }
                 }
             }
-            Expr::Throw(expr) => {
+            Expr::Signal(expr) => {
                 if let Some(value) = expr.value() {
                     self.resolve_expr(value, scope);
                 }
@@ -1268,11 +1357,71 @@ impl<'a> Resolver<'a> {
     }
 
     fn resolve_try(&mut self, expr: TryExpr<'a>, scope: ScopeId) {
-        if let Some(body) = expr.body() {
+        if let Some(body) = expr.body_block() {
             self.resolve_object(body, scope);
+        } else if let Some(body) = expr.body() {
+            self.resolve_expr(body, scope);
         }
-        if let Some(handler) = expr.catch() {
-            self.resolve_object(handler, scope);
+
+        let handler_scope = self.node_scopes[expr.syntax().id().0 as usize];
+        for arm in expr.handler_arms() {
+            let arm_scope = self.scope_of_node(arm.syntax().id());
+            if arm.is_signal() {
+                let h_scope = handler_scope.expect("try with arms has handler scope");
+                if let Some(pattern) = arm.pattern() {
+                    self.resolve_pattern_types(pattern, h_scope);
+                }
+                if let Some(guard) = arm.guard() {
+                    self.resolve_expr(guard, arm_scope);
+                }
+                if let Some(body) = arm.body() {
+                    self.resolve_expr(body, arm_scope);
+                }
+            } else {
+                let h_scope = handler_scope.expect("try with arms has handler scope");
+                if let Some(pattern) = arm.pattern() {
+                    // Resolve pattern outer refs through `handler_scope` so both the
+                    // live handler closure and the enclosing frame can read them.
+                    self.resolve_pattern_types(pattern, h_scope);
+                }
+                if let Some(guard) = arm.guard() {
+                    let prev_upvars = self.scopes[arm_scope.0 as usize].upvars.len();
+                    self.resolve_expr(guard, arm_scope);
+                    let new_upvars: Vec<BindingId> =
+                        self.scopes[arm_scope.0 as usize].upvars[prev_upvars..].to_vec();
+                    for binding in new_upvars {
+                        let binding_scope = self.bindings[binding.0 as usize].scope;
+                        self.record_upvar(h_scope, binding, binding_scope);
+                    }
+                }
+                if let Some(body) = arm.body() {
+                    self.resolve_expr(body, arm_scope);
+                }
+            }
+        }
+
+        for arm in expr.restart_arms() {
+            if let Some(report) = arm.report()
+                && report.string_literal().is_none()
+                && let Some(value) = report.value()
+            {
+                let report_scope = self.scope_of_node(report.syntax().id());
+                self.resolve_expr(value, report_scope);
+            }
+            if let Some(guard) = arm.guard() {
+                let guard_scope = self.scope_of_node(guard.syntax().id());
+                if let Some(cond) = guard.condition() {
+                    self.resolve_expr(cond, guard_scope);
+                }
+            }
+            let body_scope = self.scope_of_node(arm.syntax().id());
+            if let Some(body) = arm.body() {
+                self.resolve_expr(body, body_scope);
+            }
+        }
+
+        if let Some(finally) = expr.finally_body() {
+            self.resolve_object(finally, scope);
         }
     }
 
@@ -1369,6 +1518,9 @@ impl<'a> Resolver<'a> {
                     } else {
                         self.resolutions[node.0 as usize] = Some(Resolution::Global);
                     }
+                }
+                if let Some(inner) = pattern.pattern() {
+                    self.resolve_pattern_types(inner, scope);
                 }
             }
             Pattern::Object(object) => {

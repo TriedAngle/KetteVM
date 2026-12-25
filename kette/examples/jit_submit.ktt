@@ -16,4 +16,4 @@ while i < 10050 {
     hot(i)
     i = i + 1
 }
-Thread.sleep(250)
+Thread.sleep(250.ms)

@@ -1124,7 +1124,8 @@ pub fn slow_named_load(frame: Frame) {
         let name = scope.handle(
             state
                 .stack()
-                .callable(heap, base)
+                .frame_header(base)
+                .info(heap)
                 .constant_slot_name(heap, name_idx),
         );
         let identity =
@@ -1198,7 +1199,7 @@ pub fn slow_named_load_dispatch(frame: Frame) {
             let name = frame
                 .regs()
                 .frame_header()
-                .callable(heap)
+                .info(heap)
                 .constant_slot_name(heap, frame.unsigned::<1>());
             hit = InlineCache::probe_stub_load(heap, recv, name, realm);
         }

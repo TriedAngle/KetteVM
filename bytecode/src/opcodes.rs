@@ -12,26 +12,6 @@ pub enum IndexKind {
     Unchecked,
 }
 
-/// Packed per-operand metadata for the interpreter's decode tables:
-/// `0` = no such operand, otherwise low 4 bits = byte offset from the
-/// first operand byte PLUS ONE (so `0` stays the "absent" marker),
-/// bit 4 = two-byte operand, bit 5 = signed.
-const fn pack_row(kinds: &[Operand], wide: bool) -> [u8; 5] {
-    let mut row = [0u8; 5];
-    let mut off = 0usize;
-    let mut i = 0;
-    while i < kinds.len() {
-        let k = kinds[i];
-        let size = k.size_in_stream(if wide { Scale::Byte2 } else { Scale::Byte1 });
-        row[i] = (off + 1) as u8
-            | if size == 2 { 0x10 } else { 0 }
-            | if k.is_signed() { 0x20 } else { 0 };
-        off += size;
-        i += 1;
-    }
-    row
-}
-
 /// Total operand bytes after the (already peeled) opcode byte.
 const fn total_size(kinds: &[Operand], wide: bool) -> u8 {
     let mut n = 0usize;
@@ -142,13 +122,6 @@ macro_rules! define_opcodes {
             }
         }
 
-        /// Packed decode rows (see [`pack_row`]), narrow and wide scale,
-        /// indexed by opcode discriminant (dense by construction: every
-        /// valid discriminant indexes in range).
-        pub static OPERAND_ROWS_NARROW: &[[u8; 5]] =
-            &[$(pack_row(&[$(Operand::$operand),*], false)),*];
-        pub static OPERAND_ROWS_WIDE: &[[u8; 5]] =
-            &[$(pack_row(&[$(Operand::$operand),*], true)),*];
         /// Total operand bytes per instruction, narrow and wide scale.
         pub static OPERAND_SIZES_NARROW: &[u8] =
             &[$(total_size(&[$(Operand::$operand),*], false)),*];
@@ -359,8 +332,10 @@ define_opcodes! {
     /// the element-IC feedback slot.
     LoadElementImm { operands: [Register, UImmediate, Index], acc: writes, indices: [Unchecked, Unchecked, Feedback] },
 
-    // exception handling
+    // exception & condition handling
     Throw { operands: [], acc: reads, indices: [] }, // acc -> pending exception
+    Signal { operands: [], acc: reads_writes, indices: [] }, // signal acc -> resume in acc or unwind
+    ResumeUnwind { operands: [], acc: reads, indices: [] }, // continue saved unwind after finally
 
     /// `regs[r] = ToNumeric(regs[r]) ± 1` in place; acc becomes the numeric
     /// *old* value (postfix semantics). Prefix forms follow with a `Load`.
@@ -392,8 +367,8 @@ define_opcodes! {
     /// lookup is cached on the receiver map; the call target resolves
     /// directly (no second feedback site). `acc` receives the result.
     /// Kette-only; JavaScript keeps the dedicated arithmetic opcodes.
-    BinaryOp { operands: [Register, Register, Register, Index, Index], acc: writes, indices: [Unchecked, Unchecked, Unchecked, ConstantPool, Feedback] }, // callee, receiver, arg, name, load fb
+    BinaryOp { operands: [Register, Register, Register, Index, Index], acc: writes, writes_reg: 0, indices: [Unchecked, Unchecked, Unchecked, ConstantPool, Feedback] }, // callee, receiver, arg, name, load fb
     /// `receiver[name]()`: the unary form of [`Opcode::BinaryOp`].
-    UnaryOp { operands: [Register, Register, Index, Index], acc: writes, indices: [Unchecked, Unchecked, ConstantPool, Feedback] }, // callee, receiver, name, load fb
+    UnaryOp { operands: [Register, Register, Index, Index], acc: writes, writes_reg: 0, indices: [Unchecked, Unchecked, ConstantPool, Feedback] }, // callee, receiver, name, load fb
 
 }

@@ -64,7 +64,9 @@ pub use string::{
     StringOwn, StringRef, Utf8String, Utf8StringInit,
 };
 pub use symbol::{Symbol, SymbolInit};
-pub use thread::{ThreadKind, ThreadObject, ThreadObjectInit, ThreadStatus};
+pub use thread::{
+    ThreadKind, ThreadLifecycle, ThreadObject, ThreadObjectInit, WakePortObject, WakePortObjectInit,
+};
 pub use transition_array::TransitionArray;
 
 use crate::{

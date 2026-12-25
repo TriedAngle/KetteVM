@@ -180,6 +180,32 @@ fn materialize_function<'s>(
             Constant::AtomSwitchTable(table) => {
                 materialize_atom_switch(vm, heap, state, scope, table).erase()
             }
+            Constant::RestartMeta(meta) => {
+                let name = intern(heap, state, scope, vm, &meta.name);
+                let atom = Atom::intern(heap, scope, name).erase();
+                let report = if let Some(text) = &meta.report_text {
+                    let s = core::str::from_utf8(text).expect("valid utf8 restart report");
+                    DenseString::from_utf8(heap, scope, s).erase()
+                } else if let Some(fid) = meta.report_fn {
+                    materialize_function(
+                        vm, heap, state, scope, program, runtime, infos, fid, unit_id,
+                    )
+                    .erase()
+                } else {
+                    heap.known().null.get_handle(heap, scope).erase()
+                };
+                let test = if let Some(fid) = meta.test_fn {
+                    materialize_function(
+                        vm, heap, state, scope, program, runtime, infos, fid, unit_id,
+                    )
+                    .erase()
+                } else {
+                    heap.known().null.get_handle(heap, scope).erase()
+                };
+                let values = scope.stage_handles(&[atom, report, test]);
+                heap.alloc_handle(scope, FixedArrayInit::new(values))
+                    .erase()
+            }
         };
         materialized.push(value);
     }
@@ -201,7 +227,14 @@ fn materialize_function<'s>(
         let entries: Vec<HandlerEntryInit> = program
             .handlers(function)
             .iter()
-            .map(|h| HandlerEntryInit::new(h.try_start, h.try_end, h.handler_pc))
+            .map(|h| HandlerEntryInit {
+                try_start: h.try_start,
+                try_end: h.try_end,
+                handler_pc: h.handler_pc,
+                kind: h.kind,
+                const_idx: h.const_idx,
+                reg: h.reg,
+            })
             .collect();
         Some(heap.alloc_handle(scope, HandlerTableInit { entries: &entries }))
     };

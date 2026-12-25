@@ -475,8 +475,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expression(&mut self) -> Result<NodeId, ()> {
-        if self.peek().kind == Throw {
-            return self.parse_throw();
+        if self.is_signal_expr_start() {
+            return self.parse_signal();
         }
         self.parse_assignment()
     }
@@ -607,13 +607,10 @@ impl<'a> Parser<'a> {
     fn parse_primary(&mut self) -> Result<NodeId, ()> {
         let token = self.peek();
         match token.kind {
-            Ident
-                if &self.source[token.range.start as usize..token.range.end as usize]
-                    == "receive"
-                    && self.peek2().0.kind == LBrace =>
-            {
+            Ident if self.is_contextual(token, "receive") && self.peek2().0.kind == LBrace => {
                 self.parse_receive()
             }
+            Ident if self.is_signal_expr_start() => self.parse_signal(),
             Number | String | Character | Ident | True | False | Null | SelfKw | SelfContext => {
                 self.start(Atom);
                 self.bump();
@@ -643,7 +640,6 @@ impl<'a> Parser<'a> {
             While => self.parse_while(),
             For => self.parse_for(),
             Try => self.parse_try(),
-            Throw => self.parse_throw(),
             Match => self.parse_match(),
             _ => self.fail(
                 token.range,
@@ -652,11 +648,67 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_throw(&mut self) -> Result<NodeId, ()> {
-        self.start(ThrowExpr);
+    fn is_contextual(&self, token: Sig, word: &str) -> bool {
+        token.kind == Ident
+            && &self.source[token.range.start as usize..token.range.end as usize] == word
+    }
+
+    fn is_signal_expr_start(&self) -> bool {
+        let token = self.peek();
+        if !self.is_contextual(token, "signal") {
+            return false;
+        }
+        let (next, after_next) = self.peek2();
+        if next.after_newline {
+            return false;
+        }
+        if next.kind == Colon {
+            return token.range.end < next.range.start
+                && (after_next.kind.is_name() || after_next.kind == String)
+                && next.range.end == after_next.range.start;
+        }
+        matches!(
+            next.kind,
+            Ident
+                | Number
+                | String
+                | Character
+                | True
+                | False
+                | Null
+                | SelfKw
+                | SelfContext
+                | LParen
+                | LBracket
+                | LBrace
+                | LtLt
+                | Pipe
+                | Minus
+                | Bang
+                | TildeTildeTilde
+                | If
+                | While
+                | For
+                | Try
+                | Match
+        )
+    }
+
+    fn parse_signal(&mut self) -> Result<NodeId, ()> {
+        self.flush_trivia();
+        let checkpoint = self.builder.checkpoint();
+        self.start(SignalExpr);
         self.bump();
         self.parse_expression()?;
-        Ok(self.finish())
+        let sig = self.finish();
+        if self.is_contextual(self.peek(), "restart") && self.peek2().0.kind == LBrace {
+            self.builder.start_node_at(checkpoint, TryExpr);
+            while self.is_contextual(self.peek(), "restart") && self.peek2().0.kind == LBrace {
+                self.parse_try_restart_clause()?;
+            }
+            return Ok(self.finish());
+        }
+        Ok(sig)
     }
 
     fn parse_receive(&mut self) -> Result<NodeId, ()> {
@@ -827,10 +879,34 @@ impl<'a> Parser<'a> {
                 self.finish()
             }
             Ident => {
-                if self.peek2().0.kind == Ident && !self.peek2().0.after_newline {
+                let next = self.peek2().0;
+                if !next.after_newline && matches!(next.kind, Ident | LBrace | LBracket | LtLt) {
                     self.start(PatternType);
                     self.bump();
-                    self.bump();
+                    match next.kind {
+                        LBrace => {
+                            self.parse_object_pattern()?;
+                        }
+                        LBracket => {
+                            self.parse_array_pattern()?;
+                        }
+                        LtLt => {
+                            self.parse_bit_string_pattern()?;
+                        }
+                        Ident => {
+                            let is_wild = &self.source
+                                [next.range.start as usize..next.range.end as usize]
+                                == "_";
+                            self.start(if is_wild {
+                                PatternWildcard
+                            } else {
+                                PatternName
+                            });
+                            self.bump();
+                            self.finish();
+                        }
+                        _ => unreachable!(),
+                    }
                     self.finish()
                 } else {
                     self.start(PatternName);
@@ -992,13 +1068,171 @@ impl<'a> Parser<'a> {
     fn parse_try(&mut self) -> Result<NodeId, ()> {
         self.start(TryExpr);
         self.expect(Try)?;
-        self.parse_control_body()?;
-        self.expect(Catch)?;
-        self.expect(LParen)?;
-        self.expect_name()?;
-        self.expect(RParen)?;
-        self.parse_control_body()?;
+        if self.peek().kind == LBrace {
+            self.parse_control_body()?;
+        } else {
+            self.parse_expression()?;
+        }
+
+        let mut clause_count = 0usize;
+        let mut saw_mixed_block = false;
+        let mut saw_finally = false;
+
+        loop {
+            let token = self.peek();
+            let next = self.peek2().0;
+            if token.kind == Catch && next.kind == LBrace {
+                self.parse_try_handler_clause(Some(TryCatchArm))?;
+                clause_count += 1;
+            } else if self.is_contextual(token, "on") && next.kind == LBrace {
+                self.parse_try_handler_clause(Some(TrySignalArm))?;
+                clause_count += 1;
+            } else if token.kind == LBrace && clause_count == 0 && !saw_mixed_block {
+                self.parse_try_handler_clause(None)?;
+                saw_mixed_block = true;
+                clause_count += 1;
+            } else if self.is_contextual(token, "restart") && next.kind == LBrace {
+                self.parse_try_restart_clause()?;
+                clause_count += 1;
+            } else if self.is_contextual(token, "finally") && next.kind == LBrace && !saw_finally {
+                self.start(TryFinallyClause);
+                self.bump();
+                self.parse_control_body()?;
+                self.finish();
+                saw_finally = true;
+                clause_count += 1;
+            } else {
+                break;
+            }
+        }
+
+        if clause_count == 0 {
+            let token = self.peek();
+            return self.fail(
+                token.range,
+                "expected catch, on, restart, finally, or handler block after try",
+            );
+        }
         Ok(self.finish())
+    }
+
+    fn parse_try_handler_clause(&mut self, fixed_arm: Option<SyntaxKind>) -> Result<(), ()> {
+        self.start(TryHandlerClause);
+        if fixed_arm.is_some() {
+            self.bump();
+        }
+        self.expect(LBrace)?;
+        loop {
+            let token = self.peek();
+            if token.kind == RBrace || token.kind == SyntaxKind::Eof {
+                break;
+            }
+            if token.kind == Comma || token.kind == Semicolon {
+                self.bump();
+                continue;
+            }
+            let arm_kind = match fixed_arm {
+                Some(kind) => kind,
+                None => {
+                    if token.kind == Catch {
+                        self.bump();
+                        TryCatchArm
+                    } else if self.is_contextual(token, "on") {
+                        self.bump();
+                        TrySignalArm
+                    } else {
+                        return self.fail(
+                            token.range,
+                            "expected `on` or `catch` prefix for arm in mixed try block",
+                        );
+                    }
+                }
+            };
+            self.start(arm_kind);
+            self.parse_pattern()?;
+            if self.peek().kind == If {
+                self.bump();
+                self.parse_expression()?;
+            }
+            self.expect(FatArrow)?;
+            self.parse_expression()?;
+            self.finish();
+            let after = self.peek();
+            if after.kind == RBrace {
+                break;
+            }
+            if after.kind == Comma || after.kind == Semicolon {
+                self.bump();
+            } else if !after.after_newline {
+                return self.fail(
+                    after.range,
+                    "expected `,`, `;`, newline, or `}` after try arm",
+                );
+            }
+        }
+        self.expect(RBrace)?;
+        self.finish();
+        Ok(())
+    }
+
+    fn parse_try_restart_clause(&mut self) -> Result<(), ()> {
+        self.start(TryRestartClause);
+        self.bump();
+        self.expect(LBrace)?;
+        loop {
+            let token = self.peek();
+            if token.kind == RBrace || token.kind == SyntaxKind::Eof {
+                break;
+            }
+            if token.kind == Comma || token.kind == Semicolon {
+                self.bump();
+                continue;
+            }
+            self.start(RestartArm);
+            if self.peek().kind != Colon
+                || !(self.peek2().0.kind.is_name() || self.peek2().0.kind == String)
+                || self.peek().range.end != self.peek2().0.range.start
+            {
+                let bad = self.peek();
+                return self.fail(bad.range, "expected atom name (e.g. :skip) for restart arm");
+            }
+            self.start(AtomLiteral);
+            self.bump();
+            self.bump();
+            self.finish();
+            if self.peek().kind == Pipe {
+                self.parse_params()?;
+            }
+            if !matches!(self.peek().kind, If | FatArrow | RBrace | SyntaxKind::Eof) {
+                self.start(RestartReport);
+                self.parse_expression()?;
+                self.finish();
+            }
+            if self.peek().kind == If {
+                self.start(RestartGuard);
+                self.bump();
+                self.parse_expression()?;
+                self.finish();
+            }
+            self.expect(FatArrow)?;
+            self.parse_expression()?;
+            self.finish();
+            let after = self.peek();
+            if after.kind == RBrace {
+                break;
+            }
+            if after.kind == Comma || after.kind == Semicolon {
+                self.bump();
+            } else if !after.after_newline {
+                return self.fail(
+                    after.range,
+                    "expected `,`, `;`, newline, or `}` after restart arm",
+                );
+            }
+        }
+        self.expect(RBrace)?;
+        self.finish();
+        Ok(())
     }
 
     fn parse_object(&mut self) -> Result<NodeId, ()> {
@@ -1104,7 +1338,12 @@ impl<'a> Parser<'a> {
         if token.kind.is_name() {
             let (next, after_next) = self.peek2();
             match next.kind {
-                Colon => {
+                Colon
+                    if !(self.is_contextual(token, "signal")
+                        && token.range.end < next.range.start
+                        && (after_next.kind.is_name() || after_next.kind == String)
+                        && next.range.end == after_next.range.start) =>
+                {
                     self.parse_named_slot(false)?;
                     return Ok((true, false));
                 }
@@ -1203,6 +1442,9 @@ impl<'a> Parser<'a> {
         loop {
             if self.peek().kind == RParen {
                 break;
+            }
+            if self.peek().kind == Ellipsis {
+                self.bump();
             }
             self.parse_expression()?;
             if self.peek().kind != Comma {
