@@ -257,7 +257,8 @@ impl FrameHeader {
 
     #[inline(always)]
     pub fn mark_signal_frame(&self) {
-        let smi = Smi::new((self.meta_bits() | META_SPECIAL_RETURN_BIT | META_IS_SIGNAL_BIT) as i64);
+        let smi =
+            Smi::new((self.meta_bits() | META_SPECIAL_RETURN_BIT | META_IS_SIGNAL_BIT) as i64);
         self.meta.as_cell().set(smi.into_value().raw().to_bits());
     }
 

@@ -1547,11 +1547,7 @@ fn object_is_indexable<'a>(
     }
 }
 
-fn object_eq<'a>(
-    ctx: HostCtx<'a>,
-    call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Value<'a>> {
+fn object_eq<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, .. } = ctx;
     let a = call.receiver.get(heap);
     let b = args.get(heap, 0);
@@ -1579,9 +1575,7 @@ fn object_to_string<'a>(
     } else {
         "<object>"
     };
-    state.handle_scope(|scope| {
-        Ok(DenseString::from_utf8(heap, scope, text).get(heap).erase())
-    })
+    state.handle_scope(|scope| Ok(DenseString::from_utf8(heap, scope, text).get(heap).erase()))
 }
 
 /// `Object.isCallable(value)` — whether the value has a call target.

@@ -235,10 +235,7 @@ pub fn op_load_context(frame: Frame) {
 
 #[handler(LoadCurrentClosure)]
 pub fn op_load_current_closure(frame: Frame) {
-    let val = frame
-        .regs()
-        .frame_header()
-        .callable(frame.ctx().heap());
+    let val = frame.regs().frame_header().callable(frame.ctx().heap());
     frame.set_acc(val);
     next!()
 }

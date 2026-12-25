@@ -10,10 +10,7 @@ enum NextHandler {
 }
 
 pub enum SignalAction {
-    EnterFrame {
-        code_ptr: *const u8,
-        regs: Regs,
-    },
+    EnterFrame { code_ptr: *const u8, regs: Regs },
     Resumed(Acc),
     Throw,
 }
@@ -21,7 +18,9 @@ pub enum SignalAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnwindMode {
     Exception,
-    Resume { depth: u64 },
+    Resume {
+        depth: u64,
+    },
     Targeted {
         target_base: usize,
         target_pc: usize,
@@ -141,7 +140,11 @@ impl ConditionState {
 
     pub fn truncate_saved_unwinds(&mut self, base: usize, inclusive: bool) {
         let drop = |fb: usize| if inclusive { fb >= base } else { fb > base };
-        while self.saved_unwinds.last().is_some_and(|u| drop(u.frame_base)) {
+        while self
+            .saved_unwinds
+            .last()
+            .is_some_and(|u| drop(u.frame_base))
+        {
             self.saved_unwinds.pop();
         }
     }
@@ -178,7 +181,13 @@ impl Conditions {
         mut start_idx: usize,
     ) -> Option<NextHandler> {
         loop {
-            if let Some(table) = state.stack().frame_header(base).info(heap).handlers.get(heap) {
+            if let Some(table) = state
+                .stack()
+                .frame_header(base)
+                .info(heap)
+                .handlers
+                .get(heap)
+            {
                 for idx in start_idx..table.len() {
                     let entry = table.entry(idx);
                     if !(entry.try_start <= pc && pc < entry.try_end) {
@@ -247,7 +256,13 @@ impl Conditions {
         let mut base = state.frame_base();
         let mut pc = state.host_pc();
         loop {
-            if let Some(table) = state.stack().frame_header(base).info(heap).handlers.get(heap) {
+            if let Some(table) = state
+                .stack()
+                .frame_header(base)
+                .info(heap)
+                .handlers
+                .get(heap)
+            {
                 for i in 0..table.len() {
                     let e = table.entry(i);
                     if e.kind == HandlerKind::Restart && e.try_start <= pc && pc < e.try_end {
@@ -271,7 +286,11 @@ impl Conditions {
     }
 
     /// Skip active `Signal` handlers on `signal_base` to prevent re-signaling loops.
-    fn apply_active_skip(state: &ThreadState, mut base: usize, mut pc: usize) -> (usize, usize, usize) {
+    fn apply_active_skip(
+        state: &ThreadState,
+        mut base: usize,
+        mut pc: usize,
+    ) -> (usize, usize, usize) {
         let cond = state.conditions();
         let mut start_idx = 0usize;
         for sig in cond.active_signals.iter().rev() {
@@ -421,14 +440,14 @@ impl Conditions {
                     .interner()
                     .intern_str(heap, scope, "defaultAction")
                     .erase();
-                let method =
-                    match Object::get_property(vm, heap, state, GetRequest::new(cond, key)) {
-                        Ok(v) => scope.handle(v),
-                        Err(Thrown) => {
-                            ctx.reload_code();
-                            return SignalAction::Throw;
-                        }
-                    };
+                let method = match Object::get_property(vm, heap, state, GetRequest::new(cond, key))
+                {
+                    Ok(v) => scope.handle(v),
+                    Err(Thrown) => {
+                        ctx.reload_code();
+                        return SignalAction::Throw;
+                    }
+                };
                 if method.get(heap).is_callable(heap) {
                     let args = scope.stage(&[cond.get(heap)]);
                     let res = HostCtx::enter(

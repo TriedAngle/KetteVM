@@ -4525,7 +4525,11 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
 
     fn emit_return_acc(&mut self) {
         if let Some(frame) = self.finalizers.last_mut() {
-            let token = match frame.deferred.iter().position(|e| *e == DeferredExit::Return) {
+            let token = match frame
+                .deferred
+                .iter()
+                .position(|e| *e == DeferredExit::Return)
+            {
                 Some(idx) => idx + 2,
                 None => {
                     frame.deferred.push(DeferredExit::Return);
@@ -4763,9 +4767,8 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                 g.b.resume_unwind();
             } else {
                 let resume_label = g.b.new_label();
-                let deferred_labels: Vec<Label> = (0..frame.deferred.len())
-                    .map(|_| g.b.new_label())
-                    .collect();
+                let deferred_labels: Vec<Label> =
+                    (0..frame.deferred.len()).map(|_| g.b.new_label()).collect();
                 let mut cases = Vec::with_capacity(frame.deferred.len() + 1);
                 cases.push((1i64, resume_label.target()));
                 for (index, label) in deferred_labels.iter().enumerate() {

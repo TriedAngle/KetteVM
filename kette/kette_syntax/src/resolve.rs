@@ -1387,9 +1387,8 @@ impl<'a> Resolver<'a> {
                 if let Some(guard) = arm.guard() {
                     let prev_upvars = self.scopes[arm_scope.0 as usize].upvars.len();
                     self.resolve_expr(guard, arm_scope);
-                    let new_upvars: Vec<BindingId> = self.scopes[arm_scope.0 as usize].upvars
-                        [prev_upvars..]
-                        .to_vec();
+                    let new_upvars: Vec<BindingId> =
+                        self.scopes[arm_scope.0 as usize].upvars[prev_upvars..].to_vec();
                     for binding in new_upvars {
                         let binding_scope = self.bindings[binding.0 as usize].scope;
                         self.record_upvar(h_scope, binding, binding_scope);

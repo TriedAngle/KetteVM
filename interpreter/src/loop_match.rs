@@ -84,15 +84,15 @@ pub fn call_enter<'h>(
         other => {
             ctx.state().set_host_pc(pc);
             match utils::finish_non_frame_call(ctx, other) {
-            utils::NonFrameOutcome::Enter { code_ptr, .. } => {
-                *acc = Acc::set(roots.undefined.get_value(ctx.heap()));
-                code_ptr
-            }
-            utils::NonFrameOutcome::Return(v) => {
-                *acc = v;
-                let regs = ctx.regs();
-                reenter_acc(ctx, regs, acc, pc, next_pc)
-            }
+                utils::NonFrameOutcome::Enter { code_ptr, .. } => {
+                    *acc = Acc::set(roots.undefined.get_value(ctx.heap()));
+                    code_ptr
+                }
+                utils::NonFrameOutcome::Return(v) => {
+                    *acc = v;
+                    let regs = ctx.regs();
+                    reenter_acc(ctx, regs, acc, pc, next_pc)
+                }
             }
         }
     }
@@ -121,8 +121,11 @@ fn op_return_special<'h>(
             SignalAction::Resumed(res) => {
                 *acc = res;
                 if ctx.state().park_requested() {
-                    ctx.state()
-                        .suspend_for_park(caller.handler_pc(), caller.pc, acc.get(ctx.heap()));
+                    ctx.state().suspend_for_park(
+                        caller.handler_pc(),
+                        caller.pc,
+                        acc.get(ctx.heap()),
+                    );
                     return core::ptr::null();
                 }
                 unsafe { ctx.code_ptr().add(caller.pc) }

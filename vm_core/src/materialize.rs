@@ -187,19 +187,24 @@ fn materialize_function<'s>(
                     let s = core::str::from_utf8(text).expect("valid utf8 restart report");
                     DenseString::from_utf8(heap, scope, s).erase()
                 } else if let Some(fid) = meta.report_fn {
-                    materialize_function(vm, heap, state, scope, program, runtime, infos, fid, unit_id)
-                        .erase()
+                    materialize_function(
+                        vm, heap, state, scope, program, runtime, infos, fid, unit_id,
+                    )
+                    .erase()
                 } else {
                     heap.known().null.get_handle(heap, scope).erase()
                 };
                 let test = if let Some(fid) = meta.test_fn {
-                    materialize_function(vm, heap, state, scope, program, runtime, infos, fid, unit_id)
-                        .erase()
+                    materialize_function(
+                        vm, heap, state, scope, program, runtime, infos, fid, unit_id,
+                    )
+                    .erase()
                 } else {
                     heap.known().null.get_handle(heap, scope).erase()
                 };
                 let values = scope.stage_handles(&[atom, report, test]);
-                heap.alloc_handle(scope, FixedArrayInit::new(values)).erase()
+                heap.alloc_handle(scope, FixedArrayInit::new(values))
+                    .erase()
             }
         };
         materialized.push(value);

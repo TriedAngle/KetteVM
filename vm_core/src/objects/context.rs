@@ -322,9 +322,9 @@ impl<M> GcInit<M> for HandlerTableInit<'_> {
             |i| {
                 let e = &self.entries[i];
                 let raw_reg = e.reg.map_or(NO_HANDLER_REG, |v| (v as i16) as u16) as u64;
-                let meta =
-                    ((e.kind as u64) | ((e.const_idx as u64 & 0xFF_FFFF) << 2) | (raw_reg << 26))
-                        as i64;
+                let meta = ((e.kind as u64)
+                    | ((e.const_idx as u64 & 0xFF_FFFF) << 2)
+                    | (raw_reg << 26)) as i64;
                 HandlerEntry {
                     try_start: Smi::new(e.try_start as i64),
                     try_end: Smi::new(e.try_end as i64),

@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use bytecode::{
     BoundLabel, CallableKind, ConstIdx, Constant, Feedback, FnBuilder, Function, FunctionId,
-    FunctionMeta, GlobalDeclarations, JumpTarget, Label, Program, Reg, RegList, RestartMeta,
-    RtArg, ScopeLayout, ScopeLocal, SourceEntryKind, SourceInfo, SourceMode, SourceSpan,
-    TempScope, TestTypeKind,
+    FunctionMeta, GlobalDeclarations, JumpTarget, Label, Program, Reg, RegList, RestartMeta, RtArg,
+    ScopeLayout, ScopeLocal, SourceEntryKind, SourceInfo, SourceMode, SourceSpan, TempScope,
+    TestTypeKind,
 };
 use kette_syntax::ast::{
     AssignExpr, AstNode, AtomLiteral, BinaryExpr, BitString, CallExpr, Expr, ForExpr, GetExpr,
@@ -390,9 +390,9 @@ impl<'a> FunctionGen<'a> {
     fn span(&self) -> SourceSpan {
         let range = match self.frame.kind {
             FrameKind::Script => self.tree.node(self.tree.root_id()).range,
-            FrameKind::Object(node)
-            | FrameKind::TryHandler(node)
-            | FrameKind::ExprThunk(node) => self.tree.node(node).range,
+            FrameKind::Object(node) | FrameKind::TryHandler(node) | FrameKind::ExprThunk(node) => {
+                self.tree.node(node).range
+            }
         };
         SourceSpan::new(range.start, range.end)
     }
@@ -973,7 +973,8 @@ impl<'a> FunctionGen<'a> {
                     }
                     return Ok(());
                 }
-                let tail = self.try_depth == 0 && self.finalizers.is_empty() && self.tail_callable();
+                let tail =
+                    self.try_depth == 0 && self.finalizers.is_empty() && self.tail_callable();
                 let mut tailed = false;
                 if let Some(value) = statement.value() {
                     if tail {
@@ -2009,7 +2010,8 @@ impl<'a> FunctionGen<'a> {
         let end = g.b.new_label();
         let message = Constant::String(b"match: no pattern matched".to_vec().into_boxed_slice());
         let message = g.b.constant(message);
-        let mut build = MatchBuild::new(&mut g, subjects, message, Some(result), tail, end.target());
+        let mut build =
+            MatchBuild::new(&mut g, subjects, message, Some(result), tail, end.target());
         for arm in arms {
             build.add_arm(arm)?;
         }
@@ -2074,7 +2076,8 @@ impl<'a> FunctionGen<'a> {
 
         let message = Constant::String(b"receive: no pattern matched".to_vec().into_boxed_slice());
         let message = g.b.constant(message);
-        let mut build = MatchBuild::new(&mut g, vec![msg], message, Some(result), tail, end.target());
+        let mut build =
+            MatchBuild::new(&mut g, vec![msg], message, Some(result), tail, end.target());
         build.fail_target = Some(skip_label.target());
         build.before_arm = Some(builtins.mailbox_take);
         for arm in arms {
@@ -2523,9 +2526,10 @@ impl<'a> FunctionGen<'a> {
                 .collect();
             let tag_reg = (has_signal || catch_arms.len() > 1).then(|| g.temp());
             let payload_reg = g.temp();
-            let handler_frame = g.plan.function_of_node[expr.syntax().id().0 as usize]
-                .expect("try handler frame");
-            let fn_idx = g.b.constant(Constant::Callable(FunctionId(handler_frame.0)));
+            let handler_frame =
+                g.plan.function_of_node[expr.syntax().id().0 as usize].expect("try handler frame");
+            let fn_idx =
+                g.b.constant(Constant::Callable(FunctionId(handler_frame.0)));
             let open = g.b.begin_signal(fn_idx, tag_reg);
             g.try_depth += 1;
             Some((has_signal, catch_arms, tag_reg, payload_reg, open))
@@ -2569,7 +2573,8 @@ impl<'a> FunctionGen<'a> {
                             .0,
                     )
                 });
-                let constant = if report_text.is_none() && report_fn.is_none() && test_fn.is_none() {
+                let constant = if report_text.is_none() && report_fn.is_none() && test_fn.is_none()
+                {
                     Constant::Atom(name)
                 } else {
                     Constant::RestartMeta(RestartMeta {
@@ -2689,9 +2694,7 @@ impl<'a> FunctionGen<'a> {
             g.b.store(payload_reg);
             let nonlocal_return_label = has_signal.then(|| g.b.new_label());
             let abort_value_label = has_signal.then(|| g.b.new_label());
-            let arm_labels: Vec<Label> = (0..catch_arms.len())
-                .map(|_| g.b.new_label())
-                .collect();
+            let arm_labels: Vec<Label> = (0..catch_arms.len()).map(|_| g.b.new_label()).collect();
             if let Some(tag_reg) = tag_reg {
                 let min = if has_signal {
                     HANDLER_TAG_RETURN as i64
@@ -2779,18 +2782,14 @@ impl<'a> FunctionGen<'a> {
                     g.b.resume_unwind();
                 } else {
                     let resume_lbl = g.b.new_label();
-                    let deferred_lbls: Vec<Label> = (0..frame.deferred.len())
-                        .map(|_| g.b.new_label())
-                        .collect();
+                    let deferred_lbls: Vec<Label> =
+                        (0..frame.deferred.len()).map(|_| g.b.new_label()).collect();
                     let mut cases = Vec::with_capacity(frame.deferred.len() + 1);
                     cases.push((1i64, resume_lbl.target()));
                     for (index, lbl) in deferred_lbls.iter().enumerate() {
                         cases.push(((index + 2) as i64, lbl.target()));
                     }
-                    if let Err(err) = g
-                        .b
-                        .switch_int(token_reg, 1, &cases, after_finally.target())
-                    {
+                    if let Err(err) = g.b.switch_int(token_reg, 1, &cases, after_finally.target()) {
                         return g.err_node(expr.syntax().id(), err.to_string());
                     }
                     g.b.bind(resume_lbl);
@@ -4128,10 +4127,7 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
                 let mut g = self.function.temp_scope();
                 g.b.load_smi(catch_index);
                 let idx_reg = g.stage_acc();
-                g.b.call_native_staged(
-                    unwind_handler,
-                    &[RtArg::Reg(idx_reg), RtArg::Reg(subject)],
-                );
+                g.b.call_native_staged(unwind_handler, &[RtArg::Reg(idx_reg), RtArg::Reg(subject)]);
                 if g.b.is_live() {
                     g.b.jump(self.end);
                 }

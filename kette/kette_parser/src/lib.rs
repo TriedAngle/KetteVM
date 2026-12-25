@@ -1164,7 +1164,10 @@ impl<'a> Parser<'a> {
             if after.kind == Comma || after.kind == Semicolon {
                 self.bump();
             } else if !after.after_newline {
-                return self.fail(after.range, "expected `,`, `;`, newline, or `}` after try arm");
+                return self.fail(
+                    after.range,
+                    "expected `,`, `;`, newline, or `}` after try arm",
+                );
             }
         }
         self.expect(RBrace)?;

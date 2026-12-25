@@ -296,10 +296,7 @@ pub fn validate_function(f: &Function, program_len: usize) -> Result<(), Validat
                 Constant::RestartMeta(meta) => {
                     for id in [meta.report_fn, meta.test_fn].into_iter().flatten() {
                         if id.index() >= program_len {
-                            return Err(ValidationError::CallableOutOfRange {
-                                constant,
-                                id: id.0,
-                            });
+                            return Err(ValidationError::CallableOutOfRange { constant, id: id.0 });
                         }
                     }
                 }

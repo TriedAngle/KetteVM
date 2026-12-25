@@ -205,7 +205,12 @@ fn invoke_restart_target<'h>(
 ) -> Result<Value<'h>> {
     let Some(restart) = lookup_restart(vm, heap, state, target, None)? else {
         let label = restart_label(heap, target.get(heap));
-        return Err(Errors::throw_with(heap, state, VmError::NoActiveRestart, &label));
+        return Err(Errors::throw_with(
+            heap,
+            state,
+            VmError::NoActiveRestart,
+            &label,
+        ));
     };
     Err(Conditions::unwind_to_restart(heap, state, restart, args))
 }
@@ -247,7 +252,11 @@ fn restart_meta_parts<'h>(
     if let Some(arr) = raw.cast::<FixedArray>(heap)
         && arr.len() >= 3
     {
-        (arr.at(heap, 0), Some(arr.at(heap, 1)), Some(arr.at(heap, 2)))
+        (
+            arr.at(heap, 0),
+            Some(arr.at(heap, 1)),
+            Some(arr.at(heap, 2)),
+        )
     } else {
         (raw, None, None)
     }
@@ -264,7 +273,9 @@ fn restart_matches(
     state.handle_scope(|scope| {
         let (name_val, _, test_val) = restart_meta_parts(heap, state, restart);
         if let Some(expected) = name_id
-            && name_val.cast::<Atom>(heap).is_none_or(|a| a.id() != expected)
+            && name_val
+                .cast::<Atom>(heap)
+                .is_none_or(|a| a.id() != expected)
         {
             return Ok(false);
         }
@@ -310,8 +321,7 @@ fn materialize_restart<'h>(
     state.handle_scope(|scope| {
         let (name_raw, report_raw, _) = restart_meta_parts(heap, state, restart);
         let name = scope.handle(name_raw);
-        let report = if let Some(info) =
-            report_raw.and_then(|v| v.cast::<CallableInfoObject>(heap))
+        let report = if let Some(info) = report_raw.and_then(|v| v.cast::<CallableInfoObject>(heap))
         {
             let info = scope.handle(info);
             let report_fn =

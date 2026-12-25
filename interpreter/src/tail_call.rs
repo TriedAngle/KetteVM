@@ -200,31 +200,31 @@ macro_rules! call_enter {
             other => {
                 $ctx.state().set_host_pc($pc);
                 match utils::finish_non_frame_call($ctx, other) {
-                utils::NonFrameOutcome::Enter { code_ptr, regs } => {
-                    let acc = Acc::set($roots.undefined.get_value($ctx.heap()));
-                    let h = $table.get(unsafe { *code_ptr });
-                    become h(code_ptr, regs, acc, $ctx, $table, $roots, $float)
-                }
-                utils::NonFrameOutcome::Return(acc) => {
-                    $ctx.reload_code();
-                    let fault_ip = unsafe { $ctx.code_ptr().add($pc) };
-                    if acc.is_exception() {
-                        become throw_dispatch::<STRIDE>(
-                            fault_ip, $regs, acc, $ctx, $table, $roots, $float,
-                        )
+                    utils::NonFrameOutcome::Enter { code_ptr, regs } => {
+                        let acc = Acc::set($roots.undefined.get_value($ctx.heap()));
+                        let h = $table.get(unsafe { *code_ptr });
+                        become h(code_ptr, regs, acc, $ctx, $table, $roots, $float)
                     }
-                    let size = (if STRIDE == 2 { 2 } else { 1 })
-                        + STRIDE * const { Opcode::$op.operands().len() };
-                    if $ctx.state().park_requested() {
-                        $ctx.state()
-                            .suspend_for_park($pc, $pc + size, acc.get($ctx.heap()));
-                        return acc;
+                    utils::NonFrameOutcome::Return(acc) => {
+                        $ctx.reload_code();
+                        let fault_ip = unsafe { $ctx.code_ptr().add($pc) };
+                        if acc.is_exception() {
+                            become throw_dispatch::<STRIDE>(
+                                fault_ip, $regs, acc, $ctx, $table, $roots, $float,
+                            )
+                        }
+                        let size = (if STRIDE == 2 { 2 } else { 1 })
+                            + STRIDE * const { Opcode::$op.operands().len() };
+                        if $ctx.state().park_requested() {
+                            $ctx.state()
+                                .suspend_for_park($pc, $pc + size, acc.get($ctx.heap()));
+                            return acc;
+                        }
+                        let p = unsafe { fault_ip.add(size) };
+                        let regs = $ctx.regs();
+                        let h = $table.get(unsafe { *p });
+                        become h(p, regs, acc, $ctx, $table, $roots, $float)
                     }
-                    let p = unsafe { fault_ip.add(size) };
-                    let regs = $ctx.regs();
-                    let h = $table.get(unsafe { *p });
-                    become h(p, regs, acc, $ctx, $table, $roots, $float)
-                }
                 }
             }
         }

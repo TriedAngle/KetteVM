@@ -715,7 +715,10 @@ impl<'h> Unwind<'h> {
                     ctx.state().with_conditions(|c| c.clear_unwind_mode());
                     let (caller, crossed) = ctx.stack().pop_frame(base);
                     ctx.switch_frame_return(caller.base, crossed);
-                    return Unwind::Caught { pc: caller.pc, ex: val };
+                    return Unwind::Caught {
+                        pc: caller.pc,
+                        ex: val,
+                    };
                 }
             }
             let (caller, _crossed) = ctx.stack().pop_frame(base);

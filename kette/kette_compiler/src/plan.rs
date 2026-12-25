@@ -240,9 +240,7 @@ impl<'a> Planner<'a> {
         });
         self.frame_of_scope[scope.0 as usize] = Some(id);
         match kind {
-            FrameKind::Object(node)
-            | FrameKind::TryHandler(node)
-            | FrameKind::ExprThunk(node) => {
+            FrameKind::Object(node) | FrameKind::TryHandler(node) | FrameKind::ExprThunk(node) => {
                 self.function_of_node[node.0 as usize] = Some(id);
             }
             FrameKind::Script => {}
@@ -561,8 +559,11 @@ impl<'a> Planner<'a> {
                 .resolved
                 .scope_of(expr.syntax().id())
                 .expect("try handler scope");
-            let handler_frame =
-                self.new_frame(FrameKind::TryHandler(expr.syntax().id()), handler_scope, frame);
+            let handler_frame = self.new_frame(
+                FrameKind::TryHandler(expr.syntax().id()),
+                handler_scope,
+                frame,
+            );
             for arm in arms {
                 let arm_scope = self
                     .resolved
@@ -597,7 +598,8 @@ impl<'a> Planner<'a> {
                     .resolved
                     .scope_of(report.syntax().id())
                     .expect("restart report scope");
-                let thunk = self.new_frame(FrameKind::ExprThunk(report.syntax().id()), scope, frame);
+                let thunk =
+                    self.new_frame(FrameKind::ExprThunk(report.syntax().id()), scope, frame);
                 self.expr(value, thunk);
             }
             if let Some(guard) = arm.guard() {
