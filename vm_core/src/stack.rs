@@ -1,6 +1,6 @@
 use crate::{
     CallableInfoObject, Code, ContextObject, Dynamic, EdgeVisitable, FeedbackVector, FixedArray,
-    Handle, HandleSlice, Heap, HeapRef, Object, Register, Smi, Value, Visitor,
+    Handle, HandleSlice, Heap, HeapRef, Register, Smi, Value, Visitor,
 };
 use core::cell::{Cell, UnsafeCell};
 use core::ptr::NonNull;
@@ -15,7 +15,7 @@ pub const MAX_STACK_SLOTS: usize = 16 * 1024;
 pub const RUST_STACK_BUDGET: usize = 1 << 20;
 
 /// Header slots between the register file and parameters.
-pub const HEADER_SLOTS: usize = 7;
+pub const HEADER_SLOTS: usize = 8;
 
 const _: () = assert!(
     -bytecode::REGISTER_FILE_START as usize == HEADER_SLOTS + 1,
@@ -24,7 +24,7 @@ const _: () = assert!(
 
 #[derive(Clone, Copy)]
 pub struct Callee<'h> {
-    pub callable: HeapRef<'h, Object>,
+    pub callable: Value<'h>,
     pub info: HeapRef<'h, CallableInfoObject>,
     pub context: HeapRef<'h, ContextObject>,
     pub code: HeapRef<'h, Code>,
@@ -187,13 +187,14 @@ impl Args {
 }
 
 /// Packed frame metadata stored as a positive Smi in `FrameHeader::meta`:
-/// `regcount (16) | saved_base (16) | argc (16) | instr_size (6) | is_construct (1)`.
+/// `regcount (16) | saved_base (16) | argc (16) | instr_size (6) | special_return (1) | is_signal (1)`.
 const META_MASK_16: u64 = 0xffff;
 const META_SAVED_BASE_SHIFT: u32 = 16;
 const META_ARGC_SHIFT: u32 = 32;
 const META_INSTR_SIZE_SHIFT: u32 = 48;
 const META_INSTR_SIZE_MASK: u64 = 0x3f;
-const META_IS_CONSTRUCT_BIT: u64 = 1 << 54;
+const META_SPECIAL_RETURN_BIT: u64 = 1 << 54;
+const META_IS_SIGNAL_BIT: u64 = 1 << 55;
 
 /// Fixed frame header at `[anchor - HEADER_SLOTS..anchor]` (`callable` at `anchor - 1`).
 #[repr(C)]
@@ -202,9 +203,10 @@ pub struct FrameHeader {
     saved_pc: Register<Smi>,
     feedback: Register<Option<FeedbackVector>>,
     code: Register<Code>,
+    info: Register<CallableInfoObject>,
     new_target: Register<Dynamic>,
     context: Register<ContextObject>,
-    callable: Register<Object>,
+    callable: Register<Dynamic>,
 }
 
 const _: () = assert!(
@@ -230,7 +232,7 @@ impl FrameHeader {
             | ((argc as u64 & META_MASK_16) << META_ARGC_SHIFT)
             | ((instr_size as u64 & META_INSTR_SIZE_MASK) << META_INSTR_SIZE_SHIFT)
             | if is_construct {
-                META_IS_CONSTRUCT_BIT
+                META_SPECIAL_RETURN_BIT
             } else {
                 0
             };
@@ -245,7 +247,18 @@ impl FrameHeader {
     /// Whether this frame was entered via `Construct` (`new.target !== undefined`).
     #[inline(always)]
     pub fn is_construct(&self) -> bool {
-        self.meta_bits() & META_IS_CONSTRUCT_BIT != 0
+        self.meta_bits() & (META_SPECIAL_RETURN_BIT | META_IS_SIGNAL_BIT) == META_SPECIAL_RETURN_BIT
+    }
+
+    #[inline(always)]
+    pub fn is_signal(&self) -> bool {
+        self.meta_bits() & META_IS_SIGNAL_BIT != 0
+    }
+
+    #[inline(always)]
+    pub fn mark_signal_frame(&self) {
+        let smi = Smi::new((self.meta_bits() | META_SPECIAL_RETURN_BIT | META_IS_SIGNAL_BIT) as i64);
+        self.meta.as_cell().set(smi.into_value().raw().to_bits());
     }
 
     #[inline(always)]
@@ -254,7 +267,12 @@ impl FrameHeader {
     }
 
     #[inline(always)]
-    pub fn callable<'h>(&self, heap: &'h Heap) -> HeapRef<'h, Object> {
+    pub fn info<'h>(&self, heap: &'h Heap) -> HeapRef<'h, CallableInfoObject> {
+        self.info.get(heap)
+    }
+
+    #[inline(always)]
+    pub fn callable<'h>(&self, heap: &'h Heap) -> Value<'h> {
         self.callable.get(heap)
     }
 
@@ -285,16 +303,7 @@ impl FrameHeader {
 
     #[inline(always)]
     pub fn constants<'h>(&self, heap: &'h Heap) -> HeapRef<'h, FixedArray> {
-        let info_obj = unsafe {
-            self.callable(heap)
-                .slots(heap)
-                .at(heap, 0)
-                .as_heap_object()
-                .unwrap_unchecked()
-        };
-        debug_assert!(info_obj.is::<CallableInfoObject>(heap));
-        let info = unsafe { info_obj.cast_unchecked::<CallableInfoObject>() };
-        info.constants.get(heap)
+        self.info.get(heap).constants.get(heap)
     }
 
     #[inline(always)]
@@ -314,15 +323,16 @@ impl FrameHeader {
     }
 
     /// Fast return read: single pair load of `(meta, saved_pc)` returning
-    /// `(regcount, saved_base, raw_pc, is_construct)`.
+    /// `(regcount, saved_base, raw_pc, is_special)` where `is_special` is true
+    /// for construct frames and live signal-handler frames.
     #[inline(always)]
     pub fn return_info(&self) -> (usize, usize, i64, bool) {
         let meta = self.meta_bits();
         let raw_pc = self.saved_pc.read_smi().value();
         let regcount = (meta & META_MASK_16) as usize;
         let saved_base = ((meta >> META_SAVED_BASE_SHIFT) & META_MASK_16) as usize;
-        let is_construct = meta & META_IS_CONSTRUCT_BIT != 0;
-        (regcount, saved_base, raw_pc, is_construct)
+        let is_special = meta & META_SPECIAL_RETURN_BIT != 0;
+        (regcount, saved_base, raw_pc, is_special)
     }
 }
 
@@ -526,7 +536,7 @@ impl Stack {
         Some(unsafe { Handle::from_location_stamped(location, Some(self.stamp())) })
     }
 
-    pub fn callable<'h>(&self, heap: &'h Heap, base: usize) -> HeapRef<'h, Object> {
+    pub fn callable<'h>(&self, heap: &'h Heap, base: usize) -> Value<'h> {
         self.frame_header(base).callable(heap)
     }
 
@@ -534,6 +544,7 @@ impl Stack {
         let proto = self
             .frame_header(base)
             .callable(heap)
+            .as_object(heap)?
             .map(heap)
             .prototype
             .get(heap);
@@ -781,9 +792,10 @@ impl Stack {
                 saved_pc: Register::new_smi(saved_pc),
                 feedback: Register::new(heap, callee.info.feedback(heap)),
                 code: Register::new_object(callee.code),
+                info: Register::new_object(callee.info),
                 new_target: Register::from_value(new_target),
                 context: Register::new_object(callee.context),
-                callable: Register::new_object(callee.callable),
+                callable: Register::from_value(callee.callable),
             }
         };
         debug_assert!(anchor >= HEADER_SLOTS && anchor <= slots.len());

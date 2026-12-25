@@ -34,75 +34,78 @@ let QueueTraits = {
     }
     push: |value| {
         self.lock.lock()
-        if self.closed {
+        try {
+            if self.closed {
+                return false
+            }
+            if self.count == self.capacity {
+                self.grow()
+            }
+            let index = (self.head + self.count) % self.capacity
+            self.items[index] = value
+            self.count = self.count + 1
+            self.notEmpty.signal()
+            true
+        } finally {
             self.lock.unlock()
-            return false
         }
-        if self.count == self.capacity {
-            self.grow()
-        }
-        let index = (self.head + self.count) % self.capacity
-        self.items[index] = value
-        self.count = self.count + 1
-        self.notEmpty.signal()
-        self.lock.unlock()
-        true
     }
     take: {
         self.lock.lock()
-        while self.count == 0 and !self.closed {
-            self.notEmpty.await(self.lock)
-        }
-        if self.count == 0 {
+        try {
+            while self.count == 0 and !self.closed {
+                self.notEmpty.await(self.lock)
+            }
+            if self.count == 0 {
+                return null
+            }
+            let value = self.items[self.head]
+            self.items[self.head] = null
+            self.head = (self.head + 1) % self.capacity
+            self.count = self.count - 1
+            value
+        } finally {
             self.lock.unlock()
-            return null
         }
-        let value = self.items[self.head]
-        self.items[self.head] = null
-        self.head = (self.head + 1) % self.capacity
-        self.count = self.count - 1
-        self.lock.unlock()
-        value
     }
     tryTake: {
         self.lock.lock()
-        if self.count == 0 {
+        try {
+            if self.count == 0 {
+                return null
+            }
+            let value = self.items[self.head]
+            self.items[self.head] = null
+            self.head = (self.head + 1) % self.capacity
+            self.count = self.count - 1
+            value
+        } finally {
             self.lock.unlock()
-            return null
         }
-        let value = self.items[self.head]
-        self.items[self.head] = null
-        self.head = (self.head + 1) % self.capacity
-        self.count = self.count - 1
-        self.lock.unlock()
-        value
     }
     close: {
         self.lock.lock()
-        if !self.closed {
-            self.closed = true
-            self.notEmpty.signalAll()
+        try {
+            if !self.closed {
+                self.closed = true
+                self.notEmpty.signalAll()
+            }
+            self
+        } finally {
+            self.lock.unlock()
         }
-        self.lock.unlock()
-        self
     }
     isClosed: {
         self.lock.lock()
-        let closed = self.closed
-        self.lock.unlock()
-        closed
+        try self.closed finally { self.lock.unlock() }
     }
     size: {
         self.lock.lock()
-        let size = self.count
-        self.lock.unlock()
-        size
+        try self.count finally { self.lock.unlock() }
     }
     isEmpty: {
         self.lock.lock()
-        let empty = self.count == 0
-        self.lock.unlock()
-        empty
+        try self.count == 0 finally { self.lock.unlock() }
     }
 }
 

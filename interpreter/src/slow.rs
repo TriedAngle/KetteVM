@@ -5,10 +5,10 @@ use handler_derive::handler_loop_match as handler;
 #[cfg(feature = "fast")]
 use handler_derive::handler_tail_call as handler;
 use vm_core::{
-    AccessorInfo, AccessorPair, Args, Array, CallInfo, Compare, ContextInit, Convert,
-    DefineRequest, DenseString, Dynamic, ErasedRuntimeState, Errors, FeedbackVector, Float,
-    GetRequest, Handle, HandleScope, Heap, Hint, Hit, HoleArrayInit, HostCtx, InlineCache, Key,
-    LanguageMode, LoadProbe, LoadRecord, Lookup, LookupMode, MissMode, Object, ParentMode,
+    AccessorInfo, AccessorPair, Args, Array, CallInfo, Compare, ContextInit,
+    Convert, DefineRequest, DenseString, Dynamic, ErasedRuntimeState, Errors, FeedbackVector,
+    Float, GetRequest, Handle, HandleScope, Heap, Hint, Hit, HoleArrayInit, HostCtx, InlineCache,
+    Key, LanguageMode, LoadProbe, LoadRecord, Lookup, LookupMode, MissMode, Object, ParentMode,
     PartialDescriptor, Proxy, ProxyObject, Realm, ScriptContextTable, SetApplied, SetRequest, Site,
     SlotName, Smi, StoreKind, StoreOp, StoreProbe, StoreSemantics, StringRef, ThreadState, Thrown,
     VM, Value, VmError, bail, extend_lifetime,
@@ -1124,7 +1124,8 @@ pub fn slow_named_load(frame: Frame) {
         let name = scope.handle(
             state
                 .stack()
-                .callable(heap, base)
+                .frame_header(base)
+                .info(heap)
                 .constant_slot_name(heap, name_idx),
         );
         let identity =
@@ -1198,7 +1199,7 @@ pub fn slow_named_load_dispatch(frame: Frame) {
             let name = frame
                 .regs()
                 .frame_header()
-                .callable(heap)
+                .info(heap)
                 .constant_slot_name(heap, frame.unsigned::<1>());
             hit = InlineCache::probe_stub_load(heap, recv, name, realm);
         }

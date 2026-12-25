@@ -767,7 +767,7 @@ let NodeTraits = {
 
     addChild: |child| {
         if child.owner != null {
-            throw IllegalStateError("node already has a parent")
+            signal IllegalStateError("node already has a parent")
         }
         child.owner = self
         child.setSpace(self.space)
@@ -936,7 +936,7 @@ let NodeTraits = {
 
     dispatchEvent: |event| {
         if self.space != null and self.space.owner != Thread.current() {
-            throw IllegalStateError("dispatchEvent must run on the space owner thread")
+            signal IllegalStateError("dispatchEvent must run on the space owner thread")
         }
         EventDispatch.node(self, event)
     }

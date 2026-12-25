@@ -8,7 +8,7 @@ use crate::{execute_with, handler, resume_with};
 use bytecode::Opcode;
 #[cfg(not(debug_assertions))]
 use handler_derive::match_step;
-use vm_core::{Acc, Ctx, Regs, Result, VmError};
+use vm_core::{Acc, Conditions, Ctx, Regs, Result, SignalAction, VmError};
 #[cfg(not(debug_assertions))]
 use vm_core::{
     Dynamic, EntryFn, ErasedRuntimeState, Handle, HandleSlice, Heap, Interpreter, Object,
@@ -81,7 +81,9 @@ pub fn call_enter<'h>(
             *acc = Acc::set(roots.undefined.get_value(ctx.heap()));
             code_ptr
         }
-        other => match utils::finish_non_frame_call(ctx, other) {
+        other => {
+            ctx.state().set_host_pc(pc);
+            match utils::finish_non_frame_call(ctx, other) {
             utils::NonFrameOutcome::Enter { code_ptr, .. } => {
                 *acc = Acc::set(roots.undefined.get_value(ctx.heap()));
                 code_ptr
@@ -91,8 +93,64 @@ pub fn call_enter<'h>(
                 let regs = ctx.regs();
                 reenter_acc(ctx, regs, acc, pc, next_pc)
             }
-        },
+            }
+        }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn op_return_special<'h>(
+    regs: Regs,
+    acc: &mut Acc,
+    ctx: &mut Ctx<'h>,
+    roots: RootsArg<'h>,
+) -> *const u8 {
+    if regs.frame_header().is_signal() {
+        let heap = ctx.heap();
+        if acc.get(heap) != roots.the_hole.get_value(heap) {
+            let (caller, code_ptr, _regs) = Conditions::finish_signal_resume(ctx);
+            return unsafe { code_ptr.add(caller.pc) };
+        }
+        let (caller, action) = Conditions::decline_signal(ctx);
+        return match action {
+            SignalAction::EnterFrame { code_ptr, .. } => {
+                *acc = Acc::set(roots.undefined.get_value(ctx.heap()));
+                code_ptr
+            }
+            SignalAction::Resumed(res) => {
+                *acc = res;
+                if ctx.state().park_requested() {
+                    ctx.state()
+                        .suspend_for_park(caller.handler_pc(), caller.pc, acc.get(ctx.heap()));
+                    return core::ptr::null();
+                }
+                unsafe { ctx.code_ptr().add(caller.pc) }
+            }
+            SignalAction::Throw => {
+                ctx.set_throw_pc(caller.handler_pc());
+                throw_ptr()
+            }
+        };
+    }
+    let heap = ctx.heap();
+    let val = acc.get(heap);
+    if val.is_primitive(heap) {
+        let this_val = regs.get(0, heap);
+        if this_val == roots.the_hole.get_value(heap) {
+            let (caller, crossed) = ctx.stack().pop_frame(ctx.frame_base());
+            ctx.switch_frame_return(caller.base, crossed);
+            let _ = ctx.throw(VmError::UninitializedVariable);
+            ctx.set_throw_pc(caller.pc);
+            return throw_ptr();
+        }
+        *acc = Acc::set(this_val);
+    } else {
+        *acc = Acc::set(val);
+    }
+    let (caller, crossed) = ctx.stack().pop_frame(ctx.frame_base());
+    let (code_ptr, _regs) = ctx.switch_frame_return(caller.base, crossed);
+    unsafe { code_ptr.add(caller.pc) }
 }
 
 #[inline(always)]
@@ -106,22 +164,9 @@ pub fn op_return<'h, const STRIDE: usize>(
     if ctx.frame_base() == ctx.base_anchor() {
         return core::ptr::null();
     }
-    if regs.frame_header().is_construct() {
-        let heap = ctx.heap();
-        let val = acc.get(heap);
-        if val.is_primitive(heap) {
-            let this_val = regs.get(0, heap);
-            if this_val == roots.the_hole.get_value(heap) {
-                let (caller, crossed) = ctx.stack().pop_frame(ctx.frame_base());
-                ctx.switch_frame_return(caller.base, crossed);
-                let _ = ctx.throw(VmError::UninitializedVariable);
-                ctx.set_throw_pc(caller.pc);
-                return throw_ptr();
-            }
-            *acc = Acc::set(this_val);
-        } else {
-            *acc = Acc::set(val);
-        }
+    let (_, _, _, is_special) = regs.frame_header().return_info();
+    if is_special {
+        return op_return_special(regs, acc, ctx, roots);
     }
     let (caller, crossed) = ctx.stack().pop_frame(ctx.frame_base());
     let (code_ptr, _regs) = ctx.switch_frame_return(caller.base, crossed);

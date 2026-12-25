@@ -278,7 +278,7 @@ pub fn try_call_scatter_fast(
         heap,
         x.caller_meta(pc + size, size),
         Callee {
-            callable: target,
+            callable: target.erase(),
             info,
             context,
             code,
@@ -386,7 +386,7 @@ pub fn resolve_target<'a>(
                 pc,
                 size,
                 Callee {
-                    callable: target,
+                    callable: target.erase(),
                     info,
                     context,
                     code,
@@ -511,7 +511,7 @@ pub fn call_scatter_start_sized<'a, const STRIDE: usize, const METHOD: bool, con
             pc,
             size,
             Callee {
-                callable: target,
+                callable: target.erase(),
                 info,
                 context,
                 code,
@@ -585,7 +585,8 @@ pub fn load_operator(
         let base = ctx.frame_base();
         let name = ctx
             .stack()
-            .callable(heap, base)
+            .frame_header(base)
+            .info(heap)
             .constant_slot_name(heap, name_idx);
         if let LoadProbe::Value(callee) = InlineCache::probe_stub_load(heap, recv, name, realm) {
             regs.set(callee_reg, callee);
@@ -615,7 +616,8 @@ fn resolve_operator(
         let name = scope.handle(
             state
                 .stack()
-                .callable(heap, base)
+                .frame_header(base)
+                .info(heap)
                 .constant_slot_name(heap, name_idx),
         );
         let identity =
@@ -758,7 +760,7 @@ pub fn call_window_start<'a, const STRIDE: usize>(
             pc,
             size,
             Callee {
-                callable: target,
+                callable: target.erase(),
                 info,
                 context,
                 code,
@@ -1017,7 +1019,7 @@ pub fn construct_start(
         x.heap(),
         x.caller_meta(pc + size, size),
         Callee {
-            callable: target,
+            callable: target.erase(),
             info,
             context,
             code,

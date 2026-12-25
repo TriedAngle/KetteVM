@@ -1,9 +1,10 @@
 use std { ffi }
+use std.error { IoError }
 use std.ffi { u8 }
 use std.sys { name, platform }
 
 let unavailable = |method| {
-    throw "sockets are not implemented on windows: " + method
+    signal IoError.of(:unsupported, "sockets are not implemented on windows: " + method, method)
 }
 
 let windowsSocket = {

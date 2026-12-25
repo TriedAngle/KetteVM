@@ -61,20 +61,7 @@ let MutexTraits = {
     }
     withLock: |block| {
         self.lock()
-        let failed = false
-        let error = null
-        let result = null
-        try {
-            result = block()
-        } catch (e) {
-            failed = true
-            error = e
-        }
-        self.unlock()
-        if failed {
-            throw error
-        }
-        result
+        try block() finally { self.unlock() }
     }
     releaseAllForAwait: {
         self.unlock()
@@ -129,7 +116,7 @@ let RecursiveMutexTraits = {
     unlock: {
         let me_id = Thread.current().threadId()
         if self.owner.load() != me_id {
-            throw IllegalLockState("unlock by non-owner")
+            signal IllegalLockState("unlock by non-owner")
         }
         if self.recursions > 1 {
             self.recursions = self.recursions - 1
@@ -142,7 +129,7 @@ let RecursiveMutexTraits = {
     releaseAllForAwait: {
         let me_id = Thread.current().threadId()
         if self.owner.load() != me_id {
-            throw IllegalLockState("await without lock")
+            signal IllegalLockState("await without lock")
         }
         let depth = self.recursions
         self.owner.store(-1)
@@ -181,13 +168,9 @@ let ConditionTraits = {
     await: |mutex, timeout| {
         let seq = self.seq.load()
         let depth = mutex.releaseAllForAwait()
-        let outcome = try {
-            Thread.wait(self.seq, seq, timeout)
-        } catch (e) {
+        let outcome = try Thread.wait(self.seq, seq, timeout) finally {
             mutex.acquireForAwait(depth)
-            throw e
         }
-        mutex.acquireForAwait(depth)
         outcome != :timedOut and outcome != :cancelled
     }
 }

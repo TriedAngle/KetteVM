@@ -95,7 +95,7 @@ Object.addParent(String.parent, "text", {
     toInt: {
         let value = Number.fromString(self)
         if value == null {
-            throw "not an integer: " + self
+            signal "not an integer: " + self
         }
         value
     }
@@ -137,18 +137,27 @@ let* inspect = |value, depth| {
         if depth <= 0 {
             "[...]"
         } else {
-            let parts = value.map(|item| { inspect(item, depth - 1) }).collect()
-            "[" + parts.join(", ") + "]"
+            let parts = []
+            let* walk = |i| {
+                if i >= value.length { return parts }
+                parts.push(inspect(value[i], depth - 1))
+                walk(i + 1)
+            }
+            "[" + walk(0).join(", ") + "]"
         }
     } else if Object.isPlain(value) {
         if depth <= 0 {
             "{...}"
         } else {
             let names = Object.getOwnPropertyNames(value)
-            let parts = names.map(|name| {
-                name + ": " + inspect(value[name], depth - 1)
-            }).collect()
-            "{" + parts.join(", ") + "}"
+            let parts = []
+            let* walk = |i| {
+                if i >= names.length { return parts }
+                let name = names[i]
+                parts.push(name + ": " + inspect(value[name], depth - 1))
+                walk(i + 1)
+            }
+            "{" + walk(0).join(", ") + "}"
         }
     } else {
         "" + value

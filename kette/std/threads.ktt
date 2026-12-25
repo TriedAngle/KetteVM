@@ -27,13 +27,13 @@ let ThreadTraits = {
     call: |request, timeout| {
         let me = Thread.current()
         if self == me {
-            throw (:callingSelf)
+            signal (:callingSelf)
         }
         let timeoutNanos = null
         if timeout != null {
             let nanos = Duration.toNanos(timeout)
             if nanos == null or !(nanos >= 0) or nanos == 1 / 0 {
-                throw "invalid timeout"
+                signal "invalid timeout"
             }
             timeoutNanos = nanos
         }
@@ -51,11 +51,11 @@ let ThreadTraits = {
             }
             [:down, ^ref, _, [:exception, err]] => {
                 reply.cancel()
-                throw err
+                signal err
             }
             [:down, ^ref, _, reason] => {
                 reply.cancel()
-                throw reason
+                signal reason
             }
             after timeoutNanos => {
                 let err = if me.isCancelled() { :cancelled } else { :timeout }
@@ -69,11 +69,11 @@ let ThreadTraits = {
                     }
                     match result {
                         [:ok, value] => value
-                        _ => throw (err)
+                        _ => signal (err)
                     }
                 } else {
                     self.demonitor(ref)
-                    throw (err)
+                    signal (err)
                 }
             }
         }

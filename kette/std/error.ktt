@@ -18,6 +18,31 @@ let Error = {
     message: ""
 }
 
+let NotificationTraits = {
+    parent*: ErrorTraits
+    defaultAction: { null }
+}
+
+let Notification = {
+    traits*: NotificationTraits
+    name: "Notification"
+    message: ""
+}
+
+let WarningTraits = {
+    parent*: NotificationTraits
+    defaultAction: {
+        print(self.toString())
+        null
+    }
+}
+
+let Warning = {
+    traits*: WarningTraits
+    name: "Warning"
+    message: ""
+}
+
 let ElementDoesNotExist = {
     traits*: ErrorTraits
     name: "ElementDoesNotExist"
@@ -85,17 +110,52 @@ let IllegalStateError = {
     message: ""
 }
 
+let IoErrorTraits = {
+    parent*: ErrorTraits
+
+    of: |kind, message, detail| {
+        let error = self.clone()
+        error.kind = kind
+        error.message = message
+        error.detail = detail
+        error
+    }
+
+    fromArray: |args| { self.of(args[0], args[1], args[2]) }
+}
+
+let IoError = {
+    traits*: IoErrorTraits
+    name: "IoError"
+    kind: :io
+    message: ""
+    detail: null
+}
+
+// Invokes an active restart matching `name` (and optional `condition`), or returns null.
+let tryRestart = |name, condition, ...args| {
+    let r = findRestart(name, condition)
+    if r != null { r.invoke(...args) }
+}
+
 {
     Error,
+    Notification,
+    Warning,
     ElementDoesNotExist,
     IndexOutOfBounds,
     UnimplementedError,
     ConcurrentModificationError,
     NoSuchElementError,
     IllegalStateError,
+    IoError,
+    tryRestart,
     traits: {
         ErrorTraits,
+        NotificationTraits,
+        WarningTraits,
         IndexOutOfBoundsTraits,
         UnimplementedErrorTraits,
+        IoErrorTraits,
     }
 }

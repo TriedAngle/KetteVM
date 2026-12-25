@@ -223,7 +223,7 @@ let WindowTraits = {
         let options = if options == null { {} } else { options }
         if !state.initialized {
             if raw.init() == 0 {
-                throw "glfwInit failed"
+                signal "glfwInit failed"
             }
             state.initialized = true
         }
@@ -245,7 +245,7 @@ let WindowTraits = {
                 raw.terminate()
                 state.initialized = false
             }
-            throw "glfwCreateWindow failed"
+            signal "glfwCreateWindow failed"
         }
         window.disposed = false
         window.keyCallback = null
@@ -502,7 +502,7 @@ let WindowTraits = {
     tgpuWindow: {
         let tgpu = vendor.tgpu
         if tgpu == null {
-            throw "vendor.tgpu is not loaded"
+            signal "vendor.tgpu is not loaded"
         }
         let result = tgpu.Window.new()
         match sys.name {

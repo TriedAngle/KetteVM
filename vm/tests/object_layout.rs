@@ -1,3 +1,4 @@
+use bytecode::HandlerKind;
 use mark_sweep::{MarkSweep, MarkSweepConfig};
 use vm::vm_ffi::{
     CValueFlags, CValueInit, FfiState, ForeignLibraryInit, TypeFlags, TypeId, TypeInfoInit,
@@ -233,7 +234,14 @@ fn every_object_kind_visits_its_entire_layout() {
         let handlers = heap.alloc_handle(
             &scope,
             HandlerTableInit {
-                entries: &[HandlerEntryInit::new(0, 1, 2)],
+                entries: &[HandlerEntryInit {
+                    try_start: 0,
+                    try_end: 1,
+                    handler_pc: 2,
+                    kind: HandlerKind::Catch,
+                    const_idx: 0,
+                    reg: None,
+                }],
             },
         );
         assert_edges!(

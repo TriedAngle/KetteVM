@@ -210,6 +210,16 @@ pub enum Constant {
     SwitchTable(SwitchTable),
     /// Atom jump table: atom names plus the default-last relative offsets.
     AtomSwitchTable(AtomSwitchTable),
+    /// Static metadata for a named restart (`[name_atom, report_str_or_fn, test_fn]`).
+    RestartMeta(RestartMeta),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RestartMeta {
+    pub name: Box<[u8]>,
+    pub report_text: Option<Box<[u8]>>,
+    pub report_fn: Option<FunctionId>,
+    pub test_fn: Option<FunctionId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -241,6 +251,7 @@ impl PartialEq for Constant {
             | (Self::GlobalObject, Self::GlobalObject) => true,
             (Self::SwitchTable(a), Self::SwitchTable(b)) => a == b,
             (Self::AtomSwitchTable(a), Self::AtomSwitchTable(b)) => a == b,
+            (Self::RestartMeta(a), Self::RestartMeta(b)) => a == b,
             _ => false,
         }
     }
@@ -264,18 +275,44 @@ impl core::hash::Hash for Constant {
             Self::ObjectPrototype | Self::FunctionPrototype | Self::GlobalObject => {}
             Self::SwitchTable(table) => table.hash(state),
             Self::AtomSwitchTable(table) => table.hash(state),
+            Self::RestartMeta(meta) => meta.hash(state),
         }
     }
 }
 
-/// `layout [try_start, try_end, handler_pc]`: a half-open bytecode region.
-/// An exception raised at a pc inside `[try_start, try_end)` transfers
-/// control to `handler_pc` with the exception in the accumulator.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HandlerKind {
+    #[default]
+    Catch = 0,
+    Finally = 1,
+    Signal = 2,
+    Restart = 3,
+}
+
+impl HandlerKind {
+    pub const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Finally,
+            2 => Self::Signal,
+            3 => Self::Restart,
+            _ => Self::Catch,
+        }
+    }
+}
+
+/// A half-open bytecode region `[try_start, try_end)` with a handler or restart target.
+/// Entries in `Function::handlers` are sorted innermost-first at build time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandlerEntry {
     pub try_start: usize,
     pub try_end: usize,
     pub handler_pc: usize,
+    pub kind: HandlerKind,
+    /// `Signal`: handler `Callable` constant; `Restart`: `Atom` or `RestartMeta` constant.
+    pub const_idx: u32,
+    /// `Signal`: optional `tag_reg` slot; `Restart`: optional `cond_reg` slot.
+    pub reg: Option<i32>,
 }
 
 /// A byte range in a compile unit's source.

@@ -3,6 +3,7 @@ use crate::{
     InlineArray, Object, RefMode, RefTypes, Smi, Value, Visitor, gc_object,
 };
 use bitflags::bitflags;
+use bytecode::HandlerKind;
 use core::alloc::Layout;
 
 bitflags! {
@@ -206,12 +207,16 @@ impl<M: RefTypes> GcInit<M> for ContextInit<M> {
     }
 }
 
-/// layout `[range_start, range_end, handler_offset]`: a half-open bytecode region
+const NO_HANDLER_REG: u16 = i16::MIN as u16;
+
+/// layout `[try_start, try_end, handler_pc, meta]`: a half-open bytecode region.
+/// `meta` packs `(kind: 2b, const_idx: 24b, reg: 16b)` into one `Smi`.
 #[repr(C)]
 pub struct HandlerEntry {
     pub try_start: Smi,
     pub try_end: Smi,
     pub handler_pc: Smi,
+    pub meta: Smi,
 }
 
 impl EdgeVisitable for HandlerEntry {
@@ -224,16 +229,9 @@ pub struct HandlerEntryInit {
     pub try_start: usize,
     pub try_end: usize,
     pub handler_pc: usize,
-}
-
-impl HandlerEntryInit {
-    pub const fn new(try_start: usize, try_end: usize, handler_pc: usize) -> Self {
-        Self {
-            try_start,
-            try_end,
-            handler_pc,
-        }
-    }
+    pub kind: HandlerKind,
+    pub const_idx: u32,
+    pub reg: Option<i32>,
 }
 
 #[gc_object(layout = Self::layout_for(self.len()))]
@@ -262,25 +260,45 @@ impl HandlerTable {
 
     pub fn entry(&self, i: usize) -> HandlerEntryInit {
         let e = self.entries.at(i);
+        let bits = e.meta.value() as u64;
+        let raw_reg = ((bits >> 26) & 0xFFFF) as u16;
         HandlerEntryInit {
             try_start: e.try_start.value() as usize,
             try_end: e.try_end.value() as usize,
             handler_pc: e.handler_pc.value() as usize,
+            kind: HandlerKind::from_u8((bits & 0x3) as u8),
+            const_idx: ((bits >> 2) & 0xFF_FFFF) as u32,
+            reg: (raw_reg != NO_HANDLER_REG).then_some(raw_reg as i16 as i32),
         }
     }
 
-    pub fn lookup(&self, pc: usize) -> Option<usize> {
-        let mut best: Option<(usize, usize)> = None;
+    /// Innermost `Catch` or `Finally` covering `pc` (table is pre-sorted innermost-first).
+    pub fn lookup(&self, pc: usize) -> Option<(usize, HandlerKind)> {
         for i in 0..self.len() {
             let e = self.entry(i);
-            if e.try_start <= pc && pc < e.try_end {
-                match best {
-                    Some((start, _)) if start >= e.try_start => {}
-                    _ => best = Some((e.try_start, e.handler_pc)),
-                }
+            if e.try_start <= pc
+                && pc < e.try_end
+                && matches!(e.kind, HandlerKind::Catch | HandlerKind::Finally)
+            {
+                return Some((e.handler_pc, e.kind));
             }
         }
-        best.map(|(_, handler_pc)| handler_pc)
+        None
+    }
+
+    /// Innermost `Finally` covering `pc`, skipping regions that also contain `exclude_target`.
+    pub fn lookup_finally(&self, pc: usize, exclude_target: Option<usize>) -> Option<usize> {
+        for i in 0..self.len() {
+            let e = self.entry(i);
+            if e.kind == HandlerKind::Finally
+                && e.try_start <= pc
+                && pc < e.try_end
+                && exclude_target.is_none_or(|t| !(e.try_start <= t && t < e.try_end))
+            {
+                return Some(e.handler_pc);
+            }
+        }
+        None
     }
 }
 
@@ -303,10 +321,15 @@ impl<M> GcInit<M> for HandlerTableInit<'_> {
             Smi::new(self.entries.len() as i64),
             |i| {
                 let e = &self.entries[i];
+                let raw_reg = e.reg.map_or(NO_HANDLER_REG, |v| (v as i16) as u16) as u64;
+                let meta =
+                    ((e.kind as u64) | ((e.const_idx as u64 & 0xFF_FFFF) << 2) | (raw_reg << 26))
+                        as i64;
                 HandlerEntry {
                     try_start: Smi::new(e.try_start as i64),
                     try_end: Smi::new(e.try_end as i64),
                     handler_pc: Smi::new(e.handler_pc as i64),
+                    meta: Smi::new(meta),
                 }
             },
         );

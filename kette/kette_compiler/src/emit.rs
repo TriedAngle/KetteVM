@@ -1,16 +1,16 @@
 use std::collections::{HashMap, HashSet};
 
 use bytecode::{
-    BoundLabel, CallableKind, ConstIdx, Constant, EndedTry, Feedback, FnBuilder, Function,
-    FunctionId, FunctionMeta, GlobalDeclarations, JumpTarget, Label, Program, Reg, RegList, RtArg,
-    ScopeLayout, ScopeLocal, SourceEntryKind, SourceInfo, SourceMode, SourceSpan, TempScope,
-    TestTypeKind,
+    BoundLabel, CallableKind, ConstIdx, Constant, Feedback, FnBuilder, Function, FunctionId,
+    FunctionMeta, GlobalDeclarations, JumpTarget, Label, Program, Reg, RegList, RestartMeta,
+    RtArg, ScopeLayout, ScopeLocal, SourceEntryKind, SourceInfo, SourceMode, SourceSpan,
+    TempScope, TestTypeKind,
 };
 use kette_syntax::ast::{
     AssignExpr, AstNode, AtomLiteral, BinaryExpr, BitString, CallExpr, Expr, ForExpr, GetExpr,
-    IfExpr, IndexExpr, LetStmt, MatchArm, MatchExpr, Object, ObjectEntry, Pattern, PatternValue,
-    ReceiveExpr, SendExpr, Slot, SlotEntry, SlotKind, Stmt, ThrowExpr, TryExpr, UnaryExpr, UseStmt,
-    WhileExpr,
+    IfExpr, IndexExpr, LetStmt, MatchArm, MatchExpr, Object, ObjectEntry, Pattern, PatternType,
+    PatternValue, ReceiveExpr, RestartArm, RestartGuard, RestartReport, SendExpr, SignalExpr, Slot,
+    SlotEntry, SlotKind, Stmt, TryArm, TryExpr, UnaryExpr, UseStmt, WhileExpr,
 };
 use kette_syntax::ops::{AssignOp, BinaryOp};
 use kette_syntax::resolve::{BindingId, BindingKind, Resolution, Resolved, ScopeId};
@@ -19,7 +19,7 @@ use vm_core::{BindingMode, INFO_GLOBAL, NativeIndex, ScopeFlags, Smi};
 
 use crate::bit_program::{Segment, SegmentFlags, SegmentKind, SizeForm};
 use crate::plan::{Frame, FrameId, FrameKind, Location, Plan, is_inline_block};
-use crate::{CompileError, KetteBuiltins, bit_program};
+use crate::{CompileError, HANDLER_TAG_ABORT, HANDLER_TAG_RETURN, KetteBuiltins, bit_program};
 
 pub fn generate(
     tree: &Tree,
@@ -48,7 +48,7 @@ pub fn generate(
 fn pattern_name(pattern: Pattern<'_>) -> Option<Box<[u8]>> {
     let token = match pattern {
         Pattern::Name(name) => name.name()?,
-        Pattern::Type(pattern) => pattern.binding()?,
+        Pattern::Type(pattern) => return pattern_name(pattern.pattern()?),
         Pattern::Alias(pattern) => pattern.alias()?,
         _ => return None,
     };
@@ -60,6 +60,21 @@ struct LoopCtx {
     break_label: JumpTarget,
     continue_label: JumpTarget,
     result: Reg,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeferredExit {
+    Return,
+    Break(usize),
+    Continue(usize),
+}
+
+struct FinallyFrame {
+    finally_entry: JumpTarget,
+    token_reg: Reg,
+    value_reg: Reg,
+    loop_depth: usize,
+    deferred: Vec<DeferredExit>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,7 +127,7 @@ enum MatchTestKind {
     Present,
     PresentProperty,
     Literal(MatchLiteral),
-    UserType(NodeId),
+    UserType(u32),
     Value(u32),
     BitMatch(ConstIdx, u32),
 }
@@ -128,6 +143,14 @@ struct MatchTest {
     kind: MatchTestKind,
 }
 
+#[derive(Clone, Copy)]
+enum MatchLeaf<'a> {
+    Match(MatchArm<'a>),
+    TrySignal(TryArm<'a>),
+    TryCatchLive(i32),
+    Jump(JumpTarget),
+}
+
 #[derive(Clone)]
 struct MatchPlan<'a> {
     demands: Vec<u32>,
@@ -135,7 +158,7 @@ struct MatchPlan<'a> {
     bit_bindings: Vec<(BindingId, u32, u32)>,
     rests: Vec<(BindingId, u32, usize)>,
     guard: Option<Expr<'a>>,
-    arm: Option<MatchArm<'a>>,
+    leaf: MatchLeaf<'a>,
     group: usize,
 }
 
@@ -172,6 +195,7 @@ enum MatchNode<'a> {
     Leaf {
         plan: usize,
         bound: bool,
+        next: Option<u32>,
     },
 }
 
@@ -201,7 +225,6 @@ struct MatchBuild<'a, 'f> {
     use_selection: bool,
     ignore_unbound: bool,
     end: JumpTarget,
-    bind_done: Option<JumpTarget>,
     occurrences: Vec<MatchOccurrence>,
     occurrence_ids: HashMap<MatchOccurrence, u32>,
     occurrence_regs: Vec<Reg>,
@@ -212,6 +235,8 @@ struct MatchBuild<'a, 'f> {
     bit_args: Vec<Vec<Reg>>,
     values: Vec<MatchValue>,
     value_ids: HashMap<Vec<ConstIdx>, u32>,
+    user_types: Vec<NodeId>,
+    user_type_ids: HashMap<(Option<Resolution>, ConstIdx), u32>,
     nodes: Vec<MatchNode<'a>>,
     switches: Vec<Vec<(i64, u32)>>,
     atom_switches: Vec<Vec<(Box<[u8]>, u32)>>,
@@ -234,6 +259,8 @@ struct FunctionGen<'a> {
     ctx_save: Reg,
     completion: Reg,
     loops: Vec<LoopCtx>,
+    finalizers: Vec<FinallyFrame>,
+    binding_overrides: HashMap<BindingId, Reg>,
     try_depth: u32,
     loop_label: Option<BoundLabel>,
 }
@@ -270,6 +297,7 @@ impl<'a> FunctionGen<'a> {
         let arity = match frame.kind {
             FrameKind::Script => 0,
             FrameKind::Object(_) => frame.params.len() as u32,
+            FrameKind::TryHandler(_) | FrameKind::ExprThunk(_) => 1,
         };
         let ctx_save = Reg::new(frame.local_count as i32);
         let completion = Reg::new(frame.local_count as i32 + 1);
@@ -288,6 +316,8 @@ impl<'a> FunctionGen<'a> {
             ctx_save,
             completion,
             loops: Vec::new(),
+            finalizers: Vec::new(),
+            binding_overrides: HashMap::new(),
             try_depth: 0,
             loop_label: None,
         }
@@ -360,7 +390,9 @@ impl<'a> FunctionGen<'a> {
     fn span(&self) -> SourceSpan {
         let range = match self.frame.kind {
             FrameKind::Script => self.tree.node(self.tree.root_id()).range,
-            FrameKind::Object(node) => self.tree.node(node).range,
+            FrameKind::Object(node)
+            | FrameKind::TryHandler(node)
+            | FrameKind::ExprThunk(node) => self.tree.node(node).range,
         };
         SourceSpan::new(range.start, range.end)
     }
@@ -374,17 +406,6 @@ impl<'a> FunctionGen<'a> {
         let res = f(g);
         g.as_mut().loops.pop();
         res
-    }
-
-    fn with_try<T: AsMut<Self>, R>(
-        g: &mut T,
-        f: impl FnOnce(&mut T) -> Result<R, CompileError>,
-    ) -> Result<(EndedTry, R), CompileError> {
-        let block = g.as_mut().b.begin_try();
-        g.as_mut().try_depth += 1;
-        let res = f(g);
-        g.as_mut().try_depth -= 1;
-        res.map(|value| (g.as_mut().b.end_try(block), value))
     }
 
     fn with_source<T: AsMut<Self>>(
@@ -422,6 +443,10 @@ impl<'a> FunctionGen<'a> {
     }
 
     fn load_binding(&mut self, binding: BindingId) -> Result<(), CompileError> {
+        if let Some(&reg) = self.binding_overrides.get(&binding) {
+            self.b.load(reg);
+            return Ok(());
+        }
         let info = self.resolved.binding(binding);
         match self.plan.location(binding) {
             Location::Reg(reg) => {
@@ -449,6 +474,10 @@ impl<'a> FunctionGen<'a> {
     }
 
     fn store_binding(&mut self, binding: BindingId) -> Result<(), CompileError> {
+        if let Some(&reg) = self.binding_overrides.get(&binding) {
+            self.b.store(reg);
+            return Ok(());
+        }
         let info = self.resolved.binding(binding);
         match self.plan.location(binding) {
             Location::Reg(reg) => {
@@ -534,6 +563,23 @@ impl<'a> FunctionGen<'a> {
                     .expect("object frame points at an Object");
                 let tail = self.tail_callable();
                 self.object_body(object, self.completion, tail)?;
+            }
+            FrameKind::TryHandler(node) => {
+                let expr = TryExpr::cast(SyntaxNode::new(self.tree, node))
+                    .expect("try handler frame points at a TryExpr");
+                self.emit_try_handler_frame(expr)?;
+            }
+            FrameKind::ExprThunk(node) => {
+                let syntax = SyntaxNode::new(self.tree, node);
+                let expr = RestartGuard::cast(syntax)
+                    .and_then(RestartGuard::condition)
+                    .or_else(|| RestartReport::cast(syntax).and_then(RestartReport::value));
+                if let Some(expr) = expr {
+                    self.expr(expr)?;
+                    if self.b.is_live() {
+                        self.b.store(self.completion);
+                    }
+                }
             }
         }
         self.b.load(self.completion);
@@ -914,9 +960,20 @@ impl<'a> FunctionGen<'a> {
             Expr::While(expr) => self.while_expr(expr),
             Expr::For(expr) => self.for_expr(expr),
             Expr::Try(expr) => self.try_expr(expr),
-            Expr::Throw(expr) => self.throw_expr(expr),
+            Expr::Signal(expr) => self.signal_expr(expr),
             Expr::Return(statement) => {
-                let tail = self.try_depth == 0 && self.tail_callable();
+                if matches!(self.frame.kind, FrameKind::TryHandler(_)) {
+                    if let Some(value) = statement.value() {
+                        self.expr(value)?;
+                    } else {
+                        self.b.load_null();
+                    }
+                    if self.b.is_live() {
+                        self.emit_nonlocal_return_acc();
+                    }
+                    return Ok(());
+                }
+                let tail = self.try_depth == 0 && self.finalizers.is_empty() && self.tail_callable();
                 let mut tailed = false;
                 if let Some(value) = statement.value() {
                     if tail {
@@ -928,11 +985,13 @@ impl<'a> FunctionGen<'a> {
                 } else {
                     self.b.load_null();
                 }
-                self.emit_return();
+                if self.b.is_live() {
+                    self.emit_return_acc();
+                }
                 Ok(())
             }
             Expr::Break(statement) => {
-                let Some(context) = self.loops.last().copied() else {
+                let Some(loop_idx) = self.loops.len().checked_sub(1) else {
                     return self.err_node(statement.syntax().id(), "break outside a loop");
                 };
                 if let Some(value) = statement.value() {
@@ -941,16 +1000,15 @@ impl<'a> FunctionGen<'a> {
                     self.b.load_null();
                 }
                 if self.b.is_live() {
-                    self.b.store(context.result);
-                    self.b.jump(context.break_label);
+                    self.emit_loop_exit(loop_idx, true);
                 }
                 Ok(())
             }
             Expr::Continue(statement) => {
-                let Some(context) = self.loops.last().copied() else {
+                let Some(loop_idx) = self.loops.len().checked_sub(1) else {
                     return self.err_node(statement.syntax().id(), "continue outside a loop");
                 };
-                self.b.jump(context.continue_label);
+                self.emit_loop_exit(loop_idx, false);
                 Ok(())
             }
             Expr::Unary(expr) => self.unary_expr(expr),
@@ -1268,8 +1326,9 @@ impl<'a> FunctionGen<'a> {
         let Some(args) = expr.args() else {
             return self.err_node(expr.syntax().id(), "missing arguments");
         };
-        let args: Vec<_> = args.args().collect();
-        let mode = if tail {
+        let args = args.items();
+        let has_spread = args.iter().any(|(spread, _)| *spread);
+        let mode = if tail && !has_spread {
             self.tail_mode_send(Some(receiver), args.len())
         } else {
             TailMode::None
@@ -1286,7 +1345,8 @@ impl<'a> FunctionGen<'a> {
                 Self::guarded_tail_args(g, callee, receiver, &args, false)?;
                 u32::MAX
             } else {
-                Self::call_args(g, callee, Some(receiver), None, &args)?.index()
+                Self::call_args(g, callee, Some(receiver), None, &args)?
+                    .map_or(u32::MAX, Feedback::index)
             };
             Ok(SourceEntryKind::Send {
                 load: feedback.index(),
@@ -1302,8 +1362,32 @@ impl<'a> FunctionGen<'a> {
         let Some(args) = expr.args() else {
             return self.err_node(expr.syntax().id(), "missing arguments");
         };
-        let args: Vec<_> = args.args().collect();
-        let mode = if tail {
+        let args = args.items();
+        let has_spread = args.iter().any(|(spread, _)| *spread);
+        // Direct `resume(v)` inside a `signal` handler compiles to a plain bytecode `Return`.
+        if !has_spread
+            && matches!(self.frame.kind, FrameKind::TryHandler(_))
+            && args.len() <= 1
+            && let Expr::Atom(atom) = receiver
+            && atom
+                .token()
+                .is_some_and(|t| t.kind() == SyntaxKind::Ident && t.text() == "resume")
+            && matches!(
+                self.resolved.resolution(atom.syntax().id()),
+                Some(Resolution::Global)
+            )
+        {
+            if let Some(&(_, arg)) = args.first() {
+                self.expr(arg)?;
+            } else {
+                self.b.load_null();
+            }
+            if self.b.is_live() {
+                self.emit_return_acc();
+            }
+            return Ok(());
+        }
+        let mode = if tail && !has_spread {
             self.tail_mode_call(Some(receiver), args.len())
         } else {
             TailMode::None
@@ -1323,7 +1407,7 @@ impl<'a> FunctionGen<'a> {
                 Self::guarded_tail_args(g, callee, callee, &args, true)?;
                 u32::MAX
             } else {
-                Self::call_args(g, callee, None, None, &args)?.index()
+                Self::call_args(g, callee, None, None, &args)?.map_or(u32::MAX, Feedback::index)
             };
             Ok(SourceEntryKind::Call { call })
         })
@@ -1334,10 +1418,32 @@ impl<'a> FunctionGen<'a> {
         callee: Reg,
         receiver: Option<Reg>,
         prefix: Option<Reg>,
-        args: &[Expr<'a>],
-    ) -> Result<Feedback, CompileError> {
-        let total = args.len() + usize::from(prefix.is_some());
+        args: &[(bool, Expr<'a>)],
+    ) -> Result<Option<Feedback>, CompileError> {
         let recv = receiver.unwrap_or(callee);
+        if args.iter().any(|(spread, _)| *spread) {
+            let mut mask = Vec::with_capacity(args.len() + usize::from(prefix.is_some()));
+            let mut rt_args = Vec::with_capacity(args.len() + 4);
+            rt_args.push(RtArg::Reg(callee));
+            rt_args.push(RtArg::Reg(recv));
+            if let Some(p) = prefix {
+                mask.push(b'0');
+                rt_args.push(RtArg::Reg(p));
+            }
+            for &(spread, arg) in args {
+                mask.push(if spread { b'1' } else { b'0' });
+                g.expr(arg)?;
+                rt_args.push(RtArg::Reg(g.stage_acc()));
+            }
+            let mask_const = g.b.constant(Constant::String(mask.into_boxed_slice()));
+            g.b.load_constant(mask_const);
+            let mask_reg = g.stage_acc();
+            rt_args.insert(2, RtArg::Reg(mask_reg));
+            let call_spread = g.builtins.call_spread;
+            g.b.call_native_staged(call_spread, &rt_args);
+            return Ok(None);
+        }
+        let total = args.len() + usize::from(prefix.is_some());
         let feedback = g.b.new_feedback();
         if total <= 2 {
             let mut small = [callee; 2];
@@ -1346,13 +1452,13 @@ impl<'a> FunctionGen<'a> {
                 small[n] = p;
                 n += 1;
             }
-            for arg in args {
-                g.expr(*arg)?;
+            for &(_, arg) in args {
+                g.expr(arg)?;
                 small[n] = g.stage_acc();
                 n += 1;
             }
             g.b.call_method_regs(callee, recv, &small[..n], feedback);
-            return Ok(feedback);
+            return Ok(Some(feedback));
         }
         let base = g.reserve(total as u32 + 1);
         let top = base.index() + total as i32;
@@ -1362,18 +1468,18 @@ impl<'a> FunctionGen<'a> {
             g.b.move_reg(Reg::new(slot), p);
             slot -= 1;
         }
-        for arg in args {
-            g.expr(*arg)?;
+        for &(_, arg) in args {
+            g.expr(arg)?;
             g.b.store(Reg::new(slot));
             slot -= 1;
         }
         g.b.call(callee, RegList::new(base, total as u32 + 1), feedback);
-        Ok(feedback)
+        Ok(Some(feedback))
     }
 
     fn tail_loop_args(
         g: &mut TempScope<'_, Self>,
-        args: &[Expr<'a>],
+        args: &[(bool, Expr<'a>)],
         rebind_self: bool,
     ) -> Result<(), CompileError> {
         let Some(label) = g.loop_label else {
@@ -1390,8 +1496,8 @@ impl<'a> FunctionGen<'a> {
         }
         let staged = count.saturating_sub(1);
         let base = g.reserve(staged as u32);
-        for (index, arg) in args.iter().enumerate() {
-            g.expr(*arg)?;
+        for (index, &(_, arg)) in args.iter().enumerate() {
+            g.expr(arg)?;
             if index == staged {
                 g.b.store(params[index]);
             } else {
@@ -1413,7 +1519,7 @@ impl<'a> FunctionGen<'a> {
         g: &mut TempScope<'_, Self>,
         callee: Reg,
         receiver: Reg,
-        args: &[Expr<'a>],
+        args: &[(bool, Expr<'a>)],
         rebind_self: bool,
     ) -> Result<(), CompileError> {
         if g.loop_label.is_none() {
@@ -1528,7 +1634,7 @@ impl<'a> FunctionGen<'a> {
                 let Some(args) = call.args() else {
                     return g.err_node(call.syntax().id(), "missing arguments");
                 };
-                let args: Vec<_> = args.args().collect();
+                let args = args.items();
                 g.expr(callee_expr)?;
                 let callee = g.stage_acc();
                 Self::call_args(&mut g, callee, None, Some(prefix), &args)?;
@@ -1544,7 +1650,7 @@ impl<'a> FunctionGen<'a> {
                 let Some(args) = send.args() else {
                     return g.err_node(send.syntax().id(), "missing arguments");
                 };
-                let args: Vec<_> = args.args().collect();
+                let args = args.items();
                 Self::pipe_method(&mut g, receiver_expr, name, &args, prefix)
             }
             Expr::Get(get) => {
@@ -1569,18 +1675,16 @@ impl<'a> FunctionGen<'a> {
         g: &mut TempScope<'_, Self>,
         receiver_expr: Expr<'a>,
         name: SyntaxToken<'a>,
-        args: &[Expr<'a>],
+        args: &[(bool, Expr<'a>)],
         prefix: Reg,
     ) -> Result<(), CompileError> {
         g.expr(receiver_expr)?;
         let receiver = g.stage_acc();
-        let mut regs = Vec::with_capacity(args.len() + 1);
-        regs.push(prefix);
-        for arg in args {
-            g.expr(*arg)?;
-            regs.push(g.stage_acc());
-        }
-        Self::emit_send_regs(g, receiver, name.text().as_bytes(), &regs);
+        let name = g.b.name(name.text().as_bytes());
+        let load_fb = g.b.new_feedback();
+        g.b.load_named_property(receiver, name, load_fb);
+        let callee = g.stage_acc();
+        Self::call_args(g, callee, Some(receiver), Some(prefix), args)?;
         Ok(())
     }
 
@@ -1840,18 +1944,10 @@ impl<'a> FunctionGen<'a> {
         let message = self
             .b
             .constant(Constant::String(message.to_vec().into_boxed_slice()));
-        let mut build = MatchBuild::new(
-            self,
-            vec![value],
-            message,
-            None,
-            false,
-            done.target(),
-            Some(done.target()),
-        );
+        let mut build = MatchBuild::new(self, vec![value], message, None, false, done.target());
         build.use_selection = use_selection;
         build.ignore_unbound = ignore_unbound;
-        build.add_bind(pattern)?;
+        build.add_plan(pattern, None, MatchLeaf::Jump(done.target()))?;
         let root = build.build()?;
         build.emit(root)?;
         self.b.bind(done);
@@ -1913,15 +2009,7 @@ impl<'a> FunctionGen<'a> {
         let end = g.b.new_label();
         let message = Constant::String(b"match: no pattern matched".to_vec().into_boxed_slice());
         let message = g.b.constant(message);
-        let mut build = MatchBuild::new(
-            &mut g,
-            subjects,
-            message,
-            Some(result),
-            tail,
-            end.target(),
-            None,
-        );
+        let mut build = MatchBuild::new(&mut g, subjects, message, Some(result), tail, end.target());
         for arm in arms {
             build.add_arm(arm)?;
         }
@@ -1986,15 +2074,7 @@ impl<'a> FunctionGen<'a> {
 
         let message = Constant::String(b"receive: no pattern matched".to_vec().into_boxed_slice());
         let message = g.b.constant(message);
-        let mut build = MatchBuild::new(
-            &mut g,
-            vec![msg],
-            message,
-            Some(result),
-            tail,
-            end.target(),
-            None,
-        );
+        let mut build = MatchBuild::new(&mut g, vec![msg], message, Some(result), tail, end.target());
         build.fail_target = Some(skip_label.target());
         build.before_arm = Some(builtins.mailbox_take);
         for arm in arms {
@@ -2075,6 +2155,11 @@ impl<'a> FunctionGen<'a> {
                     self.collect_pattern_refs(inner, out);
                 }
             }
+            Pattern::Type(typed) => {
+                if let Some(inner) = typed.pattern() {
+                    self.collect_pattern_refs(inner, out);
+                }
+            }
             Pattern::Or(or) => {
                 let mut shared: Option<Vec<BindingId>> = None;
                 for alt in or.alternatives() {
@@ -2093,7 +2178,6 @@ impl<'a> FunctionGen<'a> {
             | Pattern::Wildcard(_)
             | Pattern::Literal(_)
             | Pattern::Atom(_)
-            | Pattern::Type(_)
             | Pattern::BitString(_) => {}
         }
     }
@@ -2256,41 +2340,492 @@ impl<'a> FunctionGen<'a> {
         Ok(())
     }
 
+    fn defer_to_finally(&mut self, exit: DeferredExit, save_acc: bool) -> bool {
+        let Some(frame) = self.finalizers.last_mut() else {
+            return false;
+        };
+        if let DeferredExit::Break(idx) | DeferredExit::Continue(idx) = exit
+            && idx >= frame.loop_depth
+        {
+            return false;
+        }
+        let token = match frame.deferred.iter().position(|e| *e == exit) {
+            Some(pos) => pos + 2,
+            None => {
+                frame.deferred.push(exit);
+                frame.deferred.len() + 1
+            }
+        };
+        let (value_reg, token_reg, finally_entry) =
+            (frame.value_reg, frame.token_reg, frame.finally_entry);
+        if save_acc {
+            self.b.store(value_reg);
+        }
+        self.b.load_smi(token as i32);
+        self.b.store(token_reg);
+        self.b.jump(finally_entry);
+        true
+    }
+
+    fn emit_return_acc(&mut self) {
+        if !self.defer_to_finally(DeferredExit::Return, true) {
+            self.emit_return();
+        }
+    }
+
+    fn emit_nonlocal_return_acc(&mut self) {
+        let mut g = TempScope::new(self);
+        let val_reg = g.stage_acc();
+        g.b.load_smi(HANDLER_TAG_RETURN);
+        let tag_reg = g.stage_acc();
+        let unwind_handler = g.builtins.unwind_handler;
+        g.b.call_native_staged(unwind_handler, &[RtArg::Reg(tag_reg), RtArg::Reg(val_reg)]);
+    }
+
+    fn emit_loop_exit(&mut self, loop_idx: usize, is_break: bool) {
+        let exit = if is_break {
+            DeferredExit::Break(loop_idx)
+        } else {
+            DeferredExit::Continue(loop_idx)
+        };
+        if self.defer_to_finally(exit, is_break) {
+            return;
+        }
+        let ctx = self.loops[loop_idx];
+        if is_break {
+            self.b.store(ctx.result);
+            self.b.jump(ctx.break_label);
+        } else {
+            self.b.jump(ctx.continue_label);
+        }
+    }
+
+    fn emit_try_handler_frame(&mut self, expr: TryExpr<'a>) -> Result<(), CompileError> {
+        let arms: Vec<TryArm<'a>> = expr.handler_arms().collect();
+        let mut g = TempScope::new(self);
+        let cond = g.temp();
+        let param = g.b.param(0);
+        g.b.load(param);
+        g.b.store(cond);
+
+        let mut catch_temp_overrides = Vec::new();
+        for arm in &arms {
+            if !arm.is_signal() {
+                let arm_scope = g
+                    .resolved
+                    .scope_of(arm.syntax().id())
+                    .expect("try catch arm scope");
+                let bindings: Vec<BindingId> = g.resolved.scope(arm_scope).bindings.clone();
+                for binding in bindings {
+                    let temp = g.temp();
+                    g.binding_overrides.insert(binding, temp);
+                    catch_temp_overrides.push(binding);
+                }
+            }
+        }
+
+        let end = g.b.new_label();
+        let fail_message = g.b.constant(Constant::String(Box::new([])));
+        let completion = g.completion;
+        g.b.load_hole();
+        g.b.store(completion);
+        let mut matcher = MatchBuild::new(
+            &mut g,
+            vec![cond],
+            fail_message,
+            Some(completion),
+            false,
+            end.target(),
+        );
+        matcher.fail_target = Some(end.target());
+        let mut catch_idx = 0i32;
+        for arm in arms {
+            let Some(pattern) = arm.pattern() else {
+                return matcher
+                    .function
+                    .err_node(arm.syntax().id(), "try arm without a pattern");
+            };
+            let leaf = if arm.is_signal() {
+                MatchLeaf::TrySignal(arm)
+            } else {
+                let leaf = MatchLeaf::TryCatchLive(catch_idx);
+                catch_idx += 1;
+                leaf
+            };
+            matcher.add_plan(pattern, arm.guard(), leaf)?;
+        }
+        let root = matcher.build()?;
+        matcher.emit(root)?;
+        g.b.bind(end);
+        for binding in catch_temp_overrides {
+            g.binding_overrides.remove(&binding);
+        }
+        Ok(())
+    }
+
+    fn direct_signal_body(expr: TryExpr<'a>) -> Option<SignalExpr<'a>> {
+        let inner = if let Some(block) = expr.body_block() {
+            let mut stmts = block.statements();
+            let Stmt::Expr(stmt) = stmts.next()? else {
+                return None;
+            };
+            if stmts.next().is_some() {
+                return None;
+            }
+            stmt.expr()?
+        } else {
+            expr.body()?
+        };
+        match inner {
+            Expr::Signal(sig) => Some(sig),
+            _ => None,
+        }
+    }
+
     fn try_expr(&mut self, expr: TryExpr<'a>) -> Result<(), CompileError> {
-        let Some(body) = expr.body() else {
-            return self.err_node(expr.syntax().id(), "missing try body");
-        };
-        let Some(handler) = expr.catch() else {
-            return self.err_node(expr.syntax().id(), "missing catch body");
-        };
+        let handler_arms: Vec<TryArm<'a>> = expr.handler_arms().collect();
+        let restart_arms: Vec<RestartArm<'a>> = expr.restart_arms().collect();
+        let finally_body = expr.finally_body();
+
         let mut g = TempScope::new(self);
         let result = g.temp();
         g.b.load_undefined();
         g.b.store(result);
-        let (block, ()) = Self::with_try(&mut g, |g| g.inline_body(body, result, false))?;
-        let end = g.b.new_label();
-        if g.b.is_live() {
-            g.b.jump(&end);
+
+        let finally_state = finally_body.map(|finally_obj| {
+            let token_reg = g.temp();
+            let value_reg = g.temp();
+            let finally_entry = g.b.new_label();
+            let open = g.b.begin_finally();
+            g.try_depth += 1;
+            let loop_depth = g.loops.len();
+            g.finalizers.push(FinallyFrame {
+                finally_entry: finally_entry.target(),
+                token_reg,
+                value_reg,
+                loop_depth,
+                deferred: Vec::new(),
+            });
+            (finally_obj, token_reg, value_reg, finally_entry, open)
+        });
+
+        let unconditional_catch = expr.is_unconditional_catch().then(|| {
+            let open = g.b.begin_try();
+            g.try_depth += 1;
+            (handler_arms[0], open)
+        });
+        let handler_state = if unconditional_catch.is_none() && !handler_arms.is_empty() {
+            let has_signal = handler_arms.iter().any(|arm| arm.is_signal());
+            let catch_arms: Vec<TryArm<'a>> = handler_arms
+                .iter()
+                .copied()
+                .filter(|arm| !arm.is_signal())
+                .collect();
+            let tag_reg = (has_signal || catch_arms.len() > 1).then(|| g.temp());
+            let payload_reg = g.temp();
+            let handler_frame = g.plan.function_of_node[expr.syntax().id().0 as usize]
+                .expect("try handler frame");
+            let fn_idx = g.b.constant(Constant::Callable(FunctionId(handler_frame.0)));
+            let open = g.b.begin_signal(fn_idx, tag_reg);
+            g.try_depth += 1;
+            Some((has_signal, catch_arms, tag_reg, payload_reg, open))
+        } else {
+            None
+        };
+
+        let direct_signal = (!restart_arms.is_empty())
+            .then(|| Self::direct_signal_body(expr))
+            .flatten();
+        let restart_opens = if !restart_arms.is_empty() {
+            let mut meta_consts = Vec::with_capacity(restart_arms.len());
+            for arm in &restart_arms {
+                let Some(token) = arm.name().and_then(AtomLiteral::name) else {
+                    return g.err_node(arm.syntax().id(), "missing restart atom name");
+                };
+                let name = match token.kind() {
+                    SyntaxKind::String => decode_string(token.text()),
+                    _ => token.text().as_bytes().to_vec(),
+                }
+                .into_boxed_slice();
+                let (report_text, report_fn) = match arm.report() {
+                    Some(report) => match report.string_literal() {
+                        Some(tok) => (Some(decode_string(tok.text()).into_boxed_slice()), None),
+                        None if report.value().is_some() => (
+                            None,
+                            Some(FunctionId(
+                                g.plan.function_of_node[report.syntax().id().0 as usize]
+                                    .expect("restart report thunk")
+                                    .0,
+                            )),
+                        ),
+                        None => (None, None),
+                    },
+                    None => (None, None),
+                };
+                let test_fn = arm.guard().map(|guard| {
+                    FunctionId(
+                        g.plan.function_of_node[guard.syntax().id().0 as usize]
+                            .expect("restart guard thunk")
+                            .0,
+                    )
+                });
+                let constant = if report_text.is_none() && report_fn.is_none() && test_fn.is_none() {
+                    Constant::Atom(name)
+                } else {
+                    Constant::RestartMeta(RestartMeta {
+                        name,
+                        report_text,
+                        report_fn,
+                        test_fn,
+                    })
+                };
+                meta_consts.push(g.b.constant(constant));
+            }
+
+            let cond_reg = if let Some(sig) = direct_signal {
+                let Some(value) = sig.value() else {
+                    return g.err_node(sig.syntax().id(), "missing signal value");
+                };
+                g.expr(value)?;
+                Some(g.stage_acc())
+            } else {
+                None
+            };
+
+            let mut opens: Vec<_> = meta_consts
+                .into_iter()
+                .rev()
+                .map(|c| g.b.begin_restart(c, cond_reg))
+                .collect();
+            opens.reverse();
+            g.try_depth += 1;
+            Some((opens, cond_reg))
+        } else {
+            None
+        };
+
+        if let Some((_, Some(cond_reg))) = &restart_opens {
+            if g.b.is_live() {
+                g.b.load(*cond_reg);
+                g.b.signal();
+                g.b.store(result);
+            }
+        } else if let Some(block) = expr.body_block() {
+            g.inline_body(block, result, false)?;
+        } else if let Some(body_expr) = expr.body() {
+            g.expr(body_expr)?;
+            if g.b.is_live() {
+                g.b.store(result);
+            }
+        } else {
+            return g.err_node(expr.syntax().id(), "missing try body");
         }
-        g.b.handler_entry(block);
-        if let Some(name) = expr.catch_name()
-            && let Ok(binding) = g.binding(name)
-        {
-            g.store_binding(binding)?;
+
+        if let Some((opens, _)) = restart_opens {
+            g.try_depth -= 1;
+            let ended: Vec<_> = opens.into_iter().map(|open| g.b.end_try(open)).collect();
+            let after_restarts = g.b.new_label();
+            if g.b.is_live() {
+                g.b.jump(&after_restarts);
+            }
+            let args_reg = g.temp();
+            for (arm, end_handle) in restart_arms.into_iter().zip(ended) {
+                g.b.handler_entry(end_handle);
+                g.b.store(args_reg);
+                if let Some(params) = arm.params() {
+                    let mut index = 0usize;
+                    for param in params.params() {
+                        if let Ok(binding) = g.binding(param) {
+                            g.b.load_smi(index as i32);
+                            let feedback = g.b.new_feedback();
+                            g.b.load_indexed(args_reg, feedback);
+                            g.store_binding(binding)?;
+                        }
+                        index += 1;
+                    }
+                    if let Some(rest) = params.rest()
+                        && let Ok(binding) = g.binding(rest)
+                    {
+                        g.b.array_slice(args_reg, index as u32);
+                        g.store_binding(binding)?;
+                    }
+                }
+                if let Some(body) = arm.body() {
+                    g.emit_branch_body(body, result, false, false)?;
+                }
+                if g.b.is_live() {
+                    g.b.jump(&after_restarts);
+                }
+            }
+            g.b.bind(after_restarts);
         }
-        g.inline_body(handler, result, false)?;
-        g.b.bind(end);
+
+        if let Some((arm, open)) = unconditional_catch {
+            g.try_depth -= 1;
+            let ended = g.b.end_try(open);
+            let after = g.b.new_label();
+            if g.b.is_live() {
+                g.b.jump(&after);
+            }
+            g.b.handler_entry(ended);
+            if let Some(Pattern::Name(name)) = arm.pattern()
+                && let Some(token) = name.name()
+                && let Ok(binding) = g.binding(token)
+            {
+                g.store_binding(binding)?;
+            }
+            if let Some(body) = arm.body() {
+                g.emit_branch_body(body, result, false, false)?;
+            }
+            g.b.bind(after);
+        } else if let Some((has_signal, catch_arms, tag_reg, payload_reg, open)) = handler_state {
+            g.try_depth -= 1;
+            let ended = g.b.end_try(open);
+            let after_handlers = g.b.new_label();
+            if g.b.is_live() {
+                g.b.jump(&after_handlers);
+            }
+            g.b.handler_entry(ended);
+            g.b.store(payload_reg);
+            let nonlocal_return_label = has_signal.then(|| g.b.new_label());
+            let abort_value_label = has_signal.then(|| g.b.new_label());
+            let arm_labels: Vec<Label> = (0..catch_arms.len())
+                .map(|_| g.b.new_label())
+                .collect();
+            if let Some(tag_reg) = tag_reg {
+                let min = if has_signal {
+                    HANDLER_TAG_RETURN as i64
+                } else {
+                    0
+                };
+                let mut cases = Vec::new();
+                if let Some(ref lbl) = nonlocal_return_label {
+                    cases.push((HANDLER_TAG_RETURN as i64, lbl.target()));
+                }
+                if let Some(ref lbl) = abort_value_label {
+                    cases.push((HANDLER_TAG_ABORT as i64, lbl.target()));
+                }
+                for (index, lbl) in arm_labels.iter().enumerate() {
+                    cases.push((index as i64, lbl.target()));
+                }
+                let default = abort_value_label
+                    .as_ref()
+                    .map_or_else(|| after_handlers.target(), Label::target);
+                if let Err(err) = g.b.switch_int(tag_reg, min, &cases, default) {
+                    return g.err_node(expr.syntax().id(), err.to_string());
+                }
+            }
+            if let Some(lbl) = nonlocal_return_label {
+                g.b.bind(lbl);
+                g.b.load(payload_reg);
+                if matches!(g.frame.kind, FrameKind::TryHandler(_)) {
+                    g.emit_nonlocal_return_acc();
+                    if g.b.is_live() {
+                        g.b.jump(&after_handlers);
+                    }
+                } else {
+                    g.emit_return_acc();
+                }
+            }
+            if let Some(lbl) = abort_value_label {
+                g.b.bind(lbl);
+                g.b.load(payload_reg);
+                g.b.store(result);
+                g.b.jump(&after_handlers);
+            }
+            for (arm, lbl) in catch_arms.into_iter().zip(arm_labels) {
+                g.b.bind(lbl);
+                if let Some(pattern) = arm.pattern() {
+                    g.bind_pattern_with(
+                        pattern,
+                        payload_reg,
+                        false,
+                        false,
+                        b"catch bind mismatch",
+                    )?;
+                }
+                if let Some(body) = arm.body() {
+                    g.emit_branch_body(body, result, false, false)?;
+                }
+                if g.b.is_live() {
+                    g.b.jump(&after_handlers);
+                }
+            }
+            g.b.bind(after_handlers);
+        }
+
+        if let Some((finally_obj, token_reg, value_reg, finally_entry, open)) = finally_state {
+            let frame = g.finalizers.pop().expect("balanced finally frame");
+            g.try_depth -= 1;
+            let ended = g.b.end_try(open);
+            let after_finally = g.b.new_label();
+            if g.b.is_live() {
+                g.b.load_smi(0);
+                g.b.store(token_reg);
+                g.b.jump(&finally_entry);
+            }
+            g.b.handler_entry(ended);
+            g.b.store(value_reg);
+            g.b.load_smi(1);
+            g.b.store(token_reg);
+            g.b.bind(finally_entry);
+            let sink = g.temp();
+            g.inline_body(finally_obj, sink, false)?;
+            if g.b.is_live() {
+                if frame.deferred.is_empty() {
+                    g.b.load(token_reg);
+                    g.b.jump_if_falsy(&after_finally);
+                    g.b.load(value_reg);
+                    g.b.resume_unwind();
+                } else {
+                    let resume_lbl = g.b.new_label();
+                    let deferred_lbls: Vec<Label> = (0..frame.deferred.len())
+                        .map(|_| g.b.new_label())
+                        .collect();
+                    let mut cases = Vec::with_capacity(frame.deferred.len() + 1);
+                    cases.push((1i64, resume_lbl.target()));
+                    for (index, lbl) in deferred_lbls.iter().enumerate() {
+                        cases.push(((index + 2) as i64, lbl.target()));
+                    }
+                    if let Err(err) = g
+                        .b
+                        .switch_int(token_reg, 1, &cases, after_finally.target())
+                    {
+                        return g.err_node(expr.syntax().id(), err.to_string());
+                    }
+                    g.b.bind(resume_lbl);
+                    g.b.load(value_reg);
+                    g.b.resume_unwind();
+                    for (exit, lbl) in frame.deferred.into_iter().zip(deferred_lbls) {
+                        g.b.bind(lbl);
+                        match exit {
+                            DeferredExit::Return => {
+                                g.b.load(value_reg);
+                                g.emit_return_acc();
+                            }
+                            DeferredExit::Break(idx) => {
+                                g.b.load(value_reg);
+                                g.emit_loop_exit(idx, true);
+                            }
+                            DeferredExit::Continue(idx) => g.emit_loop_exit(idx, false),
+                        }
+                    }
+                }
+            }
+            g.b.bind(after_finally);
+        }
+
         g.b.load(result);
         Ok(())
     }
 
-    fn throw_expr(&mut self, expr: ThrowExpr<'a>) -> Result<(), CompileError> {
+    fn signal_expr(&mut self, expr: SignalExpr<'a>) -> Result<(), CompileError> {
         let Some(value) = expr.value() else {
-            return self.err_node(expr.syntax().id(), "missing throw value");
+            return self.err_node(expr.syntax().id(), "missing signal value");
         };
         self.expr(value)?;
         if self.b.is_live() {
-            self.b.throw();
+            self.b.signal();
         }
         Ok(())
     }
@@ -2304,7 +2839,6 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
         result: Option<Reg>,
         tail: bool,
         end: JumpTarget,
-        bind_done: Option<JumpTarget>,
     ) -> Self {
         let mut function = TempScope::new(function);
         let hole = function.temp();
@@ -2331,7 +2865,6 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
             use_selection: false,
             ignore_unbound: false,
             end,
-            bind_done,
             occurrences,
             occurrence_ids,
             occurrence_regs: subjects,
@@ -2342,6 +2875,8 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
             bit_args: Vec::new(),
             values: Vec::new(),
             value_ids: HashMap::new(),
+            user_types: Vec::new(),
+            user_type_ids: HashMap::new(),
             nodes: Vec::new(),
             switches: Vec::new(),
             atom_switches: Vec::new(),
@@ -2352,37 +2887,32 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
         }
     }
 
-    fn add_arm(&mut self, arm: MatchArm<'a>) -> Result<(), CompileError> {
-        let Some(pattern) = arm.pattern() else {
-            return self
-                .function
-                .err_node(arm.syntax().id(), "match arm without a pattern");
-        };
+    fn add_plan(
+        &mut self,
+        pattern: Pattern<'a>,
+        guard: Option<Expr<'a>>,
+        leaf: MatchLeaf<'a>,
+    ) -> Result<(), CompileError> {
         let plan = MatchPlan {
             demands: Vec::new(),
             bindings: Vec::new(),
             bit_bindings: Vec::new(),
             rests: Vec::new(),
-            guard: arm.guard(),
-            arm: Some(arm),
+            guard,
+            leaf,
             group: 0,
         };
         self.add_plans(pattern, plan)?;
         Ok(())
     }
 
-    fn add_bind(&mut self, pattern: Pattern<'a>) -> Result<(), CompileError> {
-        let plan = MatchPlan {
-            demands: Vec::new(),
-            bindings: Vec::new(),
-            bit_bindings: Vec::new(),
-            rests: Vec::new(),
-            guard: None,
-            arm: None,
-            group: 0,
+    fn add_arm(&mut self, arm: MatchArm<'a>) -> Result<(), CompileError> {
+        let Some(pattern) = arm.pattern() else {
+            return self
+                .function
+                .err_node(arm.syntax().id(), "match arm without a pattern");
         };
-        self.add_plans(pattern, plan)?;
-        Ok(())
+        self.add_plan(pattern, arm.guard(), MatchLeaf::Match(arm))
     }
 
     fn add_plans(&mut self, pattern: Pattern<'a>, plan: MatchPlan<'a>) -> Result<(), CompileError> {
@@ -2509,18 +3039,13 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
                 Ok(plans)
             }
             Pattern::Type(typed) => {
-                let test =
-                    self.intern_test(occurrence, MatchTestKind::UserType(typed.syntax().id()));
+                let type_id = self.intern_user_type(typed)?;
+                let test = self.intern_test(occurrence, MatchTestKind::UserType(type_id));
                 for plan in &mut plans {
                     Self::push_demand(plan, test);
                 }
-                if let Some(token) = typed.binding()
-                    && token.text() != "_"
-                    && let Some(binding) = self.pattern_binding(token)?
-                {
-                    for plan in &mut plans {
-                        plan.bindings.push((binding, occurrence));
-                    }
+                if let Some(inner) = typed.pattern() {
+                    plans = self.lower_pattern(inner, occurrence, plans)?;
                 }
                 Ok(plans)
             }
@@ -2929,6 +3454,24 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
         }
     }
 
+    fn intern_user_type(&mut self, typed: PatternType<'a>) -> Result<u32, CompileError> {
+        let node = typed.syntax().id();
+        let Some(token) = typed.type_name() else {
+            return self
+                .function
+                .err_node(node, "type pattern needs a type name");
+        };
+        let name = self.function.b.name(token.text().as_bytes());
+        let key = (self.function.resolved.resolution(node), name);
+        if let Some(&id) = self.user_type_ids.get(&key) {
+            return Ok(id);
+        }
+        let id = self.user_types.len() as u32;
+        self.user_types.push(node);
+        self.user_type_ids.insert(key, id);
+        Ok(id)
+    }
+
     fn intern_value(&mut self, node: NodeId) -> Result<u32, CompileError> {
         let syntax = SyntaxNode::new(self.function.tree, node);
         let Some(value) = PatternValue::cast(syntax) else {
@@ -3014,22 +3557,37 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
         }
         let plan = state.remaining[0];
         if self.plan_complete(state, plan) {
-            let node = if let Some(expr) = self.plans[plan].guard {
-                let pass = self.new_node(MatchNode::Leaf { plan, bound: true });
-                let group = self.plans[plan].group;
-                let mut fallback = state.clone();
-                fallback
+            let group = self.plans[plan].group;
+            let is_signal = matches!(self.plans[plan].leaf, MatchLeaf::TrySignal(_));
+            let guard = self.plans[plan].guard;
+            let fallback = if is_signal || guard.is_some() {
+                let mut next_state = state.clone();
+                next_state
                     .remaining
                     .retain(|&remaining| self.plans[remaining].group != group);
-                let fail = self.compile_state(&fallback)?;
+                Some(self.compile_state(&next_state)?)
+            } else {
+                None
+            };
+            let next = is_signal.then(|| fallback.unwrap());
+            let node = if let Some(expr) = guard {
+                let pass = self.new_node(MatchNode::Leaf {
+                    plan,
+                    bound: true,
+                    next,
+                });
                 self.new_node(MatchNode::Guard {
                     plan,
                     expr,
                     pass,
-                    fail,
+                    fail: fallback.unwrap(),
                 })
             } else {
-                self.new_node(MatchNode::Leaf { plan, bound: false })
+                self.new_node(MatchNode::Leaf {
+                    plan,
+                    bound: false,
+                    next,
+                })
             };
             self.memo.insert(state.clone(), node);
             return Ok(node);
@@ -3239,7 +3797,13 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
                     self.function.b.jump(target);
                 } else {
                     self.function.b.load_constant(self.fail_message);
-                    self.function.b.throw();
+                    self.function.b.signal();
+                    if self.function.b.is_live() {
+                        if let Some(result) = self.result {
+                            self.function.b.store(result);
+                        }
+                        self.function.b.jump(self.end);
+                    }
                 }
             }
             MatchNode::Test { test, yes, no } => {
@@ -3313,8 +3877,11 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
                 self.emit_node(pass)?;
                 self.emit_node(fail)?;
             }
-            MatchNode::Leaf { plan, bound } => {
-                self.emit_leaf(plan, bound)?;
+            MatchNode::Leaf { plan, bound, next } => {
+                self.emit_leaf(plan, bound, next)?;
+                if let Some(next_node) = next {
+                    self.emit_node(next_node)?;
+                }
             }
         }
         Ok(())
@@ -3451,7 +4018,8 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
                 g.b.jump_if_nullish(no);
                 g.b.store(self.capture_regs[test_id]);
             }
-            MatchTestKind::UserType(node) => {
+            MatchTestKind::UserType(id) => {
+                let node = self.user_types[id as usize];
                 g.load_resolution(node)?;
                 let ty = g.stage_acc();
                 let feedback = g.b.new_feedback();
@@ -3515,29 +4083,62 @@ impl<'a, 'f> MatchBuild<'a, 'f> {
         Ok(())
     }
 
-    fn emit_leaf(&mut self, plan: usize, bound: bool) -> Result<(), CompileError> {
+    fn emit_leaf(
+        &mut self,
+        plan: usize,
+        bound: bool,
+        next: Option<u32>,
+    ) -> Result<(), CompileError> {
         if !bound {
             self.emit_bindings(plan)?;
         }
-        let arm = self.plans[plan].arm;
-        if let Some(arm) = arm {
-            if let Some(native) = self.before_arm {
-                self.function.b.call_native_staged(native, &[]);
+        match self.plans[plan].leaf {
+            MatchLeaf::Match(arm) => {
+                if let Some(native) = self.before_arm {
+                    self.function.b.call_native_staged(native, &[]);
+                }
+                let Some(result) = self.result else {
+                    return self
+                        .function
+                        .err_node(arm.syntax().id(), "missing match result register");
+                };
+                if let Some(body) = arm.body() {
+                    self.function
+                        .emit_branch_body(body, result, self.tail, false)?;
+                }
+                if self.function.b.is_live() {
+                    self.function.b.jump(self.end);
+                }
             }
-            let Some(result) = self.result else {
-                return self
-                    .function
-                    .err_node(arm.syntax().id(), "missing match result register");
-            };
-            if let Some(body) = arm.body() {
-                self.function
-                    .emit_branch_body(body, result, self.tail, false)?;
+            MatchLeaf::TrySignal(arm) => {
+                // Keep `completion` at `the_hole` so falling off the arm declines.
+                let target = next.map_or(self.end, |node| self.label_for(node));
+                let mut g = self.function.temp_scope();
+                let sink = g.temp();
+                if let Some(body) = arm.body() {
+                    g.emit_branch_body(body, sink, false, false)?;
+                }
+                if g.b.is_live() {
+                    g.b.jump(target);
+                }
             }
-            if self.function.b.is_live() {
-                self.function.b.jump(self.end);
+            MatchLeaf::TryCatchLive(catch_index) => {
+                let subject = self.occurrence_regs[0];
+                let unwind_handler = self.function.builtins.unwind_handler;
+                let mut g = self.function.temp_scope();
+                g.b.load_smi(catch_index);
+                let idx_reg = g.stage_acc();
+                g.b.call_native_staged(
+                    unwind_handler,
+                    &[RtArg::Reg(idx_reg), RtArg::Reg(subject)],
+                );
+                if g.b.is_live() {
+                    g.b.jump(self.end);
+                }
             }
-        } else if let Some(done) = self.bind_done {
-            self.function.b.jump(done);
+            MatchLeaf::Jump(target) => {
+                self.function.b.jump(target);
+            }
         }
         Ok(())
     }

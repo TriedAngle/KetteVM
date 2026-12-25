@@ -3,12 +3,13 @@ use crate::JitEntry;
 #[cfg(debug_assertions)]
 use crate::stack::StackStamp;
 use crate::{
-    Args, CallInfo, Code, Dynamic, Errors, FeedbackVector, FixedArray, Handle, HeapRef, HostCtx,
-    LanguageMode, NativeIndex, RawValue, Realm, Result, RuntimeId, STRONG_PTR, ThreadState, Thrown,
-    VM, Value, VmError, Word, api::ErasedRuntimeState, heap::Heap, heap::Register,
+    Args, CallInfo, Code, Conditions, Dynamic, Errors, FeedbackVector, FixedArray, Handle,
+    HandlerTable, HeapRef, HostCtx, LanguageMode, NativeIndex, RawValue, Realm, Result, RuntimeId,
+    STRONG_PTR, Smi, ThreadState, Thrown, VM, Value, VmError, Word, api::ErasedRuntimeState,
+    conditions::SavedUnwind, conditions::UnwindMode, heap::Heap, heap::Register,
     stack::FrameHeader, stack::FrameMeta, stack::HEADER_SLOTS, stack::Stack,
 };
-use bytecode::Opcode;
+use bytecode::{HandlerKind, Opcode};
 use core::cell::Cell;
 #[cfg(feature = "jit")]
 use core::ptr::NonNull;
@@ -217,8 +218,7 @@ fn frame_runtime_id(state: &ThreadState, heap: &Heap, base: usize) -> RuntimeId 
 #[cfg(feature = "jit")]
 #[inline(always)]
 fn frame_jit_entry(state: &ThreadState, heap: &Heap, base: usize) -> Option<NonNull<JitEntry>> {
-    let header = state.stack().frame_header(base);
-    header.callable(heap).callable_info(heap)?.jit_entry()
+    state.stack().frame_header(base).info(heap).jit_entry()
 }
 
 pub struct Ctx<'s> {
@@ -424,11 +424,7 @@ impl<'s> Ctx<'s> {
             "language mode read without an active frame"
         );
         let header = self.state.stack().frame_header(self.state.frame_base());
-        let callable = header.callable(self.heap());
-        let info = callable
-            .callable_info(self.heap())
-            .expect("a bytecode frame's callable must have callable info");
-        info.mode()
+        header.info(self.heap()).mode()
     }
 
     #[inline(always)]
@@ -576,35 +572,154 @@ pub enum Unwind<'h> {
 }
 
 impl<'h> Unwind<'h> {
+    fn frame_handlers<'a>(ctx: &'a Ctx<'_>, base: usize) -> Option<HeapRef<'a, HandlerTable>> {
+        let heap = ctx.heap();
+        ctx.stack().frame_header(base).info(heap).handlers.get(heap)
+    }
+
     #[cold]
     #[inline(never)]
-    pub fn from_fault(ctx: &'h Ctx<'_>, fault_pc: usize) -> Self {
-        let heap = ctx.heap();
+    pub fn from_fault(ctx: &'h mut Ctx<'_>, fault_pc: usize) -> Self {
+        let should_signal = ctx.state().termination().is_none() && {
+            let cond = ctx.state().conditions();
+            cond.unwind_mode == UnwindMode::Exception
+                && !cond.exception_signaled
+                && Conditions::has_signal_handler(
+                    ctx.heap(),
+                    ctx.state(),
+                    ctx.frame_base(),
+                    fault_pc,
+                )
+        };
+        if should_signal {
+            let vm = ctx.vm();
+            let state = ctx.state();
+            let start_base = ctx.frame_base();
+            state.set_host_pc(fault_pc);
+            state.handle_scope(|scope| {
+                let heap = ctx.heap_mut();
+                if let Some(ex) = state.take_pending_exception_value(heap) {
+                    let ex = scope.handle(ex);
+                    if Conditions::dispatch_handlers(vm, heap, state, ex, start_base, fault_pc)
+                        .is_ok()
+                    {
+                        state.set_unwind_target(UnwindMode::Exception, ex.get(heap));
+                    }
+                }
+            });
+            ctx.reload_code();
+        }
+
         let mut pc = fault_pc;
         loop {
             let base = ctx.frame_base();
-            let handled = if ctx.state().termination().is_some() {
-                None
-            } else {
-                ctx.stack()
-                    .frame_header(base)
-                    .callable(heap)
-                    .callable_info(heap)
-                    .and_then(|info| info.handlers.get(heap))
-                    .and_then(|handlers| handlers.lookup(pc))
-            };
-            if let Some(handler_pc) = handled {
-                let ex = ctx
-                    .state()
-                    .take_pending_exception_value(heap)
-                    .expect("pending exception must be set while unwinding");
-                return Unwind::Caught { pc: handler_pc, ex };
+            let (mode, signaled) = ctx.state().with_conditions(|c| {
+                c.truncate_saved_unwinds(base, false);
+                (c.unwind_mode, c.exception_signaled)
+            });
+
+            if ctx.state().termination().is_none() {
+                match mode {
+                    UnwindMode::Exception => {
+                        if let Some((handler_pc, kind)) =
+                            Self::frame_handlers(ctx, base).and_then(|h| h.lookup(pc))
+                        {
+                            let ex = ctx
+                                .state()
+                                .take_pending_exception_value(ctx.heap())
+                                .expect("pending exception must be set while unwinding");
+                            ctx.state().with_conditions(|c| {
+                                if kind == HandlerKind::Finally {
+                                    c.push_saved_unwind(SavedUnwind {
+                                        frame_base: base,
+                                        handler_pc,
+                                        mode: UnwindMode::Exception,
+                                        signaled,
+                                    });
+                                } else {
+                                    c.clear_unwind_mode();
+                                }
+                            });
+                            return Unwind::Caught { pc: handler_pc, ex };
+                        }
+                    }
+                    UnwindMode::Targeted { .. } | UnwindMode::Resume { .. } => {
+                        let exclude = match mode {
+                            UnwindMode::Targeted {
+                                target_base,
+                                target_pc,
+                                ..
+                            } if base == target_base => Some(target_pc),
+                            _ => None,
+                        };
+                        if let Some(finally_pc) = Self::frame_handlers(ctx, base)
+                            .and_then(|h| h.lookup_finally(pc, exclude))
+                        {
+                            let payload = ctx
+                                .state()
+                                .take_pending_exception_value(ctx.heap())
+                                .expect("unwind payload must be set");
+                            ctx.state().with_conditions(|c| {
+                                c.push_saved_unwind(SavedUnwind {
+                                    frame_base: base,
+                                    handler_pc: finally_pc,
+                                    mode,
+                                    signaled: true,
+                                });
+                            });
+                            return Unwind::Caught {
+                                pc: finally_pc,
+                                ex: payload,
+                            };
+                        }
+                        if let UnwindMode::Targeted {
+                            target_base,
+                            target_pc,
+                            tag_reg,
+                            tag,
+                        } = mode
+                            && base == target_base
+                        {
+                            let payload = ctx
+                                .state()
+                                .take_pending_exception_value(ctx.heap())
+                                .expect("targeted unwind payload must be set");
+                            ctx.state().with_conditions(|c| c.clear_unwind_mode());
+                            if let Some(reg) = tag_reg {
+                                ctx.stack()
+                                    .set_reg(base, reg, Smi::new(tag as i64).into_value());
+                            }
+                            return Unwind::Caught {
+                                pc: target_pc,
+                                ex: payload,
+                            };
+                        }
+                    }
+                }
             }
+
             if base == ctx.base_anchor() {
+                ctx.state()
+                    .with_conditions(|c| c.truncate_saved_unwinds(base, true));
                 return Unwind::Escaped;
             }
+            if ctx.stack().frame_header(base).is_signal() {
+                let sig = ctx.state().with_conditions(|c| c.active_signals.pop());
+                if let UnwindMode::Resume { depth } = mode
+                    && sig.is_some_and(|s| s.depth == depth)
+                {
+                    let val = ctx
+                        .state()
+                        .take_pending_exception_value(ctx.heap())
+                        .unwrap_or_else(|| ctx.heap().known().null.get(ctx.heap()).erase());
+                    ctx.state().with_conditions(|c| c.clear_unwind_mode());
+                    let (caller, crossed) = ctx.stack().pop_frame(base);
+                    ctx.switch_frame_return(caller.base, crossed);
+                    return Unwind::Caught { pc: caller.pc, ex: val };
+                }
+            }
             let (caller, _crossed) = ctx.stack().pop_frame(base);
-            ctx.set_frame_base(caller.base);
+            ctx.switch_frame(caller.base);
             pc = caller.handler_pc();
         }
     }

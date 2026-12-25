@@ -22,9 +22,9 @@ let readFileText = |path| {
         text = with(File.open(path, "rb"), |file| {
             file.readText()
         })
-    } catch (e) {
+    } catch { e => {
         text = null
-    }
+    } }
     text
 }
 
@@ -308,13 +308,13 @@ let BufferTraits = {
     saveChecked: |path, force| {
         let target = if path == null { self.path } else { path }
         if target == null {
-            throw "buffer has no file path"
+            signal "buffer has no file path"
         }
         if self.rope.embeds > 0 {
-            throw "saving embeds is not implemented"
+            signal "saving embeds is not implemented"
         }
         if !force and target == self.path and self.diskChanged {
-            throw "file changed on disk"
+            signal "file changed on disk"
         }
         let text = self.rope.text()
         with(File.open(target, "wb"), |file| {

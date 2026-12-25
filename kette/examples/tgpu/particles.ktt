@@ -22,7 +22,7 @@ let window = glfw.Window.new("tgpu particles (Kette)", 800, 600, {
 
 let { width: start_width, height: start_height, ... } = window.framebufferSize()
 if start_width <= 0 or start_height <= 0 {
-    throw "window has no framebuffer"
+    signal "window has no framebuffer"
 }
 
 let gpu = tgpu.GPU.new()
@@ -36,11 +36,8 @@ window.onCursorFramebuffer(|x, y| {
 })
 
 window.onKey(|key, scanCode, action, mods| {
-    match [action, key] {
-        [:press, :escape] => {
-            window.setShouldClose(true)
-        }
-        _ => {}
+    if action == :press and key == :escape {
+        window.setShouldClose(true)
     }
 })
 

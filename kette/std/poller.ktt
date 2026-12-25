@@ -110,7 +110,7 @@ let PollerTraits = {
         self.openLock.lock()
         if self.closed.load() != 0 or self.failed.load() != 0 {
             self.openLock.unlock()
-            throw "poller is closed"
+            signal "poller is closed"
         }
         let id = 0
         if self.free.length > 0 {
@@ -155,7 +155,7 @@ let PollerTraits = {
             self.openLock.lock()
             self.free.push(id)
             self.openLock.unlock()
-            throw "poller: cannot register fd " + fd
+            signal "poller: cannot register fd " + fd
         }
         native.wake(self.fd, self.wakeFd)
         waiter
@@ -196,10 +196,10 @@ let PollerTraits = {
         let events = null
         try {
             events = native.wait(self.fd, self.wakeFd, timeout)
-        } catch (error) {
+        } catch { error => {
             self.fail(error)
             return 0
-        }
+        } }
         let index = 0
         while index < events.length {
             let id = events[index]

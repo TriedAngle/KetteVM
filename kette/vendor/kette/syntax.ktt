@@ -16,15 +16,17 @@ let KINDS = [
     :LtLtLt, :GtGtGt, :AmpAmpAmp, :PipePipePipe, :Caret, :CaretCaretCaret,
     :TildeTildeTilde, :LtGt, :PipeGt,
     :Let, :If, :Else, :While, :For, :In, :SelfKw, :Null, :True,
-    :False, :Return, :Break, :Continue, :As, :SelfContext, :Try, :Catch, :Throw,
+    :False, :Return, :Break, :Continue, :As, :SelfContext, :Try, :Catch,
     :LetStar, :Ellipsis, :PlusEq, :MinusEq, :StarEq, :SlashEq, :PercentEq,
     :AndEq, :OrEq, :LtLtEq, :GtGtEq, :LtLtLtEq, :GtGtGtEq,
     :AmpAmpAmpEq, :PipePipePipeEq, :CaretCaretCaretEq,
     :FatArrow, :Match, :Use, :Script, :Body,
     :ExprStmt, :LetStmt, :UseStmt, :Object, :Slot, :ParamList, :ArgList,
     :Array, :PatternName, :PatternArray, :Get, :Index, :Send, :Call,
-    :AssignExpr, :Unary, :Binary, :ReturnStmt, :BreakStmt, :ContinueStmt, :ThrowExpr,
-    :TryExpr, :IfExpr, :WhileExpr, :ForExpr, :Paren, :Atom, :ErrorNode, :PatternAlias,
+    :AssignExpr, :Unary, :Binary, :ReturnStmt, :BreakStmt, :ContinueStmt, :SignalExpr,
+    :TryExpr, :TryHandlerClause, :TrySignalArm, :TryCatchArm, :TryRestartClause,
+    :RestartArm, :RestartReport, :RestartGuard, :TryFinallyClause,
+    :IfExpr, :WhileExpr, :ForExpr, :Paren, :Atom, :ErrorNode, :PatternAlias,
     :MatchExpr, :MatchArm, :ReceiveExpr, :ReceiveAfter, :PatternLiteral, :PatternWildcard,
     :PatternObject, :PatternField, :PatternType, :PatternOr, :PatternValue,
     :PatternAtom, :AtomLiteral,
@@ -32,7 +34,7 @@ let KINDS = [
 ]
 
 if raw.kindCount() != KINDS.length {
-    throw "kette: syntax kind table is out of date"
+    signal "kette: syntax kind table is out of date"
 }
 
 let isTrivia = match |kind| {
@@ -43,7 +45,7 @@ let isTrivia = match |kind| {
 let isKeyword = match |kind| {
     :Let | :If | :Else | :While | :For | :In | :SelfKw | :Null
     | :True | :False | :Return | :Break | :Continue | :As | :SelfContext
-    | :Try | :Catch | :Throw | :LetStar | :Match | :Use => true
+    | :Try | :Catch | :LetStar | :Match | :Use => true
     _ => false
 }
 
@@ -249,7 +251,7 @@ let Resolved = {
 let resolve = |tree| {
     let ptr = raw.resolve(tree.ptr)
     if ffi.isNull(ptr) {
-        throw "kette: cannot resolve source"
+        signal "kette: cannot resolve source"
     }
     let resolved = Resolved.clone()
     resolved.ptr = ptr
@@ -269,7 +271,7 @@ let childId = |child| {
 let parse = |source| {
     let ptr = raw.parse(source)
     if ffi.isNull(ptr) {
-        throw "kette: cannot parse source"
+        signal "kette: cannot parse source"
     }
     let tree = Tree.clone()
     tree.ptr = ptr
@@ -279,7 +281,7 @@ let parse = |source| {
 let parseFile = |path| {
     let ptr = raw.parseFile(path)
     if ffi.isNull(ptr) {
-        throw "kette: cannot read or parse " + path
+        signal "kette: cannot read or parse " + path
     }
     let tree = Tree.clone()
     tree.ptr = ptr

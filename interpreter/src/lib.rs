@@ -9,12 +9,12 @@ use bytecode::{Opcode, TestTypeKind};
 use core::hint::black_box;
 use std::marker::PhantomData;
 use vm_core::{
-    Acc, CallTarget, CallableInfoObject, Callee, Compare, ContextInit, ContextObject, Convert, Ctx,
-    Dynamic, ErasedRuntimeState, Errors, FeedbackVector, FixedArray, FrameMeta, GetRequest,
-    GlobalLexicalProbe, Handle, HandleSlice, Heap, HeapRef, InlineCache, LanguageMode, LoadProbe,
-    NativeIndex, Object, Ops, Regs, Result, ScopeInfo, ScriptContextTable, Site, Smi, StoreKind,
-    StoreOp, StoreProbe, StringRef, Termination, ThreadState, Thrown, VM, Value, VmError, bail,
-    bootstrap::WellKnown,
+    Acc, CallTarget, CallableInfoObject, Callee, Compare, Conditions, ContextInit, ContextObject,
+    Convert, Ctx, Dynamic, ErasedRuntimeState, Errors, FeedbackVector, FixedArray, FrameMeta,
+    GetRequest, GlobalLexicalProbe, Handle, HandleSlice, Heap, HeapRef, InlineCache, LanguageMode,
+    LoadProbe, NativeIndex, Object, Ops, Regs, Result, ScopeInfo, ScriptContextTable, SignalAction,
+    Site, Smi, StoreKind, StoreOp, StoreProbe, StringRef, Termination, ThreadState, Thrown, VM,
+    Value, VmError, bail, bootstrap::WellKnown,
 };
 
 /// Single authoritative opcode-to-handler list shared by all three backends.
@@ -113,6 +113,8 @@ macro_rules! opcode_table {
             StoreGlobal => op_store_global,
             CreateClosure => op_create_closure,
             Throw => op_throw,
+            regs Signal => op_signal,
+            ResumeUnwind => op_resume_unwind,
             AddParent => op_add_parent,
             DefineNamedOwnProperty => op_define_named_own_property,
             DefineKeyedOwnProperty => op_define_keyed_own_property,
@@ -279,6 +281,7 @@ where
     }
     let stack = state.stack();
     let saved_top = stack.top();
+    let saved_host_pc = state.host_pc();
     let was_active = state.is_frame_active();
     let outer = was_active.then(|| state.frame_base());
 
@@ -293,6 +296,7 @@ where
         }
         let threw = acc.is_exception();
         stack.set_top(saved_top);
+        state.set_host_pc(saved_host_pc);
         if let Some(outer) = outer {
             state.set_frame_base(outer);
         } else {
@@ -360,11 +364,20 @@ where
                 code
             });
             let needs_bind_this = new_target.is_none() && info.needs_bind_this();
+            let caller_meta = if state.is_frame_active() {
+                FrameMeta {
+                    base: state.frame_base(),
+                    pc: state.host_pc(),
+                    instr_size: 0,
+                }
+            } else {
+                FrameMeta::ROOT
+            };
             let Some(frame) = stack.push_frame_values(
                 heap,
-                FrameMeta::ROOT,
+                caller_meta,
                 Callee {
-                    callable: target,
+                    callable: target.erase(),
                     info,
                     context,
                     code,

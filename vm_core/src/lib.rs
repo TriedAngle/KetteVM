@@ -1,6 +1,7 @@
 extern crate self as vm_core;
 
-use core::cell::{Cell as StdCell, RefCell};
+use conditions::{ConditionState, UnwindMode};
+use core::cell::{Cell as StdCell, Ref, RefCell};
 use handle::{HandleData, RootRegistry};
 use mailbox::{LocalMailbox, OuterMailbox};
 use std::collections::HashMap;
@@ -18,6 +19,7 @@ pub mod api;
 pub mod bootstrap;
 pub mod cloning;
 pub mod compare;
+pub mod conditions;
 pub mod convert;
 pub mod errors;
 pub mod exotic;
@@ -61,6 +63,7 @@ pub use api::{
 pub use bootstrap::{WellKnown, WellKnownStrings};
 pub use cloning::{CloneError, Cloner};
 pub use compare::Compare;
+pub use conditions::{ActiveRestart, Conditions, SignalAction};
 pub use convert::{Convert, Hint, WrapperKind};
 pub use errors::{ErrorKind, Errors, VmError};
 pub use handle::{GlobalHandle, Handle, HandleScope, HandleSlice, WeakHandle};
@@ -405,6 +408,7 @@ pub struct ThreadState {
     execute_depth: StdCell<usize>,
     task_base: StdCell<usize>,
     frame_active: StdCell<bool>,
+    host_pc: StdCell<usize>,
     has_pending_exception: StdCell<bool>,
     // Set when a guest FFI callback throws; re-raised after the C call returns.
     callback_threw: StdCell<bool>,
@@ -413,6 +417,7 @@ pub struct ThreadState {
     park_pending: StdCell<Option<ParkRequest>>,
     active_wait: RefCell<Option<ActiveWait>>,
     mailbox: RefCell<Option<Box<LocalMailbox>>>,
+    conditions: RefCell<ConditionState>,
 }
 
 impl ThreadState {
@@ -435,6 +440,7 @@ impl ThreadState {
                 frame_active: StdCell::new(false),
                 acc: Register::from_value(undefined),
                 pending_exception: Register::from_value(fill),
+                host_pc: StdCell::new(0),
                 has_pending_exception: StdCell::new(false),
                 callback_threw: StdCell::new(false),
                 termination: StdCell::new(None),
@@ -446,6 +452,7 @@ impl ThreadState {
                 task_base: StdCell::new(0),
                 construct_cache: Register::new_none(),
                 mailbox: RefCell::new(None),
+                conditions: RefCell::new(ConditionState::new()),
             }
         }
     }
@@ -714,6 +721,21 @@ impl ThreadState {
     pub fn set_pending_exception<'h>(&self, value: impl Into<Value<'h>>) {
         self.pending_exception.store(value);
         self.has_pending_exception.set(true);
+        let needs_clear = {
+            let cond = self.conditions.borrow();
+            cond.unwind_mode != UnwindMode::Exception || cond.exception_signaled
+        };
+        if needs_clear {
+            self.conditions.borrow_mut().clear_unwind_mode();
+        }
+    }
+
+    pub fn set_unwind_target<'h>(&self, mode: UnwindMode, value: impl Into<Value<'h>>) {
+        self.pending_exception.store(value);
+        self.has_pending_exception.set(true);
+        let mut cond = self.conditions.borrow_mut();
+        cond.unwind_mode = mode;
+        cond.exception_signaled = true;
     }
 
     pub fn has_pending_exception(&self) -> bool {
@@ -722,6 +744,7 @@ impl ThreadState {
 
     pub fn clear_pending_exception(&self) {
         self.has_pending_exception.set(false);
+        self.conditions.borrow_mut().clear_unwind_mode();
     }
 
     pub fn take_pending_exception_value<'h>(&self, heap: &'h Heap) -> Option<Value<'h>> {
@@ -731,6 +754,36 @@ impl ThreadState {
         } else {
             None
         }
+    }
+
+    #[inline(always)]
+    pub fn host_pc(&self) -> usize {
+        self.host_pc.get()
+    }
+
+    #[inline(always)]
+    pub fn set_host_pc(&self, pc: usize) {
+        self.host_pc.set(pc);
+    }
+
+    pub fn conditions(&self) -> Ref<'_, ConditionState> {
+        self.conditions.borrow()
+    }
+
+    pub fn with_conditions<R>(&self, f: impl FnOnce(&mut ConditionState) -> R) -> R {
+        f(&mut self.conditions.borrow_mut())
+    }
+
+    pub fn resume_saved_unwind<'h>(&self, frame_base: usize, value: impl Into<Value<'h>>) -> bool {
+        let Some(saved) = self.conditions.borrow_mut().pop_saved_unwind(frame_base) else {
+            return false;
+        };
+        self.pending_exception.store(value);
+        self.has_pending_exception.set(true);
+        let mut cond = self.conditions.borrow_mut();
+        cond.unwind_mode = saved.mode;
+        cond.exception_signaled = saved.signaled;
+        true
     }
 
     #[inline(always)]

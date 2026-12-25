@@ -205,6 +205,11 @@ fn expand(form: HandlerForm, func: &syn::ItemFn) -> syn::Result<TokenStream2> {
     } else {
         quote!(float)
     };
+    let host_pc = if name.to_string().starts_with("slow_") {
+        quote!(ctx.state().set_host_pc(ip as usize - ctx.code_ptr() as usize);)
+    } else {
+        quote!()
+    };
     Ok(quote! {
         #(#attrs)*
         #[rustfmt::skip]
@@ -219,6 +224,7 @@ fn expand(form: HandlerForm, func: &syn::ItemFn) -> syn::Result<TokenStream2> {
             roots: RootsArg<'h>,
             #float: FloatReg,
         ) #ret {
+            #host_pc
             #body
         }
     })
@@ -715,6 +721,11 @@ fn expand_match(op: &Ident, func: &syn::ItemFn, prefixed: bool) -> syn::Result<T
     } else {
         (quote!(), quote!(let mut float = f64::NAN;))
     };
+    let host_pc = if func.sig.ident.to_string().starts_with("slow_") {
+        quote!(ctx.state().set_host_pc(ip as usize - ctx.code_ptr() as usize);)
+    } else {
+        quote!()
+    };
     Ok(quote! {
         #[rustfmt::skip]
         #[allow(unused_variables, unused_mut, clippy::not_unsafe_ptr_arg_deref)]
@@ -730,6 +741,7 @@ fn expand_match(op: &Ident, func: &syn::ItemFn, prefixed: bool) -> syn::Result<T
             #[allow(unused_imports)]
             use crate::{RootsArg, loop_match, slow};
             #float_local
+            #host_pc
             #body
         }
     })

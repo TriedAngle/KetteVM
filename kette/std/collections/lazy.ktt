@@ -137,13 +137,13 @@ let Lazy = {
     `[]`: |index| { self.get(index) }
     first: {
         if self.size() == 0 {
-            throw ElementDoesNotExist("first of empty collection")
+            signal ElementDoesNotExist("first of empty collection")
         }
         self.get(0)
     }
     last: {
         if self.size() == 0 {
-            throw ElementDoesNotExist("last of empty collection")
+            signal ElementDoesNotExist("last of empty collection")
         }
         self.get(self.size() - 1)
     }
@@ -253,7 +253,7 @@ let Lazy = {
             }
         })
         if !found {
-            throw ElementDoesNotExist("element not found")
+            signal ElementDoesNotExist("element not found")
         }
         result
     }

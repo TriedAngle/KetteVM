@@ -29,6 +29,13 @@ let NATIVE_DOCS = {
     receive: "Receives the next message from the current thread's mailbox."
     makeRef: "Creates a unique reference and records a mailbox receive mark."
     mailboxLen: "Returns the number of unread messages in the current mailbox."
+    resume: "Resumes the active resumable `signal` with `value` without unwinding the stack."
+    abort: "Unwinds out of the active `signal` handler's `try` block with `value`."
+    apply: "Invokes the callable with `receiver` and unpacked elements of `args`."
+    eq: "Returns `true` if `self` and `other` have identical pointer/value identity."
+    invokeRestart: "Invokes an active named restart (atom or `Restart` object), unwinding to its `restart` clause."
+    findRestart: "Returns the innermost active `Restart` matching `name` (and optional `condition`), or `null`."
+    computeRestarts: "Returns an array of all active `Restart` objects (innermost first) applicable to optional `condition`."
 }
 let bindingIsFunction = |source, map, declaration| {
     let index = kls.unitAt(map, declaration.end)
@@ -58,6 +65,18 @@ let tokenType = |tree, map, resolved, source, bindingKinds, token| {
             return 0
         }
         if parent == :ReceiveAfter and token.text == "after" {
+            return 0
+        }
+        if parent == :SignalExpr and token.text == "signal" {
+            return 0
+        }
+        if (parent == :TryHandlerClause or parent == :TrySignalArm) and token.text == "on" {
+            return 0
+        }
+        if parent == :TryRestartClause and token.text == "restart" {
+            return 0
+        }
+        if parent == :TryFinallyClause and token.text == "finally" {
             return 0
         }
         if parent == :Send {

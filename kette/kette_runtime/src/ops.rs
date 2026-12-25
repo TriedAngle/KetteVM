@@ -1,7 +1,8 @@
 use crate::bit_array::BitArray;
 use crate::bitops;
 use vm_core::{
-    Args, CallInfo, Convert, Float, HostCtx, Smi, StringRef, Utf8String, Value, VmError, bail,
+    Args, Atom, CallInfo, Dynamic, Float, Handle, HandleScope, Heap, HostCtx, Object, Result, Smi,
+    StringRef, ThreadState, Utf8String, VM, Value, VmError, bail,
 };
 
 fn string_bytes(heap: &vm_core::Heap, value: Value<'_>) -> Option<Vec<u8>> {
@@ -317,6 +318,25 @@ pub fn number_bnot<'a>(
     }
 }
 
+fn value_to_bytes(
+    vm: &VM,
+    heap: &mut Heap,
+    state: &ThreadState,
+    scope: &HandleScope<'_>,
+    value: Handle<'_, Dynamic>,
+) -> Result<Vec<u8>> {
+    if let Some(bytes) = string_bytes(heap, value.get(heap)) {
+        return Ok(bytes);
+    }
+    if let Some(atom) = value.get(heap).cast::<Atom>(heap) {
+        let mut out = b":".to_vec();
+        out.extend_from_slice(atom.name(heap).to_rust_string(heap).as_bytes());
+        return Ok(out);
+    }
+    let text = scope.handle(Object::to_string(vm, heap, state, value)?);
+    Ok(string_bytes(heap, text.get(heap)).unwrap_or_default())
+}
+
 /// `String + value`: stringifies the right operand and concatenates.
 pub fn string_add<'a>(
     ctx: HostCtx<'a>,
@@ -327,32 +347,8 @@ pub fn string_add<'a>(
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
-        let mut bytes = match string_bytes(heap, call.receiver.get(heap)) {
-            Some(bytes) => bytes,
-            None => {
-                let text = scope.handle(Convert::to_string(
-                    vm,
-                    heap,
-                    state,
-                    &scope,
-                    call.receiver.clone(),
-                )?);
-                string_bytes(heap, text.get(heap)).unwrap_or_default()
-            }
-        };
-        let mut right = match string_bytes(heap, args.get(heap, 0)) {
-            Some(bytes) => bytes,
-            None => {
-                let text = scope.handle(Convert::to_string(
-                    vm,
-                    heap,
-                    state,
-                    &scope,
-                    args.get_handle(heap, 0),
-                )?);
-                string_bytes(heap, text.get(heap)).unwrap_or_default()
-            }
-        };
+        let mut bytes = value_to_bytes(vm, heap, state, &scope, call.receiver.clone())?;
+        let mut right = value_to_bytes(vm, heap, state, &scope, args.get_handle(heap, 0))?;
         bytes.append(&mut right);
         Ok(match Utf8String::from_bytes(heap, &scope, &bytes) {
             Some(text) => text.get(heap).erase(),

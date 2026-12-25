@@ -1,4 +1,5 @@
 use std { ffi }
+use std.error { IoError }
 use std.ffi { Ptr, void, i32, u32, i64, f32, f64, u8, u64, CString }
 
 let lib = ffi.library(null)
@@ -49,36 +50,29 @@ let raw = {
 let getcwd = {
     let size = 8192
     let buffer = ffi.array(u8, size).new()
-    let result = raw.getcwd(buffer, size)
-    if ffi.isNull(result) {
-        buffer.free()
-        throw "getcwd failed"
-    }
-    let text = null
     try {
-        text = ffi.string_at(buffer)
-    } catch (e) {
+        let result = raw.getcwd(buffer, size)
+        if ffi.isNull(result) {
+            signal IoError.of(:getcwd, "getcwd failed", null)
+        }
+        ffi.string_at(buffer)
+    } finally {
         buffer.free()
-        throw e
     }
-    buffer.free()
-    text
 }
 
 let chdir = |path| {
     let c_path = ffi.cstring(path)
-    let status = raw.chdir(c_path)
-    c_path.free()
+    let status = try raw.chdir(c_path) finally { c_path.free() }
     if status != 0 {
-        throw "chdir failed: " + path
+        signal IoError.of(:chdir, "chdir failed: " + path, path)
     }
     0
 }
 
 let getenv = |name| {
     let c_name = ffi.cstring(name)
-    let value = raw.getenv(c_name)
-    c_name.free()
+    let value = try raw.getenv(c_name) finally { c_name.free() }
     if ffi.isNull(value) {
         return null
     }

@@ -113,10 +113,10 @@ let Test = {
         let error = null
         try {
             block()
-        } catch (e) {
+        } catch { e => {
             threw = true
             error = e
-        }
+        } }
         if !threw {
             self.failures = self.failures + 1
             print("FAIL expected an exception")
@@ -131,12 +131,12 @@ let Test = {
         let threw = false
         try {
             block()
-        } catch (e) {
+        } catch { e => {
             threw = true
             self.failures = self.failures + 1
             print("FAIL " + name)
             print(e)
-        }
+        } }
         if threw or self.failures > before {
             self.failedCases = self.failedCases + 1
             if !threw {

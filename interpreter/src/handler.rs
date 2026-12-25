@@ -238,8 +238,7 @@ pub fn op_load_current_closure(frame: Frame) {
     let val = frame
         .regs()
         .frame_header()
-        .callable(frame.ctx().heap())
-        .erase();
+        .callable(frame.ctx().heap());
     frame.set_acc(val);
     next!()
 }
@@ -1781,6 +1780,7 @@ pub fn op_call_native(frame: Frame) {
         .ctx()
         .stack()
         .window(frame.ctx().frame_base(), base, count);
+    frame.ctx().state().set_host_pc(pc);
     let v = frame.ctx().call_native_direct(NativeIndex(rt), args);
     reenter!(pc, v)
 }
@@ -1806,21 +1806,20 @@ pub fn op_create_closure(frame: Frame) {
         };
         let context = scope.handle(state.stack().frame_header(base).context(heap));
         let map = match realm {
-            Some(realm) => realm.callable_map.get_handle(heap, &scope),
+            Some(realm) => realm.callable_map.get_handle(heap, scope),
             None => {
                 let kind = info.get(heap).function_kind();
                 let known = heap.known();
                 if kind.is_class_constructor() {
-                    known.class_constructor_map.get_handle(heap, &scope)
+                    known.class_constructor_map.get_handle(heap, scope)
                 } else if kind.is_constructible() {
-                    known.function_map.get_handle(heap, &scope)
+                    known.function_map.get_handle(heap, scope)
                 } else {
-                    known.non_constructor_function_map.get_handle(heap, &scope)
+                    known.non_constructor_function_map.get_handle(heap, scope)
                 }
             }
         };
-        let closure = Object::create_closure_with_map(heap, &scope, info, context, map);
-        Ok(closure.erase())
+        Ok(Object::create_closure_with_map(heap, scope, info, context, map).erase())
     });
     reenter!(pc, v)
 }
@@ -2109,6 +2108,37 @@ pub fn op_throw(frame: Frame) {
     frame.ctx().state().set_pending_exception(frame.acc());
     tail!(throw_dispatch)
 }
+
+#[handler(Signal)]
+#[inline(never)]
+pub fn op_signal(frame: Frame) {
+    let pc = frame.pc();
+    let cond = Acc::set(frame.acc());
+    match Conditions::start_signal(frame.ctx(), pc, cond) {
+        SignalAction::EnterFrame { code_ptr, regs } => {
+            enter_frame!(code_ptr, regs)
+        }
+        SignalAction::Resumed(res) => {
+            let val: Result<Value<'_>> = Ok(res.get(frame.ctx().heap()));
+            reenter!(pc, val)
+        }
+        SignalAction::Throw => {
+            throw_at!(pc)
+        }
+    }
+}
+
+#[handler(ResumeUnwind)]
+#[inline(never)]
+pub fn op_resume_unwind(frame: Frame) {
+    let val = frame.acc();
+    let base = frame.ctx().frame_base();
+    if frame.ctx().state().resume_saved_unwind(base, val) {
+        tail!(throw_dispatch)
+    }
+    next!()
+}
+
 #[handler(ThrowReferenceErrorIfHole)]
 pub fn op_throw_reference_error_if_hole(frame: Frame) {
     let heap = frame.ctx().heap();
@@ -2388,6 +2418,7 @@ pub fn op_construct(frame: Frame) {
             enter_frame!(entry, regs)
         }
         Ok(ConstructStart::Native(rt)) => {
+            frame.ctx().state().set_host_pc(pc);
             let val = utils::construct_native(frame.ctx(), rt, callee_reg, args_base, count);
             reenter!(pc, val)
         }

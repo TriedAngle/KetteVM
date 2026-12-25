@@ -2,7 +2,7 @@ use crate::SyntaxKind::{self, *};
 use crate::ops::{AssignOp, BinaryOp, UnaryOp};
 pub use crate::{AstChildren, AstNode};
 
-use crate::{Child, SyntaxNode, SyntaxToken, Tree};
+use crate::{Child, SyntaxElement, SyntaxNode, SyntaxToken, Tree};
 
 macro_rules! ast_node {
     ($name:ident, $kind:ident) => {
@@ -98,8 +98,16 @@ ast_node!(BinaryExpr, Binary);
 ast_node!(ReturnStmt, ReturnStmt);
 ast_node!(BreakStmt, BreakStmt);
 ast_node!(ContinueStmt, ContinueStmt);
-ast_node!(ThrowExpr, ThrowExpr);
+ast_node!(SignalExpr, SignalExpr);
 ast_node!(TryExpr, TryExpr);
+ast_node!(TryHandlerClause, TryHandlerClause);
+ast_node!(TrySignalArm, TrySignalArm);
+ast_node!(TryCatchArm, TryCatchArm);
+ast_node!(TryRestartClause, TryRestartClause);
+ast_node!(RestartArm, RestartArm);
+ast_node!(RestartReport, RestartReport);
+ast_node!(RestartGuard, RestartGuard);
+ast_node!(TryFinallyClause, TryFinallyClause);
 ast_node!(IfExpr, IfExpr);
 ast_node!(WhileExpr, WhileExpr);
 ast_node!(ForExpr, ForExpr);
@@ -115,7 +123,7 @@ ast_enum!(Expr {
     While(WhileExpr),
     For(ForExpr),
     Try(TryExpr),
-    Throw(ThrowExpr),
+    Signal(SignalExpr),
     Return(ReturnStmt),
     Break(BreakStmt),
     Continue(ContinueStmt),
@@ -285,11 +293,8 @@ impl<'a> PatternType<'a> {
         Tokens::new(self.syntax).next_token()
     }
 
-    pub fn binding(self) -> Option<SyntaxToken<'a>> {
-        self.syntax
-            .tokens()
-            .filter(|token| token.kind().is_name())
-            .nth(1)
+    pub fn pattern(self) -> Option<Pattern<'a>> {
+        self.syntax.child_as()
     }
 }
 
@@ -491,6 +496,25 @@ impl<'a> ArgList<'a> {
     pub fn args(self) -> AstChildren<'a, Expr<'a>> {
         self.syntax.children_as()
     }
+
+    pub fn items(self) -> Vec<(bool, Expr<'a>)> {
+        let mut out = Vec::new();
+        let mut spread = false;
+        for child in self.syntax.children_with_tokens() {
+            match child {
+                SyntaxElement::Token(token) if token.kind() == Ellipsis => spread = true,
+                SyntaxElement::Token(token) if token.kind() == Comma => spread = false,
+                SyntaxElement::Node(node) => {
+                    if let Some(expr) = Expr::cast(node) {
+                        out.push((spread, expr));
+                        spread = false;
+                    }
+                }
+                SyntaxElement::Token(_) => {}
+            }
+        }
+        out
+    }
 }
 
 impl<'a> Array<'a> {
@@ -606,34 +630,142 @@ impl<'a> BreakStmt<'a> {
 
 impl<'a> ContinueStmt<'a> {}
 
-impl<'a> ThrowExpr<'a> {
+ast_enum!(TryArm {
+    Signal(TrySignalArm),
+    Catch(TryCatchArm),
+});
+
+impl<'a> TryArm<'a> {
+    pub fn is_signal(self) -> bool {
+        matches!(self, Self::Signal(_))
+    }
+
+    pub fn pattern(self) -> Option<Pattern<'a>> {
+        self.syntax().child_as()
+    }
+
+    pub fn guard(self) -> Option<Expr<'a>> {
+        let mut exprs = self.syntax().children_as::<Expr<'a>>();
+        let first = exprs.next()?;
+        exprs.next().map(|_| first)
+    }
+
+    pub fn body(self) -> Option<Expr<'a>> {
+        self.syntax().children_as::<Expr<'a>>().next_back()
+    }
+}
+
+impl<'a> SignalExpr<'a> {
     pub fn value(self) -> Option<Expr<'a>> {
         self.syntax.child_as()
     }
 }
 
-impl<'a> TryExpr<'a> {
+impl<'a> TryHandlerClause<'a> {
+    pub fn arms(self) -> AstChildren<'a, TryArm<'a>> {
+        self.syntax.children_as()
+    }
+}
+
+impl<'a> TryRestartClause<'a> {
+    pub fn arms(self) -> AstChildren<'a, RestartArm<'a>> {
+        self.syntax.children_as()
+    }
+}
+
+impl<'a> RestartReport<'a> {
+    pub fn value(self) -> Option<Expr<'a>> {
+        self.syntax.child_as()
+    }
+
+    pub fn string_literal(self) -> Option<SyntaxToken<'a>> {
+        let Expr::Atom(atom) = self.value()? else {
+            return None;
+        };
+        let token = atom.token()?;
+        (token.kind() == SyntaxKind::String).then_some(token)
+    }
+}
+
+impl<'a> RestartGuard<'a> {
+    pub fn condition(self) -> Option<Expr<'a>> {
+        self.syntax.child_as()
+    }
+}
+
+impl<'a> RestartArm<'a> {
+    pub fn name(self) -> Option<AtomLiteral<'a>> {
+        self.syntax.child_as()
+    }
+
+    pub fn params(self) -> Option<ParamList<'a>> {
+        self.syntax.child_as()
+    }
+
+    pub fn report(self) -> Option<RestartReport<'a>> {
+        self.syntax.child_as()
+    }
+
+    pub fn guard(self) -> Option<RestartGuard<'a>> {
+        self.syntax.child_as()
+    }
+
+    pub fn body(self) -> Option<Expr<'a>> {
+        self.syntax.children_as::<Expr<'a>>().next_back()
+    }
+}
+
+impl<'a> TryFinallyClause<'a> {
     pub fn body(self) -> Option<Object<'a>> {
+        self.syntax.child_as()
+    }
+}
+
+impl<'a> TryExpr<'a> {
+    pub fn body_block(self) -> Option<Object<'a>> {
         self.syntax.child_nodes().next().and_then(Object::cast)
     }
 
-    pub fn catch_name(self) -> Option<SyntaxToken<'a>> {
-        let mut tokens = Tokens::new(self.syntax);
-        while let Some(token) = tokens.next_token() {
-            if token.kind() != Catch {
-                continue;
-            }
-            while let Some(token) = tokens.next_token() {
-                if token.kind().is_name() {
-                    return Some(token);
-                }
-            }
-        }
-        None
+    pub fn body(self) -> Option<Expr<'a>> {
+        self.syntax.child_nodes().next().and_then(Expr::cast)
     }
 
-    pub fn catch(self) -> Option<Object<'a>> {
-        self.syntax.child_nodes().nth(1).and_then(Object::cast)
+    pub fn handler_clauses(self) -> AstChildren<'a, TryHandlerClause<'a>> {
+        self.syntax.children_as()
+    }
+
+    pub fn handler_arms(self) -> impl Iterator<Item = TryArm<'a>> + 'a {
+        self.handler_clauses().flat_map(TryHandlerClause::arms)
+    }
+
+    pub fn restart_clauses(self) -> AstChildren<'a, TryRestartClause<'a>> {
+        self.syntax.children_as()
+    }
+
+    pub fn restart_arms(self) -> impl Iterator<Item = RestartArm<'a>> + 'a {
+        self.restart_clauses().flat_map(TryRestartClause::arms)
+    }
+
+    pub fn finally_clause(self) -> Option<TryFinallyClause<'a>> {
+        self.syntax.child_as()
+    }
+
+    pub fn finally_body(self) -> Option<Object<'a>> {
+        self.finally_clause().and_then(TryFinallyClause::body)
+    }
+
+    pub fn is_unconditional_catch(self) -> bool {
+        let mut arms = self.handler_arms();
+        let Some(arm) = arms.next() else {
+            return false;
+        };
+        if arms.next().is_some() || arm.is_signal() || arm.guard().is_some() {
+            return false;
+        }
+        matches!(
+            arm.pattern(),
+            None | Some(Pattern::Name(_) | Pattern::Wildcard(_))
+        )
     }
 }
 

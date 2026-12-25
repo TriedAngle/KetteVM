@@ -1,8 +1,8 @@
 use std::fmt::Write;
 
 use crate::{
-    Constant, Function, FunctionId, Opcode, Operand, Operands, Program, opcodes::IndexKind,
-    try_decode,
+    Constant, Function, FunctionId, HandlerKind, Opcode, Operand, Operands, Program,
+    opcodes::IndexKind, try_decode,
 };
 
 /// Render a whole program as human-readable bytecode.
@@ -71,12 +71,30 @@ fn write_function(out: &mut String, program: &Program, id: FunctionId) {
     if !function.handlers.is_empty() {
         writeln!(out, "  handlers:").expect("write to string");
         for handler in &function.handlers {
-            writeln!(
+            let label = match handler.kind {
+                HandlerKind::Catch => "catch",
+                HandlerKind::Finally => "finally",
+                HandlerKind::Signal => "signal",
+                HandlerKind::Restart => "restart",
+            };
+            write!(
                 out,
-                "    try={}..{} catch={}",
+                "    try={}..{} {label}={}",
                 handler.try_start, handler.try_end, handler.handler_pc
             )
             .expect("write to string");
+            if matches!(handler.kind, HandlerKind::Signal | HandlerKind::Restart) {
+                let summary = function
+                    .constants
+                    .get(handler.const_idx as usize)
+                    .map(|c| format_constant(c, false))
+                    .unwrap_or_else(|| "?".to_string());
+                write!(out, " c{}({summary})", handler.const_idx).expect("write to string");
+            }
+            if let Some(reg) = handler.reg {
+                write!(out, " r{reg}").expect("write to string");
+            }
+            out.push('\n');
         }
     }
 }
@@ -225,6 +243,9 @@ fn format_constant(constant: &Constant, verbose: bool) -> String {
                 "AtomSwitchTable(atoms={atoms:?}, targets={:?})",
                 table.targets
             )
+        }
+        Constant::RestartMeta(meta) => {
+            format!("RestartMeta(:{})", String::from_utf8_lossy(&meta.name))
         }
     }
 }

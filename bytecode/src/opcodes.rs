@@ -332,8 +332,10 @@ define_opcodes! {
     /// the element-IC feedback slot.
     LoadElementImm { operands: [Register, UImmediate, Index], acc: writes, indices: [Unchecked, Unchecked, Feedback] },
 
-    // exception handling
+    // exception & condition handling
     Throw { operands: [], acc: reads, indices: [] }, // acc -> pending exception
+    Signal { operands: [], acc: reads_writes, indices: [] }, // signal acc -> resume in acc or unwind
+    ResumeUnwind { operands: [], acc: reads, indices: [] }, // continue saved unwind after finally
 
     /// `regs[r] = ToNumeric(regs[r]) ± 1` in place; acc becomes the numeric
     /// *old* value (postfix semantics). Prefix forms follow with a `Load`.

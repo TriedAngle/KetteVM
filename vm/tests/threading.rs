@@ -186,7 +186,7 @@ fn monitor_and_join_semantics_on_normal_exception_and_dead_threads() {
         // 2. Crash exit monitor + multiple joiners both see the exception
         let t2 = pool.spawn({
             Thread.sleep(10.ms)
-            throw "boom"
+            signal "boom"
         })
         let r2 = t2.monitor()
         let ok2 = receive {
@@ -196,9 +196,9 @@ fn monitor_and_join_semantics_on_normal_exception_and_dead_threads() {
         score = score + ok2
 
         let caught1 = 0
-        try { t2.join() } catch (e) { if e == "boom" { caught1 = 1 } }
+        try t2.join() catch { "boom" => caught1 = 1 }
         let caught2 = 0
-        try { t2.join() } catch (e) { if e == "boom" { caught2 = 1 } }
+        try t2.join() catch { "boom" => caught2 = 1 }
         score = score + caught1 + caught2
 
         // 3. Monitoring an already-terminated thread immediately sends :down
@@ -299,10 +299,8 @@ fn condition_and_recursive_mutex_timed_waits() {
         rm.lock()
         let other_failed = 0
         let checker = pool.spawn({
-            try {
-                rm.unlock()
-            } catch (e) {
-                other_failed = 1
+            try rm.unlock() catch {
+                _ => other_failed = 1
             }
             if !rm.tryLock(10.ms) {
                 other_failed = other_failed + 1
@@ -429,8 +427,8 @@ fn inline_thread_pool_poller_wake_fd_and_channel() {
             while true {
                 try {
                     total = total + ch.receive()
-                } catch (e) {
-                    break
+                } catch {
+                    _ => break
                 }
             }
         })
@@ -458,7 +456,7 @@ fn raw_platform_threads_without_any_scheduler() {
             lock.withLock({
                 Thread.sleep(10.ms)
             })
-            throw "platform-boom"
+            signal "platform-boom"
         })
         worker.start()
         let ref = worker.monitor()
@@ -471,9 +469,9 @@ fn raw_platform_threads_without_any_scheduler() {
 
         // Both joiners observe the same exception deterministically.
         let j1 = 0
-        try { worker.join() } catch (e) { if e == "platform-boom" { j1 = 1 } }
+        try worker.join() catch { "platform-boom" => j1 = 1 }
         let j2 = 0
-        try { worker.join() } catch (e) { if e == "platform-boom" { j2 = 1 } }
+        try worker.join() catch { "platform-boom" => j2 = 1 }
         score = score + j1 + j2
 
         let timed = receive {
@@ -582,10 +580,8 @@ fn call_wrapper_reply_alias_and_demonitor_auto_flush() {
         let score = 0
 
         // 1. Self-call guard
-        try {
-            Thread.current().call(:ping)
-        } catch (e) {
-            if e == :callingSelf { score = score + 1 }
+        try Thread.current().call(:ping) catch {
+            :callingSelf => score = score + 1
         }
 
         // 2. Normal RPC + selective receive preserving unrelated notices + one-shot reply
@@ -607,14 +603,12 @@ fn call_wrapper_reply_alias_and_demonitor_auto_flush() {
 
         // 3. Peer crash during call() rethrows the peer's exception with zero leaked messages
         let crasher = pool.spawn({
-            receive { [:call, _, _] => throw "rpc-boom" }
+            receive { [:call, _, _] => signal "rpc-boom" }
         })
-        try {
-            crasher.call(:go)
-        } catch (err) {
-            if err == "rpc-boom" { score = score + 1000 }
+        try crasher.call(:go) catch {
+            "rpc-boom" => score = score + 1000
         }
-        try { crasher.join() } catch (_) {}
+        try crasher.join() catch { _ => null }
         if Thread.mailboxLen() == 0 { score = score + 10000 }
 
         // 4. Timeout drops late reply at sender via Reply alias (zero mailbox leak)
@@ -628,10 +622,8 @@ fn call_wrapper_reply_alias_and_demonitor_auto_flush() {
                 }
             }
         })
-        try {
-            slow.call(:slow, 15.ms)
-        } catch (e) {
-            if e == :timeout { score = score + 100000 }
+        try slow.call(:slow, 15.ms) catch {
+            :timeout => score = score + 100000
         }
         slow.join()
         if late_sent.load() == 2 and Thread.mailboxLen() == 0 {
@@ -745,10 +737,8 @@ fn futex_wake_one_skips_stale_waiter_and_edge_cases() {
         // 5. Invalid timeout in thread.call() throws before registering a monitor.
         let idle = pool.spawn({ receive { [:stop] => 0 } })
         let bad_threw = 0
-        try {
-            idle.call(:hi, -5)
-        } catch (e) {
-            bad_threw = 1
+        try idle.call(:hi, -5) catch {
+            _ => bad_threw = 1
         }
         idle.send([:stop])
         idle.join()
@@ -788,8 +778,8 @@ fn actor_traits_supervisor_and_task() {
             }
             onCall: match |req| {
                 :state => [self.total, self.ticks]
-                :crash => throw "boom"
-                _ => throw ([:unknown, req])
+                :crash => signal "boom"
+                _ => signal ([:unknown, req])
             }
             onIdle: {
                 self.ticks = self.ticks + 1
@@ -815,10 +805,8 @@ fn actor_traits_supervisor_and_task() {
         let sup = Supervisor.start(pool)
         let w1 = sup.spawn(Ticker)
         let caught = 0
-        try {
-            w1.call(:crash)
-        } catch (err) {
-            if err == "boom" { caught = 1 }
+        try w1.call(:crash) catch {
+            "boom" => caught = 1
         }
         let w2 = sup.awaitRestart(w1, 1.s)
         w2.send([:add, 99])
@@ -831,23 +819,19 @@ fn actor_traits_supervisor_and_task() {
 
         // 3. Task.async / await and Thread.join() return values (virtual + platform).
         let t_ok = Task.async(pool, { 21 * 2 })
-        let t_err = Task.async(pool, { throw "task-fail" })
+        let t_err = Task.async(pool, { signal "task-fail" })
         let t_slow = Task.async(pool, {
             Thread.sleep(2.s)
             999
         })
         let v_ok = t_ok.await()
         let v_err = 0
-        try {
-            t_err.await()
-        } catch (e) {
-            if e == "task-fail" { v_err = 1 }
+        try t_err.await() catch {
+            "task-fail" => v_err = 1
         }
         let v_to = 0
-        try {
-            t_slow.await(15.ms)
-        } catch (e) {
-            if e == :timeout { v_to = 1 }
+        try t_slow.await(15.ms) catch {
+            :timeout => v_to = 1
         }
         t_slow.thread.join()
 

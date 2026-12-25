@@ -40,11 +40,10 @@ let run_scheduler = {
         if thread == null {
             break
         }
-        let outcome = thread.mount()
-        if outcome == :yielded {
-            port.push(thread)
-        } else if outcome == :terminated {
-            active = active - 1
+        match thread.mount() {
+            :yielded => port.push(thread)
+            :terminated => active = active - 1
+            _ => {}
         }
     }
     port.close()

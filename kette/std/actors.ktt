@@ -15,23 +15,19 @@ let spawnThread = |pool, name, body| {
     }
 }
 
-let ActorClientTraits = {
+Object.addParent(Thread.parent, "actors", {
     stop: |timeout| {
         let res = self.call(STOP_TAG, timeout)
         self.join()
         res
     }
-}
-
-Object.addParent(Thread.parent, "actors", ActorClientTraits)
+})
 
 let ActorTraits = {
     actorName: "actor"
     idleTimeout: null
     onStart: { null }
-    onCall: |request, reply| {
-        throw ([:unhandledCall, request])
-    }
+    onCall: |request, reply| { signal ([:unhandledCall, request]) }
     onMessage: |message| { null }
     onDown: |ref, peer, reason| { null }
     onIdle: { null }
@@ -53,44 +49,28 @@ let ActorTraits = {
                 }
                 [:call, reply, request] => {
                     let result = self.onCall(request, reply)
-                    if result != DEFERRED {
-                        reply.send(result)
-                    }
+                    if result != DEFERRED { reply.send(result) }
                 }
-                [:down, ref, peer, reason] => {
-                    self.onDown(ref, peer, reason)
-                }
-                message => {
-                    self.onMessage(message)
-                }
+                [:down, ref, peer, reason] => self.onDown(ref, peer, reason)
+                message => self.onMessage(message)
                 after self.idleTimeout => {
-                    if !Thread.current().isCancelled() {
-                        self.onIdle()
-                    }
+                    if !Thread.current().isCancelled() { self.onIdle() }
                 }
             }
         }
         self.onStop(self._stopReason)
-        if stopReply != null {
-            stopReply.send(:ok)
-        }
+        if stopReply != null { stopReply.send(:ok) }
     }
     spawn: |pool, init| {
         let proto = self
         let name = if proto.actorName != null { proto.actorName } else { "actor" }
         spawnThread(pool, name, {
             let instance = proto.clone()
-            if init != null {
-                init(instance)
-            }
+            if init != null { init(instance) }
             instance.onStart()
             instance.runLoop()
         })
     }
-}
-
-let Actor = {
-    traits*: ActorTraits
 }
 
 let TaskTraits = {
@@ -105,12 +85,12 @@ let TaskTraits = {
         let ref = self.ref
         receive {
             [:down, ^ref, _, :normal] => self.thread.result()
-            [:down, ^ref, _, [:exception, err]] => throw err
-            [:down, ^ref, _, reason] => throw reason
+            [:down, ^ref, _, [:exception, err]] => signal err
+            [:down, ^ref, _, reason] => signal reason
             after timeout => {
                 self.thread.demonitor(ref)
                 self.thread.cancel()
-                throw (:timeout)
+                signal (:timeout)
             }
         }
     }
@@ -130,11 +110,8 @@ let SupervisorHandleTraits = {
     spawn: |actor, init, timeout| {
         self.spawnLock.withLock({
             self.pending.store([actor, init])
-            try {
-                self.thread.call(:spawn, timeout)
-            } catch (e) {
+            try self.thread.call(:spawn, timeout) finally {
                 self.pending.store(null)
-                throw e
             }
         })
     }
@@ -154,37 +131,23 @@ let SupervisorTraits = {
     actor*: ActorTraits
     actorName: "supervisor"
     maxRestarts: 5
-    startChild: |actor, init| {
-        if actor.spawn != null { actor.spawn(self.pool, init) } else { actor(self.pool) }
-    }
+    onStart: { self.entries = [] }
     addChild: |actor, init| {
-        let thread = self.startChild(actor, init)
+        let thread = if actor.spawn != null { actor.spawn(self.pool, init) } else { actor(self.pool) }
         self.entries.push({
-            actor: actor
-            init: init
-            thread: thread
-            ref: thread.monitor()
-            restarts: 0
-            old: []
-            waiters: []
+            actor: actor, init: init, thread: thread, ref: thread.monitor(),
+            restarts: 0, previous: null, waiters: [],
         })
         thread
     }
     findEntry: |child| {
-        let found = null
-        self.entries.forEach(|entry| {
-            if entry.thread == child {
-                found = entry
-            } else {
-                entry.old.forEach(|prev| {
-                    if prev == child { found = entry }
-                })
-            }
-        })
-        found
-    }
-    onStart: {
-        self.entries = []
+        let i = 0
+        while i < self.entries.length {
+            let entry = self.entries[i]
+            if entry.thread == child or entry.previous == child { return entry }
+            i = i + 1
+        }
+        null
     }
     onCall: |request, reply| {
         match request {
@@ -207,19 +170,21 @@ let SupervisorTraits = {
                     DEFERRED
                 }
             }
-            _ => throw ([:unhandledCall, request])
+            _ => signal ([:unhandledCall, request])
         }
     }
     onDown: |ref, peer, reason| {
-        if self._stopping or reason == :normal or reason == :cancelled {
-            return null
-        }
+        if self._stopping or reason == :normal or reason == :cancelled { return null }
         self.entries.forEach(|entry| {
             if entry.ref == ref {
                 entry.restarts = entry.restarts + 1
                 if entry.restarts <= self.maxRestarts {
-                    let thread = self.startChild(entry.actor, entry.init)
-                    entry.old.push(entry.thread)
+                    let thread = if entry.actor.spawn != null {
+                        entry.actor.spawn(self.pool, entry.init)
+                    } else {
+                        entry.actor(self.pool)
+                    }
+                    entry.previous = entry.thread
                     entry.thread = thread
                     entry.ref = thread.monitor()
                     let waiters = entry.waiters
@@ -239,10 +204,10 @@ let SupervisorTraits = {
             if entry.thread.isAlive() {
                 try {
                     entry.thread.stop(1.s)
-                } catch (_) {
+                } catch { _ => {
                     entry.thread.cancel()
                     entry.thread.join()
-                }
+                } }
             }
             i = i - 1
         }
@@ -255,9 +220,7 @@ let SupervisorTraits = {
         handle.thread = self.spawn(pool, |sup| {
             sup.pool = pool
             sup.pending = pending
-            if maxRestarts != null {
-                sup.maxRestarts = maxRestarts
-            }
+            if maxRestarts != null { sup.maxRestarts = maxRestarts }
         })
         handle
     }
@@ -273,9 +236,7 @@ let Supervisor = {
 
 
 {
-    Actor,
     ActorTraits,
-    ActorClientTraits,
     DEFERRED,
     Task,
     TaskTraits,

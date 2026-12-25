@@ -47,9 +47,9 @@ let runSync = |task| {
     run({
         try {
             result = task()
-        } catch (error) {
+        } catch { error => {
             failure = error
-        }
+        } }
         lock.lock()
         finished = true
         condition.signal()
@@ -61,7 +61,7 @@ let runSync = |task| {
     }
     lock.unlock()
     if failure != null {
-        throw failure
+        signal failure
     }
     result
 }
@@ -78,12 +78,12 @@ let pump = {
     batch.forEach(|task| {
         try {
             task()
-        } catch (error) {
+        } catch { error => {
             if std.sys != null and std.sys.writeStderr != null {
                 let message = if error.message != null { error.message } else { error }
                 std.sys.writeStderr("main: " + message + "\n")
             }
-        }
+        } }
     })
 }
 

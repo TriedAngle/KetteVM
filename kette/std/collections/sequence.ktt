@@ -19,7 +19,7 @@ let SequenceTraits = {
     }
     newWithSizeFill: |size, fill| {
         if size < 0 or size % 1 != 0 {
-            throw IndexOutOfBounds("sequence size out of range", size, 0)
+            signal IndexOutOfBounds("sequence size out of range", size, 0)
         }
         let sequence = self.clone()
         let items = []
@@ -46,7 +46,7 @@ let SequenceTraits = {
     size: { self.count }
     get: |index| {
         if index < 0 or index >= self.count {
-            throw IndexOutOfBounds("index out of range", index, self.size())
+            signal IndexOutOfBounds("index out of range", index, self.size())
         }
         self.items[self.start + index]
     }
@@ -59,7 +59,7 @@ let SequenceTraits = {
             if index < count {
                 if sink(items[start + index], index) {
                     if self.version != expected {
-                        throw ConcurrentModificationError("sequence modified during iteration")
+                        signal ConcurrentModificationError("sequence modified during iteration")
                     }
                     visit(index + 1)
                 }
@@ -69,7 +69,7 @@ let SequenceTraits = {
     }
     setAt: |index, value| {
         if index < 0 or index >= self.count {
-            throw IndexOutOfBounds("index out of range", index, self.size())
+            signal IndexOutOfBounds("index out of range", index, self.size())
         }
         self.items[self.start + index] = value
         value
@@ -108,7 +108,7 @@ let SequenceTraits = {
     addAllLast: |collection| { self.addAll(collection) }
     removeFirst: {
         if self.count == 0 {
-            throw ElementDoesNotExist("removeFirst from empty sequence")
+            signal ElementDoesNotExist("removeFirst from empty sequence")
         }
         let value = self.items[self.start]
         self.items[self.start] = null
@@ -129,7 +129,7 @@ let SequenceTraits = {
     }
     removeLast: {
         if self.count == 0 {
-            throw ElementDoesNotExist("removeLast from empty sequence")
+            signal ElementDoesNotExist("removeLast from empty sequence")
         }
         self.count = self.count - 1
         let value = self.items[self.start + self.count]
@@ -149,7 +149,7 @@ let SequenceTraits = {
     }
     insert: |index, value| {
         if index < 0 or index > self.count {
-            throw IndexOutOfBounds("insert index out of range", index, self.count)
+            signal IndexOutOfBounds("insert index out of range", index, self.count)
         }
         if index == 0 {
             return self.addFirst(value)
@@ -172,7 +172,7 @@ let SequenceTraits = {
     }
     removeAt: |index| {
         if index < 0 or index >= self.count {
-            throw IndexOutOfBounds("index out of range", index, self.size())
+            signal IndexOutOfBounds("index out of range", index, self.size())
         }
         if index == 0 {
             return self.removeFirst()
@@ -195,7 +195,7 @@ let SequenceTraits = {
     }
     removeRange: |start, stop| {
         if start < 0 or stop < start or stop > self.count {
-            throw IndexOutOfBounds("range out of bounds", start, self.count)
+            signal IndexOutOfBounds("range out of bounds", start, self.count)
         }
         let count = stop - start
         let* visit = |i| {

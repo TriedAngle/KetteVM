@@ -9,10 +9,17 @@ use kette_syntax::validate::validate;
 use kette_syntax::{TextRange, Tree};
 use vm_core::NativeIndex;
 
+/// Handler unwind tags shared between `kette_compiler` and `kette_runtime`.
+/// Non-negative tags (`0..N`) select selective `catch` arms.
+pub const HANDLER_TAG_ABORT: i32 = -1;
+pub const HANDLER_TAG_RETURN: i32 = -2;
+
 #[derive(Copy, Clone, Debug, Default)]
 pub struct KetteBuiltins {
     pub declare_globals: NativeIndex,
     pub install_accessor: NativeIndex,
+    pub call_spread: NativeIndex,
+    pub unwind_handler: NativeIndex,
     pub mailbox_wait: NativeIndex,
     pub mailbox_peek: NativeIndex,
     pub mailbox_take: NativeIndex,

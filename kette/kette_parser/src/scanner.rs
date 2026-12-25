@@ -549,7 +549,6 @@ fn keyword(text: &str) -> Option<SyntaxKind> {
         "selfContext" => SelfContext,
         "try" => Try,
         "catch" => Catch,
-        "throw" => Throw,
         "match" => Match,
         "use" => Use,
         _ => return None,

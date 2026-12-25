@@ -1,7 +1,7 @@
 use crate::{
     CallableKind, Opcode, Operand, Scale, emit, program::AtomSwitchTable, program::Constant,
-    program::Function, program::HandlerEntry, program::SourceEntry, program::SourceEntryKind,
-    program::SourceSpan, program::SwitchTable,
+    program::Function, program::HandlerEntry, program::HandlerKind, program::SourceEntry,
+    program::SourceEntryKind, program::SourceSpan, program::SwitchTable,
 };
 use core::ops::{Deref, DerefMut};
 use std::{collections::HashMap, sync::atomic::AtomicU32, sync::atomic::Ordering};
@@ -110,7 +110,7 @@ macro_rules! acc_imm_op {
 }
 
 /// The register file's first slot
-pub const REGISTER_FILE_START: i32 = -8;
+pub const REGISTER_FILE_START: i32 = -9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Reg(i32);
@@ -356,6 +356,9 @@ struct HandlerRec {
     try_start: usize,
     try_end: Option<usize>,
     handler_pc: Option<usize>,
+    kind: HandlerKind,
+    const_idx: u32,
+    reg: Option<i32>,
 }
 
 /// Layout event: a position whose final offset must be known
@@ -652,13 +655,45 @@ impl FnBuilder {
         self.bind(label)
     }
 
-    /// Anchor the start of a try region at the next instruction.
     pub fn begin_try(&mut self) -> OpenTry {
+        self.begin_handler(HandlerKind::Catch, 0, None)
+    }
+
+    pub fn begin_finally(&mut self) -> OpenTry {
+        self.begin_handler(HandlerKind::Finally, 0, None)
+    }
+
+    pub fn begin_signal(&mut self, fn_const: ConstIdx, tag_reg: Option<Reg>) -> OpenTry {
+        if let Some(r) = tag_reg {
+            self.track_operand(r.operand() as i32);
+        }
+        self.begin_handler(
+            HandlerKind::Signal,
+            fn_const.0,
+            tag_reg.map(|r| r.operand() as i32),
+        )
+    }
+
+    pub fn begin_restart(&mut self, meta_const: ConstIdx, cond_reg: Option<Reg>) -> OpenTry {
+        if let Some(r) = cond_reg {
+            self.track_operand(r.operand() as i32);
+        }
+        self.begin_handler(
+            HandlerKind::Restart,
+            meta_const.0,
+            cond_reg.map(|r| r.operand() as i32),
+        )
+    }
+
+    fn begin_handler(&mut self, kind: HandlerKind, const_idx: u32, reg: Option<i32>) -> OpenTry {
         let id = self.handlers.len() as u32;
         self.handlers.push(HandlerRec {
             try_start: self.code.len(),
             try_end: None,
             handler_pc: None,
+            kind,
+            const_idx,
+            reg,
         });
         self.last = LastOp::None;
         OpenTry {
@@ -1299,6 +1334,13 @@ impl FnBuilder {
 
     acc_terminal!(throw, Throw);
 
+    pub fn signal(&mut self) {
+        self.emit_tracked(Opcode::Signal, &[]);
+        self.acc = Acc::Unknown;
+    }
+
+    acc_terminal!(resume_unwind, ResumeUnwind);
+
     /// Record one `this.<name> = ...` store seen in the body: a hint for
     /// how many property slots a constructed instance will need.
     pub fn note_this_property(&mut self) {
@@ -1354,19 +1396,33 @@ impl FnBuilder {
             }
         }
 
-        let handlers = self
+        let mut keyed_handlers: Vec<(usize, HandlerEntry)> = self
             .handlers
             .iter()
             .enumerate()
-            .filter_map(|(i, _)| {
+            .filter_map(|(i, rec)| {
                 let [try_start, try_end, handler_pc] = handler_out[i];
-                (try_start < try_end).then_some(HandlerEntry {
-                    try_start,
-                    try_end,
-                    handler_pc,
-                })
+                (try_start < try_end).then_some((
+                    i,
+                    HandlerEntry {
+                        try_start,
+                        try_end,
+                        handler_pc,
+                        kind: rec.kind,
+                        const_idx: rec.const_idx,
+                        reg: rec.reg,
+                    },
+                ))
             })
             .collect();
+        // Sort innermost-first so linear scan visits covering handlers in exact nesting order.
+        keyed_handlers.sort_by(|(i1, a), (i2, b)| {
+            b.try_start
+                .cmp(&a.try_start)
+                .then_with(|| a.try_end.cmp(&b.try_end))
+                .then_with(|| i2.cmp(i1))
+        });
+        let handlers = keyed_handlers.into_iter().map(|(_, h)| h).collect();
 
         Ok(Function {
             code,
@@ -1626,6 +1682,11 @@ impl FnBuilder {
             prefix.len() + 1,
             "jump ops take prefix operands plus the final offset"
         );
+        for (&kind, &operand) in kinds.iter().zip(prefix) {
+            if kind == Operand::Register {
+                self.track_operand(operand as i32);
+            }
+        }
         let at = self.code.len();
         self.code.push(op as u8);
         self.code.resize(at + op.size(Scale::Byte1), 0); // narrow placeholder, patched at finish

@@ -50,6 +50,22 @@ struct Breakable {
     context_depth: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeferredExit {
+    Return,
+    Break(usize),
+    Continue(usize),
+}
+
+struct FinallyFrame {
+    finally_entry: JumpTarget,
+    token_reg: Reg,
+    value_reg: Reg,
+    context_depth: usize,
+    breakable_depth: usize,
+    deferred: Vec<DeferredExit>,
+}
+
 /// A store target ready for the final store. Operand registers live in the
 /// caller's `TempScope`; super receivers are staged in an outer scope so they
 /// can outlive the home/key parts.
@@ -992,6 +1008,7 @@ struct FunctionGen<'c, 'a, 'p> {
     /// script completion-value register (scripts/eval only)
     completion: Option<Reg>,
     breakables: Vec<Breakable>,
+    finalizers: Vec<FinallyFrame>,
     /// Active runtime context chain, outermost first, paired with each
     /// context's save register. The function frame context is present when
     /// the prologue created one; block / class / for-head / object-home
@@ -1029,6 +1046,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             frame_context: false,
             completion: None,
             breakables: Vec::new(),
+            finalizers: Vec::new(),
             contexts: Vec::new(),
         }
     }
@@ -4120,16 +4138,16 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             Statement::ReturnStatement(s) => {
                 // derived constructors: `return v` returns v only when it
                 // is an object; `undefined` (and fallthrough) return `this`
-                // (ES 9.2.2.1)
-                if self.is_derived_ctor() {
+                // (ES 9.2.2.1). When inside `finally`, defer the check until
+                // after all finalizers run (a finalizer may call `super()`).
+                if self.is_derived_ctor() && self.finalizers.is_empty() {
                     return self.emit_derived_return(s.argument.as_ref());
                 }
                 match &s.argument {
                     Some(v) => self.expr(v)?,
                     None => self.b.load_undefined(),
                 }
-                self.pop_frame_context();
-                self.b.ret();
+                self.emit_return_acc();
                 Ok(())
             }
             Statement::ThrowStatement(s) => {
@@ -4137,7 +4155,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
                 self.b.throw();
                 Ok(())
             }
-            Statement::TryStatement(s) => self.emit_try_catch(s),
+            Statement::TryStatement(s) => self.emit_try(s),
             Statement::SwitchStatement(s) => self.emit_switch(s, Vec::new()),
             Statement::FunctionDeclaration(f) => {
                 // direct-body declarations were hoisted into the prologue;
@@ -4505,6 +4523,75 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         }
     }
 
+    fn emit_return_acc(&mut self) {
+        if let Some(frame) = self.finalizers.last_mut() {
+            let token = match frame.deferred.iter().position(|e| *e == DeferredExit::Return) {
+                Some(idx) => idx + 2,
+                None => {
+                    frame.deferred.push(DeferredExit::Return);
+                    frame.deferred.len() + 1
+                }
+            };
+            let value_reg = frame.value_reg;
+            let token_reg = frame.token_reg;
+            let finally_entry = frame.finally_entry;
+            let depth = frame.context_depth;
+            self.b.store(value_reg);
+            for &(_, save) in self.contexts[depth..].iter().rev() {
+                self.b.pop_context(save);
+            }
+            self.b.load_smi(token as i32);
+            self.b.store(token_reg);
+            self.b.jump(finally_entry);
+            return;
+        }
+        if self.is_derived_ctor() {
+            self.emit_derived_return_acc();
+            return;
+        }
+        self.pop_frame_context();
+        self.b.ret();
+    }
+
+    fn emit_jump_to_breakable(&mut self, idx: usize, is_break: bool) {
+        if let Some(frame) = self.finalizers.last_mut()
+            && idx < frame.breakable_depth
+        {
+            let exit = if is_break {
+                DeferredExit::Break(idx)
+            } else {
+                DeferredExit::Continue(idx)
+            };
+            let token = match frame.deferred.iter().position(|e| *e == exit) {
+                Some(pos) => pos + 2,
+                None => {
+                    frame.deferred.push(exit);
+                    frame.deferred.len() + 1
+                }
+            };
+            let token_reg = frame.token_reg;
+            let finally_entry = frame.finally_entry;
+            let depth = frame.context_depth;
+            for &(_, save) in self.contexts[depth..].iter().rev() {
+                self.b.pop_context(save);
+            }
+            self.b.load_smi(token as i32);
+            self.b.store(token_reg);
+            self.b.jump(finally_entry);
+            return;
+        }
+        let depth = self.breakables[idx].context_depth;
+        for &(_, save) in self.contexts[depth..].iter().rev() {
+            self.b.pop_context(save);
+        }
+        let target = if is_break {
+            self.breakables[idx].breaks
+        } else {
+            self.breakables[idx].continues.unwrap()
+        };
+        self.b.jump(target);
+    }
+
     fn emit_break_continue(
         &mut self,
         span: Span,
@@ -4522,12 +4609,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
             let Some(idx) = idx else {
                 return self.err(span, "break outside a breakable statement");
             };
-            let depth = self.breakables[idx].context_depth;
-            for &(_, save) in self.contexts[depth..].iter().rev() {
-                self.b.pop_context(save);
-            }
-            let target = self.breakables[idx].breaks;
-            self.b.jump(target);
+            self.emit_jump_to_breakable(idx, true);
             return Ok(());
         }
         let idx = match label {
@@ -4540,12 +4622,7 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         let Some(idx) = idx else {
             return self.err(span, "continue outside a loop");
         };
-        let depth = self.breakables[idx].context_depth;
-        for &(_, save) in self.contexts[depth..].iter().rev() {
-            self.b.pop_context(save);
-        }
-        let target = self.breakables[idx].continues.unwrap();
-        self.b.jump(target);
+        self.emit_jump_to_breakable(idx, false);
         Ok(())
     }
 
@@ -4600,9 +4677,130 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         })
     }
 
+    fn emit_try(&mut self, s: &TryStatement<'_>) -> Result<(), CompileError> {
+        let Some(finalizer) = &s.finalizer else {
+            return self.emit_try_catch(s);
+        };
+        let mut g = TempScope::new(self);
+        let try_ctx = g.temp();
+        g.b.load_context();
+        g.b.store(try_ctx);
+        let token_reg = g.temp();
+        let value_reg = g.temp();
+        let saved_completion = g.completion.map(|_| g.temp());
+        let finally_entry = g.b.new_label();
+        let after_finally = g.b.new_label();
+
+        let open_finally = g.b.begin_finally();
+        let context_depth = g.contexts.len();
+        let breakable_depth = g.breakables.len();
+        g.finalizers.push(FinallyFrame {
+            finally_entry: finally_entry.target(),
+            token_reg,
+            value_reg,
+            context_depth,
+            breakable_depth,
+            deferred: Vec::new(),
+        });
+
+        if s.handler.is_some() {
+            g.emit_try_catch(s)?;
+        } else {
+            if let Some(comp) = g.completion {
+                g.b.load_undefined();
+                g.b.store(comp);
+            }
+            Self::with_block_context(&mut g, s.block.scope_id.get(), |g| {
+                g.emit_scope_hole_fills(s.block.scope_id.get());
+                for st in &s.block.body {
+                    g.stmt(st)?;
+                }
+                Ok(())
+            })?;
+        }
+
+        let frame = g.finalizers.pop().expect("balanced finally frame");
+        let ended_finally = g.b.end_try(open_finally);
+        if g.b.is_live() {
+            g.b.load_smi(0);
+            g.b.store(token_reg);
+            g.b.jump(&finally_entry);
+        }
+
+        // Exception or targeted unwind entry: save payload, restore context, run finally.
+        g.b.handler_entry(ended_finally);
+        g.b.store(value_reg);
+        g.b.pop_context(try_ctx);
+        g.b.load_smi(1);
+        g.b.store(token_reg);
+
+        g.b.bind(finally_entry);
+        // Normal completion of `finally` preserves the try/catch completion value;
+        // an abrupt completion inside `finally` uses UpdateEmpty(F, undefined) (ES 14.15.3).
+        if let (Some(comp), Some(saved)) = (g.completion, saved_completion) {
+            g.b.load(comp);
+            g.b.store(saved);
+            g.b.load_undefined();
+            g.b.store(comp);
+        }
+        Self::with_block_context(&mut g, finalizer.scope_id.get(), |g| {
+            g.emit_scope_hole_fills(finalizer.scope_id.get());
+            for st in &finalizer.body {
+                g.stmt(st)?;
+            }
+            Ok(())
+        })?;
+
+        if g.b.is_live() {
+            if let (Some(comp), Some(saved)) = (g.completion, saved_completion) {
+                g.b.load(saved);
+                g.b.store(comp);
+            }
+            if frame.deferred.is_empty() {
+                g.b.load(token_reg);
+                g.b.jump_if_falsy(&after_finally);
+                g.b.load(value_reg);
+                g.b.resume_unwind();
+            } else {
+                let resume_label = g.b.new_label();
+                let deferred_labels: Vec<Label> = (0..frame.deferred.len())
+                    .map(|_| g.b.new_label())
+                    .collect();
+                let mut cases = Vec::with_capacity(frame.deferred.len() + 1);
+                cases.push((1i64, resume_label.target()));
+                for (index, label) in deferred_labels.iter().enumerate() {
+                    cases.push(((index + 2) as i64, label.target()));
+                }
+                if g.b
+                    .switch_int(token_reg, 1, &cases, after_finally.target())
+                    .is_err()
+                {
+                    return Err(CompileError::new(s.span, "finally dispatch table"));
+                }
+                g.b.bind(resume_label);
+                g.b.load(value_reg);
+                g.b.resume_unwind();
+                for (exit, label) in frame.deferred.into_iter().zip(deferred_labels) {
+                    g.b.bind(label);
+                    match exit {
+                        DeferredExit::Return => {
+                            g.b.load(value_reg);
+                            g.emit_return_acc();
+                        }
+                        DeferredExit::Break(idx) => g.emit_jump_to_breakable(idx, true),
+                        DeferredExit::Continue(idx) => g.emit_jump_to_breakable(idx, false),
+                    }
+                }
+            }
+        }
+        g.b.bind(after_finally);
+        Ok(())
+    }
+
     fn emit_try_catch(&mut self, s: &TryStatement<'_>) -> Result<(), CompileError> {
-        if s.finalizer.is_some() {
-            return self.err(s.span, "finally blocks");
+        if let Some(comp) = self.completion {
+            self.b.load_undefined();
+            self.b.store(comp);
         }
         if s.block.body.is_empty() {
             return Ok(());
@@ -4636,6 +4834,10 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         g.b.handler_entry(ended);
         let thrown = g.stage_acc();
         g.b.pop_context(try_ctx);
+        if let Some(comp) = g.completion {
+            g.b.load_undefined();
+            g.b.store(comp);
+        }
         if let Some(h) = &s.handler {
             let catch_scope = h.scope_id.get();
             let body_scope = h.body.scope_id.get();
@@ -4743,6 +4945,12 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         };
         let mut g = TempScope::new(self);
         g.expr(v)?;
+        g.emit_derived_return_acc();
+        Ok(())
+    }
+
+    fn emit_derived_return_acc(&mut self) {
+        let mut g = TempScope::new(self);
         let t = g.stage_acc();
         // acc === undefined -> return this
         g.b.load_undefined();
@@ -4760,7 +4968,6 @@ impl<'c, 'a, 'p> FunctionGen<'c, 'a, 'p> {
         g.b.load(t);
         g.pop_frame_context();
         g.b.ret();
-        Ok(())
     }
 
     /// Fill the register-resident lexical bindings belonging to `scope` with

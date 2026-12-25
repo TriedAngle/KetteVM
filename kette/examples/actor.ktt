@@ -18,7 +18,7 @@ let Counter = {
     }
     onCall: match |req| {
         :get => self.total
-        :crash => throw "boom"
+        :crash => signal "boom"
     }
 }
 
@@ -31,7 +31,7 @@ counter.send([:sub, 3])
 print("before crash: " + counter.call(:get))
 
 // Uncaught actor errors propagate to call(), while Supervisor spawns a fresh Counter.
-try { counter.call(:crash) } catch (err) { print("caught: " + err) }
+try counter.call(:crash) catch { err => print("caught: " + err) }
 
 let fresh = sup.awaitRestart(counter)
 fresh.send([:add, 42])

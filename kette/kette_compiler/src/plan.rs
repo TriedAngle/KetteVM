@@ -17,6 +17,8 @@ pub struct FrameId(pub u32);
 pub enum FrameKind {
     Script,
     Object(NodeId),
+    TryHandler(NodeId),
+    ExprThunk(NodeId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,7 +130,7 @@ impl Plan {
                     .and_then(Object::params)
                     .and_then(ParamList::rest)
                     .and_then(|token| resolved.binding_of_token(token.id())),
-                FrameKind::Script => None,
+                FrameKind::Script | FrameKind::TryHandler(_) | FrameKind::ExprThunk(_) => None,
             };
             frame.self_binding =
                 scope.bindings.iter().copied().find(|binding| {
@@ -221,7 +223,7 @@ impl<'a> Planner<'a> {
         let id = FrameId(self.frames.len() as u32);
         let recursive_binding = match kind {
             FrameKind::Object(node) => self.recursive_values[node.0 as usize],
-            FrameKind::Script => None,
+            FrameKind::Script | FrameKind::TryHandler(_) | FrameKind::ExprThunk(_) => None,
         };
         self.frames.push(Frame {
             kind,
@@ -237,8 +239,13 @@ impl<'a> Planner<'a> {
             recursive_binding,
         });
         self.frame_of_scope[scope.0 as usize] = Some(id);
-        if let FrameKind::Object(node) = kind {
-            self.function_of_node[node.0 as usize] = Some(id);
+        match kind {
+            FrameKind::Object(node)
+            | FrameKind::TryHandler(node)
+            | FrameKind::ExprThunk(node) => {
+                self.function_of_node[node.0 as usize] = Some(id);
+            }
+            FrameKind::Script => {}
         }
         id
     }
@@ -330,7 +337,7 @@ impl<'a> Planner<'a> {
             Expr::While(expr) => self.while_expr(expr, frame),
             Expr::For(expr) => self.for_expr(expr, frame),
             Expr::Try(expr) => self.try_expr(expr, frame),
-            Expr::Throw(expr) => {
+            Expr::Signal(expr) => {
                 if let Some(value) = expr.value() {
                     self.expr(value, frame);
                 }
@@ -532,11 +539,89 @@ impl<'a> Planner<'a> {
     }
 
     fn try_expr(&mut self, expr: TryExpr<'a>, frame: FrameId) {
-        if let Some(body) = expr.body() {
+        if let Some(body) = expr.body_block() {
             self.object(body, frame, true);
+        } else if let Some(body) = expr.body() {
+            self.expr(body, frame);
         }
-        if let Some(handler) = expr.catch() {
-            self.object(handler, frame, true);
+
+        let arms: Vec<_> = expr.handler_arms().collect();
+        if expr.is_unconditional_catch() {
+            let arm = arms[0];
+            let arm_scope = self
+                .resolved
+                .scope_of(arm.syntax().id())
+                .expect("try arm scope");
+            self.inline_scope(frame, arm_scope);
+            if let Some(body) = arm.body() {
+                self.branch_body(body, frame);
+            }
+        } else if !arms.is_empty() {
+            let handler_scope = self
+                .resolved
+                .scope_of(expr.syntax().id())
+                .expect("try handler scope");
+            let handler_frame =
+                self.new_frame(FrameKind::TryHandler(expr.syntax().id()), handler_scope, frame);
+            for arm in arms {
+                let arm_scope = self
+                    .resolved
+                    .scope_of(arm.syntax().id())
+                    .expect("try arm scope");
+                if arm.is_signal() {
+                    self.inline_scope(handler_frame, arm_scope);
+                    if let Some(guard) = arm.guard() {
+                        self.expr(guard, handler_frame);
+                    }
+                    if let Some(body) = arm.body() {
+                        self.branch_body(body, handler_frame);
+                    }
+                } else {
+                    self.inline_scope(frame, arm_scope);
+                    if let Some(guard) = arm.guard() {
+                        self.expr(guard, handler_frame);
+                    }
+                    if let Some(body) = arm.body() {
+                        self.branch_body(body, frame);
+                    }
+                }
+            }
+        }
+
+        for arm in expr.restart_arms() {
+            if let Some(report) = arm.report()
+                && report.string_literal().is_none()
+                && let Some(value) = report.value()
+            {
+                let scope = self
+                    .resolved
+                    .scope_of(report.syntax().id())
+                    .expect("restart report scope");
+                let thunk = self.new_frame(FrameKind::ExprThunk(report.syntax().id()), scope, frame);
+                self.expr(value, thunk);
+            }
+            if let Some(guard) = arm.guard() {
+                let scope = self
+                    .resolved
+                    .scope_of(guard.syntax().id())
+                    .expect("restart guard scope");
+                let thunk = self.new_frame(FrameKind::ExprThunk(guard.syntax().id()), scope, frame);
+                if let Some(cond) = guard.condition() {
+                    self.expr(cond, thunk);
+                }
+            }
+            let body_scope = self
+                .resolved
+                .scope_of(arm.syntax().id())
+                .expect("restart arm scope");
+            self.inline_scope(frame, body_scope);
+            if let Some(body) = arm.body() {
+                self.branch_body(body, frame);
+            }
+        }
+
+        if let Some(finally) = expr.finally_body() {
+            self.object(finally, frame, true);
         }
     }
 }

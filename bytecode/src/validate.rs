@@ -1,6 +1,6 @@
 use crate::{
-    Opcode, Operand, REGISTER_FILE_START, jump_target, opcodes::IndexKind, program::Constant,
-    program::Function, program::Program, try_decode,
+    HandlerKind, Opcode, Operand, REGISTER_FILE_START, jump_target, opcodes::IndexKind,
+    program::Constant, program::Function, program::Program, try_decode,
 };
 
 /// A compiled function (or program) is malformed.
@@ -98,7 +98,7 @@ pub fn validate_function(f: &Function, program_len: usize) -> Result<(), Validat
 
         // Encoded register operands are anchor-relative slot offsets:
         // locals live at REGISTER_FILE_START - register_count + 1..=REGISTER_FILE_START
-        // (descending from -8), parameters at 0..=arity (receiver = 0, formals = 1..=arity);
+        // (descending from REGISTER_FILE_START), parameters at 0..=arity (receiver = 0, formals = 1..=arity);
         // the frame header (-7..=-1) is invalid.
         for (i, kind) in op.operands().iter().enumerate() {
             match kind {
@@ -197,6 +197,7 @@ pub fn validate_function(f: &Function, program_len: usize) -> Result<(), Validat
             | Opcode::Jump
             | Opcode::JumpLoop
             | Opcode::Throw
+            | Opcode::ResumeUnwind
             | Opcode::SwitchInt
             | Opcode::SwitchAtom,
         ) => {}
@@ -250,10 +251,27 @@ pub fn validate_function(f: &Function, program_len: usize) -> Result<(), Validat
     let on_inst = |pos: usize| starts.binary_search(&pos).is_ok();
     let on_end = |pos: usize| pos == f.code.len() || on_inst(pos);
     for (index, handler) in f.handlers.iter().enumerate() {
+        let const_ok = match handler.kind {
+            HandlerKind::Catch | HandlerKind::Finally => true,
+            HandlerKind::Signal => matches!(
+                f.constants.get(handler.const_idx as usize),
+                Some(Constant::Callable(_))
+            ),
+            HandlerKind::Restart => matches!(
+                f.constants.get(handler.const_idx as usize),
+                Some(Constant::Atom(_) | Constant::RestartMeta(_))
+            ),
+        };
+        let reg_ok = handler.reg.is_none_or(|reg| {
+            let r = reg as i64;
+            in_frame(r) || in_params(r)
+        });
         let ok = on_inst(handler.try_start)
             && on_end(handler.try_end)
             && on_inst(handler.handler_pc)
-            && handler.try_start < handler.try_end;
+            && handler.try_start < handler.try_end
+            && const_ok
+            && reg_ok;
         if !ok {
             return Err(ValidationError::BadHandlerRange { index });
         }
@@ -271,6 +289,16 @@ pub fn validate_function(f: &Function, program_len: usize) -> Result<(), Validat
                             return Err(ValidationError::CallableOutOfRange {
                                 constant,
                                 id: decl.function.0,
+                            });
+                        }
+                    }
+                }
+                Constant::RestartMeta(meta) => {
+                    for id in [meta.report_fn, meta.test_fn].into_iter().flatten() {
+                        if id.index() >= program_len {
+                            return Err(ValidationError::CallableOutOfRange {
+                                constant,
+                                id: id.0,
                             });
                         }
                     }
@@ -297,7 +325,7 @@ mod tests {
     use super::*;
     use crate::{
         AtomSwitchTable, FunctionId, GlobalDeclarations, GlobalFunctionDecl, HandlerEntry,
-        SwitchTable, emit,
+        HandlerKind, SwitchTable, emit,
     };
 
     fn minimal_fn(code: Vec<u8>) -> Function {
@@ -341,23 +369,27 @@ mod tests {
     #[test]
     fn rejects_register_list_straddling_frame_header() {
         let mut code = Vec::new();
-        // base = 0 (this, in params), count = 9 -> end = -8 (in locals), straddles header -7..=-1
-        emit(&mut code, Opcode::CallNoFeedback, &[0, 0, 9]);
+        // base = 0 (this, in params) straddles the header down into REGISTER_FILE_START
+        let span = (1 - REGISTER_FILE_START) as u32;
+        emit(&mut code, Opcode::CallNoFeedback, &[0, 0, span]);
         emit(&mut code, Opcode::Return, &[]);
         let mut f = minimal_fn(code);
         f.register_count = 4;
         f.arity = 2;
         assert_eq!(
             validate_function(&f, 0),
-            Err(ValidationError::RegisterOutOfRange { pc: 0, reg: -8 })
+            Err(ValidationError::RegisterOutOfRange {
+                pc: 0,
+                reg: REGISTER_FILE_START,
+            })
         );
 
-        // Valid list entirely in locals: base = -8, count = 3 -> end = -10
+        // Valid list entirely in locals starting at REGISTER_FILE_START
         let mut ok_code = Vec::new();
         emit(
             &mut ok_code,
             Opcode::CallNoFeedback,
-            &[(-8i32) as u32, (-8i32) as u32, 3],
+            &[REGISTER_FILE_START as u32, REGISTER_FILE_START as u32, 3],
         );
         emit(&mut ok_code, Opcode::Return, &[]);
         let mut ok_f = minimal_fn(ok_code);
@@ -376,6 +408,9 @@ mod tests {
             try_start: 0,
             try_end: len,
             handler_pc: len,
+            kind: HandlerKind::Catch,
+            const_idx: 0,
+            reg: None,
         });
         assert_eq!(
             validate_function(&f, 0),

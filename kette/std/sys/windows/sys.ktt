@@ -1,4 +1,5 @@
 use std { ffi }
+use std.error { IoError }
 use std.ffi { Ptr, i32, i64, u32, u64, f32 }
 
 let lib = ffi.library("ucrtbase.dll")
@@ -32,26 +33,21 @@ let raw = {
 let getcwd = {
     let size = 8192
     let buffer = ffi.array(ffi.char16, size).new()
-    let result = raw.getcwd(buffer, size)
-    if ffi.isNull(result) {
-        buffer.free()
-        throw "getcwd failed"
-    }
-    let text = null
     try {
-        text = ffi.wstring_at(buffer)
-    } catch (e) {
+        let result = raw.getcwd(buffer, size)
+        if ffi.isNull(result) {
+            signal IoError.of(:getcwd, "getcwd failed", null)
+        }
+        ffi.wstring_at(buffer)
+    } finally {
         buffer.free()
-        throw e
     }
-    buffer.free()
-    text
 }
 
 let chdir = |path| {
     let status = raw.chdir(path)
     if status != 0 {
-        throw "chdir failed: " + path
+        signal IoError.of(:chdir, "chdir failed: " + path, path)
     }
     0
 }
