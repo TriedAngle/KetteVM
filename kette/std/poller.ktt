@@ -277,20 +277,18 @@ let Poller = Object.shared({
 })
 
 let sharedPoller = AtomicRef.new(null)
-let sharedLock = Mutex.new()
 let shared = {
-    let poller = sharedPoller.load()
-    if poller != null and poller.closed.load() == 0 and poller.failed.load() == 0 {
-        return poller
-    }
-    sharedLock.withLock({
-        let existing = sharedPoller.load()
-        if existing == null or existing.closed.load() != 0 or existing.failed.load() != 0 {
-            existing = Poller.new()
-            sharedPoller.store(existing)
+    while true {
+        let cur = sharedPoller.load()
+        if cur != null and cur.closed.load() == 0 and cur.failed.load() == 0 {
+            return cur
         }
-        existing
-    })
+        let created = Poller.new()
+        if sharedPoller.compareExchange(cur, created) == cur {
+            return created
+        }
+        created.close()
+    }
 }
 
 let current = {

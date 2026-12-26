@@ -1,6 +1,5 @@
 use std.atomic { AtomicRef }
 use std.poller { Poller }
-use std.sync { Mutex }
 use std.threads { Thread, WakePort }
 
 let runWorker = |port| {
@@ -32,7 +31,6 @@ let ThreadPoolTraits = {
             port,
             threads: Object.freeze(threads),
             ioPoller: AtomicRef.new(null),
-            pollerLock: Mutex.new(),
         })
     }
     size>>: { self.threads.length }
@@ -44,21 +42,23 @@ let ThreadPoolTraits = {
         thread
     }
     poller: {
-        let existing = self.ioPoller.load()
-        if existing != null {
-            return existing
+        let cur = self.ioPoller.load()
+        if cur == :closed {
+            return (signal "pool is closed")
         }
-        self.pollerLock.withLock({
-            if self.port.isClosed() {
-                return (signal "pool is closed")
-            }
-            let current = self.ioPoller.load()
-            if current == null {
-                current = Poller.new()
-                self.ioPoller.store(current)
-            }
-            current
-        })
+        if cur != null {
+            return cur
+        }
+        let created = Poller.new()
+        let prev = self.ioPoller.compareExchange(null, created)
+        if prev == null {
+            return created
+        }
+        created.close()
+        if prev == :closed {
+            return (signal "pool is closed")
+        }
+        prev
     }
     isClosed: { self.port.isClosed() }
     shutdown: {
@@ -69,12 +69,10 @@ let ThreadPoolTraits = {
                 try worker.join() catch { _ => null }
             }
         })
-        self.pollerLock.withLock({
-            let current = self.ioPoller.swap(null)
-            if current != null {
-                current.close()
-            }
-        })
+        let cur = self.ioPoller.swap(:closed)
+        if cur != null and cur != :closed {
+            cur.close()
+        }
         self
     }
     dispose: { self.shutdown() }
@@ -85,7 +83,6 @@ let ThreadPool = Object.freeze({
     port: null,
     threads: null,
     ioPoller: null,
-    pollerLock: null,
 })
 
 

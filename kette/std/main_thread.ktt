@@ -1,125 +1,74 @@
-use std.collections.queue { Queue }
-use std.sync { Condition, Mutex }
-use std.threads { Thread }
 use std.atomic { AtomicI64, AtomicRef }
+use std.collections.queue { Queue }
+use std.threads { Thread }
 
 let tasks = Queue.new()
 let owner = AtomicRef.new(null)
 let waker = AtomicRef.new(null)
 let wakePending = AtomicI64.new(0)
 
-let install = {
-    owner.store(Thread.current())
-}
-
-let isMain = {
-    let currentOwner = owner.load()
-    currentOwner != null and Thread.current() == currentOwner
-}
-
-let wake = {
+let notify = {
     let target = waker.load()
-    if target == null {
-        wakePending.store(0)
-        // Re-check in case `setWaker` ran while `wakePending` was latched to 1.
-        let installed = waker.load()
-        if installed != null and wakePending.compareExchange(0, 1) == 0 {
-            target = installed
-        } else {
-            return 0
-        }
-    }
-    try target() catch { err => {
-        wakePending.store(0)
-        signal err
-    } }
-}
-
-let setWaker = |target| {
-    waker.store(target)
-    if target != null and !tasks.isEmpty() and wakePending.compareExchange(0, 1) == 0 {
-        wake()
-    }
-}
-
-let run = |task| {
-    if task == null {
-        return false
-    }
-    tasks.push(task)
-    if wakePending.compareExchange(0, 1) == 0 {
-        wake()
-    }
-    true
-}
-
-let runSync = |task| {
-    if isMain() {
-        return task()
-    }
-    let lock = Mutex.new()
-    let condition = Condition.new()
-    let cancelled = AtomicI64.new(0)
-    let outcome = null
-    run({
-        if cancelled.load() != 0 {
-            return null
-        }
-        let res = try (:ok, task()) catch { error => (:err, error) }
-        lock.withLock({
-            outcome = res
-            condition.signal()
-        })
-    })
-    try {
-        lock.withLock({
-            while outcome == null {
-                condition.await(lock)
-            }
-        })
-    } catch { err => {
-        cancelled.store(1)
-        signal err
-    } }
-    match outcome {
-        (:err, error) => signal error
-        (:ok, value) => value
-    }
-}
-
-let pump = {
-    wakePending.store(0)
-    // Snapshot the current queue length so producers cannot keep pump from returning.
-    let limit = tasks.size()
-    let batch = []
-    let i = 0
-    while i < limit {
-        let task = tasks.tryTake()
-        if task == null {
-            break
-        }
-        batch.push(task)
-        i = i + 1
-    }
-    batch.forEach(|task| {
-        try {
-            task()
-        } catch { error => {
-            if std.sys != null and std.sys.writeStderr != null {
-                let message = if error != null and error.message != null { error.message } else { error }
-                std.sys.writeStderr("main: " + message + "\n")
-            }
+    if target != null and wakePending.compareExchange(0, 1) == 0 {
+        try target() catch { err => {
+            wakePending.store(0)
+            signal err
         } }
-    })
+    }
 }
 
 let MainThread = Object.shared({
-    install,
-    isMain,
-    run,
-    runSync,
-    pump,
-    setWaker,
+    install: { owner.store(Thread.current()) }
+    isMain: { Thread.current() == owner.load() }
+    setWaker: |target| {
+        waker.store(target)
+        if !tasks.isEmpty() { notify() }
+    }
+    run: |task| {
+        if task == null { return false }
+        tasks.push(task)
+        notify()
+        true
+    }
+    runSync: |task| {
+        if self.isMain() { return task() }
+        let me = Thread.current()
+        if me.isCancelled() { return (signal :cancelled) }
+        let ref = me.makeRef()
+        let outcome = AtomicRef.new(null)
+        self.run({
+            if outcome.load() == :cancelled { return null }
+            let res = try (:ok, task()) catch { error => (:err, error) }
+            if outcome.compareExchange(null, res) == null {
+                me.send((:mainSync, ref))
+            }
+        })
+        receive {
+            (:mainSync, ^ref) => match outcome.load() {
+                (:err, error) => signal error
+                (:ok, value) => value
+            }
+            after null => {
+                outcome.store(:cancelled)
+                signal :cancelled
+            }
+        }
+    }
+    pump: {
+        wakePending.store(0)
+        let remaining = tasks.size()
+        while remaining > 0 {
+            let task = tasks.tryTake()
+            if task == null { break }
+            try task() catch { error => {
+                if std.sys != null and std.sys.writeStderr != null {
+                    let message = if error != null and error.message != null { error.message } else { error }
+                    std.sys.writeStderr("main: " + message + "\n")
+                }
+            } }
+            remaining = remaining - 1
+        }
+    }
 })
 
 
