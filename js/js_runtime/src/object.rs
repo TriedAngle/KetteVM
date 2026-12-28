@@ -236,7 +236,7 @@ fn object_create<'a>(
             .get(heap)
             .ptr_eq(vm.known().undefined.get(heap).erase())
         {
-            define_properties(vm, heap, state, &scope, obj, properties)?;
+            define_properties(vm, heap, state, &scope, obj.erase(), properties)?;
         }
         Ok(obj.get(heap).erase())
     })
@@ -364,7 +364,7 @@ fn define_properties<'s>(
     heap: &mut Heap,
     state: &ThreadState,
     scope: &'s HandleScope<'_>,
-    obj: Handle<'_, Object>,
+    obj: Handle<'_, Dynamic>,
     properties: Handle<'_, Dynamic>,
 ) -> Result<()> {
     let properties = Convert::to_object(vm, heap, state, scope, properties)?.erase();
@@ -384,7 +384,6 @@ fn define_properties<'s>(
         let partial = Object::to_property_descriptor(vm, heap, state, scope, desc_obj)?;
         descriptors.push((key, partial));
     }
-    let obj = scope.handle(obj.get(heap).erase());
     for (key, partial) in descriptors {
         Object::define_property_or_throw(
             vm,
@@ -417,12 +416,9 @@ fn object_define_properties<'a>(
         if obj.get(heap).is_primitive(heap) {
             bail!(heap, state, VmError::CannotDefineOnPrimitive);
         }
-        let obj = scope
-            .cast::<Object>(heap, obj.get(heap))
-            .expect("checked to be an object");
         let properties = args.get_handle(heap, 1);
         define_properties(vm, heap, state, &scope, obj, properties)?;
-        Ok(obj.get(heap).erase())
+        Ok(obj.get(heap))
     })
 }
 
