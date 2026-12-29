@@ -103,7 +103,11 @@ fn object_constructor<'a>(
         if let Some(new_target) = call.new_target
             && !is_native_function(heap, new_target.get(heap), object_index)
         {
-            let map = vm.runtime::<JSRuntime>().realm.object_initial_map.get_handle(heap, &scope);
+            let map = vm
+                .runtime::<JSRuntime>()
+                .realm
+                .object_initial_map
+                .get_handle(heap, &scope);
             let object = Object::create_from_constructor(
                 vm,
                 heap,
@@ -117,7 +121,11 @@ fn object_constructor<'a>(
         }
         let value = args.get_handle(heap, 0);
         if value.get(heap).is_nullish(heap) {
-            let map = vm.runtime::<JSRuntime>().realm.object_initial_map.get_handle(heap, &scope);
+            let map = vm
+                .runtime::<JSRuntime>()
+                .realm
+                .object_initial_map
+                .get_handle(heap, &scope);
             return Ok(heap.alloc(ObjectInit::new(map)).erase());
         }
         // TODO: BigInt wrappers are unimplemented.
@@ -224,7 +232,11 @@ fn object_create<'a>(
         {
             bail!(heap, state, VmError::InvalidOperandType);
         }
-        let map = vm.runtime::<JSRuntime>().realm.object_initial_map.get_handle(heap, &scope);
+        let map = vm
+            .runtime::<JSRuntime>()
+            .realm
+            .object_initial_map
+            .get_handle(heap, &scope);
         let obj = heap.alloc_handle(&scope, ObjectInit::new(map));
         if let Err(err) = Object::set_prototype_ordinary(heap, &scope, obj, proto) {
             bail!(heap, state, err);

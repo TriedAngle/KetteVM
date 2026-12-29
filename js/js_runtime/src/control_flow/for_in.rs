@@ -61,7 +61,11 @@ pub fn for_in_enumerate<'a>(
 
 /// Level 0: the subject itself (a string keeps its virtual index keys), or
 /// the intrinsic prototype for the other primitives.
-fn for_in_initial_level<'a>(heap: &'a Heap, realm: &Realm, subject: Value<'a>) -> Option<Value<'a>> {
+fn for_in_initial_level<'a>(
+    heap: &'a Heap,
+    realm: &Realm,
+    subject: Value<'a>,
+) -> Option<Value<'a>> {
     if StringRef::from_receiver(heap, subject).is_some() {
         return Some(subject);
     }

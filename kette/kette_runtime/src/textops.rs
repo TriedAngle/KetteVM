@@ -271,7 +271,11 @@ pub fn find<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Re
     })
 }
 
-pub fn includes<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
+pub fn includes<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> vm_core::Result<Value<'a>> {
     let HostCtx { heap, state, .. } = ctx;
     let (Some(haystack), Some(needle), Some(from)) = (
         StringRef::try_from(heap, call.receiver.get(heap)),

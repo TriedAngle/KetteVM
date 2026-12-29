@@ -100,9 +100,7 @@ fn jit_next_batch<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmRe
                 scope.handle(Smi::new(item.reason as i64).into_value()),
             ];
             let staged = scope.stage_handles(&values);
-            records.push(scope.handle(Array::from_values_in_realm(
-                heap, &scope, realm, staged,
-            )));
+            records.push(scope.handle(Array::from_values_in_realm(heap, &scope, realm, staged)));
         }
         let staged = scope.stage_handles(&records);
         Array::from_values_in_realm(heap, &scope, realm, staged).erase()
@@ -182,9 +180,7 @@ fn jit_install_batch<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> V
                 }
             }
             let staged = scope.stage_handles(&values);
-            records.push(scope.handle(Array::from_values_in_realm(
-                heap, &scope, realm, staged,
-            )));
+            records.push(scope.handle(Array::from_values_in_realm(heap, &scope, realm, staged)));
         }
         let staged = scope.stage_handles(&records);
         Array::from_values_in_realm(heap, &scope, realm, staged).erase()
@@ -427,9 +423,7 @@ fn jit_opcode_table<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, _args: Args) -> V
                 }
             }
             let staged = scope.stage_handles(&values);
-            records.push(scope.handle(Array::from_values_in_realm(
-                heap, &scope, realm, staged,
-            )));
+            records.push(scope.handle(Array::from_values_in_realm(heap, &scope, realm, staged)));
         }
         let staged = scope.stage_handles(&records);
         Array::from_values_in_realm(heap, &scope, realm, staged).erase()

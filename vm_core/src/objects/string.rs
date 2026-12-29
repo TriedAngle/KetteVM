@@ -496,9 +496,10 @@ impl<'a> StringRef<'a> {
             (Some(StringData::Latin1(h)), Some(StringData::Latin1(p))) => &h[from..end] == p,
             (Some(StringData::Latin1(_)), Some(StringData::Utf16(_))) => false,
             (Some(StringData::Utf16(h)), Some(StringData::Utf16(p))) => &h[from..end] == p,
-            (Some(StringData::Utf16(h)), Some(StringData::Latin1(p))) => {
-                h[from..end].iter().zip(p.iter()).all(|(&u, &b)| u == b as u16)
-            }
+            (Some(StringData::Utf16(h)), Some(StringData::Latin1(p))) => h[from..end]
+                .iter()
+                .zip(p.iter())
+                .all(|(&u, &b)| u == b as u16),
             _ => self.to_units(heap)[from..end] == prefix.to_units(heap),
         }
     }

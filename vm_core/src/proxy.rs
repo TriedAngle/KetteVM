@@ -4,8 +4,8 @@ use crate::transition::Transition;
 use crate::{
     Args, Array, Compare, Convert, Dynamic, Handle, HandleScope, Heap, HeapRef, HostCtx, Key,
     LanguageMode, Name, Object, PartialDescriptor, PropertyDescriptor, ProxyInit, ProxyObject,
-    Result, SetApplied, Smi, StoreSemantics, StringRef, ThreadState, VM, Value, VmError,
-    bail, errors::Errors,
+    Result, SetApplied, Smi, StoreSemantics, StringRef, ThreadState, VM, Value, VmError, bail,
+    errors::Errors,
 };
 
 macro_rules! proxy_traps {

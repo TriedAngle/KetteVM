@@ -540,8 +540,10 @@ impl WellKnown {
         known.latin1_chars.init_value(latin1_table.get(heap));
         known.atom_registry.init_value(empty_slots.get(heap));
 
-        let undefined_map = alloc_map::<Object>(heap, &scope, MapKind::ODDBALL.union(MapKind::BY_REF));
-        let boolean_map = alloc_map::<Object>(heap, &scope, MapKind::ODDBALL.union(MapKind::BY_REF));
+        let undefined_map =
+            alloc_map::<Object>(heap, &scope, MapKind::ODDBALL.union(MapKind::BY_REF));
+        let boolean_map =
+            alloc_map::<Object>(heap, &scope, MapKind::ODDBALL.union(MapKind::BY_REF));
         let undefined = alloc_object(heap, &scope, undefined_map);
         let false_object = alloc_object(heap, &scope, boolean_map);
         let true_object = alloc_object(heap, &scope, boolean_map);

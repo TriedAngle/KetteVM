@@ -628,9 +628,10 @@ fn resolve_operator(
         let identity =
             InlineCache::origin(heap, recv.get(heap), Some(realm)).map(|(id, _)| scope.handle(id));
         let (holder, guard_map) = match recv.get(heap).primitive_kind(heap) {
-            Some(PrimitiveKind::String) => {
-                (recv, Some(realm.string_identity_map.get_handle(heap, &scope)))
-            }
+            Some(PrimitiveKind::String) => (
+                recv,
+                Some(realm.string_identity_map.get_handle(heap, &scope)),
+            ),
             Some(kind) => match realm.primitive_prototype(heap, kind) {
                 Some(proto) => (
                     scope.handle(proto),

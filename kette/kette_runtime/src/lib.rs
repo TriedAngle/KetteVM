@@ -1380,14 +1380,7 @@ impl Runtime for KetteRuntime {
 
             let primitives = KetteTools::primitives(heap, &scope);
             let tools = realm_object(heap, &scope, module_map);
-            install_methods(
-                thread_vm,
-                heap,
-                &scope,
-                tools,
-                callable_map,
-                &tools_methods,
-            );
+            install_methods(thread_vm, heap, &scope, tools, callable_map, &tools_methods);
             install_methods(
                 thread_vm,
                 heap,
@@ -1504,9 +1497,8 @@ impl Runtime for KetteRuntime {
                 argument_handles.push(argument.erase());
             }
             let staged = scope.stage_handles(&argument_handles);
-            let arguments = scope.handle(Array::from_values_with_map(
-                heap, &scope, array_map, staged,
-            ));
+            let arguments =
+                scope.handle(Array::from_values_with_map(heap, &scope, array_map, staged));
 
             let script = match &process.script {
                 Some(script) => thread_vm
@@ -1868,9 +1860,7 @@ fn object_own_property_names<'a>(
     let value = args.get_handle(heap, 0);
     state.handle_scope(|scope| {
         if value.get(heap).cast::<Object>(heap).is_none() {
-            return Ok(
-                Array::from_values_in_realm(heap, &scope, realm, scope.stage(&[])).erase(),
-            );
+            return Ok(Array::from_values_in_realm(heap, &scope, realm, scope.stage(&[])).erase());
         }
         let keys = Object::own_property_keys(vm, heap, state, &scope, value)?;
         let mut names = Vec::with_capacity(keys.len());

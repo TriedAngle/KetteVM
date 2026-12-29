@@ -342,9 +342,9 @@ impl KetteTools {
                         kind.get(heap).erase(),
                     ];
                     let staged = scope.stage(&values);
-                    targets.push(scope.handle(Array::from_values_in_realm(
-                        heap, &scope, realm, staged,
-                    )));
+                    targets.push(
+                        scope.handle(Array::from_values_in_realm(heap, &scope, realm, staged)),
+                    );
                 }
                 let staged = scope.stage_handles(&targets);
                 let targets =
@@ -673,10 +673,7 @@ impl KetteTools {
         Ok(())
     }
 
-    pub fn primitives<'s>(
-        heap: &Heap,
-        scope: &'s HandleScope<'_>,
-    ) -> Handle<'s, Object> {
+    pub fn primitives<'s>(heap: &Heap, scope: &'s HandleScope<'_>) -> Handle<'s, Object> {
         heap.known().primitives.get_handle(heap, scope)
     }
 }

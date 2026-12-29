@@ -127,7 +127,9 @@ fn string_index_of<'a>(
         let s_ref = StringRef::try_from(heap, s.get(heap)).expect("ToString returns a string");
         let n_ref = StringRef::try_from(heap, needle.get(heap)).expect("ToString returns a string");
         let start = pos.clamp(0.0, s_ref.len() as f64) as usize;
-        let idx = s_ref.find_units(heap, n_ref, start).map_or(-1, |i| i as i64);
+        let idx = s_ref
+            .find_units(heap, n_ref, start)
+            .map_or(-1, |i| i as i64);
         Ok(Smi::new(idx).into_value())
     })
 }

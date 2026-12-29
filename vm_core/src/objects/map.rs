@@ -2,8 +2,7 @@ use crate::{
     Alloc, Atom, Cell, DenseString, Dynamic, EdgeVisitable, ExternalString, FixedArray, GcAlloc,
     GcInit, GcSlot, Header, Heap, HeapRef, InlineArray, InlineLen, MaybeWeak, MaybeWeakVal, Name,
     NativeIndex, Object, ObjectVtable, PrototypeInfo, RawValue, RefMode, RefTypes, SlotName, Smi,
-    StringRef, TransitionArray, Utf8String, Value, Visitor, WeakFixedArray, WithMap,
-    gc_object,
+    StringRef, TransitionArray, Utf8String, Value, Visitor, WeakFixedArray, WithMap, gc_object,
 };
 use bitflags::bitflags;
 use core::alloc::Layout;

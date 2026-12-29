@@ -285,7 +285,12 @@ fn global_load_slow<'a>(
 pub fn op_load_global(frame: Frame) {
     let heap = frame.ctx().heap();
     let fb = frame.unsigned::<1>();
-    let global = frame.ctx().realm().expect("active realm").global_object.get(heap);
+    let global = frame
+        .ctx()
+        .realm()
+        .expect("active realm")
+        .global_object
+        .get(heap);
     let feedback = frame.regs().frame_header().feedback(heap);
     if let Some(vector) = feedback
         && let Some(v) = InlineCache::probe_own_field(heap, Site { vector, slot: fb }, global)
@@ -316,7 +321,12 @@ pub fn op_load_global(frame: Frame) {
 pub fn op_load_global_no_throw(frame: Frame) {
     let heap = frame.ctx().heap();
     let fb = frame.unsigned::<1>();
-    let global = frame.ctx().realm().expect("active realm").global_object.get(heap);
+    let global = frame
+        .ctx()
+        .realm()
+        .expect("active realm")
+        .global_object
+        .get(heap);
     let feedback = frame.regs().frame_header().feedback(heap);
     if let Some(vector) = feedback
         && let Some(v) = InlineCache::probe_own_field(heap, Site { vector, slot: fb }, global)

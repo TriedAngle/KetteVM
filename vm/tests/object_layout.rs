@@ -12,9 +12,8 @@ use vm::{
     FloatInit, HandlerEntryInit, HandlerTableInit, HeapObject, HeapPtr, HeapRef, LanguageMode,
     MapInit, MapKind, MaybeWeakVal, NameToIndexHashTableInit, NativeIndex, NumberDictionaryInit,
     ObjectInit, PrototypeInfoInit, ProxyInit, RawCell, RefInit, RuntimeId, ScopeInfoInit,
-    ScriptContextTableInit, Smi, ThreadId, ThreadKind, ThreadLifecycle,
-    ThreadObjectInit, TupleInit, TypedArrayInit, Utf8String, VM, Visitor, VmCore,
-    WakePortObjectInit,
+    ScriptContextTableInit, Smi, ThreadId, ThreadKind, ThreadLifecycle, ThreadObjectInit,
+    TupleInit, TypedArrayInit, Utf8String, VM, Visitor, VmCore, WakePortObjectInit,
 };
 
 struct Visited(Vec<usize>);

@@ -71,10 +71,11 @@ impl Runtime for VmCore {
         debug_assert_eq!(setter.0, getter.0 + 1);
         let mut thread = vm.attach();
         thread.handle_scope(|_, heap, _, _| {
-            heap.known()
-                .array_length_accessor
-                .get(heap)
-                .set_natives(heap, Some(getter), Some(setter));
+            heap.known().array_length_accessor.get(heap).set_natives(
+                heap,
+                Some(getter),
+                Some(setter),
+            );
         });
         drop(thread);
         KetteTools::install(vm)?;

@@ -10,9 +10,8 @@ use vm_core::{
     GetRequest, Handle, HandleScope, Heap, Hint, Hit, HoleArrayInit, HostCtx, InlineCache, Key,
     LanguageMode, LoadProbe, LoadRecord, Lookup, LookupMode, MissMode, Object, ParentMode,
     PartialDescriptor, PrimitiveKind, Proxy, ProxyObject, Realm, ScriptContextTable, SetApplied,
-    SetRequest, Site,
-    SlotName, Smi, StoreKind, StoreOp, StoreProbe, StoreSemantics, StringRef, ThreadState, Thrown,
-    VM, Value, VmError, bail, extend_lifetime,
+    SetRequest, Site, SlotName, Smi, StoreKind, StoreOp, StoreProbe, StoreSemantics, StringRef,
+    ThreadState, Thrown, VM, Value, VmError, bail, extend_lifetime,
 };
 
 #[cfg(all(feature = "fast", feature = "star_fusion"))]
@@ -822,7 +821,7 @@ fn array_slice<'a>(
     }
     let staged = scope.stage_handles(&values);
     Some(Ok(
-        Array::from_values_in_realm(heap, scope, realm, staged).erase(),
+        Array::from_values_in_realm(heap, scope, realm, staged).erase()
     ))
 }
 
@@ -1137,9 +1136,10 @@ pub fn slow_named_load(frame: Frame) {
         let identity =
             InlineCache::origin(heap, recv.get(heap), Some(realm)).map(|(id, _)| scope.handle(id));
         let (holder, guard_map) = match recv.get(heap).primitive_kind(heap) {
-            Some(PrimitiveKind::String) => {
-                (recv, Some(realm.string_identity_map.get_handle(heap, &scope)))
-            }
+            Some(PrimitiveKind::String) => (
+                recv,
+                Some(realm.string_identity_map.get_handle(heap, &scope)),
+            ),
             Some(kind) => match realm.primitive_prototype(heap, kind) {
                 Some(proto) => (
                     scope.handle(proto),
@@ -1271,10 +1271,10 @@ fn global_load_body<'a>(
         let name = frame_const_name(state, heap, &scope, base, name_idx);
         let table = realm.script_context_table.get(heap);
         let lexical = match ScriptContextTable::lexical_get(table, heap, name.get(heap).erase()) {
-                Ok(Some((value, binding))) => Some((scope.handle(value), binding)),
-                Ok(None) => None,
-                Err(err) => bail!(heap, state, err),
-            };
+            Ok(Some((value, binding))) => Some((scope.handle(value), binding)),
+            Ok(None) => None,
+            Err(err) => bail!(heap, state, err),
+        };
         if let Some((value, binding)) = lexical {
             if let Some(vector) = state.stack().frame_header(base).feedback(heap) {
                 ScriptContextTable::record_lexical(

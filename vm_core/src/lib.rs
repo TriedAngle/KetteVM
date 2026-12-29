@@ -125,9 +125,9 @@ pub use objects::{
     NumberDictionaryInit, Object, ObjectInit, ObjectVtable, PrototypeInfo, PrototypeInfoInit,
     ProxyInit, ProxyObject, Ref, RefInit, RefMode, RefTypes, Rooted, ScopeFlags, ScopeInfo,
     ScopeInfoInit, ScriptContextTable, ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags,
-    StringData, StringOwn, StringRef, ThreadKind, ThreadLifecycle,
-    ThreadObject, ThreadObjectInit, TransitionArray, Tuple, TupleInit, TypedArrayInit, Utf8String,
-    Utf8StringInit, WakePortObject, WakePortObjectInit, WeakFixedArray, gc_object,
+    StringData, StringOwn, StringRef, ThreadKind, ThreadLifecycle, ThreadObject, ThreadObjectInit,
+    TransitionArray, Tuple, TupleInit, TypedArrayInit, Utf8String, Utf8StringInit, WakePortObject,
+    WakePortObjectInit, WeakFixedArray, gc_object,
 };
 pub use prototype::{ChainGuard, Prototype};
 pub use proxy::Proxy;

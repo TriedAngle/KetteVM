@@ -178,10 +178,9 @@ impl Runtime for JSRuntime {
             );
             let fn_proto_slots = heap.alloc_handle(
                 &scope,
-                FixedArrayInit::new(scope.stage(&[
-                    fn_proto_info.get(heap).erase(),
-                    empty_context.get(heap),
-                ])),
+                FixedArrayInit::new(
+                    scope.stage(&[fn_proto_info.get(heap).erase(), empty_context.get(heap)]),
+                ),
             );
             let function_prototype = heap.alloc_handle(
                 &scope,
@@ -263,13 +262,9 @@ impl Runtime for JSRuntime {
                     array_prototype.erase(),
                 ),
             );
-            let holey_array_map = Transition::install(
-                heap,
-                &scope,
-                array_map,
-                Edit::Elements(ElementsKind::Holey),
-            )
-            .target;
+            let holey_array_map =
+                Transition::install(heap, &scope, array_map, Edit::Elements(ElementsKind::Holey))
+                    .target;
             let script_names = heap.alloc_handle(&scope, NameToIndexHashTableInit { capacity: 16 });
             let script_context_table = heap.alloc_handle(
                 &scope,
@@ -279,7 +274,10 @@ impl Runtime for JSRuntime {
                 },
             );
 
-            state.realm.global_object.init_value(global_object.get(heap));
+            state
+                .realm
+                .global_object
+                .init_value(global_object.get(heap));
             state
                 .realm
                 .object_prototype

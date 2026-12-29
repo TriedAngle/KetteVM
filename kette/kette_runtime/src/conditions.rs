@@ -89,8 +89,7 @@ pub fn invoke_restart<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> 
         let target = args.get_handle(heap, 0);
         let rest: Vec<Value<'_>> = (1..args.len()).map(|i| args.get(heap, i)).collect();
         let staged = scope.stage(&rest);
-        let packed =
-            scope.handle(Array::from_values_in_realm(heap, scope, realm, staged).erase());
+        let packed = scope.handle(Array::from_values_in_realm(heap, scope, realm, staged).erase());
         invoke_restart_target(vm, heap, state, target, packed)
     })
 }
@@ -161,8 +160,7 @@ pub fn restart_invoke<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> R
     state.handle_scope(|scope| {
         let rest: Vec<Value<'_>> = (0..args.len()).map(|i| args.get(heap, i)).collect();
         let staged = scope.stage(&rest);
-        let packed =
-            scope.handle(Array::from_values_in_realm(heap, scope, realm, staged).erase());
+        let packed = scope.handle(Array::from_values_in_realm(heap, scope, realm, staged).erase());
         invoke_restart_target(vm, heap, state, call.receiver, packed)
     })
 }

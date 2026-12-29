@@ -369,7 +369,11 @@ fn compare_values(
 ) -> Result<Ordering> {
     if let Some(cmp_fn) = compare {
         let receiver = heap.known().null.get_handle(heap, scope).erase();
-        let call_args = [receiver, scope.handle(a.get(heap)), scope.handle(b.get(heap))];
+        let call_args = [
+            receiver,
+            scope.handle(a.get(heap)),
+            scope.handle(b.get(heap)),
+        ];
         let staged = scope.stage_handles(&call_args);
         let result = scope.handle(HostCtx::enter(
             vm, runtime, heap, state, cmp_fn, staged, None,

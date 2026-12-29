@@ -12,8 +12,7 @@ use crate::{
     AccessorInfo, AccessorPairInit, Args, CallInfo, DenseString, Dynamic, ElementsKind, FixedArray,
     FixedArrayInit, Handle, HandleScope, Heap, HeapRef, HostCtx, Key, LanguageMode, Map, MapKind,
     Name, NameDictionary, NativeIndex, Object, PartialDescriptor, PropertyDescriptor, Realm,
-    Result, SetApplied, SlotFlags, SlotName, Smi, StringOwn, ThreadState, VM, Value,
-    VmError, bail,
+    Result, SetApplied, SlotFlags, SlotName, Smi, StringOwn, ThreadState, VM, Value, VmError, bail,
 };
 
 pub const MAX_FAST_PROPERTIES: usize = 1024;
