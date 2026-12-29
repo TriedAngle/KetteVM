@@ -1,16 +1,10 @@
-//! Proxy exotic object internal methods (ES 10.5).
-//!
-//! All 11 object MOP entry points live on `Object` in `access.rs` and
-//! dispatch here with a typed `Handle<ProxyObject>`. Trapless forwarding
-//! chains are walked iteratively; invariants share common spec checks.
-
 use crate::access::{DefineRequest, GetRequest, MissMode, SetRequest};
 use crate::lookup::{Hit, Lookup, LookupMode, PropertyHit, PropertyKind};
 use crate::transition::Transition;
 use crate::{
     Args, Array, Compare, Convert, Dynamic, Handle, HandleScope, Heap, HeapRef, HostCtx, Key,
     LanguageMode, Name, Object, PartialDescriptor, PropertyDescriptor, ProxyInit, ProxyObject,
-    Result, SetApplied, Smi, StoreSemantics, StringRef, Symbol, ThreadState, VM, Value, VmError,
+    Result, SetApplied, Smi, StoreSemantics, StringRef, ThreadState, VM, Value, VmError,
     bail, errors::Errors,
 };
 
@@ -646,7 +640,13 @@ impl Proxy {
                     trap,
                 } => (target, handler, trap),
             };
-        let desc_obj = Object::from_property_descriptor(heap, scope, &req.descriptor)?;
+        let map = state
+            .runtime(vm, heap)
+            .realm()
+            .expect("proxy defineProperty requires an active realm")
+            .object_initial_map
+            .get_handle(heap, scope);
+        let desc_obj = Object::from_property_descriptor(heap, scope, map, &req.descriptor)?;
         let key_arg = if req.key.get(heap).is_smi() {
             scope.handle(Convert::to_string(vm, heap, state, scope, req.key)?)
         } else {
@@ -923,7 +923,7 @@ impl Proxy {
                 },
             )?);
             if StringRef::try_from(heap, value.get(heap)).is_none()
-                && value.get(heap).cast::<Symbol>(heap).is_none()
+                && !value.get(heap).is_symbol(heap)
             {
                 bail!(heap, state, VmError::ProxyOwnKeysInvalidKey);
             }
@@ -1024,8 +1024,10 @@ impl Proxy {
                     } => (target, handler, trap),
                 };
             let rest = if args.len() > 1 { &args[1..] } else { &[] };
-            let arr =
-                scope.handle(Array::from_values(heap, &scope, scope.stage_handles(rest)).erase());
+            let realm = state.runtime(vm, heap).realm();
+            let arr = scope.handle(
+                Array::from_values_in_realm(heap, &scope, realm, scope.stage_handles(rest)).erase(),
+            );
             let result = call_trap(
                 vm,
                 heap,
@@ -1065,8 +1067,11 @@ impl Proxy {
                         trap,
                     } => (target, handler, trap),
                 };
-            let arr =
-                scope.handle(Array::from_values(heap, &scope, scope.stage_handles(&args)).erase());
+            let realm = state.runtime(vm, heap).realm();
+            let arr = scope.handle(
+                Array::from_values_in_realm(heap, &scope, realm, scope.stage_handles(&args))
+                    .erase(),
+            );
             let result = call_trap(
                 vm,
                 heap,

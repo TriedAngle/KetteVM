@@ -7,6 +7,7 @@ edition.workspace = true
 bytecode = { path = "../../bytecode" }
 kette_compiler = { path = "../kette_compiler" }
 vm_core = { path = "../../vm_core" }
+vm_std = { path = "../../vm_std" }
 
 [dev-dependencies]
 mark_sweep = { path = "../../collectors/mark_sweep" }

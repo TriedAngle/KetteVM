@@ -8,7 +8,7 @@ use vm_core::{
     Acc, Args, CallHit, CallInfo, CallProbe, CallRecord, CallTarget, Callee, Convert, Dynamic,
     ErasedRuntimeState, Errors, FeedbackVector, FunctionKind, GetRequest, Handle, HandleScope,
     HandleSlice, Heap, HeapRef, HoleArrayInit, HostCtx, InlineCache, LoadFeedback, LoadProbe,
-    LoadRecord, Map, MissMode, NativeIndex, Object, ObjectInit, Proxy, ProxyObject,
+    LoadRecord, Map, MissMode, NativeIndex, Object, ObjectInit, PrimitiveKind, Proxy, ProxyObject,
     Result as VmResult, RuntimeId, Site, ThreadState, Thrown, VM, Value, VmError, WellKnown, bail,
 };
 
@@ -151,13 +151,16 @@ pub fn bind_this_on_enter(
     if recv.is_object(heap) {
         return Ok(());
     }
+    let runtime = state.runtime(vm, heap);
     if recv.is_nullish(heap) {
-        stack.set_reg(base, 0, vm.known().global_object.get(heap).erase());
+        if let Some(realm) = runtime.realm() {
+            stack.set_reg(base, 0, realm.global_object.get(heap).erase());
+        }
         return Ok(());
     }
     state.handle_scope(|scope| {
         let r = scope.handle(stack.reg(heap, base, 0));
-        let bound = Convert::this_value(vm, heap, state, r)?;
+        let bound = runtime.bind_this(vm, heap, state, r)?;
         stack.set_reg(base, 0, bound);
         Ok(())
     })
@@ -203,7 +206,9 @@ fn finish_callee_frame<const SAME_RUNTIME: bool>(
         let recv = regs.get(0, heap);
         if !recv.is_object(heap) {
             if recv.is_nullish(heap) {
-                regs.set(0, roots.global_object.get_value(heap));
+                if let Some(realm) = x.realm() {
+                    regs.set(0, realm.global_object.get(heap).erase());
+                }
             } else {
                 return Ok(StagedCall::BoxThis);
             }
@@ -609,7 +614,7 @@ fn resolve_operator(
     let vm = ctx.vm();
     let state = ctx.state();
     let base = ctx.frame_base();
-    let realm = ctx.realm();
+    let realm = ctx.realm().expect("active realm");
     state.handle_scope(|scope| {
         let heap = ctx.heap_mut();
         let recv = scope.handle(regs.get(recv_reg, heap));
@@ -621,42 +626,30 @@ fn resolve_operator(
                 .constant_slot_name(heap, name_idx),
         );
         let identity =
-            InlineCache::origin(heap, recv.get(heap), realm).map(|(id, _)| scope.handle(id));
-        // Primitive operators resolve in the executing realm; nullish
-        // receivers use the realm's object prototype; objects are ordinary.
-        let (holder, receiver) = if let Some(kind) = realm.and_then(|realm| {
-            recv.get(heap)
-                .primitive_kind(heap)
-                .map(|kind| (realm, kind))
-        }) {
-            let (realm, kind) = kind;
-            let prototype = scope.handle(
-                realm
-                    .primitive_prototype(heap, kind)
-                    .expect("primitive traits"),
-            );
-            (prototype, recv)
-        } else if recv.get(heap).is_nullish(heap) {
-            let prototype = scope.handle(
-                realm
-                    .map(|realm| realm.object_prototype.get(heap))
-                    .unwrap_or_else(|| heap.known().object_prototype.get(heap))
-                    .erase(),
-            );
-            (prototype, recv)
-        } else {
-            (recv, recv)
+            InlineCache::origin(heap, recv.get(heap), Some(realm)).map(|(id, _)| scope.handle(id));
+        let (holder, guard_map) = match recv.get(heap).primitive_kind(heap) {
+            Some(PrimitiveKind::String) => {
+                (recv, Some(realm.string_identity_map.get_handle(heap, &scope)))
+            }
+            Some(kind) => match realm.primitive_prototype(heap, kind) {
+                Some(proto) => (
+                    scope.handle(proto),
+                    Some(scope.handle(realm.primitive_identity_map(heap, kind))),
+                ),
+                None => (recv, None),
+            },
+            None => (recv, None),
         };
-        let (mut value, mut feedback) = match Object::get_property_with_feedback(
+        let (value, feedback) = match Object::get_property_with_feedback(
             vm,
             heap,
             state,
             &scope,
             GetRequest {
                 holder,
-                receiver,
+                receiver: recv,
                 key: name.erase(),
-                realm,
+                realm: Some(realm),
                 identity,
                 on_miss: MissMode::Undefined,
             },
@@ -664,41 +657,6 @@ fn resolve_operator(
             Ok(pair) => pair,
             Err(Thrown) => return Err(CallFault::Threw),
         };
-        let mut guard_map = None;
-        // Shared-realm objects lack Kette operators; fall back to the realm prototype.
-        if let Some(realm) = realm
-            && !recv.get(heap).is_nullish(heap)
-            && value.get(heap) == heap.known().undefined.get(heap).erase()
-        {
-            let prototype = scope.handle(realm.object_prototype.get(heap).erase());
-            let (fb_val, fb_info) = match Object::get_property_with_feedback(
-                vm,
-                heap,
-                state,
-                &scope,
-                GetRequest {
-                    holder: prototype,
-                    receiver,
-                    key: name.erase(),
-                    realm: Some(realm),
-                    identity,
-                    on_miss: MissMode::Undefined,
-                },
-            ) {
-                Ok(pair) => pair,
-                Err(Thrown) => return Err(CallFault::Threw),
-            };
-            value = fb_val;
-            if !matches!(fb_info, LoadFeedback::NonExistent { .. }) {
-                guard_map = match &fb_info {
-                    LoadFeedback::Field { holder, .. } | LoadFeedback::Parent { holder, .. } => {
-                        Some(scope.handle(holder.get(heap).map(heap)))
-                    }
-                    _ => Some(scope.handle(realm.object_prototype.get(heap).map(heap))),
-                };
-                feedback = fb_info;
-            }
-        }
         let regs = Regs::on_stack(state.stack(), base);
         regs.set(callee_reg, value.get(heap));
         if let (Some(vector), Some(identity)) = (
@@ -720,7 +678,7 @@ fn resolve_operator(
                     identity,
                     name,
                     feedback,
-                    cache_non_existent: realm.is_none(),
+                    cache_non_existent: true,
                     guard_map,
                 },
             );

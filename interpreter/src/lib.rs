@@ -287,9 +287,12 @@ where
 
     state.enter_execute();
     let result = state.handle_scope(|scope| {
-        let acc = start_frame(
+        let saved_error_maps = state.realm_error_maps(heap).map(|m| scope.handle(m));
+        let frame_result = start_frame(
             vm, runtime, heap, state, callable, args, new_target, dispatch,
-        )?;
+        );
+        state.set_realm_error_maps(heap, saved_error_maps.map(|m| m.get(heap)));
+        let acc = frame_result?;
         if state.park_pending() {
             let rooted = scope.handle(acc.get(heap));
             return Ok(rooted.get(heap));

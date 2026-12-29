@@ -11,7 +11,7 @@ let basename = |path| {
         if byte == 47 or byte == 92 {
             start = i + 1
         }
-        i = i + 1
+        i += 1
     }
     path.byteSlice(start, path.size())
 }
@@ -68,7 +68,7 @@ let BufferTraits = {
         self.cursor = state.cursor
         self.lastKind = :none
         self.lastAfterRoot = null
-        self.version = self.version + 1
+        self.version += 1
         self
     }
 
@@ -92,7 +92,7 @@ let BufferTraits = {
     finishEdit: {
         self.lastAfterRoot = self.rope.root
         self.lastAfterCursor = self.cursor
-        self.version = self.version + 1
+        self.version += 1
         self
     }
 
@@ -101,7 +101,7 @@ let BufferTraits = {
             self.anchor = anchor
             self.cursor = cursor
             self.breakCoalesce()
-            self.version = self.version + 1
+            self.version += 1
         }
         self
     }
@@ -110,14 +110,14 @@ let BufferTraits = {
         self.anchor = anchor
         self.cursor = cursor
         self.breakCoalesce()
-        self.version = self.version + 1
+        self.version += 1
         self
     }
 
     markSaved: {
         self.savedRoot = self.rope.root
         self.savedText = if self.path != null { self.rope.text() } else { null }
-        self.version = self.version + 1
+        self.version += 1
         self
     }
 
@@ -125,7 +125,7 @@ let BufferTraits = {
         self.anchor = 0
         self.cursor = self.rope.units
         self.breakCoalesce()
-        self.version = self.version + 1
+        self.version += 1
         self
     }
 
@@ -215,7 +215,7 @@ let BufferTraits = {
             }
         }
         self.breakCoalesce()
-        self.version = self.version + 1
+        self.version += 1
         self
     }
 
@@ -232,7 +232,7 @@ let BufferTraits = {
             self.anchor = self.cursor
         }
         self.breakCoalesce()
-        self.version = self.version + 1
+        self.version += 1
         self
     }
 
@@ -242,7 +242,7 @@ let BufferTraits = {
             self.anchor = self.cursor
         }
         self.breakCoalesce()
-        self.version = self.version + 1
+        self.version += 1
         self
     }
 
@@ -252,7 +252,7 @@ let BufferTraits = {
             self.anchor = self.cursor
         }
         self.breakCoalesce()
-        self.version = self.version + 1
+        self.version += 1
         self
     }
 
@@ -288,7 +288,7 @@ let BufferTraits = {
         self.undoStack = []
         self.redoStack = []
         self.breakCoalesce()
-        self.version = self.version + 1
+        self.version += 1
         self
     }
 
@@ -311,7 +311,7 @@ let BufferTraits = {
         self.name = basename(target)
         self.savedRoot = self.rope.root
         self.savedText = text
-        self.version = self.version + 1
+        self.version += 1
         self
     }
 
@@ -363,13 +363,11 @@ let BufferSetTraits = {
     }
 
     open: |path| {
-        let i = 0
-        while i < self.buffers.length {
+        for i in 0..self.buffers.length {
             if self.buffers[i].path == path {
                 self.current = i
                 return self.buffers[i]
             }
-            i = i + 1
         }
         let buffer = Buffer.new(basename(path))
         buffer.load(path)
@@ -396,16 +394,8 @@ let BufferSetTraits = {
     }
 
     closeCurrent: {
-        let index = self.current
-        let next = []
-        let i = 0
-        while i < self.buffers.length {
-            if i != index {
-                next.push(self.buffers[i])
-            }
-            i = i + 1
-        }
-        self.buffers = next
+        let removed = self.buffers[self.current]
+        self.buffers = self.buffers.filter(|b| { b != removed }).collect()
         if self.buffers.length == 0 {
             self.newBuffer("*scratch*")
         } else if self.current >= self.buffers.length {

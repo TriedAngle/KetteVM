@@ -1,5 +1,5 @@
 use crate::{
-    DenseString, Dynamic, GcSlot, GetRequest, Handle, HandleSlice, Heap, Map, Object, ObjectInit,
+    DenseString, Dynamic, GetRequest, Handle, HandleSlice, Heap, Map, Object, ObjectInit,
     PropertyDescriptor, Result, ThreadState, Thrown, VM, Value,
 };
 use std::borrow::Cow;
@@ -47,14 +47,24 @@ macro_rules! vm_errors {
 
 /// The ECMAScript error class an engine error materializes as.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[repr(u8)]
 pub enum ErrorKind {
-    Error,
-    Eval,
-    Range,
-    Reference,
-    Syntax,
-    Type,
-    Uri,
+    Error = 0,
+    Eval = 1,
+    Range = 2,
+    Reference = 3,
+    Syntax = 4,
+    Type = 5,
+    Uri = 6,
+}
+
+impl ErrorKind {
+    pub const COUNT: usize = 7;
+
+    #[inline(always)]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
 }
 
 vm_errors! {
@@ -226,18 +236,6 @@ impl Errors {
         })
     }
 
-    fn slot(heap: &Heap, kind: ErrorKind) -> &GcSlot<Map> {
-        match kind {
-            ErrorKind::Error => &heap.known().error_map,
-            ErrorKind::Eval => &heap.known().eval_error_map,
-            ErrorKind::Range => &heap.known().range_error_map,
-            ErrorKind::Reference => &heap.known().reference_error_map,
-            ErrorKind::Syntax => &heap.known().syntax_error_map,
-            ErrorKind::Type => &heap.known().type_error_map,
-            ErrorKind::Uri => &heap.known().uri_error_map,
-        }
-    }
-
     /// Materialize `err` and make it the pending exception.
     #[cold]
     #[inline(never)]
@@ -267,7 +265,10 @@ impl Errors {
         message: &str,
     ) -> Thrown {
         state.handle_scope(|scope| {
-            let map = Self::slot(heap, kind).get_handle(heap, &scope);
+            let map = state
+                .realm_error_map(heap, kind)
+                .map(|m| scope.handle(m))
+                .unwrap_or_else(|| heap.known().fallback_error_map.get_handle(heap, &scope));
             let object = heap.alloc_handle(&scope, ObjectInit::new(map));
             let msg = DenseString::from_utf8(heap, &scope, message);
             let message_key = heap.known().strings.message.get_handle(heap, &scope);

@@ -15,7 +15,7 @@ let worker = {
     while i < rounds {
         atomic_counter.add(1)
         racy_counter.store(racy_counter.load() + 1)
-        i = i + 1
+        i += 1
     }
 }
 
@@ -36,12 +36,12 @@ let head = 0
 let tail = 0
 let enqueue = |thread| {
     queue[tail] = thread
-    tail = tail + 1
+    tail += 1
 }
 let run_scheduler = {
     while head < tail {
         let thread = queue[head]
-        head = head + 1
+        head += 1
         if thread.mount() == :yielded {
             enqueue(thread)
         }
@@ -50,14 +50,14 @@ let run_scheduler = {
 
 let order = ""
 let va = Thread.newVirtual("va", {
-    order = order + "a1"
+    order += "a1"
     Thread.yield()
-    order = order + "a2"
+    order += "a2"
 })
 let vb = Thread.newVirtual("vb", {
-    order = order + "b1"
+    order += "b1"
     Thread.yield()
-    order = order + "b2"
+    order += "b2"
 })
 enqueue(va)
 enqueue(vb)

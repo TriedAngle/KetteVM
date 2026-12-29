@@ -3,7 +3,7 @@ use vm_core::{
     HostCtx, Map, Object, ThreadState, VM, Value, VmError, bail,
 };
 
-use crate::register_natives;
+use crate::{JSRuntime, register_natives};
 
 register_natives! {
     reference_error -> reference_error_constructor,
@@ -29,7 +29,11 @@ fn error_constructor<'a>(
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
-        let map = vm.known().error_map.get_handle(heap, &scope);
+        let map = vm
+            .runtime::<JSRuntime>()
+            .known
+            .error_map
+            .get_handle(heap, &scope);
         make_error(vm, heap, state, &scope, call.new_target, map, args)
     })
 }
@@ -45,7 +49,11 @@ fn eval_error_constructor<'a>(
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
-        let map = vm.known().eval_error_map.get_handle(heap, &scope);
+        let map = vm
+            .runtime::<JSRuntime>()
+            .known
+            .eval_error_map
+            .get_handle(heap, &scope);
         make_error(vm, heap, state, &scope, call.new_target, map, args)
     })
 }
@@ -61,7 +69,11 @@ fn range_error_constructor<'a>(
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
-        let map = vm.known().range_error_map.get_handle(heap, &scope);
+        let map = vm
+            .runtime::<JSRuntime>()
+            .known
+            .range_error_map
+            .get_handle(heap, &scope);
         make_error(vm, heap, state, &scope, call.new_target, map, args)
     })
 }
@@ -77,7 +89,11 @@ fn reference_error_constructor<'a>(
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
-        let map = vm.known().reference_error_map.get_handle(heap, &scope);
+        let map = vm
+            .runtime::<JSRuntime>()
+            .known
+            .reference_error_map
+            .get_handle(heap, &scope);
         make_error(vm, heap, state, &scope, call.new_target, map, args)
     })
 }
@@ -93,7 +109,11 @@ fn syntax_error_constructor<'a>(
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
-        let map = vm.known().syntax_error_map.get_handle(heap, &scope);
+        let map = vm
+            .runtime::<JSRuntime>()
+            .known
+            .syntax_error_map
+            .get_handle(heap, &scope);
         make_error(vm, heap, state, &scope, call.new_target, map, args)
     })
 }
@@ -109,7 +129,11 @@ fn type_error_constructor<'a>(
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
-        let map = vm.known().type_error_map.get_handle(heap, &scope);
+        let map = vm
+            .runtime::<JSRuntime>()
+            .known
+            .type_error_map
+            .get_handle(heap, &scope);
         make_error(vm, heap, state, &scope, call.new_target, map, args)
     })
 }
@@ -125,7 +149,11 @@ fn uri_error_constructor<'a>(
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
-        let map = vm.known().uri_error_map.get_handle(heap, &scope);
+        let map = vm
+            .runtime::<JSRuntime>()
+            .known
+            .uri_error_map
+            .get_handle(heap, &scope);
         make_error(vm, heap, state, &scope, call.new_target, map, args)
     })
 }

@@ -46,9 +46,9 @@ let pieceFromBytes = |bytes, style| {
     let i = 0
     while i < bytes.size {
         if bytes[i] == '\n' {
-            lines = lines + 1
+            lines += 1
         }
-        i = i + 1
+        i += 1
     }
     Piece.clone({
         text: bytes
@@ -130,10 +130,10 @@ let makeLeaf = |pieces| {
     let lines = 0
     let embeds = 0
     clean.forEach(|piece| {
-        units = units + piece.units
-        lines = lines + piece.lines
+        units += piece.units
+        lines += piece.lines
         if piece.embed != null {
-            embeds = embeds + 1
+            embeds += 1
         }
     })
     Node.clone({
@@ -157,9 +157,9 @@ let makeInternal = |children| {
         if child == null {
             signal "btree internal child is null"
         }
-        units = units + child.units
-        lines = lines + child.lines
-        embeds = embeds + child.embeds
+        units += child.units
+        lines += child.lines
+        embeds += child.embeds
     })
     Node.clone({
         height: children[0].height + 1
@@ -231,8 +231,8 @@ let findPiece = |pieces, pos| {
     let acc = 0
     let index = 0
     while index < pieces.length and pos >= acc + pieces[index].units {
-        acc = acc + pieces[index].units
-        index = index + 1
+        acc += pieces[index].units
+        index += 1
     }
     [index, pos - acc]
 }
@@ -249,7 +249,7 @@ let insertIntoPieces = |pieces, pos, insert| {
         if parts[1] != null {
             out.push(parts[1])
         }
-        index = index + 1
+        index += 1
     } else {
         out.push(insert)
     }
@@ -300,7 +300,7 @@ let* insertNode = |node, pos, insert| {
             break
         }
         acc = end
-        index = index + 1
+        index += 1
     }
     let children = node.children.slice(0, index)
     insertNode(node.children[index], pos - acc, insert).forEach(|part| {
@@ -338,7 +338,7 @@ let repairChildren = |children| {
                 changed = true
                 break
             }
-            i = i + 1
+            i += 1
         }
     }
     list
@@ -381,7 +381,7 @@ let* removeNode = |node, start, end| {
             })
         }
         acc = childEnd
-        i = i + 1
+        i += 1
     }
     if children.length == 0 {
         return []
@@ -407,9 +407,9 @@ let countLines = |bytes, start, end| {
     let i = start
     while i < end {
         if bytes[i] == '\n' {
-            lines = lines + 1
+            lines += 1
         }
-        i = i + 1
+        i += 1
     }
     lines
 }
@@ -434,7 +434,7 @@ let* forEachNode = |node, start, end, sink| {
                 }
             }
             acc = pieceEnd
-            i = i + 1
+            i += 1
         }
     } else {
         let acc = 0
@@ -448,7 +448,7 @@ let* forEachNode = |node, start, end, sink| {
                 forEachNode(child, from, to, sink)
             }
             acc = childEnd
-            i = i + 1
+            i += 1
         }
     }
     0
@@ -469,10 +469,10 @@ let seekUnits = |root, pos| {
                 break
             }
             acc = end
-            lines = lines + child.lines
-            i = i + 1
+            lines += child.lines
+            i += 1
         }
-        remaining = remaining - acc
+        remaining -= acc
         node = node.children[i]
     }
     [node, remaining, lines]
@@ -485,15 +485,15 @@ let linesInLeaf = |leaf, units| {
     while i < leaf.pieces.length and remaining > 0 {
         let piece = leaf.pieces[i]
         if remaining >= piece.units {
-            lines = lines + piece.lines
-            remaining = remaining - piece.units
+            lines += piece.lines
+            remaining -= piece.units
         } else {
             if piece.embed == null {
-                lines = lines + countLines(piece.text, 0, remaining)
+                lines += countLines(piece.text, 0, remaining)
             }
             remaining = 0
         }
-        i = i + 1
+        i += 1
     }
     lines
 }
@@ -511,11 +511,11 @@ let seekLines = |root, line| {
             if remaining <= child.lines {
                 break
             }
-            remaining = remaining - child.lines
-            acc = acc + child.units
-            i = i + 1
+            remaining -= child.lines
+            acc += child.units
+            i += 1
         }
-        units = units + acc
+        units += acc
         node = node.children[i]
     }
     [node, remaining, units]
@@ -527,13 +527,13 @@ let afterNthNewline = |bytes, n| {
     let i = 0
     while i < bytes.size {
         if bytes[i] == '\n' {
-            count = count + 1
+            count += 1
             if count == n {
                 result = i + 1
                 break
             }
         }
-        i = i + 1
+        i += 1
     }
     result
 }
@@ -553,9 +553,9 @@ let lineStartInLeaf = |leaf, line| {
                 return acc + at
             }
         }
-        remaining = remaining - piece.lines
-        acc = acc + piece.units
-        i = i + 1
+        remaining -= piece.lines
+        acc += piece.units
+        i += 1
     }
     acc
 }
@@ -577,7 +577,7 @@ let byteAt = |root, pos| {
             return -1
         }
         acc = end
-        i = i + 1
+        i += 1
     }
     -1
 }
@@ -638,8 +638,8 @@ let BTreeTraits = {
             let piece = pieceFromBytes(bytes.slice(offset, offset + take), style)
             let parts = insertNode(root, at, piece)
             root = if parts.length == 1 { parts[0] } else { makeInternal(parts) }
-            offset = offset + take
-            at = at + take
+            offset += take
+            at += take
         }
         self.withRoot(root)
     }
@@ -766,7 +766,7 @@ let BTreeTraits = {
         }
         let next = pos + 1
         while next < self.units and !isBoundaryAt(self.root, next) {
-            next = next + 1
+            next += 1
         }
         next
     }
@@ -777,7 +777,7 @@ let BTreeTraits = {
         }
         let previous = pos.min(self.units) - 1
         while previous > 0 and !isBoundaryAt(self.root, previous) {
-            previous = previous - 1
+            previous -= 1
         }
         previous
     }

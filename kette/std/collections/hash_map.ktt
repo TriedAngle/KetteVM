@@ -1,21 +1,28 @@
 use std.collections.traits { Collection }
 use std.error { NoSuchElementError }
 
+let SLOT_EMPTY = 0
+let SLOT_OCCUPIED = 1
+let SLOT_DELETED = 2
+let SLOT_STRIDE = 3
+let MIN_CAPACITY = 4
+let INITIAL_CAPACITY = 8
+
 let HashMapTraits = {
     traits*: Collection
     clonable*: Clonable
 
     new: {
-        self.newWithCapacity(8)
+        self.newWithCapacity(INITIAL_CAPACITY)
     }
     newWithCapacity: |capacity| {
-        let size = 4
+        let size = MIN_CAPACITY
         while size < capacity {
             size = size * 2
         }
         let slots = []
-        slots.length = size * 3
-        slots.fill(0)
+        slots.length = size * SLOT_STRIDE
+        slots.fill(SLOT_EMPTY)
         self.clone({ capacity: size, slots, })
     }
     size: {
@@ -29,8 +36,8 @@ let HashMapTraits = {
         let mask = self.capacity - 1
         let* visit = |index| {
             if index <= mask {
-                let base = index * 3
-                if slots[base] == 1 {
+                let base = index * SLOT_STRIDE
+                if slots[base] == SLOT_OCCUPIED {
                     if sink(slots[base + 2], slots[base + 1]) {
                         visit(index + 1)
                     }
@@ -53,12 +60,12 @@ let HashMapTraits = {
             hasNext: { self.index < self.entries.length }
             next: {
                 let pair = self.entries[self.index]
-                self.index = self.index + 1
+                self.index += 1
                 pair[1]
             }
             nextKeyed: {
                 let pair = self.entries[self.index]
-                self.index = self.index + 1
+                self.index += 1
                 pair
             }
         }
@@ -68,14 +75,11 @@ let HashMapTraits = {
             return self
         }
         let slots = self.slots
-        let mask = self.capacity - 1
-        let index = 0
-        while index <= mask {
-            let base = index * 3
-            if slots[base] == 1 {
+        for index in 0..self.capacity {
+            let base = index * SLOT_STRIDE
+            if slots[base] == SLOT_OCCUPIED {
                 block(slots[base + 2])
             }
-            index = index + 1
         }
         self
     }
@@ -84,14 +88,11 @@ let HashMapTraits = {
             return self
         }
         let slots = self.slots
-        let mask = self.capacity - 1
-        let index = 0
-        while index <= mask {
-            let base = index * 3
-            if slots[base] == 1 {
+        for index in 0..self.capacity {
+            let base = index * SLOT_STRIDE
+            if slots[base] == SLOT_OCCUPIED {
                 block(slots[base + 2], slots[base + 1])
             }
-            index = index + 1
         }
         self
     }
@@ -117,11 +118,11 @@ let HashMapTraits = {
         let index = Object.keyHash(key) &&& mask
         let slots = self.slots
         while true {
-            let base = index * 3
+            let base = index * SLOT_STRIDE
             let state = slots[base]
-            if state == 0 {
+            if state == SLOT_EMPTY {
                 return block()
-            } else if state == 1 and slots[base + 1] == key {
+            } else if state == SLOT_OCCUPIED and slots[base + 1] == key {
                 return slots[base + 2]
             }
             index = (index + 1) &&& mask
@@ -135,11 +136,11 @@ let HashMapTraits = {
         let index = Object.keyHash(key) &&& mask
         let slots = self.slots
         while true {
-            let base = index * 3
+            let base = index * SLOT_STRIDE
             let state = slots[base]
-            if state == 0 {
+            if state == SLOT_EMPTY {
                 return false
-            } else if state == 1 and slots[base + 1] == key {
+            } else if state == SLOT_OCCUPIED and slots[base + 1] == key {
                 return true
             }
             index = (index + 1) &&& mask
@@ -147,7 +148,7 @@ let HashMapTraits = {
     }
     set: |key, value| {
         if self.capacity == 0 {
-            self.rehash(4)
+            self.rehash(MIN_CAPACITY)
         } else if (self.count + self.deleted + 1) * 4 >= self.capacity * 3 {
             self.rehash(self.capacity * 2)
         }
@@ -156,20 +157,20 @@ let HashMapTraits = {
         let firstDeleted = -1
         let slots = self.slots
         while true {
-            let base = index * 3
+            let base = index * SLOT_STRIDE
             let state = slots[base]
-            if state == 0 {
+            if state == SLOT_EMPTY {
                 if firstDeleted >= 0 {
-                    base = firstDeleted * 3
-                    self.deleted = self.deleted - 1
+                    base = firstDeleted * SLOT_STRIDE
+                    self.deleted -= 1
                 }
-                slots[base] = 1
+                slots[base] = SLOT_OCCUPIED
                 slots[base + 1] = key
                 slots[base + 2] = value
-                self.count = self.count + 1
-                self.version = self.version + 1
+                self.count += 1
+                self.version += 1
                 return self
-            } else if state == 1 {
+            } else if state == SLOT_OCCUPIED {
                 if slots[base + 1] == key {
                     slots[base + 2] = value
                     return self
@@ -188,17 +189,17 @@ let HashMapTraits = {
         let index = Object.keyHash(key) &&& mask
         let slots = self.slots
         while true {
-            let base = index * 3
+            let base = index * SLOT_STRIDE
             let state = slots[base]
-            if state == 0 {
+            if state == SLOT_EMPTY {
                 return false
-            } else if state == 1 and slots[base + 1] == key {
-                slots[base] = 2
+            } else if state == SLOT_OCCUPIED and slots[base + 1] == key {
+                slots[base] = SLOT_DELETED
                 slots[base + 1] = null
                 slots[base + 2] = null
-                self.count = self.count - 1
-                self.deleted = self.deleted + 1
-                self.version = self.version + 1
+                self.count -= 1
+                self.deleted += 1
+                self.version += 1
                 if self.deleted > 16 and self.deleted > self.count {
                     self.rehash(self.capacity)
                 }
@@ -208,35 +209,33 @@ let HashMapTraits = {
         }
     }
     clear: {
-        self.slots.fill(0)
+        self.slots.fill(SLOT_EMPTY)
         self.count = 0
         self.deleted = 0
-        self.version = self.version + 1
+        self.version += 1
         self
     }
     rehash: |newCapacity| {
         let oldSlots = self.slots
         let oldCapacity = self.capacity
         let slots = []
-        slots.length = newCapacity * 3
-        slots.fill(0)
+        slots.length = newCapacity * SLOT_STRIDE
+        slots.fill(SLOT_EMPTY)
         let mask = newCapacity - 1
-        let oldIndex = 0
-        while oldIndex < oldCapacity {
-            let oldBase = oldIndex * 3
-            if oldSlots[oldBase] == 1 {
+        for oldIndex in 0..oldCapacity {
+            let oldBase = oldIndex * SLOT_STRIDE
+            if oldSlots[oldBase] == SLOT_OCCUPIED {
                 let key = oldSlots[oldBase + 1]
                 let value = oldSlots[oldBase + 2]
                 let index = Object.keyHash(key) &&& mask
-                while slots[index * 3] != 0 {
+                while slots[index * SLOT_STRIDE] != SLOT_EMPTY {
                     index = (index + 1) &&& mask
                 }
-                let base = index * 3
-                slots[base] = 1
+                let base = index * SLOT_STRIDE
+                slots[base] = SLOT_OCCUPIED
                 slots[base + 1] = key
                 slots[base + 2] = value
             }
-            oldIndex = oldIndex + 1
         }
         self.slots = slots
         self.capacity = newCapacity

@@ -56,7 +56,7 @@ let writeAll = |connection, text| {
             pause(connection)
         } else {
             activity(connection)
-            offset = offset + written
+            offset += written
         }
     }
     offset
@@ -98,7 +98,7 @@ let readExact = |connection, count| {
                 return null
             } else {
                 activity(connection)
-                offset = offset + got
+                offset += got
             }
         }
         buffer.text()
@@ -122,7 +122,7 @@ let digit = match |c| {
 let parseNumber = |text, start| {
     let index = start
     while index < text.size() and (text[index] == ' ' or text[index] == '\t') {
-        index = index + 1
+        index += 1
     }
     let value = 0
     while index < text.size() {
@@ -131,16 +131,17 @@ let parseNumber = |text, start| {
             break
         }
         value = value * 10 + d
-        index = index + 1
+        index += 1
     }
     { value, }
 }
+let CONTENT_LENGTH_HEADER = "Content-Length:"
 let parseContentLength = |header| {
-    let at = kls.findSubstring(header, "Content-Length:", 0)
-    if at < 0 {
+    let at = header.find?(CONTENT_LENGTH_HEADER)
+    if at == null {
         signal "lsp: missing Content-Length"
     }
-    let { value, ... } = parseNumber(header, at + 15)
+    let { value, ... } = parseNumber(header, at + CONTENT_LENGTH_HEADER.size())
     value
 }
 let readMessage = |connection| {
@@ -152,7 +153,7 @@ let readMessage = |connection| {
             }
             byte => byte
         }
-        header = header + byte
+        header += byte
         if header.size() >= 4 and header[header.size() - 4] == '\r' and header[header.size() - 3] == '\n' and header[header.size() - 2] == '\r' and header[header.size() - 1] == '\n' {
             break
         }
@@ -381,8 +382,8 @@ let evaluate = |source, name| {
             message = errorText(error)
         }
     }
-    evaluations = evaluations + 1
-    imageEpoch = imageEpoch + 1
+    evaluations += 1
+    imageEpoch += 1
     let valueText = match result {
         null => null
         _ => try inspect(result) catch { _ => "<object>" }
@@ -436,7 +437,7 @@ let handleRequest = |connection, message| {
                     positionEncoding: "utf-16"
                     textDocumentSync: {
                         openClose: true
-                        change: 1
+                        change: 2
                         save: {
                             includeText: true
                         }
@@ -452,6 +453,7 @@ let handleRequest = |connection, message| {
                     documentFormattingProvider: true
                     hoverProvider: true
                     definitionProvider: true
+                    referencesProvider: true
                     documentSymbolProvider: true
                 }
                 serverInfo: {
@@ -835,10 +837,6 @@ let handleRequest = |connection, message| {
                 "<repl>"
             }
             let result = evaluate(params.source, name)
-            if params.uri != null {
-                connection.index.sources[params.uri] = params.source
-                kls.publishDiagnostics(connection, params.uri, params.source)
-            }
             connection.respond(id, result)
         }
         :loadFile => {
@@ -950,7 +948,7 @@ let serve = |connection| {
             } }
         } else if item.diagnostics != null {
             let pending = item.diagnostics
-            pending.connection.diagnosticsTask = null
+            pending.connection.diagnosticsTask = NullThread
             if pending.connection.documents[pending.uri] == pending.text {
                 try {
                     kls.publishDiagnostics(pending.connection, pending.uri, pending.text)

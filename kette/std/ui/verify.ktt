@@ -3,17 +3,17 @@ use std.ui { OP_BACKDROP, OP_CLIP, OP_CLIP_POP, OP_GLYPH, OP_RECT, OP_ROUND_RECT
 let Expect = {
     traits*: {
         eq: |actual, expected, label| {
-            self.checks = self.checks + 1
+            self.checks += 1
             if actual != expected {
-                self.failures = self.failures + 1
+                self.failures += 1
                 print("FAIL " + label + ": " + actual + " != " + expected)
             }
         }
 
         near: |actual, expected, label| {
-            self.checks = self.checks + 1
+            self.checks += 1
             if (actual - expected).abs() > 0.01 {
-                self.failures = self.failures + 1
+                self.failures += 1
                 print("FAIL " + label + ": " + actual + " != " + expected)
             }
         }
@@ -69,13 +69,11 @@ let LayoutCheck = {
         let padding = n.constraints.padding
         if padding.width > n.w { out.push(path + " pad-width") }
         if padding.height > n.h { out.push(path + " pad-height") }
-        if n.measured != null {
-            if (n.measured.w - n.w).abs() > 0.01 {
-                out.push(path + " measured-w " + n.measured.w + " != " + n.w)
-            }
-            if (n.measured.h - n.h).abs() > 0.01 {
-                out.push(path + " measured-h " + n.measured.h + " != " + n.h)
-            }
+        if (n.measured.w - n.w).abs() > 0.01 {
+            out.push(path + " measured-w " + n.measured.w + " != " + n.w)
+        }
+        if (n.measured.h - n.h).abs() > 0.01 {
+            out.push(path + " measured-h " + n.measured.h + " != " + n.h)
         }
         if n.layout.orientation == :horizontal { self.linear(n, path, out, true) }
         else if n.layout.orientation == :vertical { self.linear(n, path, out, false) }
@@ -140,8 +138,8 @@ let LayoutCheck = {
                         out.push(path + "." + i + " cross-overflow")
                     }
                 }
-                used = used + (if horizontal { c.w } else { c.h }) + mm
-                if c.constraints.linear.weight > 0 { weighted = weighted + 1 }
+                used += (if horizontal { c.w } else { c.h }) + mm
+                if c.constraints.linear.weight > 0 { weighted += 1 }
                 visit(i + 1)
             }
         }
@@ -156,7 +154,7 @@ let LayoutCheck = {
     }
     flow: |data| {
         let layout = data.layout
-        if layout == null {
+        if layout.lines.length == 0 {
             return true
         }
         if data.itemOffsets.length != data.items.length {

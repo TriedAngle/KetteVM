@@ -195,11 +195,6 @@ impl FfiState {
 
     pub fn install(&self, heap: &mut Heap, scope: &HandleScope<'_>) {
         let null = heap.known().null.get_handle(heap, scope).erase();
-        let function_prototype = heap
-            .known()
-            .function_prototype
-            .get_handle(heap, scope)
-            .erase();
 
         let foreign_library_map = heap.alloc_handle(
             scope,
@@ -216,7 +211,7 @@ impl FfiState {
                     .union(MapKind::CALLABLE)
                     .union(MapKind::CUSTOM_CALLABLE),
                 &[],
-                function_prototype,
+                null,
             ),
         );
         self.maps

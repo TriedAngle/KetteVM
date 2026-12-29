@@ -1,27 +1,9 @@
 // Font metrics and MSDF atlas lookup.
 use std.collections.hash_map { HashMap }
-let HEX = "0123456789abcdef"
 
 let Font = {
     traits*: {
-        // JSON codepoints are Unicode scalar values; Kette indexes UTF-16 units.
-        charForCode: |code| {
-            let digit = |index| {
-                HEX.byteSlice(index, index + 1)
-            }
-            let hex = |n| {
-                "" + digit((n / 4096).floor() % 16) + digit((n / 256).floor() % 16) +
-                    digit((n / 16).floor() % 16) + digit(n % 16)
-            }
-            if code <= 65535 {
-                JSON.parse("\"\\u" + hex(code) + "\"")
-            } else {
-                let v = code - 65536
-                let hi = 55296 + (v / 1024).floor()
-                let lo = 56320 + (v % 1024)
-                JSON.parse("\"\\u" + hex(hi) + "\\u" + hex(lo) + "\"")
-            }
-        }
+        charForCode: |code| { code.toChar() }
 
         fromJson: |json, size| {
             let sign = if json.atlas.yOrigin == "top" { -1 } else { 1 }

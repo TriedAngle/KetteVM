@@ -14,7 +14,7 @@ let* deepEqual = |a, b| {
             if !deepEqual(a[i], b[i]) {
                 return false
             }
-            i = i + 1
+            i += 1
         }
         return true
     }
@@ -33,7 +33,7 @@ let* deepEqual = |a, b| {
             if !deepEqual(a[name], b[name]) {
                 return false
             }
-            i = i + 1
+            i += 1
         }
         return true
     }
@@ -51,15 +51,15 @@ let TestTraits = {
     }
 
     fail: |message| {
-        self.count = self.count + 1
-        self.failures = self.failures + 1
+        self.count += 1
+        self.failures += 1
         print("FAIL: " + message)
     }
 
     assert: |actual, expected| {
-        self.count = self.count + 1
+        self.count += 1
         if !(actual == expected) {
-            self.failures = self.failures + 1
+            self.failures += 1
             print("FAIL")
             print(actual)
             print(expected)
@@ -68,9 +68,9 @@ let TestTraits = {
     }
 
     assertNotEqual: |actual, unexpected| {
-        self.count = self.count + 1
+        self.count += 1
         if actual == unexpected {
-            self.failures = self.failures + 1
+            self.failures += 1
             print("FAIL expected values to differ")
             print(actual)
         }
@@ -90,9 +90,9 @@ let TestTraits = {
     }
 
     assertDeep: |actual, expected| {
-        self.count = self.count + 1
+        self.count += 1
         if !deepEqual(actual, expected) {
-            self.failures = self.failures + 1
+            self.failures += 1
             print("FAIL deep equality")
             print(actual)
             print(expected)
@@ -101,7 +101,7 @@ let TestTraits = {
     }
 
     assertThrows: |block| {
-        self.count = self.count + 1
+        self.count += 1
         let threw = false
         let error = try {
             block()
@@ -111,14 +111,14 @@ let TestTraits = {
             e
         } }
         if !threw {
-            self.failures = self.failures + 1
+            self.failures += 1
             print("FAIL expected an exception")
         }
         error
     }
 
     case: |name, block| {
-        self.cases = self.cases + 1
+        self.cases += 1
         let before = self.failures
         self.caseName = name
         let threw = false
@@ -126,12 +126,12 @@ let TestTraits = {
             block()
         } catch { e => {
             threw = true
-            self.failures = self.failures + 1
+            self.failures += 1
             print("FAIL " + name)
             print(e)
         } }
         if threw or self.failures > before {
-            self.failedCases = self.failedCases + 1
+            self.failedCases += 1
             if !threw {
                 print("FAIL " + name)
             }

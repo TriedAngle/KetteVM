@@ -59,7 +59,11 @@ impl Materialize {
             None
         };
 
-        let map = heap.known().function_map.get_handle(heap, scope);
+        let map = vm
+            .runtime_by_id(runtime)
+            .realm()
+            .map(|r| r.callable_map.get_handle(heap, scope))
+            .unwrap_or_else(|| heap.known().native_function_map.get_handle(heap, scope));
         let slots = heap.alloc_handle(
             scope,
             FixedArrayInit::new(scope.stage(&[info.get(heap).erase(), context.get(heap).erase()])),
@@ -156,17 +160,27 @@ fn materialize_function<'s>(
                 heap.alloc_handle(scope, FixedArrayInit::new(scope.stage_handles(&values)))
                     .erase()
             }
-            Constant::ObjectPrototype => heap
-                .known()
+            Constant::ObjectPrototype => vm
+                .runtime_by_id(runtime)
+                .realm()
+                .expect("Constant::ObjectPrototype requires a realm")
                 .object_prototype
                 .get_handle(heap, scope)
                 .erase(),
-            Constant::FunctionPrototype => heap
-                .known()
-                .function_prototype
+            Constant::FunctionPrototype => vm
+                .runtime_by_id(runtime)
+                .realm()
+                .expect("Constant::FunctionPrototype requires a realm")
+                .callable_traits
                 .get_handle(heap, scope)
                 .erase(),
-            Constant::GlobalObject => heap.known().global_object.get_handle(heap, scope).erase(),
+            Constant::GlobalObject => vm
+                .runtime_by_id(runtime)
+                .realm()
+                .expect("Constant::GlobalObject requires a realm")
+                .global_object
+                .get_handle(heap, scope)
+                .erase(),
             Constant::SwitchTable(table) => {
                 let mut values: Vec<Handle<'s, Dynamic>> =
                     Vec::with_capacity(table.targets.len() + 1);

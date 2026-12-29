@@ -104,8 +104,8 @@ let EventTraits = {
         let { x, y, ... } = self
         let current = self.currentTarget
         while current != null {
-            x = x - current.x
-            y = y - current.y
+            x -= current.x
+            y -= current.y
             current = current.owner
         }
         { x, y }
@@ -191,18 +191,12 @@ let SpaceRefreshEvent = EventType.new("space_refresh", SpaceEvent, SpaceEventVal
 let EventDispatch = {
     filters: |target, event| {
         if target.filters.length > 0 {
-            let entries = []
-            target.filters.forEach(|entry| {
-                entries.push(entry)
-            })
-            let index = 0
-            while index < entries.length and !event.consumed {
-                let entry = entries[index]
+            for entry in target.filters.copy() {
+                if event.consumed { break }
                 if event.type.isA(entry.type) {
                     event.currentTarget = target
                     entry.action(event)
                 }
-                index = index + 1
             }
         }
         event
@@ -210,18 +204,12 @@ let EventDispatch = {
 
     handlers: |target, event| {
         if target.handlers.length > 0 {
-            let entries = []
-            target.handlers.forEach(|entry| {
-                entries.push(entry)
-            })
-            let index = 0
-            while index < entries.length and !event.consumed {
-                let entry = entries[index]
+            for entry in target.handlers.copy() {
+                if event.consumed { break }
                 if event.type.isA(entry.type) {
                     event.currentTarget = target
                     entry.action(event)
                 }
-                index = index + 1
             }
         }
         event
@@ -250,19 +238,17 @@ let EventDispatch = {
         }
         path.push(space)
 
-        let index = path.length - 1
-        while index >= 0 and !event.consumed and event.canBePropagated {
-            self.filters(path[index], event)
-            index = index - 1
+        for target in path.copyReversed() {
+            if event.consumed or !event.canBePropagated { break }
+            self.filters(target, event)
         }
         if !event.consumed and event.canBePropagated {
             self.handlers(node, event)
         }
         if event.canBePropagated {
-            let index = 1
-            while index < path.length and !event.consumed and event.canBePropagated {
+            for index in 1..path.length {
+                if event.consumed or !event.canBePropagated { break }
                 self.handlers(path[index], event)
-                index = index + 1
             }
         }
         event

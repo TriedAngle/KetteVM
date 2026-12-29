@@ -648,15 +648,13 @@ let createRenderPipeline = |device, options| {
     with(ffi.cstring(opts.vertexEntry), |vertexEntry| {
         with(ffi.cstring(opts.fragmentEntry), |fragmentEntry| {
             with(ffi.array(i32, colorFormats.length).new(), |formats| {
-                let i = 0
-                while i < colorFormats.length {
+                for i in 0..colorFormats.length {
                     formats.set(i, colorFormats[i])
-                    i = i + 1
                 }
                 with(renderPipelineDesc(), |desc| {
                     desc.vertex_shader = opts.shader
                     desc.vertex_entry = vertexEntry
-                    desc.fragment_shader = if opts.fragmentShader != null { opts.fragmentShader } else { opts.shader }
+                    desc.fragment_shader = opts.fragmentShader.orElse({ opts.shader })
                     desc.fragment_entry = fragmentEntry
                     desc.color_formats = formats
                     desc.color_format_count = colorFormats.length
@@ -895,8 +893,8 @@ let GPUTraits = {
 
     buffer: |options, data, len| {
         let opts = DefaultBufferOptions.clone(options)
-        let data = if data != null { data } else { opts.data }
-        let length = if len != null { len } else { opts.dataLength }
+        let data = data.orElse({ opts.data })
+        let length = len.orElse({ opts.dataLength })
         if data != null and length == 0 { length = data.size() }
         with(bufferDesc(opts), |desc| {
             let value = bufferCreate(self.device, desc, data, length)
@@ -1017,22 +1015,22 @@ let GPUTraits = {
     }
 
     bindlessAddStorageImage: |options| {
-        let view = if options.view != null { options.view } else { raw.view_image_view(options.image) }
+        let view = options.view.orElse({ raw.view_image_view(options.image) })
         bindlessAddStorageImage(options.bindless, view, options.layout)
     }
 
     bindlessAddSampledImage: |options| {
-        let view = if options.view != null { options.view } else { raw.view_image_view(options.image) }
+        let view = options.view.orElse({ raw.view_image_view(options.image) })
         bindlessAddSampledImage(options.bindless, view, options.layout)
     }
 
     bindlessAddSampler: |options| {
-        let sampler = if options.sampler != null { options.sampler } else { raw.view_image_sampler(options.image) }
+        let sampler = options.sampler.orElse({ raw.view_image_sampler(options.image) })
         bindlessAddSampler(options.bindless, sampler)
     }
 
     bindlessUpdateStorageImage: |options| {
-        let view = if options.view != null { options.view } else { raw.view_image_view(options.image) }
+        let view = options.view.orElse({ raw.view_image_view(options.image) })
         bindlessUpdateStorageImage(options.bindless, options.handle, view, options.layout)
     }
 
@@ -1128,11 +1126,9 @@ let GPUTraits = {
             raw.view_image_destroy(self.present)
             self.present = NullHandle
         }
-        let i = self.resources.length - 1
-        while i >= 0 {
-            self.resources[i].dispose()
-            i = i - 1
-        }
+        self.resources.forEachReverse(|resource| {
+            resource.dispose()
+        })
         self.resources = []
     }
 }
@@ -1236,7 +1232,7 @@ let NativeFontTraits = {
                 self.atlasHeight = raw.atlas_height(self.atlas, 0)
                 self.atlasPageCount = raw.atlas_page_count(self.atlas)
                 self.generation = raw.atlas_generation(self.atlas, page)
-                self.version = self.version + 1
+                self.version += 1
                 entry
             } catch { _ => null }
             self.chars.set(ch, result)
@@ -1261,10 +1257,8 @@ let NativeFontTraits = {
             let next = if self.handleCapacity > 0 { self.handleCapacity } else { 8 }
             while page >= next { next = next * 2 }
             let data = ffi.array(ffi.u32, next).new()
-            let i = 0
-            while i < self.handleCount {
+            for i in 0..self.handleCount {
                 data[i] = self.handleData[i]
-                i = i + 1
             }
             self.handleData.free()
             self.handleData = data

@@ -3,19 +3,19 @@ use crate::{
     Dynamic, ExternalString, FixedArray, FixedArrayInit, Float, FunctionDataVal, FunctionKind,
     GcAlloc, GcInit, GcSlot, GetRequest, Handle, HandleScope, HandleSlice, Header, Heap,
     HeapObject, HeapRef, Hint, HostCtx, Key, LanguageMode, Map, MapInit, MapKind, Name,
-    NameDictionary, NativeIndex, PropertyDescriptor, RefMode, RefTypes, Result, SlotFlags,
-    SlotName, Smi, Symbol, ThreadState, Utf8String, VM, Value, VmError, WrapperKind, bail,
-    errors::Errors, gc_object,
+    NameDictionary, NativeIndex, PropertyDescriptor, Realm, RefMode, RefTypes, Result, SlotFlags,
+    SlotName, Smi, ThreadState, Utf8String, VM, Value, VmError, bail, errors::Errors, gc_object,
 };
 use core::ptr::NonNull;
 
 macro_rules! build_closure {
-    ($heap:expr, $scope:expr, $info:expr, $context:expr, $map:expr) => {{
+    ($heap:expr, $scope:expr, $info:expr, $context:expr, $map:expr, $proto_map:expr) => {{
         let heap = $heap;
         let scope = $scope;
         let info = $info;
         let context = $context;
         let map = $map;
+        let proto_map: Option<Handle<'_, Map>> = $proto_map;
 
         let info_ref = info.get(heap);
         let kind = info_ref.function_kind();
@@ -69,8 +69,9 @@ macro_rules! build_closure {
             "fresh closure accepts name"
         );
 
-        if kind.needs_prototype() {
-            let proto_map = heap.known().object_initial_map.get_handle(heap, scope);
+        if kind.needs_prototype()
+            && let Some(proto_map) = proto_map
+        {
             let proto = heap.alloc_handle(scope, ObjectInit::new(proto_map));
             let constructor = heap.known().strings.constructor.get_handle(heap, scope);
             let prototype = heap.known().strings.prototype.get_handle(heap, scope);
@@ -338,6 +339,7 @@ impl<M: RefTypes> ObjectInit<M> {
 
 /// Fresh arguments object inputs (ES 10.4.4.6 / 10.4.4.7).
 pub struct ArgumentsCreate<'a> {
+    pub prototype: Handle<'a, Dynamic>,
     pub values: HandleSlice<'a>,
     pub function: Handle<'a, Dynamic>,
     pub parameter_map: Option<Handle<'a, FixedArray>>,
@@ -450,19 +452,16 @@ impl Object {
     pub fn create_closure<'h>(
         heap: &'h mut Heap,
         scope: &HandleScope<'_>,
+        realm: &Realm,
         info: Handle<'_, CallableInfoObject>,
         context: Handle<'_, ContextObject>,
     ) -> HeapRef<'h, Object> {
-        let info_ref = info.get(heap);
-        let kind = info_ref.function_kind();
-        let map = scope.handle(if kind.is_class_constructor() {
-            heap.known().class_constructor_map.get(heap)
-        } else if kind.is_constructible() {
-            heap.known().function_map.get(heap)
-        } else {
-            heap.known().non_constructor_function_map.get(heap)
-        });
-        build_closure!(heap, scope, info, context, map)
+        let kind = info.get(heap).function_kind();
+        let map = scope.handle(realm.closure_map(heap, kind));
+        let proto_map = kind
+            .needs_prototype()
+            .then(|| realm.object_initial_map.get_handle(heap, scope));
+        build_closure!(heap, scope, info, context, map, proto_map)
     }
 
     #[inline(always)]
@@ -473,7 +472,7 @@ impl Object {
         context: Handle<'_, ContextObject>,
         map: Handle<'_, Map>,
     ) -> HeapRef<'h, Object> {
-        build_closure!(heap, scope, info, context, map)
+        build_closure!(heap, scope, info, context, map, None)
     }
 
     pub fn create_arguments<'h>(
@@ -491,11 +490,7 @@ impl Object {
                 kind,
                 internal_slots: 1,
                 descriptors: &[],
-                prototype: heap
-                    .known()
-                    .object_prototype
-                    .get_handle(heap, scope)
-                    .erase(),
+                prototype: init.prototype,
             },
         );
         let elements = (!init.values.is_empty())
@@ -580,38 +575,36 @@ impl Object {
         }
         let runtime = state.runtime(vm, heap);
         HostCtx::new(vm, runtime, heap, state).handle_scope(|vm, heap, state, scope| {
-            let sym = heap
-                .known()
-                .to_primitive_symbol
-                .get_handle(heap, &scope)
-                .erase();
-            let exotic = scope.handle(Object::get_property(
-                vm,
-                heap,
-                state,
-                GetRequest::new(value, sym),
-            )?);
-            if exotic.get(heap) != heap.known().undefined.get(heap)
-                && exotic.get(heap) != heap.known().null.get(heap)
-            {
-                if !exotic.get(heap).is_callable(heap) {
-                    bail!(heap, state, VmError::SymbolToPrimitiveNotCallable);
-                }
-                let s = &heap.known().strings;
-                let hint_string = scope.handle(match hint {
-                    Hint::Default => s.default.get(heap).erase(),
-                    Hint::Number => s.number.get(heap).erase(),
-                    Hint::String => s.string.get(heap).erase(),
-                });
-                let args = scope.stage(&[value.get(heap), hint_string.get(heap)]);
-                let result = scope.handle(HostCtx::enter(
-                    vm, runtime, &mut *heap, state, exotic, args, None,
+            if let Some(sym) = runtime.to_primitive_key(heap) {
+                let sym = scope.handle(sym);
+                let exotic = scope.handle(Object::get_property(
+                    vm,
+                    heap,
+                    state,
+                    GetRequest::new(value, sym),
                 )?);
-                return if result.get(heap).is_primitive(heap) {
-                    Ok(result.get(heap))
-                } else {
-                    bail!(heap, state, VmError::SymbolToPrimitiveNotPrimitive)
-                };
+                if exotic.get(heap) != heap.known().undefined.get(heap)
+                    && exotic.get(heap) != heap.known().null.get(heap)
+                {
+                    if !exotic.get(heap).is_callable(heap) {
+                        bail!(heap, state, VmError::SymbolToPrimitiveNotCallable);
+                    }
+                    let s = &heap.known().strings;
+                    let hint_string = scope.handle(match hint {
+                        Hint::Default => s.default.get(heap).erase(),
+                        Hint::Number => s.number.get(heap).erase(),
+                        Hint::String => s.string.get(heap).erase(),
+                    });
+                    let args = scope.stage(&[value.get(heap), hint_string.get(heap)]);
+                    let result = scope.handle(HostCtx::enter(
+                        vm, runtime, &mut *heap, state, exotic, args, None,
+                    )?);
+                    return if result.get(heap).is_primitive(heap) {
+                        Ok(result.get(heap))
+                    } else {
+                        bail!(heap, state, VmError::SymbolToPrimitiveNotPrimitive)
+                    };
+                }
             }
 
             let method_names: [Handle<'_, Dynamic>; 2] = {
@@ -707,7 +700,7 @@ impl Object {
             let mut already_dense = false;
             if let Some(obj) = v.get(heap).as_heap_object() {
                 let obj = obj.with_map(heap);
-                if obj.cast::<Atom>().is_some() || obj.cast::<Symbol>().is_some() {
+                if obj.cast::<Atom>().is_some() || obj.map().kind().is_symbol() {
                     return Ok(v.get(heap).as_name());
                 }
                 if let Some(text) = obj.cast::<Utf8String>() {
@@ -726,7 +719,7 @@ impl Object {
             } else {
                 scope.handle(Self::to_primitive(vm, heap, state, v, Hint::String)?)
             };
-            if primitive.get(heap).cast::<Symbol>(heap).is_some() {
+            if primitive.get(heap).is_symbol(heap) {
                 return Ok(primitive.get(heap).as_name());
             }
             let stringified = Convert::to_string(vm, heap, state, &scope, primitive)?;
@@ -765,7 +758,7 @@ impl Object {
             || obj.cast::<ExternalString>().is_some()
         {
             s.string.get(heap)
-        } else if obj.cast::<Symbol>().is_some() {
+        } else if obj.map().kind().is_symbol() {
             s.symbol.get(heap)
         } else if obj.map().kind().is_callable() {
             s.function.get(heap)
@@ -931,7 +924,12 @@ impl Object {
         new_target: Handle<'_, Dynamic>,
     ) -> Result<Value<'h>> {
         state.handle_scope(|scope| {
-            let map = heap.known().object_initial_map.get_handle(heap, &scope);
+            let map = state
+                .runtime(vm, heap)
+                .realm()
+                .expect("construct requires an active realm")
+                .object_initial_map
+                .get_handle(heap, &scope);
             let obj = Self::create_from_constructor(
                 vm,
                 heap,
@@ -943,45 +941,6 @@ impl Object {
             )?;
             Ok(obj.get(heap).erase())
         })
-    }
-
-    pub fn builtin_tag(heap: &Heap, value: Value<'_>) -> Option<&'static str> {
-        let Some(object) = value.as_heap_object() else {
-            return Some("Object");
-        };
-        let object = object.with_map(heap);
-        let kind = object.map().kind();
-        if kind.is_array() {
-            return Some("Array");
-        }
-        if kind.is_proxy() && Self::is_array(heap, value)? {
-            return Some("Array");
-        }
-        if kind.is_arguments() {
-            return Some("Arguments");
-        }
-        if kind.is_callable() {
-            return Some("Function");
-        }
-        if kind.is_error() {
-            return Some("Error");
-        }
-        if kind.contains(MapKind::PRIMITIVE_WRAPPER)
-            && let Some(base) = object.cast::<Object>()
-        {
-            let value = base.slots(heap).at(heap, 0);
-            return Some(match WrapperKind::classify(heap, heap.known(), value) {
-                Some(WrapperKind::Boolean) => "Boolean",
-                Some(WrapperKind::Number) => "Number",
-                Some(WrapperKind::String) => "String",
-                None => "Object",
-            });
-        }
-        if kind.contains(MapKind::DATE) {
-            return Some("Date");
-        }
-        // TODO: step 13 ("RegExp") once RegExp objects exist.
-        Some("Object")
     }
 
     /// Create a native function object with `map`, `length`, and optional `name`.
@@ -1059,10 +1018,18 @@ impl Object {
         receiver: Handle<'_, Object>,
         methods: &[(&str, NativeIndex, u32)],
     ) {
-        let map = heap
-            .known()
-            .non_constructor_function_map
-            .get_handle(heap, scope);
+        let map = heap.known().native_function_map.get_handle(heap, scope);
+        Self::install_methods_with_map(vm, heap, scope, receiver, map, methods);
+    }
+
+    pub fn install_methods_with_map(
+        vm: &VM,
+        heap: &mut Heap,
+        scope: &HandleScope<'_>,
+        receiver: Handle<'_, Object>,
+        map: Handle<'_, Map>,
+        methods: &[(&str, NativeIndex, u32)],
+    ) {
         for &(name, index, length) in methods {
             let method = Self::native_function(vm, heap, scope, index, length, Some(name), map);
             Self::install_data(

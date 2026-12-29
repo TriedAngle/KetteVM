@@ -1,7 +1,7 @@
 use crate::{
     Atom, DenseString, Dynamic, EdgeVisitable, FIRST_HANDLE_BLOCK_SIZE, GcObject, GcSlot,
     HANDLE_BLOCK_SIZE, Heap, HeapRef, IntoRoot, MaybeWeakVal, RawCell, RawValue, Register,
-    Rootable, SlotName, Symbol, VM, Value, Visitor, WEAK_PTR, Word, stack::Args, stack::Stack,
+    Rootable, SlotName, VM, Value, Visitor, WEAK_PTR, Word, stack::Args, stack::Stack,
     stack::StackStamp,
 };
 use core::{cell::UnsafeCell, marker::PhantomData, ptr::NonNull, sync::atomic::Ordering};
@@ -91,25 +91,23 @@ impl<'s, T: Rootable> Handle<'s, T> {
     }
 }
 
-macro_rules! impl_handle_as_name {
-    ($($ty:ty),* $(,)?) => {
-        $(
-            impl<'s> Handle<'s, $ty> {
-                #[inline(always)]
-                pub fn as_name(self) -> Handle<'s, SlotName> {
-                    Handle {
-                        location: self.location,
-                        #[cfg(debug_assertions)]
-                        stamp: self.stamp,
-                        _phantom: PhantomData,
-                    }
-                }
-            }
-        )*
-    };
-}
+/// Heap types whose references are valid property-name keys (`SlotName`).
+pub trait IsSlotName: Rootable {}
 
-impl_handle_as_name!(DenseString, Symbol, Atom);
+impl IsSlotName for DenseString {}
+impl IsSlotName for Atom {}
+
+impl<'s, T: IsSlotName> Handle<'s, T> {
+    #[inline(always)]
+    pub fn as_name(self) -> Handle<'s, SlotName> {
+        Handle {
+            location: self.location,
+            #[cfg(debug_assertions)]
+            stamp: self.stamp,
+            _phantom: PhantomData,
+        }
+    }
+}
 
 pub struct HandleData {
     inner: UnsafeCell<HandleDataImpl>,

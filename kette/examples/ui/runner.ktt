@@ -3,6 +3,7 @@
 // and keeps GLFW + swapchain attachment on the OS main thread.
 
 use std { ffi, sys, ui }
+use ui { Rect, EmptyRect }
 use std.actors { ActorTraits }
 use std.threads { Thread, NullThread }
 use vendor { glfw, tgpu }
@@ -20,6 +21,16 @@ let GROUP_BYTES = GROUP_FLOATS * 4
 let MERGE_CAPACITY = 256
 let MERGE_FLOATS = 8
 let MERGE_BYTES = MERGE_FLOATS * 4
+let GROUP_STRIDE = 8
+let ATLAS_SHIFT = 16
+let WOBBLE_SHIFT = 8192
+let ALPHA_OPAQUE = 255
+let MODE_RECT = 0.0
+let MODE_GLYPH = 1.0
+let MODE_SHADOW = 2.0
+let MODE_ROUND_RECT = 3.0
+let MODE_ROUND_TOP = 4.0
+let MODE_BACKDROP = 5.0
 let IDLE_WAIT = 0.5
 let MAX_EVENT_BATCH = 64
 
@@ -104,65 +115,14 @@ let SwapchainReadyEvent = Object.freeze({
     ref: null
 })
 
-let RectTraits = {
-    new: |x0, y0, x1, y1| {
-        self.clone({ x: x0, y: y0, width: x1 - x0, height: y1 - y0, x0, y0, x1, y1, })
-    }
-    viewport: |width, height| { self.new(0, 0, width, height) }
-    intersects: |other| {
-        self.x0 < other.x1 and self.y0 < other.y1 and self.x1 > other.x0 and self.y1 > other.y0
-    }
-    unionInto: |dst, x0, y0, x1, y1| {
-        dst.ifNullOrElse({ self.new(x0, y0, x1, y1) }, |r| { r.unionWith(x0, y0, x1, y1) })
-    }
-    unionWith: |x0, y0, x1, y1| {
-        if x0 < self.x0 { self.x0 = x0 }
-        if y0 < self.y0 { self.y0 = y0 }
-        if x1 > self.x1 { self.x1 = x1 }
-        if y1 > self.y1 { self.y1 = y1 }
-        self.x = self.x0
-        self.y = self.y0
-        self.width = self.x1 - self.x0
-        self.height = self.y1 - self.y0
-        self
-    }
-    expandClamped: |box, padL, padT, padR, padB, clampBox| {
-        if !self.intersects(box) { return self }
-        let x0 = (self.x0 - padL).max(clampBox.x0)
-        let y0 = (self.y0 - padT).max(clampBox.y0)
-        let x1 = (self.x1 + padR).min(clampBox.x1)
-        let y1 = (self.y1 + padB).min(clampBox.y1)
-        if x1 > x0 and y1 > y0 { self.unionWith(x0, y0, x1, y1) }
-        self
-    }
-    clampScissor: |fx0, fy0, fx1, fy1, w, h| {
-        let x0 = (0).max(fx0.floor())
-        let y0 = (0).max(fy0.floor())
-        let x1 = w.min(fx1.ceil())
-        let y1 = h.min(fy1.ceil())
-        if x1 <= x0 or y1 <= y0 { return null }
-        Rect.new(x0, y0, x1, y1)
-    }
-    scissor: |clip, w, h| {
-        self.clampScissor(
-            clip.x0.max(self.x0),
-            clip.y0.max(self.y0),
-            clip.x1.min(self.x1),
-            clip.y1.min(self.y1),
-            w, h
-        )
-    }
-    scissorExpanded: |clip, w, h, m| {
-        self.clampScissor(
-            clip.x0.max(self.x0) - m,
-            clip.y0.max(self.y0) - m,
-            clip.x1.min(self.x1) + m,
-            clip.y1.min(self.y1) + m,
-            w, h
-        )
-    }
-}
-let Rect = { traits*: RectTraits, x: 0, y: 0, width: 0, height: 0, x0: 0, y0: 0, x1: 0, y1: 0 }
+let MergeGroupTraits = { ifNonEmpty: |block| { block(self) } }
+let MergeGroup = { traits*: MergeGroupTraits, nodes: Object.freeze([]), bounds: EmptyRect, radius: 0, material: ui.NoBackdrop }
+let NoMergeGroup = Object.freeze({
+    oddball*: Oddball
+    traits*: MergeGroupTraits
+    nodes: Object.freeze([]), bounds: EmptyRect, radius: 0, material: ui.NoBackdrop
+    ifNonEmpty: |_| {}
+})
 
 let fillOps = |seg, list, from, to, instances, startX, startY, startW, startH, group, baseCount, maxCount| {
     let count = baseCount
@@ -194,10 +154,10 @@ let fillOps = |seg, list, from, to, instances, startX, startY, startW, startH, g
             instances[base + 10] = clipX + clipW
             instances[base + 11] = clipY + clipH
             instances[base + 12] = p12
-            instances[base + 13] = group * 8 + mode
+            instances[base + 13] = group * GROUP_STRIDE + mode
             instances[base + 14] = green * 256 + blue
             instances[base + 15] = alpha * 256 + red
-            count = count + 1
+            count += 1
         }
     }
 
@@ -213,18 +173,18 @@ let fillOps = |seg, list, from, to, instances, startX, startY, startW, startH, g
                     let aw = font.atlasWidthOf(glyph.atlasPage)
                     let ah = font.atlasHeightOf(glyph.atlasPage)
                     let packed = (font.pxRange + 0.5).floor() +
-                        font.atlasHandleOf(glyph.atlasPage) * 16 + wobble * 8192
+                        font.atlasHandleOf(glyph.atlasPage) * ATLAS_SHIFT + wobble * WOBBLE_SHIFT
                     emit(
                         penX + glyph.planeL, baseline + glyph.planeT, gw, gh,
                         glyph.atlasL / aw, glyph.atlasT / ah, glyph.atlasR / aw, glyph.atlasB / ah,
-                        color, 1.0, packed, 255
+                        color, MODE_GLYPH, packed, ALPHA_OPAQUE
                     )
                 }
-                penX = penX + glyph.advance
+                penX += glyph.advance
             } else {
-                penX = penX + font.fallbackAdvance
+                penX += font.fallbackAdvance
             }
-            k = k + 1
+            k += 1
         }
     }
 
@@ -232,19 +192,19 @@ let fillOps = |seg, list, from, to, instances, startX, startY, startW, startH, g
     while i < to {
         let item = list[i]
         if item.ops != null {
-            i = i + 1
+            i += 1
         } else if item.run != null {
             let run = item.run
             let font = run.font
-            if font != null and (run.lines != null or item.start != null) {
+            if font != null and (item.start != null or run.lines.length > 0) {
                 if item.start != null and run.glyphData != NullBuffer and font.atlas != null {
-                    count = count + tgpu.textSegmentInstances(
+                    count += tgpu.textSegmentInstances(
                         font, run.glyphData, item.start, item.end, item.x, item.y, item.color,
                         run.wobble, group, clipX, clipY, clipX + clipW, clipY + clipH,
                         instances, count, maxCount - count
                     )
                 } else if run.glyphData != NullBuffer and run.lineData != NullBuffer and font.atlas != null {
-                    count = count + tgpu.textInstances(
+                    count += tgpu.textInstances(
                         font, run.glyphData, run.glyphCount, run.lineData, run.lineCount,
                         item.x, item.y, item.color, run.wobble, group,
                         clipX, clipY, clipX + clipW, clipY + clipH,
@@ -259,21 +219,21 @@ let fillOps = |seg, list, from, to, instances, startX, startY, startW, startH, g
                             run, font, item.x, item.y + font.ascender + lineIndex * font.lineHeight,
                             line.start, line.end, item.color, item.wobble
                         )
-                        lineIndex = lineIndex + 1
+                        lineIndex += 1
                     })
                 }
             }
-            i = i + 1
+            i += 1
         } else if item == ui.OP_RECT {
-            emit(list[i + 1], list[i + 2], list[i + 3], list[i + 4], 0.0, 0.0, 0.0, 0.0, list[i + 5], 0.0, 0.0, 255)
-            i = i + 6
+            emit(list[i + 1], list[i + 2], list[i + 3], list[i + 4], 0.0, 0.0, 0.0, 0.0, list[i + 5], MODE_RECT, 0.0, ALPHA_OPAQUE)
+            i += 6
         } else if item == ui.OP_GLYPH {
-            let packed = (list[i + 10] + 0.5).floor() + list[i + 11] * 16
+            let packed = (list[i + 10] + 0.5).floor() + list[i + 11] * ATLAS_SHIFT
             emit(
                 list[i + 1], list[i + 2], list[i + 3], list[i + 4],
-                list[i + 5], list[i + 6], list[i + 7], list[i + 8], list[i + 9], 1.0, packed, 255
+                list[i + 5], list[i + 6], list[i + 7], list[i + 8], list[i + 9], MODE_GLYPH, packed, ALPHA_OPAQUE
             )
-            i = i + 12
+            i += 12
         } else if item == ui.OP_SHADOW {
             let spread = list[i + 7]
             let blur = list[i + 6]
@@ -281,20 +241,20 @@ let fillOps = |seg, list, from, to, instances, startX, startY, startW, startH, g
             emit(
                 list[i + 1] + list[i + 10] - spread - margin, list[i + 2] + list[i + 11] - spread - margin,
                 list[i + 3] + spread * 2 + margin * 2, list[i + 4] + spread * 2 + margin * 2,
-                margin, margin, list[i + 5] + spread, blur, list[i + 9], 2, 0.0, (list[i + 8] * 255).floor()
+                margin, margin, list[i + 5] + spread, blur, list[i + 9], MODE_SHADOW, 0.0, (list[i + 8] * ALPHA_OPAQUE).floor()
             )
-            i = i + 12
+            i += 12
         } else if item == ui.OP_ROUND_RECT or item == ui.OP_ROUND_TOP {
-            let mode = if item == ui.OP_ROUND_RECT { 3 } else { 4 }
-            emit(list[i + 1], list[i + 2], list[i + 3], list[i + 4], 0, 0, list[i + 5], 0, list[i + 6], mode, 0.0, 255)
-            i = i + 7
+            let mode = if item == ui.OP_ROUND_RECT { MODE_ROUND_RECT } else { MODE_ROUND_TOP }
+            emit(list[i + 1], list[i + 2], list[i + 3], list[i + 4], 0, 0, list[i + 5], 0, list[i + 6], mode, 0.0, ALPHA_OPAQUE)
+            i += 7
         } else if item == ui.OP_BACKDROP {
             hasBackdrop = true
             emit(
                 list[i + 1], list[i + 2], list[i + 3], list[i + 4],
-                0, 0, list[i + 5], list[i + 8], list[i + 6], 5, 0.0, (list[i + 7] * 255).floor()
+                0, 0, list[i + 5], list[i + 8], list[i + 6], MODE_BACKDROP, 0.0, (list[i + 7] * ALPHA_OPAQUE).floor()
             )
-            i = i + 9
+            i += 9
         } else if item == ui.OP_CLIP {
             if stack == null { stack = [] }
             let at = depth * 4
@@ -302,7 +262,7 @@ let fillOps = |seg, list, from, to, instances, startX, startY, startW, startH, g
             stack[at + 1] = clipY
             stack[at + 2] = clipW
             stack[at + 3] = clipH
-            depth = depth + 1
+            depth += 1
             let nx = list[i + 1].max(clipX)
             let ny = list[i + 2].max(clipY)
             let nr = (list[i + 1] + list[i + 3]).min(clipX + clipW)
@@ -311,19 +271,19 @@ let fillOps = |seg, list, from, to, instances, startX, startY, startW, startH, g
             clipY = ny
             clipW = (nr - nx).max(0)
             clipH = (nb - ny).max(0)
-            i = i + 5
+            i += 5
         } else if item == ui.OP_CLIP_POP {
             if depth > 0 {
-                depth = depth - 1
+                depth -= 1
                 let at = depth * 4
                 clipX = stack[at]
                 clipY = stack[at + 1]
                 clipW = stack[at + 2]
                 clipH = stack[at + 3]
             }
-            i = i + 1
+            i += 1
         } else {
-            i = i + 1
+            i += 1
         }
     }
     seg.hasBackdrop = hasBackdrop
@@ -335,7 +295,7 @@ let segmentInstances = |seg, space, data, sceneW, sceneH, baseCount, maxCount| {
     if owner != null {
         let ops = owner.pList
         fillOps(seg, ops, seg.from, if seg.to < 0 { ops.length } else { seg.to },
-            data, -1000000000, -1000000000, 2000000000, 2000000000, owner.pGroup, baseCount, maxCount)
+            data, -ui.MAX_COORD, -ui.MAX_COORD, ui.MAX_COORD * 2, ui.MAX_COORD * 2, owner.pGroup, baseCount, maxCount)
     } else {
         let ops = space.list
         fillOps(seg, ops, seg.from, if seg.to < 0 { ops.length } else { seg.to },
@@ -346,19 +306,16 @@ let segmentInstances = |seg, space, data, sceneW, sceneH, baseCount, maxCount| {
 let repackSegments = |space, data, buffer, sceneW, sceneH| {
     let cursor = 0
     space.plan.forEach(|seg| {
-        if seg.kind < 2 {
+        if seg.kind < ui.SEG_LAYER_START {
             let start = cursor
             let count = segmentInstances(seg, space, data, sceneW, sceneH, start, CAPACITY) - start
             let capacity = count + SLACK_MIN.max((count / 4).floor())
             if start + capacity > CAPACITY { capacity = count.max(CAPACITY - start) }
-            let gap = start + count
-            let end = start + capacity
-            while gap < end {
+            for gap in (start + count)..(start + capacity) {
                 let base = gap * FLOATS
                 data[base + 2] = 0.0
                 data[base + 3] = 0.0
                 data[base + 13] = 0.0
-                gap = gap + 1
             }
             seg.start = start
             seg.count = count
@@ -377,23 +334,20 @@ let applySegments = |space, data, buffer, sceneW, sceneH, currentCount| {
     if changes.full {
         return repackSegments(space, data, buffer, sceneW, sceneH)
     }
-    let segments = changes.segments
-    let idx = 0
-    while idx < segments.length {
-        let seg = segments[idx]
+    for seg in changes.segments {
         let previous = seg.count
         let limit = (seg.start + seg.capacity + 1).min(CAPACITY)
         let count = segmentInstances(seg, space, data, sceneW, sceneH, seg.start, limit) - seg.start
         if count > seg.capacity {
             return repackSegments(space, data, buffer, sceneW, sceneH)
         }
-        let i = count
-        while i < previous {
-            let base = (seg.start + i) * FLOATS
-            data[base + 2] = 0.0
-            data[base + 3] = 0.0
-            data[base + 13] = 0.0
-            i = i + 1
+        if count < previous {
+            for i in count..previous {
+                let base = (seg.start + i) * FLOATS
+                data[base + 2] = 0.0
+                data[base + 3] = 0.0
+                data[base + 13] = 0.0
+            }
         }
         let upload = count.max(previous)
         if upload > 0 {
@@ -403,7 +357,6 @@ let applySegments = |space, data, buffer, sceneW, sceneH, currentCount| {
             )
         }
         seg.count = count
-        idx = idx + 1
     }
     currentCount
 }
@@ -426,49 +379,51 @@ let uploadGroups = |space, buffer, data| {
 }
 
 let collectMerges = |space| {
-    let makeBucket = || { { nodes: [], radius: 0, material: null } }
+    let makeBucket = || { { nodes: [], radius: 0, material: ui.NoBackdrop } }
     let solid = makeBucket()
     let glass = makeBucket()
     let solidAbove = makeBucket()
     let glassAbove = makeBucket()
 
+    let add = |bucket, node, radius, material| {
+        bucket.nodes.push(node)
+        bucket.radius = bucket.radius.max(radius)
+        bucket.material = bucket.material.ifActiveOrElse(|m| { m }, { material })
+    }
+
     let* visit = |node| {
-        if node.effects.merge != ui.NoMerge {
-            let merge = node.effects.merge
-            let backdrop = node.effects.backdrop
-            let b = if backdrop != ui.NoBackdrop {
-                if merge.above { glassAbove } else { glass }
-            } else {
-                if merge.above { solidAbove } else { solid }
-            }
-            b.nodes.push(node)
-            b.radius = b.radius.max(merge.radius)
-            if backdrop != ui.NoBackdrop and b.material == null { b.material = backdrop }
-        }
+        node.effects.merge.ifActive(|merge| {
+            node.effects.backdrop.ifActiveOrElse(
+                |backdrop| {
+                    add(if merge.above { glassAbove } else { glass }, node, merge.radius, backdrop)
+                },
+                {
+                    add(if merge.above { solidAbove } else { solid }, node, merge.radius, ui.NoBackdrop)
+                }
+            )
+        })
         node.children.forEach(|c| { visit(c) })
     }
     visit(space.root)
 
     let finalize = |b| {
-        if b.nodes.length == 0 { return null }
-        let x0 = 1000000000
-        let y0 = 1000000000
-        let x1 = -1000000000
-        let y1 = -1000000000
+        if b.nodes.length == 0 { return NoMergeGroup }
+        let bounds = EmptyRect
         b.nodes.forEach(|n| {
             n.ensureSpatial()
-            x0 = x0.min(n.worldX)
-            y0 = y0.min(n.worldY)
-            x1 = x1.max(n.worldX + n.w)
-            y1 = y1.max(n.worldY + n.h)
+            bounds = bounds.unionWith(n.worldX, n.worldY, n.worldX + n.w, n.worldY + n.h)
         })
         let r = b.radius
-        { nodes: b.nodes, bounds: Rect.new(x0 - r, y0 - r, x1 + r, y1 + r), radius: r }
+        MergeGroup.clone({
+            nodes: b.nodes,
+            bounds: Rect.new(bounds.x0 - r, bounds.y0 - r, bounds.x1 + r, bounds.y1 + r),
+            radius: r,
+            material: b.material
+        })
     }
     {
         solid: finalize(solid), glass: finalize(glass)
         solidAbove: finalize(solidAbove), glassAbove: finalize(glassAbove)
-        material: glass.material, materialAbove: glassAbove.material
     }
 }
 
@@ -545,9 +500,9 @@ let collectEffects = |space, instanceData, groupData, merges| {
     let layers = []
     let curLayer = null
     space.plan.forEach(|seg| {
-        if seg.kind == 2 {
+        if seg.kind == ui.SEG_LAYER_START {
             curLayer = { node: seg.node, start: -1, end: -1 }
-        } else if seg.kind == 3 {
+        } else if seg.kind == ui.SEG_LAYER_END {
             if curLayer != null and curLayer.start >= 0 {
                 let n = curLayer.node
                 n.ensureSpatial()
@@ -563,13 +518,11 @@ let collectEffects = |space, instanceData, groupData, merges| {
                 curLayer.end = seg.start + seg.count
             }
             if seg.hasBackdrop == true {
-                let i = seg.start
-                let end = seg.start + seg.count
-                while i < end {
+                for i in seg.start..(seg.start + seg.count) {
                     let b = i * FLOATS
                     let packed = (instanceData[b + 13] + 0.5).floor()
-                    if (packed % 8).floor() == 5 and instanceData[b + 2] > 0 and instanceData[b + 3] > 0 {
-                        let gb = (packed / 8).floor() * GROUP_FLOATS
+                    if (packed % GROUP_STRIDE).floor() == MODE_BACKDROP and instanceData[b + 2] > 0 and instanceData[b + 3] > 0 {
+                        let gb = (packed / GROUP_STRIDE).floor() * GROUP_FLOATS
                         let x = instanceData[b + 0] + groupData[gb + 0]
                         let y = instanceData[b + 1] + groupData[gb + 1]
                         let w = instanceData[b + 2]
@@ -582,7 +535,6 @@ let collectEffects = |space, instanceData, groupData, merges| {
                             nodeBounds: Rect.new(x, y, x + w, y + h)
                         })
                     }
-                    i = i + 1
                 }
             }
         }
@@ -596,16 +548,16 @@ let collectEffects = |space, instanceData, groupData, merges| {
         if !nested { effects.push(LayerEffect.clone({ position: l.start, layer: l })) }
     })
 
-    let fallback = if space.plan.length > 0 and space.plan[0].kind == 0 { space.plan[0].start + space.plan[0].count } else { 0 }
+    let fallback = if space.plan.length > 0 and space.plan[0].kind == ui.SEG_ROOT { space.plan[0].start + space.plan[0].count } else { 0 }
     let mergeAt = |group| {
-        let at = 1000000000
+        let at = ui.MAX_COORD
         space.plan.forEach(|seg| {
-            if seg.kind < 2 and seg.node != null and group.nodes.includes(seg.node) and seg.start < at { at = seg.start }
+            if seg.kind < ui.SEG_LAYER_START and seg.node != null and group.nodes.includes(seg.node) and seg.start < at { at = seg.start }
         })
-        if at == 1000000000 { fallback } else { at }
+        if at == ui.MAX_COORD { fallback } else { at }
     }
-    if merges.solid != null { effects.push(MergeSolidEffect.clone({ position: mergeAt(merges.solid), group: merges.solid })) }
-    if merges.glass != null { effects.push(MergeGlassEffect.clone({ position: mergeAt(merges.glass), group: merges.glass, material: merges.material })) }
+    merges.solid.ifNonEmpty(|g| { effects.push(MergeSolidEffect.clone({ position: mergeAt(g), group: g })) })
+    merges.glass.ifNonEmpty(|g| { effects.push(MergeGlassEffect.clone({ position: mergeAt(g), group: g, material: g.material })) })
     effects.sort(|a, b| { a.position - b.position })
     effects
 }
@@ -616,14 +568,11 @@ let loadFont = {
         "windows" => ["C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/simsun.ttc", "C:/Windows/Fonts/arial.ttf"]
         _ => ["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
     }
-    let font = null
-    let i = 0
-    while i < paths.length and font == null {
-        font = try tgpu.NativeFont.load(paths[i], 0, 24, 4, 256, 4096) catch { _ => null }
-        i = i + 1
+    for path in paths {
+        let font = try tgpu.NativeFont.load(path, 0, 24, 4, 256, 4096) catch { _ => null }
+        if font != null { return font }
     }
-    if font == null { signal "no usable font found" }
-    font
+    signal "no usable font found"
 }
 
 let RendererTraits = {
@@ -747,8 +696,7 @@ let RendererTraits = {
         let pages = font.atlasPageCount
         let changed = pages != self.atlasPages.length
         let usage = tgpu.ImageUsage.sampled ||| tgpu.ImageUsage.copyDst
-        let i = 0
-        while i < pages {
+        for i in 0..pages {
             let gen = font.atlasGenerationOf(i)
             let w = font.atlasWidthOf(i)
             let h = font.atlasHeightOf(i)
@@ -769,7 +717,6 @@ let RendererTraits = {
                 }
                 changed = true
             }
-            i = i + 1
         }
         self.atlasVersion = font.version
         changed
@@ -802,10 +749,10 @@ let RendererTraits = {
         let eh = self.extent.height
         self.uiPass.push.instance_base = first
         self.beginPass(recorder, view, loadOp, clearColor, self.uiPass, |r| {
-            let x = (0).max(clip.x0.floor())
-            let y = (0).max(clip.y0.floor())
-            let width = (0).max(ew.min(clip.x1.ceil()) - x)
-            let height = (0).max(eh.min(clip.y1.ceil()) - y)
+            let x = 0.max(clip.x0.floor())
+            let y = 0.max(clip.y0.floor())
+            let width = 0.max(ew.min(clip.x1.ceil()) - x)
+            let height = 0.max(eh.min(clip.y1.ceil()) - y)
             gpu.recorderScissor({ recorder: r, x, y, width, height, })
             if count > 0 {
                 gpu.recorderDraw({ recorder: r, firstVertex: 0, vertexCount: 6, firstInstance: 0, instanceCount: count })
@@ -860,7 +807,7 @@ let RendererTraits = {
                 d[b + 5] = n.color
                 d[b + 6] = 0.0
                 d[b + 7] = 0.0
-                count = count + 1
+                count += 1
             }
         })
         if count > 0 {
@@ -875,60 +822,59 @@ let RendererTraits = {
     }
 
     drawMerge: |recorder, group, targetView, loadOp, clip| {
-        if self.fillMerge(group, self.mergeBuffer) == 0 { return false }
-        let sc = group.bounds.scissor(clip, self.extent.width, self.extent.height)
-        if sc == null { return false }
-        self.mergePass.push.shapes = self.mergeIndex
-        self.mergePass.push.glass = 0
-        self.drawFullscreen(recorder, targetView, loadOp, TRANSPARENT_CLEAR, self.mergePass, sc)
-        true
+        if self.fillMerge(group, self.mergeBuffer) == 0 { return }
+        group.bounds.scissor(clip, self.extent.width, self.extent.height).ifNonEmpty(|sc| {
+            self.mergePass.push.shapes = self.mergeIndex
+            self.mergePass.push.glass = 0
+            self.drawFullscreen(recorder, targetView, loadOp, TRANSPARENT_CLEAR, self.mergePass, sc)
+        })
     }
 
     drawMergeGlass: |recorder, group, material, targetView, loadOp, clip| {
-        if self.fillMerge(group, self.mergeGlassBuffer) == 0 { return false }
+        if self.fillMerge(group, self.mergeGlassBuffer) == 0 { return }
         let margin = (material.blur * 1.5 + 1).max(group.radius)
-        let cap = group.bounds.scissorExpanded(clip, self.extent.width, self.extent.height, margin)
-        let sc = group.bounds.scissor(clip, self.extent.width, self.extent.height)
-        if cap == null or sc == null { return false }
-        self.blurOffscreen(recorder, material.blur * 0.5, cap)
-        let p = self.mergePass.push
-        p.shapes = self.mergeGlassIndex
-        p.glass = 1
-        p.backdrop = self.scratchVSampled
-        p.sampler = self.uiPass.push.sampler
-        p.tint = material.tint
-        p.tint_alpha = material.tintAlpha
-        self.drawFullscreen(recorder, targetView, loadOp, TRANSPARENT_CLEAR, self.mergePass, sc)
-        true
+        group.bounds.scissorExpanded(clip, self.extent.width, self.extent.height, margin).ifNonEmpty(|cap| {
+            group.bounds.scissor(clip, self.extent.width, self.extent.height).ifNonEmpty(|sc| {
+                self.blurOffscreen(recorder, material.blur * 0.5, cap)
+                let p = self.mergePass.push
+                p.shapes = self.mergeGlassIndex
+                p.glass = 1
+                p.backdrop = self.scratchVSampled
+                p.sampler = self.uiPass.push.sampler
+                p.tint = material.tint
+                p.tint_alpha = material.tintAlpha
+                self.drawFullscreen(recorder, targetView, loadOp, TRANSPARENT_CLEAR, self.mergePass, sc)
+            })
+        })
     }
 
     blurCapture: |recorder, barrier, dirty| {
-        let sc = barrier.nodeBounds.scissorExpanded(dirty, self.extent.width, self.extent.height, barrier.margin)
-        if sc != null { self.blurOffscreen(recorder, barrier.sigma, sc) }
+        barrier.nodeBounds.scissorExpanded(dirty, self.extent.width, self.extent.height, barrier.margin)
+            .ifNonEmpty(|sc| { self.blurOffscreen(recorder, barrier.sigma, sc) })
     }
 
     renderLayer: |recorder, layer, clip| {
-        let sc = layer.bounds.scissor(clip, self.extent.width, self.extent.height)
-        if sc == null { return }
-        let comp = layer.nodeBounds.scissor(clip, self.extent.width, self.extent.height)
-        let gpu = self.gpu
-        gpu.recorderTransitionImage({ recorder, image: self.layerImage, layout: tgpu.ImageLayout.color })
-        self.drawInstances(recorder, self.layerView, layer.start, layer.end - layer.start, tgpu.LoadOp.clear, sc, TRANSPARENT_CLEAR)
-        gpu.recorderTransitionImage({ recorder, image: self.layerImage, layout: tgpu.ImageLayout.fragment })
-        self.runBlur(recorder, self.layerSampled, layer.node.effects.blur.radius * 0.5, sc, TRANSPARENT_CLEAR)
-        if comp != null {
-            let p = self.layerPass.push
-            p.image = self.scratchVSampled
-            p.sampler = self.uiPass.push.sampler
-            p.screen_x = self.extent.width
-            p.screen_y = self.extent.height
-            p.x = layer.nodeBounds.x0
-            p.y = layer.nodeBounds.y0
-            p.width = layer.nodeBounds.x1 - layer.nodeBounds.x0
-            p.height = layer.nodeBounds.y1 - layer.nodeBounds.y0
-            p.radius = layer.node.radius
-            self.drawFullscreen(recorder, self.offscreenView, tgpu.LoadOp.load, BG_CLEAR, self.layerPass, comp)
-        }
+        layer.bounds.scissor(clip, self.extent.width, self.extent.height).ifNonEmpty(|sc| {
+            let comp = layer.nodeBounds.scissor(clip, self.extent.width, self.extent.height)
+            let gpu = self.gpu
+            gpu.recorderTransitionImage({ recorder, image: self.layerImage, layout: tgpu.ImageLayout.color })
+            self.drawInstances(recorder, self.layerView, layer.start, layer.end - layer.start, tgpu.LoadOp.clear, sc, TRANSPARENT_CLEAR)
+            gpu.recorderTransitionImage({ recorder, image: self.layerImage, layout: tgpu.ImageLayout.fragment })
+            self.runBlur(recorder, self.layerSampled, layer.node.effects.blur.radius * 0.5, sc, TRANSPARENT_CLEAR)
+            comp.ifNonEmpty(|c| {
+                let p = self.layerPass.push
+                p.image = self.scratchVSampled
+                p.sampler = self.uiPass.push.sampler
+                p.screen_x = self.extent.width
+                p.screen_y = self.extent.height
+                p.x = layer.nodeBounds.x0
+                p.y = layer.nodeBounds.y0
+                p.width = layer.nodeBounds.x1 - layer.nodeBounds.x0
+                p.height = layer.nodeBounds.y1 - layer.nodeBounds.y0
+                p.radius = layer.node.radius
+                self.drawFullscreen(recorder, self.offscreenView, tgpu.LoadOp.load, BG_CLEAR, self.layerPass, c)
+            })
+        })
     }
 
     renderFrame: |space, baseChanged, resized, exposed, now| {
@@ -957,7 +903,7 @@ let RendererTraits = {
             p.time = now
             p.backdrop = self.scratchVSampled
 
-            let shaderDirty = null
+            let shaderDirty = EmptyRect
             space.shaderNodes.forEach(|e| {
                 let n = e.node
                 n.ensureSpatial()
@@ -965,20 +911,25 @@ let RendererTraits = {
                 let y0 = (n.worldY - e.padding).max(n.clipY0)
                 let x1 = (n.worldX + n.w + e.padding).min(n.clipX1)
                 let y1 = (n.worldY + n.h + e.padding).min(n.clipY1)
-                if x1 > x0 and y1 > y0 { shaderDirty = Rect.unionInto(shaderDirty, x0, y0, x1, y1) }
+                if x1 > x0 and y1 > y0 { shaderDirty = shaderDirty.unionWith(x0, y0, x1, y1) }
             })
             let effects = collectEffects(space, self.instanceData, self.groupData, merges)
-            let full = space.damageFull or resized or exposed or (space.damage == null and shaderDirty == null)
-            let dirty = if full { viewport } else {
-                let d = null
-                if space.damage != null { d = Rect.unionInto(d, space.damage.x0, space.damage.y0, space.damage.x1, space.damage.y1) }
-                if shaderDirty != null { d = Rect.unionInto(d, shaderDirty.x0, shaderDirty.y0, shaderDirty.x1, shaderDirty.y1) }
-                effects.forEach(|e| { e.expandDirty(d) })
-                d
+            let seed = if space.damageFull or resized or exposed {
+                EmptyRect
+            } else {
+                space.damage.clone().unionRect(shaderDirty)
             }
+            let pass = seed.ifEmptyOrElse(
+                { { clip: viewport, loadOp: tgpu.LoadOp.clear } },
+                |d| {
+                    effects.forEach(|e| { e.expandDirty(d) })
+                    { clip: d, loadOp: tgpu.LoadOp.load }
+                }
+            )
+            let dirty = pass.clip
+            let firstLoad = pass.loadOp
 
             gpu.recorderTransitionImage({ recorder, image: self.offscreen, layout: tgpu.ImageLayout.color })
-            let firstLoad = if full { tgpu.LoadOp.clear } else { tgpu.LoadOp.load }
             let cleared = false
             let cursor = 0
             effects.forEach(|e| {
@@ -998,8 +949,8 @@ let RendererTraits = {
         self.compositePass.push.image = self.offscreenSampled
         self.compositePass.push.sampler = self.uiPass.push.sampler
         self.drawFullscreen(recorder, frameView, tgpu.LoadOp.dontCare, BG_CLEAR, self.compositePass, viewport)
-        if merges.solidAbove != null { self.drawMerge(recorder, merges.solidAbove, frameView, tgpu.LoadOp.load, viewport) }
-        if merges.glassAbove != null { self.drawMergeGlass(recorder, merges.glassAbove, merges.materialAbove, frameView, tgpu.LoadOp.load, viewport) }
+        merges.solidAbove.ifNonEmpty(|g| { self.drawMerge(recorder, g, frameView, tgpu.LoadOp.load, viewport) })
+        merges.glassAbove.ifNonEmpty(|g| { self.drawMergeGlass(recorder, g, g.material, frameView, tgpu.LoadOp.load, viewport) })
         gpu.recorderTransitionFrame({ recorder, swapchain: self.swapchain, frame, layout: tgpu.ImageLayout.present })
         gpu.swapchainEndFrame({ queue: self.queue, swapchain: self.swapchain, frame, command: gpu.recorderFinish({ recorder, }) })
         space.clearDamage()
@@ -1050,7 +1001,7 @@ let FpsHudTraits = {
     place: |w| {
         if self.width != w {
             self.width = w
-            let x = (8).max(w - 136)
+            let x = 8.max(w - 136)
             self.node.constraints.position.x = x
             self.node.constraints.position.y = 10
             self.node.x = x
@@ -1080,7 +1031,7 @@ let FpsHudTraits = {
     }
     raise: |s| { ui.Windows.raise(s.root, self.node) }
     update: |now, rendered| {
-        if rendered { self.frames = self.frames + 1 }
+        if rendered { self.frames += 1 }
         let elapsed = now - self.start
         if elapsed >= 0.5 {
             let value = ((self.frames / elapsed) * 10).round() / 10
@@ -1199,7 +1150,7 @@ let SampleActorTraits = {
 
     onMessage: |msg| {
         msg.dispatch(self)
-        self.pendingEvents = self.pendingEvents + 1
+        self.pendingEvents += 1
         self.idleTimeout = 0
         if !self.stopping and self.pendingEvents >= MAX_EVENT_BATCH { self.stepFrame() }
         null

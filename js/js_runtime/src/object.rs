@@ -1,12 +1,10 @@
 //! ES 20.1: the Object constructor, statics, and prototype methods.
-use crate::JSRuntime;
+use crate::{JSRuntime, JsConvert, Symbol, register_natives};
 use vm_core::{
     Args, Array, CallInfo, Compare, Convert, DefineRequest, DenseString, Dynamic, Errors,
     GetRequest, Handle, HandleScope, HandleSlice, Heap, HostCtx, NativeIndex, Object, ObjectInit,
-    PartialDescriptor, Result, Symbol, ThreadState, VM, Value, VmError, bail,
+    PartialDescriptor, Result, ThreadState, VM, Value, VmError, bail,
 };
-
-use crate::register_natives;
 
 register_natives! {
     object_to_string,
@@ -61,7 +59,7 @@ fn object_to_string<'a>(
             return Ok(tag_string(heap, &scope, "Null"));
         }
         let object = if value.is_primitive(heap) {
-            match Convert::to_object(vm, heap, state, &scope, receiver) {
+            match JsConvert::to_object(vm, heap, state, &scope, receiver) {
                 Ok(object) => scope.handle(object.get(heap).erase()),
                 // TODO: BigInt wrappers are unimplemented.
                 Err(_) => return Ok(tag_string(heap, &scope, "Object")),
@@ -69,7 +67,7 @@ fn object_to_string<'a>(
         } else {
             receiver
         };
-        let Some(default_tag) = Object::builtin_tag(heap, object.get(heap)) else {
+        let Some(default_tag) = JsConvert::builtin_tag(heap, object.get(heap)) else {
             bail!(heap, state, VmError::RevokedProxy);
         };
         let symbol = known.to_string_tag_symbol.get_handle(heap, &scope).erase();
@@ -105,7 +103,7 @@ fn object_constructor<'a>(
         if let Some(new_target) = call.new_target
             && !is_native_function(heap, new_target.get(heap), object_index)
         {
-            let map = vm.known().object_initial_map.get_handle(heap, &scope);
+            let map = vm.runtime::<JSRuntime>().realm.object_initial_map.get_handle(heap, &scope);
             let object = Object::create_from_constructor(
                 vm,
                 heap,
@@ -119,11 +117,11 @@ fn object_constructor<'a>(
         }
         let value = args.get_handle(heap, 0);
         if value.get(heap).is_nullish(heap) {
-            let map = vm.known().object_initial_map.get_handle(heap, &scope);
+            let map = vm.runtime::<JSRuntime>().realm.object_initial_map.get_handle(heap, &scope);
             return Ok(heap.alloc(ObjectInit::new(map)).erase());
         }
         // TODO: BigInt wrappers are unimplemented.
-        match Convert::to_object(vm, heap, state, &scope, value) {
+        match JsConvert::to_object(vm, heap, state, &scope, value) {
             Ok(object) => Ok(object.get(heap).erase()),
             Err(err) => Err(err),
         }
@@ -226,7 +224,7 @@ fn object_create<'a>(
         {
             bail!(heap, state, VmError::InvalidOperandType);
         }
-        let map = vm.known().object_initial_map.get_handle(heap, &scope);
+        let map = vm.runtime::<JSRuntime>().realm.object_initial_map.get_handle(heap, &scope);
         let obj = heap.alloc_handle(&scope, ObjectInit::new(map));
         if let Err(err) = Object::set_prototype_ordinary(heap, &scope, obj, proto) {
             bail!(heap, state, err);
@@ -259,7 +257,7 @@ fn object_has_own_property<'a>(
         let key = Object::to_property_key(vm, heap, state, raw_key)?;
         let key = scope.handle(key).erase();
         let receiver = call.receiver;
-        let receiver = Convert::to_object(vm, heap, state, &scope, receiver)?;
+        let receiver = JsConvert::to_object(vm, heap, state, &scope, receiver)?;
         let found =
             Object::get_own_property(vm, heap, state, &scope, receiver.erase(), key)?.is_some();
         Ok(Convert::boolean(heap, found))
@@ -283,7 +281,7 @@ fn object_property_is_enumerable<'a>(
         let key = Object::to_property_key(vm, heap, state, raw_key)?;
         let key = scope.handle(key).erase();
         let receiver = call.receiver;
-        let receiver = Convert::to_object(vm, heap, state, &scope, receiver)?;
+        let receiver = JsConvert::to_object(vm, heap, state, &scope, receiver)?;
         let enumerable =
             match Object::get_own_property(vm, heap, state, &scope, receiver.erase(), key)? {
                 Some(own) => own.is_enumerable(),
@@ -308,7 +306,7 @@ fn object_get_own_property_names<'a>(
     let value = args.get_handle(heap, 0);
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         // GetOwnPropertyKeys starts with ToObject (ES 20.1.2.11.1)
-        let target = Convert::to_object(vm, heap, state, &scope, value)?;
+        let target = JsConvert::to_object(vm, heap, state, &scope, value)?;
         let keys = Object::own_property_keys(vm, heap, state, &scope, target.erase())?;
         let mut names: Vec<Handle<'_, Dynamic>> = Vec::with_capacity(keys.len());
         for key in keys {
@@ -326,7 +324,8 @@ fn object_get_own_property_names<'a>(
             names.push(name);
         }
         let staged = scope.stage_handles(&names);
-        Ok(Array::from_values(heap, &scope, staged).erase())
+        let realm = &vm.runtime::<JSRuntime>().realm;
+        Ok(Array::from_values_in_realm(heap, &scope, Some(realm), staged).erase())
     })
 }
 
@@ -343,7 +342,7 @@ fn object_get_own_property_descriptor<'a>(
     } = ctx;
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let raw_target = args.get_handle(heap, 0);
-        let target = Convert::to_object(vm, heap, state, &scope, raw_target)?;
+        let target = JsConvert::to_object(vm, heap, state, &scope, raw_target)?;
         let raw_key = args.get_handle(heap, 1);
         let key = Object::to_property_key(vm, heap, state, raw_key)?;
         let key = scope.handle(key).erase();
@@ -352,7 +351,12 @@ fn object_get_own_property_descriptor<'a>(
             return Ok(vm.known().undefined.get(heap).erase());
         };
         let partial = PartialDescriptor::from(&own);
-        Ok(Object::from_property_descriptor(heap, &scope, &partial)?.get(heap))
+        let map = vm
+            .runtime::<JSRuntime>()
+            .realm
+            .object_initial_map
+            .get_handle(heap, &scope);
+        Ok(Object::from_property_descriptor(heap, &scope, map, &partial)?.get(heap))
     })
 }
 
@@ -367,7 +371,7 @@ fn define_properties<'s>(
     obj: Handle<'_, Object>,
     properties: Handle<'_, Dynamic>,
 ) -> Result<()> {
-    let properties = Convert::to_object(vm, heap, state, scope, properties)?.erase();
+    let properties = JsConvert::to_object(vm, heap, state, scope, properties)?.erase();
     let keys = Object::own_property_keys(vm, heap, state, scope, properties)?;
     let mut descriptors: Vec<(Handle<'s, Dynamic>, PartialDescriptor<'s>)> =
         Vec::with_capacity(keys.len());

@@ -64,17 +64,16 @@ fn proxy_revocable<'a>(
         // built-in function with [[RevocableProxy]]; the revocation itself
         // is idempotent, so no done-flag is needed). A bound function has
         // no `prototype` own property, like a built-in.
-        let fn_map = vm
-            .known()
-            .non_constructor_function_map
-            .get_handle(heap, &scope);
+        let js = vm.runtime::<JSRuntime>();
+        let fn_map = js.realm.callable_map.get_handle(heap, &scope);
         let target = Object::native_function(vm, heap, &scope, idx.proxy_revoke, 0, None, fn_map);
-        let bound_args = scope.handle(Array::from_values(
+        let bound_args = scope.handle(Array::from_values_in_realm(
             heap,
             &scope,
+            Some(&js.realm),
             scope.stage(&[proxy.get(heap).erase()]),
         ));
-        let map = vm.known().bound_function_map.get_handle(heap, &scope);
+        let map = js.known.bound_function_map.get_handle(heap, &scope);
         let slots = heap.alloc_handle(
             &scope,
             FixedArrayInit::new(scope.stage(&[
@@ -84,11 +83,7 @@ fn proxy_revocable<'a>(
             ])),
         );
         let bound = heap.alloc_handle(&scope, ObjectInit::new(map).with_slots(slots));
-        let prototype = vm
-            .known()
-            .function_prototype
-            .get_handle(heap, &scope)
-            .erase();
+        let prototype = js.realm.callable_traits.get_handle(heap, &scope).erase();
         if let Err(err) = Object::set_prototype_ordinary(heap, &scope, bound, prototype) {
             bail!(heap, state, err);
         }
@@ -113,7 +108,7 @@ fn proxy_revocable<'a>(
         let _ = Object::define_own_property_ordinary(heap, &scope, bound, name_key, builtin_attrs);
         let revoke = bound.get(heap).erase();
         let revoke = scope.handle(revoke);
-        let map = vm.known().object_initial_map.get_handle(heap, &scope);
+        let map = js.realm.object_initial_map.get_handle(heap, &scope);
         let obj = heap.alloc_handle(&scope, ObjectInit::new(map));
         let proxy_name = known.strings.proxy.get_handle(heap, &scope);
         let _ = Object::define_own_property_ordinary(

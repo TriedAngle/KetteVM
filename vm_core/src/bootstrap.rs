@@ -1,13 +1,11 @@
 use crate::{
     AccessorInfo, AccessorInfoInit, AccessorPair, Atom, AtomicI64Object, AtomicRefObject,
     CallableInfoObject, Cell, CellInit, Code, ContextInit, ContextObject, DataHandler, DenseString,
-    Dynamic, Edit, ElementsKind, ExternalString, FeedbackVector, FixedArray, FixedArrayInit,
-    FixedByteArray, Float, GcAlloc, Handle, HandleScope, HandleSlice, HandlerTable, Heap, Map,
-    MapInit, MapKind, MaybeWeakVal, NameDictionary, NameToIndexHashTable, NameToIndexHashTableInit,
-    NumberDictionary, Object, ObjectInit, PropertyDescriptor, PrototypeInfo, ProxyObject, Ref,
-    RefInit, ScopeInfo, ScopeInfoInit, ScriptContextTable, ScriptContextTableInit, SlotFlags,
-    SlotName, Smi, StringInterner, Symbol, SymbolInit, ThreadObject, Transition, Tuple, TupleInit,
-    Utf8String, WakePortObject, WeakFixedArray,
+    ElementsKind, ExternalString, FeedbackVector, FixedArray, FixedArrayInit, FixedByteArray,
+    Float, GcAlloc, Handle, HandleScope, HandleSlice, HandlerTable, Heap, Map, MapInit, MapKind,
+    MaybeWeakVal, NameDictionary, NameToIndexHashTable, NumberDictionary, Object, ObjectInit,
+    PrototypeInfo, ProxyObject, Ref, RefInit, ScopeInfo, ScopeInfoInit, ScriptContextTable, Smi,
+    StringInterner, ThreadObject, Tuple, TupleInit, Utf8String, WakePortObject, WeakFixedArray,
 };
 
 /// Define a GC-rooted table of `GcSlot<T>` fields (plus optional nested
@@ -155,11 +153,12 @@ define_roots! {
         pub external_latin1_string_map: Map,
         pub external_utf16_string_map: Map,
         pub external_utf8_string_map: Map,
-        pub symbol_map: Map,
         pub atom_map: Map,
         pub ref_map: Map,
         pub accessor_pair_map: Map,
         pub accessor_info_map: Map,
+        /// Shared native `length` accessor used by array maps in every realm.
+        pub array_length_accessor: AccessorInfo,
         pub callable_map: Map,
         pub handler_table_map: Map,
         pub context_map: Map,
@@ -176,7 +175,7 @@ define_roots! {
         pub data_handler_map: Map,
         pub invalid_prototype_validity_cell: Cell,
         pub empty_scope_info: ScopeInfo,
-        // js primitives and object maps
+        // shared oddballs and tuple maps
         pub undefined: Object,
         pub undefined_map: Map,
         pub null: Object,
@@ -184,50 +183,18 @@ define_roots! {
         pub false_object: Object,
         pub true_object: Object,
         pub boolean_map: Map,
-        pub js_array_map: Map,
-        pub holey_array_map: Map,
         pub tuple_map: Map,
         pub tuple_shared_map: Map,
         pub empty_tuple: Tuple,
-        pub error_map: Map,
-        pub type_error_map: Map,
-        pub reference_error_map: Map,
-        pub range_error_map: Map,
-        pub syntax_error_map: Map,
-        pub eval_error_map: Map,
-        pub uri_error_map: Map,
-        /// Boxed primitive wrapper maps (`slots[0]` = primitive value).
-        pub number_wrapper_map: Map,
-        pub boolean_wrapper_map: Map,
-        pub string_wrapper_map: Map,
-        pub symbol_wrapper_map: Map,
-        /// Bound-function maps (`slots` = `[target, boundThis, boundArgs]`).
-        pub bound_function_map: Map,
-        pub bound_constructor_map: Map,
-        pub number_prototype: Object,
-        pub boolean_prototype: Object,
-        pub string_prototype: Object,
-        pub symbol_prototype: Object,
-        // prototypes
-        pub object_prototype: Object,
-        pub array_prototype: Object,
-        /// `%Function.prototype%` (ES 19.2.3).
-        pub function_prototype: Object,
-        /// `%ThrowTypeError%` (ES 10.2.3).
-        pub throw_type_error: Object,
-        pub global_object: Object,
-        pub script_context_table: ScriptContextTable,
-        /// `[[GlobalSymbolRegistry]]`: `[key, symbol]` pairs.
-        // TODO: use a dictionary/map
-        pub global_symbol_registry: FixedArray,
+        /// Fallback error map when throwing outside any active language realm.
+        pub fallback_error_map: Map,
+        /// Language-neutral non-constructor native function map (null prototype).
+        pub native_function_map: Map,
+        /// `KetteTools` host namespace and its `primitives` container.
+        pub kette_tools: Object,
+        pub primitives: Object,
         /// Interned atoms: `[name, atom]` pairs.
         pub atom_registry: FixedArray,
-        pub object_initial_map: Map,
-        /// Function map (`slots` = `[callable_info, closure_context]`).
-        pub function_map: Map,
-        pub non_constructor_function_map: Map,
-        pub class_constructor_map: Map,
-        pub to_primitive_symbol: Symbol,
         /// IC megamorphic sentinel (never user-visible).
         pub megamorphic_symbol: Ref,
         pub number_dictionary_map: Map,
@@ -314,35 +281,12 @@ fn alloc_map<'s, T: GcAlloc>(
     heap.alloc_handle(scope, MapInit::for_type::<T>(kind, &[], prototype))
 }
 
-fn alloc_parent_map<'s>(
-    heap: &mut Heap,
-    scope: &'s HandleScope<'_>,
-    kind: MapKind,
-    parent: Handle<'_, Object>,
-) -> Handle<'s, Map> {
-    heap.alloc_handle(scope, MapInit::object(kind, &[], parent.erase()))
-}
-
 fn alloc_object<'s>(
     heap: &mut Heap,
     scope: &'s HandleScope<'_>,
     map: Handle<'_, Map>,
 ) -> Handle<'s, Object> {
     heap.alloc_handle(scope, ObjectInit::new(map))
-}
-
-fn alloc_symbol<'s>(
-    heap: &mut Heap,
-    scope: &'s HandleScope<'_>,
-    description: &str,
-) -> Handle<'s, Symbol> {
-    let description = DenseString::from_utf8(heap, scope, description);
-    heap.alloc_handle(
-        scope,
-        SymbolInit {
-            description: Some(description),
-        },
-    )
 }
 
 impl WellKnown {
@@ -477,7 +421,6 @@ impl WellKnown {
         let external_latin1_string_map = alloc_map::<ExternalString>(heap, &scope, MapKind::LATIN1);
         let external_utf16_string_map = alloc_map::<ExternalString>(heap, &scope, MapKind::NONE);
         let external_utf8_string_map = alloc_map::<ExternalString>(heap, &scope, MapKind::UTF8);
-        let symbol_map = alloc_map::<Symbol>(heap, &scope, MapKind::BY_REF);
         let atom_map = alloc_map::<Atom>(heap, &scope, MapKind::BY_REF);
         let ref_map = alloc_map::<Ref>(heap, &scope, MapKind::BY_REF);
         let accessor_pair_map = alloc_map::<AccessorPair>(heap, &scope, MapKind::NONE);
@@ -501,44 +444,19 @@ impl WellKnown {
         let empty_tuple = heap.alloc_handle(&scope, TupleInit::new(HandleSlice::EMPTY));
         known.empty_tuple.init_value(empty_tuple.get(heap));
 
-        let function_map = heap.alloc_handle(
-            &scope,
-            MapInit::object(
-                // TODO: arrow/generator functions get a non-constructor map
-                // once the compiler distinguishes them
-                MapKind::OBJECT
-                    .union(MapKind::CALLABLE)
-                    .union(MapKind::CONSTRUCTOR)
-                    .union(MapKind::EXTENDABLE),
-                &[],
-                null.erase(),
-            )
-            .with_internal_slots(2),
-        );
-        let non_constructor_function_map = heap.alloc_handle(
+        let native_function_proto_map =
+            alloc_map::<Object>(heap, &scope, MapKind::OBJECT.union(MapKind::EXTENDABLE));
+        let native_function_proto = alloc_object(heap, &scope, native_function_proto_map);
+        let native_function_map = heap.alloc_handle(
             &scope,
             MapInit::object(
                 MapKind::OBJECT
                     .union(MapKind::CALLABLE)
                     .union(MapKind::EXTENDABLE),
                 &[],
-                null.erase(),
+                native_function_proto.erase(),
             )
             .with_internal_slots(2),
-        );
-        let class_constructor_map = heap.alloc_handle(
-            &scope,
-            MapInit::object(
-                MapKind::OBJECT
-                    .union(MapKind::CALLABLE)
-                    .union(MapKind::CONSTRUCTOR)
-                    .union(MapKind::EXTENDABLE)
-                    .union(MapKind::CLASS_CONSTRUCTOR),
-                &[],
-                null.erase(),
-            )
-            // slots: [callable info, closure context, instance-field array]
-            .with_internal_slots(3),
         );
 
         known.smi_map.init_value(smi_map.get(heap));
@@ -561,7 +479,6 @@ impl WellKnown {
         known
             .external_utf8_string_map
             .init_value(external_utf8_string_map.get(heap));
-        known.symbol_map.init_value(symbol_map.get(heap));
         known.atom_map.init_value(atom_map.get(heap));
         known.ref_map.init_value(ref_map.get(heap));
         known
@@ -594,13 +511,9 @@ impl WellKnown {
         known
             .name_dictionary_map
             .init_value(name_dictionary_map.get(heap));
-        known.function_map.init_value(function_map.get(heap));
         known
-            .non_constructor_function_map
-            .init_value(non_constructor_function_map.get(heap));
-        known
-            .class_constructor_map
-            .init_value(class_constructor_map.get(heap));
+            .native_function_map
+            .init_value(native_function_map.get(heap));
     }
 
     pub fn intern_strings(heap: &mut Heap, interner: &StringInterner, scope: &HandleScope<'_>) {
@@ -614,13 +527,6 @@ impl WellKnown {
             "bootstrap_basics must run before bootstrap_well_known"
         );
 
-        let object_prototype_map = alloc_map::<Object>(
-            heap,
-            &scope,
-            MapKind::OBJECT
-                .union(MapKind::EXTENDABLE)
-                .union(MapKind::IMMUTABLE_PROTO),
-        );
         let empty_slots = known.empty_fixed_array.get_handle(heap, &scope);
         let mut latin1_chars = Vec::with_capacity(256);
         for b in 0u8..=255u8 {
@@ -632,23 +538,10 @@ impl WellKnown {
             FixedArrayInit::new(scope.stage_handles(&latin1_chars)),
         );
         known.latin1_chars.init_value(latin1_table.get(heap));
-        known
-            .global_symbol_registry
-            .init_value(empty_slots.get(heap));
         known.atom_registry.init_value(empty_slots.get(heap));
-        let object_prototype = alloc_object(heap, &scope, object_prototype_map);
-        let undefined_map = alloc_parent_map(
-            heap,
-            &scope,
-            MapKind::ODDBALL.union(MapKind::BY_REF),
-            object_prototype,
-        );
-        let boolean_map = alloc_parent_map(
-            heap,
-            &scope,
-            MapKind::ODDBALL.union(MapKind::BY_REF),
-            object_prototype,
-        );
+
+        let undefined_map = alloc_map::<Object>(heap, &scope, MapKind::ODDBALL.union(MapKind::BY_REF));
+        let boolean_map = alloc_map::<Object>(heap, &scope, MapKind::ODDBALL.union(MapKind::BY_REF));
         let undefined = alloc_object(heap, &scope, undefined_map);
         let false_object = alloc_object(heap, &scope, boolean_map);
         let true_object = alloc_object(heap, &scope, boolean_map);
@@ -657,96 +550,30 @@ impl WellKnown {
         known.false_object.init_value(false_object.get(heap));
         known.true_object.init_value(true_object.get(heap));
         known.boolean_map.init_value(boolean_map.get(heap));
+
+        let array_length_info = heap.alloc_handle(
+            &scope,
+            AccessorInfoInit {
+                getter: None,
+                setter: None,
+                data: None,
+            },
+        );
         known
-            .object_prototype
-            .init_value(object_prototype.get(heap));
+            .array_length_accessor
+            .init_value(array_length_info.get(heap));
 
-        let array_prototype_map = alloc_parent_map(
-            heap,
-            &scope,
-            MapKind::ARRAY.union(MapKind::EXTENDABLE),
-            object_prototype,
-        );
-        let array_prototype = alloc_object(heap, &scope, array_prototype_map);
-        let length_name = known.strings.length.get_handle(heap, &scope);
-        let array_length_info = heap
-            // the front end fills in the native getter/setter once it has
-            // registered its runtime table (`AccessorInfo::set_natives`)
-            .alloc_handle(
-                &scope,
-                AccessorInfoInit {
-                    getter: None,
-                    setter: None,
-                    data: None,
-                },
-            );
-        let array_length_descriptor: [(Handle<'_, SlotName>, SlotFlags, Handle<'_, Dynamic>); 1] =
-            [(
-                length_name,
-                SlotFlags::ACCESSOR.union(SlotFlags::WRITABLE),
-                array_length_info.erase(),
-            )];
-        let js_array_map = heap.alloc_handle(
-            &scope,
-            MapInit::object(
-                MapKind::ARRAY.union(MapKind::EXTENDABLE),
-                &array_length_descriptor,
-                array_prototype.erase(),
-            ),
-        );
-
-        let error_prototype_map = alloc_parent_map(
-            heap,
-            &scope,
-            MapKind::OBJECT.union(MapKind::EXTENDABLE),
-            object_prototype,
-        );
-        let error_prototype = alloc_object(heap, &scope, error_prototype_map);
-        let name_key = known.strings.name.get_handle(heap, &scope);
-        let message_key = known.strings.message.get_handle(heap, &scope);
-        let error_name = known.strings.error.get_handle(heap, &scope);
-        let empty = known.strings.empty.get_handle(heap, &scope);
-        for (key, value) in [(name_key, error_name.erase()), (message_key, empty.erase())] {
-            assert!(
-                Object::define_own_property_ordinary(
-                    heap,
-                    &scope,
-                    error_prototype,
-                    key,
-                    PropertyDescriptor::method(value),
-                ),
-                "bootstrap: error prototype properties must be definable"
-            );
-        }
-
-        let error_map = alloc_parent_map(
+        let fallback_error_map = alloc_map::<Object>(
             heap,
             &scope,
             MapKind::OBJECT
                 .union(MapKind::EXTENDABLE)
                 .union(MapKind::ERROR),
-            error_prototype,
         );
-
-        let object_initial_map = alloc_parent_map(
-            heap,
-            &scope,
-            MapKind::OBJECT.union(MapKind::EXTENDABLE),
-            object_prototype,
-        );
-        let global_object = alloc_object(heap, &scope, object_initial_map);
-        let script_names = heap.alloc_handle(&scope, NameToIndexHashTableInit { capacity: 16 });
-        let script_context_table = heap.alloc_handle(
-            &scope,
-            ScriptContextTableInit {
-                capacity: 0,
-                names: script_names,
-            },
-        );
-
         known
-            .to_primitive_symbol
-            .init_value(alloc_symbol(heap, &scope, "Symbol.toPrimitive").get(heap));
+            .fallback_error_map
+            .init_value(fallback_error_map.get(heap));
+
         // IC state sentinel (never user-visible): a feedback slot holding it
         // permanently takes the slow path
         known.megamorphic_symbol.init_value(heap.alloc(RefInit));
@@ -767,34 +594,6 @@ impl WellKnown {
                 scope_info: empty_scope_info,
             },
         );
-
-        known.array_prototype.init_value(array_prototype.get(heap));
-        known.error_map.init_value(error_map.get(heap));
-
-        known.type_error_map.init_value(error_map.get(heap));
-        known.reference_error_map.init_value(error_map.get(heap));
-        known.range_error_map.init_value(error_map.get(heap));
-        known.syntax_error_map.init_value(error_map.get(heap));
-        known.eval_error_map.init_value(error_map.get(heap));
-        known.uri_error_map.init_value(error_map.get(heap));
-        known.number_wrapper_map.init_value(error_map.get(heap));
-        known.boolean_wrapper_map.init_value(error_map.get(heap));
-        known.string_wrapper_map.init_value(error_map.get(heap));
-        known.symbol_wrapper_map.init_value(error_map.get(heap));
-        known.bound_function_map.init_value(error_map.get(heap));
-        known.bound_constructor_map.init_value(error_map.get(heap));
-        known
-            .symbol_prototype
-            .init_value(object_prototype.get(heap));
-        let holey_array_map = Transition::install(
-            heap,
-            &scope,
-            js_array_map,
-            Edit::Elements(ElementsKind::Holey),
-        )
-        .target;
-        known.js_array_map.init_value(js_array_map.get(heap));
-        known.holey_array_map.init_value(holey_array_map.get(heap));
 
         let proxy_map = alloc_map::<ProxyObject>(heap, &scope, MapKind::PROXY);
         let proxy_callable_map =
@@ -818,13 +617,6 @@ impl WellKnown {
         known
             .empty_scope_info
             .init_value(empty_scope_info.get(heap));
-        known.global_object.init_value(global_object.get(heap));
-        known
-            .script_context_table
-            .init_value(script_context_table.get(heap));
-        known
-            .object_initial_map
-            .init_value(object_initial_map.get(heap));
 
         let null = known.null.get(heap);
         let empty_fixed_array = known.empty_fixed_array.get(heap);

@@ -67,6 +67,22 @@ pub trait Runtime: EdgeVisitable + Default + Send + Sync + Any + 'static {
     fn range_bounds(&self, _heap: &Heap, _value: Value<'_>) -> Option<(i64, i64, bool)> {
         None
     }
+
+    /// Well-known `@@toPrimitive` property key, when this runtime defines one.
+    fn to_primitive_key<'h>(&self, _heap: &'h Heap) -> Option<Value<'h>> {
+        None
+    }
+
+    /// Bind `this` for sloppy-mode non-object receivers on function entry.
+    fn bind_this<'h>(
+        &self,
+        _vm: &'h VM,
+        heap: &'h mut Heap,
+        _state: &'h ThreadState,
+        receiver: Handle<'_, Dynamic>,
+    ) -> Result<Value<'h>> {
+        Ok(receiver.get(heap))
+    }
 }
 
 /// Number of runtime slots. Runtime ids are dense indices into this table;
@@ -85,6 +101,14 @@ pub trait ErasedRuntimeState: EdgeVisitable + Send + Sync {
         source_info: SourceInfo,
     ) -> Option<core::result::Result<Program, FrontendError>>;
     fn range_bounds(&self, heap: &Heap, value: Value<'_>) -> Option<(i64, i64, bool)>;
+    fn to_primitive_key<'h>(&self, heap: &'h Heap) -> Option<Value<'h>>;
+    fn bind_this<'h>(
+        &self,
+        vm: &'h VM,
+        heap: &'h mut Heap,
+        state: &'h ThreadState,
+        receiver: Handle<'_, Dynamic>,
+    ) -> Result<Value<'h>>;
 }
 
 impl<T: Runtime> ErasedRuntimeState for T {
@@ -119,5 +143,20 @@ impl<T: Runtime> ErasedRuntimeState for T {
     #[inline(always)]
     fn range_bounds(&self, heap: &Heap, value: Value<'_>) -> Option<(i64, i64, bool)> {
         Runtime::range_bounds(self, heap, value)
+    }
+
+    #[inline(always)]
+    fn to_primitive_key<'h>(&self, heap: &'h Heap) -> Option<Value<'h>> {
+        Runtime::to_primitive_key(self, heap)
+    }
+
+    fn bind_this<'h>(
+        &self,
+        vm: &'h VM,
+        heap: &'h mut Heap,
+        state: &'h ThreadState,
+        receiver: Handle<'_, Dynamic>,
+    ) -> Result<Value<'h>> {
+        Runtime::bind_this(self, vm, heap, state, receiver)
     }
 }

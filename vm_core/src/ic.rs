@@ -160,27 +160,30 @@ impl InlineCache {
         receiver: Value<'h>,
         realm: Option<&'h Realm>,
     ) -> Option<(HeapRef<'h, Map>, HeapRef<'h, HeapObject>)> {
-        if let Some(realm) = realm
-            && let Some(kind) = receiver.primitive_kind(heap)
-        {
-            let identity = realm.primitive_identity_map(heap, kind);
-            let origin = realm.primitive_prototype(heap, kind)?.as_heap_object()?;
-            return Some((identity, origin));
-        }
         if let Some(obj) = receiver.as_heap_object() {
             let map = obj.map(heap);
             let kind = map.kind();
-            if kind.is_proxy() {
-                return None;
+            if kind.is_receiver() {
+                return (!kind.is_proxy()).then_some((map, obj));
             }
-            if kind.is_oddball() && receiver.is_nullish(heap) {
-                return Some((map, heap.known().object_prototype.get(heap).upcast()));
+            if let Some(realm) = realm
+                && let Some(pkind) = receiver.primitive_kind(heap)
+            {
+                let identity = realm.primitive_identity_map(heap, pkind);
+                let origin = realm.primitive_prototype(heap, pkind)?.as_heap_object()?;
+                return Some((identity, origin));
             }
-            return Some((map, obj));
+            let proto = map.prototype.get_acquire(heap);
+            if !proto.is_nullish(heap) && proto != heap.known().the_hole.get(heap) {
+                return Some((map, obj));
+            }
+            return None;
         }
-        if receiver.is_smi() {
-            let origin = receiver.primitive_prototype(heap)?.as_heap_object()?;
-            return Some((heap.known().smi_map.get(heap), origin));
+        if receiver.is_smi()
+            && let Some(realm) = realm
+        {
+            let origin = realm.smi_traits.get(heap).upcast();
+            return Some((realm.smi_identity_map.get(heap), origin));
         }
         None
     }
@@ -320,10 +323,10 @@ impl InlineCache {
                 HandlerKind::Parent.encode(slot as i64),
                 &[holder.erase()],
             ),
-            LoadFeedback::NonExistent { own_only: true } => {
+            LoadFeedback::NonExistent { own_only: true } if record.guard_map.is_none() => {
                 Handler::Smi(HandlerKind::NonExistent.encode(0))
             }
-            LoadFeedback::NonExistent { own_only: false } => {
+            LoadFeedback::NonExistent { .. } => {
                 guarded(heap, scope, &guard, HandlerKind::NonExistent.encode(0), &[])
             }
             LoadFeedback::Slow => Handler::Smi(HandlerKind::Slow.encode(0)),
@@ -550,6 +553,7 @@ impl InlineCache {
     pub fn record_element_load(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
+        realm: &Realm,
         site: Site<Handle<'_, FeedbackVector>>,
         receiver: Handle<'_, Dynamic>,
         index: usize,
@@ -563,7 +567,7 @@ impl InlineCache {
             if index < s.len() && s.code_unit(heap, index) > 0xFF {
                 return;
             }
-            let proto_map = scope.handle(heap.known().string_prototype.get(heap).map(heap));
+            let proto_map = scope.handle(realm.string_traits.get(heap).map(heap));
             let clean = Prototype::chain_has_no_elements(heap, proto_map.get(heap));
             if index >= s.len() && !clean {
                 return;
@@ -713,6 +717,7 @@ impl InlineCache {
     pub fn record_indexed_load(
         heap: &mut Heap,
         scope: &HandleScope<'_>,
+        realm: &Realm,
         site: Site<Handle<'_, FeedbackVector>>,
         receiver: Handle<'_, Dynamic>,
         index: usize,
@@ -722,8 +727,8 @@ impl InlineCache {
             return;
         };
         let map = any.map(heap);
-        if map.is_type::<DenseString>() || map.kind().is_array() {
-            Self::record_element_load(heap, scope, site, receiver, index);
+        if map.kind().is_array() {
+            Self::record_element_load(heap, scope, realm, site, receiver, index);
             return;
         }
         let obj = scope.handle(any);

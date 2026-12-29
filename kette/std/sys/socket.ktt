@@ -44,7 +44,7 @@ let ByteBufferTraits = {
             let index = 0
             while index < self.length {
                 data.set(index, self.data.get(index))
-                index = index + 1
+                index += 1
             }
             self.data.free()
             self.data = data

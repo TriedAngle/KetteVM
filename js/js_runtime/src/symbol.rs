@@ -1,10 +1,62 @@
 //! ES 20.4: Symbol objects.
+use crate::{JSRuntime, register_natives};
 use vm_core::{
-    Args, CallInfo, DenseString, Errors, FixedArray, Handle, HandleScope, Heap, HoleArrayInit,
-    HostCtx, MapKind, Object, Symbol, SymbolInit, Value, VmError, bail,
+    Alloc, Args, CallInfo, DenseString, Errors, FixedArray, GcInit, GcSlot, Handle, HandleScope,
+    Header, Heap, HoleArrayInit, HostCtx, IdentityHash, IsSlotName, Map, MapKind, Object, RefMode,
+    RefTypes, Smi, VM, Value, VmError, bail, gc_object,
 };
 
-use crate::register_natives;
+#[gc_object(hash)]
+pub struct Symbol {
+    pub header: Header,
+    pub description: GcSlot<Option<DenseString>>,
+    pub identity_hash: GcSlot<Smi>,
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Symbol>();
+};
+
+impl IdentityHash for Symbol {
+    #[inline]
+    fn identity_hash_slot(&self) -> &GcSlot<Smi> {
+        &self.identity_hash
+    }
+}
+
+impl IsSlotName for Symbol {}
+
+pub struct SymbolInit<M: RefTypes> {
+    pub map: M::Ref<Map>,
+    pub description: Option<M::Ref<DenseString>>,
+}
+
+impl Symbol {
+    pub fn description<'a>(&self, heap: &'a Heap) -> Value<'a> {
+        match self.description.get(heap) {
+            Some(text) => text.erase(),
+            None => heap.known().undefined.get(heap).erase(),
+        }
+    }
+}
+
+impl<M: RefTypes> GcInit<M> for SymbolInit<M> {
+    type Target = Symbol;
+
+    #[inline]
+    fn init<'h, const YOUNG: bool>(self, dst: &mut Alloc<'_, Symbol>, heap: &'h Heap)
+    where
+        M: RefMode<'h>,
+    {
+        let map = M::get(self.map, heap);
+        let description = self.description.map(|text| M::get(text, heap));
+        dst.header.map.init_value(map);
+        dst.description
+            .write_init::<YOUNG>(heap, &*dst, description);
+        dst.identity_hash.set_smi(Smi::new(0));
+    }
+}
 
 register_natives! {
     symbol -> symbol_constructor,
@@ -33,8 +85,18 @@ fn symbol_constructor<'a>(
     }
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let description = scope.handle(args.get(heap, 0));
+        let symbol_map = vm
+            .runtime::<JSRuntime>()
+            .known
+            .symbol_map
+            .get_handle(heap, &scope);
         if description.get(heap) == vm.known().undefined.get(heap).erase() {
-            return Ok(heap.alloc(SymbolInit { description: None }).erase());
+            return Ok(heap
+                .alloc(SymbolInit {
+                    map: symbol_map,
+                    description: None,
+                })
+                .erase());
         }
         let description = scope.handle(Object::to_string(vm, heap, state, description)?);
         let description = scope
@@ -42,6 +104,7 @@ fn symbol_constructor<'a>(
             .expect("ToString returns a String");
         Ok(heap
             .alloc(SymbolInit {
+                map: symbol_map,
                 description: Some(description),
             })
             .erase())
@@ -132,7 +195,8 @@ fn symbol_for<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core:
         let key = scope
             .cast::<DenseString>(heap, key.get(heap))
             .expect("ToString returns a String");
-        let table = vm.known().global_symbol_registry.get(heap);
+        let js_known = &vm.runtime::<JSRuntime>().known;
+        let table = js_known.global_symbol_registry.get(heap);
         for index in (0..table.len()).step_by(2) {
             let Some(registered) = table.as_ref().at(heap, index).cast::<DenseString>(heap) else {
                 continue;
@@ -141,13 +205,15 @@ fn symbol_for<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> vm_core:
                 return Ok(table.as_ref().at(heap, index + 1));
             }
         }
+        let symbol_map = js_known.symbol_map.get_handle(heap, &scope);
         let symbol = heap.alloc_handle(
             &scope,
             SymbolInit {
+                map: symbol_map,
                 description: Some(key),
             },
         );
-        register_symbol(heap, &scope, key, symbol);
+        register_symbol(vm, heap, &scope, key, symbol);
         Ok(symbol.get(heap).erase())
     })
 }
@@ -169,7 +235,11 @@ fn symbol_key_for<'a>(
         let Some(symbol) = symbol.get(heap).cast::<Symbol>(heap) else {
             bail!(heap, state, VmError::InvalidOperandType);
         };
-        let table = vm.known().global_symbol_registry.get(heap);
+        let table = vm
+            .runtime::<JSRuntime>()
+            .known
+            .global_symbol_registry
+            .get(heap);
         for index in (0..table.as_ref().len()).step_by(2) {
             if table.as_ref().at(heap, index + 1) == symbol.erase() {
                 return Ok(table.as_ref().at(heap, index));
@@ -224,15 +294,17 @@ fn this_symbol_value<'s>(
 
 /// Appends `[key, symbol]` to the `[[GlobalSymbolRegistry]]`.
 fn register_symbol(
+    vm: &VM,
     heap: &mut Heap,
     scope: &HandleScope<'_>,
     key: Handle<'_, DenseString>,
     symbol: Handle<'_, Symbol>,
 ) {
-    let length = heap.known().global_symbol_registry.get(heap).as_ref().len();
+    let js_known = &vm.runtime::<JSRuntime>().known;
+    let length = js_known.global_symbol_registry.get(heap).as_ref().len();
     let table: Handle<'_, FixedArray> = heap.alloc_handle(scope, HoleArrayInit { len: length + 2 });
     // re-read the registry: the allocation above may have moved it
-    let registry = heap.known().global_symbol_registry.get(heap);
+    let registry = js_known.global_symbol_registry.get(heap);
     for index in 0..length {
         table
             .get(heap)
@@ -249,7 +321,5 @@ fn register_symbol(
         .set(heap, length + 1, symbol.get(heap).erase());
     // a root slot is scanned by every collection, so no remembered-set
     // entry is needed for the young table
-    heap.known()
-        .global_symbol_registry
-        .init_value(table.get(heap));
+    js_known.global_symbol_registry.init_value(table.get(heap));
 }

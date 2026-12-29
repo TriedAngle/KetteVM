@@ -1,6 +1,7 @@
 extern crate self as vm;
 
 pub use gc_derive::vm_gc_object as gc_object;
+pub use js_runtime;
 pub use vm_core::*;
 pub use vm_ffi;
 pub use vm_std;

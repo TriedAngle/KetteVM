@@ -1,10 +1,10 @@
 use crate::{
     AccessorPair, AccessorPairInit, Alloc, Args, Convert, Dynamic, ElementsKind, Float, GcInit,
     GcObject, GcSlot, GcType, GetRequest, Handle, HandleScope, HandleSlice, Header, Heap,
-    HeapObject, HeapRef, InlineArray, MapKind, MaybeWeak, MaybeWeakVal, NumberDictionary,
-    NumberDictionaryInit, Object, ObjectInit, PropertyDescriptor, Prototype, ProxyObject, RefMode,
-    RefTypes, Result, SlotFlags, Smi, StringRef, StrongPayload, ThreadState, VM, Value, VmError,
-    bail, gc_object,
+    HeapObject, HeapRef, InlineArray, Map, MapKind, MaybeWeak, MaybeWeakVal, NumberDictionary,
+    NumberDictionaryInit, Object, ObjectInit, PropertyDescriptor, Prototype, ProxyObject, Realm,
+    RefMode, RefTypes, Result, SlotFlags, Smi, StringRef, StrongPayload, ThreadState, VM, Value,
+    VmError, bail, gc_object,
 };
 use core::{alloc::Layout, marker::PhantomData};
 
@@ -41,18 +41,31 @@ impl Array {
         }
     }
 
-    pub fn from_values<'h>(
+    pub fn from_values_with_map<'h>(
         heap: &'h mut Heap,
         scope: &HandleScope<'_>,
+        map: Handle<'_, Map>,
         values: HandleSlice<'_>,
     ) -> HeapRef<'h, Object> {
-        let map = heap.known().js_array_map.get_handle(heap, scope);
         let mut init = ObjectInit::new(map);
         if !values.is_empty() {
             let elements = heap.alloc_handle(scope, FixedArrayInit::new(values));
             init = init.with_elements(elements, values.len());
         }
         heap.alloc(init)
+    }
+
+    pub fn from_values_in_realm<'h>(
+        heap: &'h mut Heap,
+        scope: &HandleScope<'_>,
+        realm: Option<&Realm>,
+        values: HandleSlice<'_>,
+    ) -> HeapRef<'h, Object> {
+        let map = realm
+            .expect("array allocation requires an active realm")
+            .array_map
+            .get_handle(heap, scope);
+        Self::from_values_with_map(heap, scope, map, values)
     }
 }
 

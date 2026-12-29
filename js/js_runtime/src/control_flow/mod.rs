@@ -1,13 +1,13 @@
 //! Compiler-emitted natives: control flow, class construction, super and eval.
-use crate::JSRuntime;
+use crate::{JSRuntime, Symbol, SymbolInit};
 use js_compiler::native::NativeIds;
 use vm_core::{
     Args, ArgumentsCreate, BindingMode, CallInfo, ContextObject, Convert, DenseString, Dynamic,
     Errors, FixedArray, FixedArrayInit, GetRequest, Handle, HandleScope, Heap, HeapRef, Hit,
     HostCtx, Key, LanguageMode, Lookup, LookupMode, Name, Object, ObjectInit, PartialDescriptor,
     PropertyDescriptor, PropertyHit, PropertyKind, Result, Runtime, SlotName, Smi, StoreSemantics,
-    StringData, StringOwn, Symbol, SymbolInit, ThreadState, VM, Value, VmCore, VmError, bail,
-    extend_lifetime, materialize::Materialize,
+    StringData, StringOwn, ThreadState, VM, Value, VmCore, VmError, bail, extend_lifetime,
+    materialize::Materialize,
 };
 
 mod for_in;
@@ -130,7 +130,7 @@ fn delete_identifier_sloppy<'a>(
     } = ctx;
     let name = args.get_handle(heap, 0);
     let ok = (state.handle_scope(|scope| {
-        match dynamic_lookup_frame(heap, state, &scope, name) {
+        match dynamic_lookup_frame(vm, heap, state, &scope, name) {
             // environment-record slots are never deletable
             Ok(Some(DynamicBinding::Slot(_))) => Ok(false),
             // an eval-declared binding lives on a context extension object
@@ -139,7 +139,12 @@ fn delete_identifier_sloppy<'a>(
             }
             // unresolved: the global object's own property decides
             Ok(None) => {
-                let global = vm.known().global_object.get_handle(heap, &scope).erase();
+                let global = vm
+                    .runtime::<JSRuntime>()
+                    .realm
+                    .global_object
+                    .get_handle(heap, &scope)
+                    .erase();
                 Object::delete_property(vm, heap, state, global, name)
             }
             Err(err) => Err(err),
@@ -271,12 +276,17 @@ fn create_private_name<'a>(
     args: Args,
 ) -> vm_core::Result<Value<'a>> {
     let HostCtx {
-        vm: _, heap, state, ..
+        vm, heap, state, ..
     } = ctx;
     Ok(state.handle_scope(|scope| {
+        let map = vm
+            .runtime::<JSRuntime>()
+            .known
+            .symbol_map
+            .get_handle(heap, &scope);
         let description = args.get(heap, 1);
         let description = scope.cast::<DenseString>(heap, description);
-        heap.alloc(SymbolInit { description }).erase()
+        heap.alloc(SymbolInit { map, description }).erase()
     }))
 }
 
@@ -442,6 +452,7 @@ enum DynamicBinding<'s> {
 /// `name` (direct eval). The result is rooted in `scope` so callers may
 /// allocate before inspecting it.
 fn dynamic_lookup_frame<'s>(
+    vm: &VM,
     heap: &mut Heap,
     state: &ThreadState,
     scope: &'s HandleScope<'_>,
@@ -476,7 +487,11 @@ fn dynamic_lookup_frame<'s>(
         match ctx.outer.get(heap) {
             Some(outer) => context = outer,
             None => {
-                let table = heap.known().script_context_table.get(heap);
+                let table = vm
+                    .runtime::<JSRuntime>()
+                    .realm
+                    .script_context_table
+                    .get(heap);
                 let Some(found) = table.lookup(heap, name.get(heap)) else {
                     return Ok(None);
                 };
@@ -978,7 +993,7 @@ fn load_dynamic_name<'a>(
     } = ctx;
     let name = args.get_handle(heap, 0);
     state.handle_scope(|scope| {
-        let found = dynamic_lookup_frame(heap, state, &scope, name)?;
+        let found = dynamic_lookup_frame(vm, heap, state, &scope, name)?;
         match found {
             Some(DynamicBinding::Slot(slot)) if slot.get(heap) != vm.known().the_hole.get(heap) => {
                 Ok(slot.get(heap))
@@ -989,7 +1004,12 @@ fn load_dynamic_name<'a>(
             Some(DynamicBinding::Extension { value, .. }) => Ok(value.get(heap)),
             None => {
                 // unresolved: fall back to a global object property
-                let global = vm.known().global_object.get_handle(heap, &scope).erase();
+                let global = vm
+                    .runtime::<JSRuntime>()
+                    .realm
+                    .global_object
+                    .get_handle(heap, &scope)
+                    .erase();
                 get_property_lenient(
                     HostCtx::new(vm, state.runtime(vm, heap), heap, state),
                     global,
@@ -1052,20 +1072,23 @@ fn store_dynamic_name<'a>(
             }
             match ctx.outer.get(heap) {
                 Some(outer) => context = outer,
-                None => break vm.known().global_object.get_handle(heap, &scope).erase(),
+                None => {
+                    break vm
+                        .runtime::<JSRuntime>()
+                        .realm
+                        .global_object
+                        .get_handle(heap, &scope)
+                        .erase();
+                }
             }
         };
-        if let Some(found) = heap
-            .known()
+        let table = vm
+            .runtime::<JSRuntime>()
+            .realm
             .script_context_table
-            .get(heap)
-            .lookup(heap, name.get(heap))
-        {
-            let ctx = heap
-                .known()
-                .script_context_table
-                .get(heap)
-                .context(heap, found.context_index);
+            .get(heap);
+        if let Some(found) = table.lookup(heap, name.get(heap)) {
+            let ctx = table.context(heap, found.context_index);
             let slot = ctx.slots.get(heap).as_ref().element_slot(found.slot_index);
             if slot.get(heap) == heap.known().the_hole.get(heap).erase() {
                 bail!(heap, state, VmError::UninitializedVariable);
@@ -1103,11 +1126,12 @@ fn store_repl_global_init<'a>(
     _call: CallInfo<'_>,
     args: Args,
 ) -> vm_core::Result<Value<'a>> {
+    let js = ctx.runtime::<JSRuntime>();
     let HostCtx { heap, state, .. } = ctx;
     let value = args.get_handle(heap, 0);
     let name = args.get_handle(heap, 1);
     state.handle_scope(|_scope| {
-        let table = heap.known().script_context_table.get(heap);
+        let table = js.realm.script_context_table.get(heap);
         let Some(found) = table.lookup(heap, name.get(heap)) else {
             bail!(heap, state, VmError::UninitializedVariable);
         };
@@ -1186,7 +1210,7 @@ fn resolve_direct_eval<'a>(
 }
 
 fn validate_eval_binding<'s>(
-    _vm: &VM,
+    vm: &VM,
     heap: &mut Heap,
     state: &ThreadState,
     scope: &'s HandleScope<'_>,
@@ -1234,8 +1258,8 @@ fn validate_eval_binding<'s>(
         return Ok(context);
     }
     if ctx.scope_info.get(heap).is_script_context() {
-        if heap
-            .known()
+        let realm = &vm.runtime::<JSRuntime>().realm;
+        if realm
             .script_context_table
             .get(heap)
             .lookup(heap, name.get(heap))
@@ -1243,11 +1267,12 @@ fn validate_eval_binding<'s>(
         {
             bail!(heap, state, VmError::InvalidDeclaration);
         }
+        let global = realm.global_object.get_handle(heap, scope).erase();
         if is_function {
-            if !VmCore::can_declare_global_function(heap, scope, name) {
+            if !VmCore::can_declare_global_function_in(heap, scope, global, name) {
                 bail!(heap, state, VmError::InvalidGlobalDeclaration);
             }
-        } else if !VmCore::can_declare_global_var(heap, scope, name) {
+        } else if !VmCore::can_declare_global_var_in(heap, scope, global, name) {
             bail!(heap, state, VmError::InvalidGlobalDeclaration);
         }
     }
@@ -1302,10 +1327,16 @@ fn declare_eval_binding<'a>(
         }
 
         if ctx.scope_info.get(heap).is_script_context() {
+            let global = vm
+                .runtime::<JSRuntime>()
+                .realm
+                .global_object
+                .get_handle(heap, &scope)
+                .erase();
             let defined = if let Some(value) = value {
-                VmCore::create_global_function_binding(heap, &scope, name, value, true)
+                VmCore::create_global_function_binding_in(heap, &scope, global, name, value, true)
             } else {
-                VmCore::create_global_var_binding(heap, &scope, name, true)
+                VmCore::create_global_var_binding_in(heap, &scope, global, name, true)
             };
             if !defined {
                 bail!(heap, state, VmError::InvalidGlobalDeclaration);
@@ -1316,7 +1347,11 @@ fn declare_eval_binding<'a>(
         let extension = match ctx.extension.get(heap) {
             Some(extension) => extension.as_handle(&scope),
             None => {
-                let map = vm.known().object_initial_map.get_handle(heap, &scope);
+                let map = vm
+                    .runtime::<JSRuntime>()
+                    .realm
+                    .object_initial_map
+                    .get_handle(heap, &scope);
                 let extension = heap.alloc_handle(&scope, ObjectInit::new(map));
                 let ctx = context.get(heap);
                 ctx.extension.set(heap, ctx, Some(extension.get(heap)));
@@ -1411,10 +1446,10 @@ fn create_arguments<'a>(
     _call: CallInfo<'_>,
     args: Args,
 ) -> vm_core::Result<Value<'a>> {
-    let known = &ctx.runtime::<JSRuntime>().known;
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
+    let js = ctx.runtime::<JSRuntime>();
+    let known = &js.known;
+    let realm = &js.realm;
+    let HostCtx { heap, state, .. } = ctx;
     let mapped = args.get(heap, 0).to_i64().unwrap_or(0) != 0;
     state.handle_scope(|scope| {
         if !state.is_frame_active() {
@@ -1445,15 +1480,15 @@ fn create_arguments<'a>(
         } else {
             None
         };
-        let iterator_symbol = known.iterator_symbol.get_handle(heap, &scope);
-        let iterator_name: Name<'_> = iterator_symbol.get(heap).into();
-        let iterator_key = scope.handle(iterator_name);
+        let iterator_key = known.iterator_symbol.get_handle(heap, &scope).as_name();
         let iterator = known.array_values.get_handle(heap, &scope).erase();
-        let throw_type_error = vm.known().throw_type_error.get_handle(heap, &scope).erase();
+        let throw_type_error = known.throw_type_error.get_handle(heap, &scope).erase();
+        let prototype = realm.object_prototype.get_handle(heap, &scope).erase();
         Ok(Object::create_arguments(
             heap,
             &scope,
             ArgumentsCreate {
+                prototype,
                 values: scope.stage_handles(&values),
                 function: function.erase(),
                 parameter_map,

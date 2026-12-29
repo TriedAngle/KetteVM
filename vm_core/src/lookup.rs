@@ -307,22 +307,18 @@ fn next_prototype<'h>(
     holder: Value<'h>,
     realm: Option<&'h Realm>,
 ) -> Option<Value<'h>> {
-    let primitive = match realm {
-        Some(realm) => holder
-            .primitive_kind(heap)
-            .and_then(|kind| realm.primitive_prototype(heap, kind))
-            .or_else(|| holder.primitive_prototype(heap)),
-        None => holder.primitive_prototype(heap),
-    };
-    primitive.or_else(|| {
-        Some(
-            holder
-                .as_heap_object()?
-                .map(heap)
-                .prototype
-                .get_acquire(heap),
-        )
-    })
+    if let Some(realm) = realm
+        && let Some(kind) = holder.primitive_kind(heap)
+    {
+        return realm.primitive_prototype(heap, kind);
+    }
+    Some(
+        holder
+            .as_heap_object()?
+            .map(heap)
+            .prototype
+            .get_acquire(heap),
+    )
 }
 
 #[inline]

@@ -42,7 +42,7 @@ let Collection = {
         let count = 0
         self.forEach(|item| {
             if item == value {
-                count = count + 1
+                count += 1
             }
         })
         count
@@ -59,7 +59,7 @@ let Collection = {
     }
     sum: {
         let total = 0
-        self.forEach(|item| { total = total + item })
+        self.forEach(|item| { total += item })
         total
     }
     product: {
@@ -318,7 +318,7 @@ let Indexable = {
         let* visit = {
             if i < count and iterator.hasNext() {
                 block(iterator.next(), other.get(i))
-                i = i + 1
+                i += 1
                 visit()
             }
         }
@@ -349,7 +349,7 @@ let MutableIndexable = {
         let at = index
         collection.forEach(|item| {
             self.insert(at, item)
-            at = at + 1
+            at += 1
         })
         self
     }
@@ -405,7 +405,7 @@ let MutableIndexable = {
             if iterator.hasNext() {
                 let value = iterator.next()
                 self.setAt(i, block(value, i))
-                i = i + 1
+                i += 1
                 visit()
             }
         }
@@ -431,7 +431,7 @@ let MutableIndexable = {
             if iterator.hasNext() {
                 iterator.next()
                 self.setAt(i, value)
-                i = i + 1
+                i += 1
                 visit()
             }
         }
@@ -465,7 +465,7 @@ let IteratorTraits = {
         }
         let value = self.source.get(self.index)
         self.lastRet = self.index
-        self.index = self.index + 1
+        self.index += 1
         value
     }
     nextKeyed: {

@@ -54,7 +54,7 @@ fn boolean<'a>(heap: &'a vm_core::Heap, value: bool) -> Value<'a> {
 /// Primitive equality with no coercion: nullish matches nullish, numbers
 /// compare numerically across Smi/Float, strings by contents, everything
 /// else by identity.
-fn equals(heap: &vm_core::Heap, a: Value<'_>, b: Value<'_>) -> bool {
+pub fn equals(heap: &vm_core::Heap, a: Value<'_>, b: Value<'_>) -> bool {
     if a.is_nullish(heap) && b.is_nullish(heap) {
         return true;
     }

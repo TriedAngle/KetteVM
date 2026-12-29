@@ -9,7 +9,8 @@ use vm_core::{
     DefineRequest, DenseString, Dynamic, ErasedRuntimeState, Errors, FeedbackVector, Float,
     GetRequest, Handle, HandleScope, Heap, Hint, Hit, HoleArrayInit, HostCtx, InlineCache, Key,
     LanguageMode, LoadProbe, LoadRecord, Lookup, LookupMode, MissMode, Object, ParentMode,
-    PartialDescriptor, Proxy, ProxyObject, Realm, ScriptContextTable, SetApplied, SetRequest, Site,
+    PartialDescriptor, PrimitiveKind, Proxy, ProxyObject, Realm, ScriptContextTable, SetApplied,
+    SetRequest, Site,
     SlotName, Smi, StoreKind, StoreOp, StoreProbe, StoreSemantics, StringRef, ThreadState, Thrown,
     VM, Value, VmError, bail, extend_lifetime,
 };
@@ -783,6 +784,7 @@ pub fn call_index_set<'a>(
 fn array_slice<'a>(
     heap: &'a mut Heap,
     scope: &HandleScope<'_>,
+    realm: Option<&Realm>,
     recv: Handle<'_, Dynamic>,
     start: i64,
     end: i64,
@@ -819,7 +821,9 @@ fn array_slice<'a>(
         current = current.saturating_add(step);
     }
     let staged = scope.stage_handles(&values);
-    Some(Ok(Array::from_values(heap, scope, staged).erase()))
+    Some(Ok(
+        Array::from_values_in_realm(heap, scope, realm, staged).erase(),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -839,7 +843,7 @@ fn load_keyed_body<'a>(
 ) -> vm_core::Result<Value<'a>> {
     if let Some(rt) = runtime
         && let Some((start, end, inclusive)) = rt.range_bounds(heap, raw_key.get(heap))
-        && let Some(result) = array_slice(&mut *heap, scope, recv, start, end, inclusive)
+        && let Some(result) = array_slice(&mut *heap, scope, realm, recv, start, end, inclusive)
     {
         return Ok(match result {
             Ok(value) => extend_lifetime!(heap, value),
@@ -861,14 +865,15 @@ fn load_keyed_body<'a>(
     if let Some(Key::Element(i)) = key.get(heap).classify_key(heap) {
         if let Some(vector) = frame_feedback(state, heap, scope, base) {
             let site = Site { vector, slot: fb };
+            let realm = realm.expect("active realm");
             if fallback {
-                InlineCache::record_indexed_load(heap, scope, site, recv, i);
+                InlineCache::record_indexed_load(heap, scope, realm, site, recv, i);
             } else {
-                InlineCache::record_element_load(heap, scope, site, recv, i);
+                InlineCache::record_element_load(heap, scope, realm, site, recv, i);
             }
         }
         let name = scope.handle(key.get(heap).as_name());
-        if realm.is_some()
+        if fallback
             && let Some(s) = StringRef::from_receiver(heap, recv.get(heap))
             && let Some(bytes) = s.utf8_bytes(heap)
             && i < bytes.len()
@@ -1100,8 +1105,9 @@ pub fn slow_global_getter(frame: Frame) {
     let pc = frame.pc();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
+    let realm = frame.ctx().realm().expect("active realm");
     let v = state.handle_scope(|scope| {
-        let recv = scope.handle(roots.global_object.get(frame.ctx().heap()).erase());
+        let recv = scope.handle(realm.global_object.get(frame.ctx().heap()).erase());
         let getter = scope.handle(frame.acc());
         call_getter(vm, frame.ctx().heap_mut(), state, &scope, recv, getter)
     });
@@ -1117,7 +1123,7 @@ pub fn slow_named_load(frame: Frame) {
     let fb_slot = frame.unsigned::<2>();
     let vm = frame.ctx().vm();
     let state = frame.ctx().state();
-    let realm = frame.ctx().realm();
+    let realm = frame.ctx().realm().expect("active realm");
     let v = state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let recv = scope.handle(frame.regs().get(frame.signed::<0>(), frame.ctx().heap()));
         let heap = frame.ctx().heap_mut();
@@ -1129,14 +1135,20 @@ pub fn slow_named_load(frame: Frame) {
                 .constant_slot_name(heap, name_idx),
         );
         let identity =
-            InlineCache::origin(heap, recv.get(heap), realm).map(|(id, _)| scope.handle(id));
-        let holder = realm
-            .and_then(|realm| {
-                recv.get(heap)
-                    .primitive_kind(heap)
-                    .and_then(|kind| realm.primitive_prototype(heap, kind))
-            })
-            .map_or(recv, |proto| scope.handle(proto));
+            InlineCache::origin(heap, recv.get(heap), Some(realm)).map(|(id, _)| scope.handle(id));
+        let (holder, guard_map) = match recv.get(heap).primitive_kind(heap) {
+            Some(PrimitiveKind::String) => {
+                (recv, Some(realm.string_identity_map.get_handle(heap, &scope)))
+            }
+            Some(kind) => match realm.primitive_prototype(heap, kind) {
+                Some(proto) => (
+                    scope.handle(proto),
+                    Some(scope.handle(realm.primitive_identity_map(heap, kind))),
+                ),
+                None => (recv, None),
+            },
+            None => (recv, None),
+        };
         let (out, feedback) = Object::get_property_with_feedback(
             vm,
             heap,
@@ -1146,7 +1158,7 @@ pub fn slow_named_load(frame: Frame) {
                 holder,
                 receiver: recv,
                 key: name.erase(),
-                realm,
+                realm: Some(realm),
                 identity,
                 on_miss: MissMode::Undefined,
             },
@@ -1166,7 +1178,7 @@ pub fn slow_named_load(frame: Frame) {
                     name,
                     feedback,
                     cache_non_existent: true,
-                    guard_map: None,
+                    guard_map,
                 },
             );
         }
@@ -1188,7 +1200,7 @@ pub fn slow_named_load_dispatch(frame: Frame) {
     };
     if matches!(hit, LoadProbe::Miss) {
         let realm = frame.ctx().realm();
-        if (!recv.is_ptr() || realm.is_some())
+        if !recv.is_object(heap)
             && let Some(vector) = feedback
         {
             hit = InlineCache::probe_primitive(heap, Site { vector, slot: fb }, recv, realm);
@@ -1246,7 +1258,7 @@ fn global_load_body<'a>(
     vm: &'a VM,
     heap: &'a mut Heap,
     state: &'a ThreadState,
-    roots: RootsArg<'_>,
+    _roots: RootsArg<'_>,
     realm: Option<&'a Realm>,
     base: usize,
     name_idx: usize,
@@ -1254,15 +1266,11 @@ fn global_load_body<'a>(
     throws: bool,
 ) -> vm_core::Result<Value<'a>> {
     state.handle_scope(|scope| {
-        let global = scope.handle(
-            realm
-                .map(|r| r.global_object.get(heap))
-                .unwrap_or_else(|| roots.global_object.get(heap)),
-        );
+        let realm = realm.expect("global load requires an active realm");
+        let global = realm.global_object.get_handle(heap, &scope);
         let name = frame_const_name(state, heap, &scope, base, name_idx);
-        let realm_table = realm.map(|r| r.script_context_table.get(heap));
-        let lexical =
-            match ScriptContextTable::lexical_get(realm_table, heap, name.get(heap).erase()) {
+        let table = realm.script_context_table.get(heap);
+        let lexical = match ScriptContextTable::lexical_get(table, heap, name.get(heap).erase()) {
                 Ok(Some((value, binding))) => Some((scope.handle(value), binding)),
                 Ok(None) => None,
                 Err(err) => bail!(heap, state, err),
@@ -1785,17 +1793,11 @@ pub fn slow_store_global(frame: Frame) {
         let value = scope.handle(frame.acc());
         let heap = frame.ctx().heap_mut();
         let name = frame_const_name(state, heap, &scope, base, name_idx);
-        let global = realm
-            .map(|r| r.global_object.get_handle(heap, &scope))
-            .unwrap_or_else(|| roots.global_object.get_handle(heap, &scope))
-            .erase();
-        let realm_table = realm.map(|r| r.script_context_table.get(heap));
-        match ScriptContextTable::lexical_set(
-            realm_table,
-            heap,
-            name.get(heap).erase(),
-            value.get(heap),
-        ) {
+        let realm = realm.expect("global store requires an active realm");
+        let global = realm.global_object.get_handle(heap, &scope).erase();
+        let table = realm.script_context_table.get(heap);
+        match ScriptContextTable::lexical_set(table, heap, name.get(heap).erase(), value.get(heap))
+        {
             Ok(Some(binding)) => {
                 if let Some(vector) = state.stack().frame_header(base).feedback(heap) {
                     ScriptContextTable::record_lexical(

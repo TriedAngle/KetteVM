@@ -242,6 +242,7 @@ impl<'s> Ctx<'s> {
         let runtime_id = frame_runtime_id(state, heap, base_anchor);
         let runtime = vm.runtime_by_id(runtime_id);
         let realm = runtime.realm();
+        state.set_realm_error_maps(heap, realm.map(|r| r.error_maps.get(heap)));
         Ctx {
             vm,
             state,
@@ -316,8 +317,11 @@ impl<'s> Ctx<'s> {
     #[inline(never)]
     pub fn swap_runtime(&self, id: RuntimeId) {
         let runtime = self.vm.runtime_by_id(id);
+        let realm = runtime.realm();
         self.runtime.set((id, runtime));
-        self.realm.set(runtime.realm());
+        self.realm.set(realm);
+        self.state
+            .set_realm_error_maps(self.heap, realm.map(|r| r.error_maps.get(self.heap)));
     }
 
     #[inline(always)]

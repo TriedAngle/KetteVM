@@ -249,10 +249,10 @@ fn run_test_inner(
         .expect("vm")
         .add::<vm::VmCore>()
         .expect("vm core")
-        .with(vm::vm_std::json::install)
-        .expect("json")
         .add::<vm::JSRuntime>()
-        .expect("vm");
+        .expect("vm")
+        .with(vm::vm_std::json::install)
+        .expect("json");
     vm.arm_gc_stress();
     let mut thread = vm.attach();
     match thread.eval::<vm::JSRuntime>(&code) {

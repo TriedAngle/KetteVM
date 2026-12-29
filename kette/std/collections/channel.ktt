@@ -38,7 +38,7 @@ let ChannelTraits = {
             }
             let index = (self.head + self.count) % self.limit
             self.items[index] = value
-            self.count = self.count + 1
+            self.count += 1
             self.notEmpty.signal()
             true
         })
@@ -54,7 +54,7 @@ let ChannelTraits = {
             let value = self.items[self.head]
             self.items[self.head] = null
             self.head = (self.head + 1) % self.limit
-            self.count = self.count - 1
+            self.count -= 1
             self.notFull.signal()
             value
         })
@@ -66,7 +66,7 @@ let ChannelTraits = {
             }
             let index = (self.head + self.count) % self.limit
             self.items[index] = value
-            self.count = self.count + 1
+            self.count += 1
             self.notEmpty.signal()
             true
         })
@@ -79,7 +79,7 @@ let ChannelTraits = {
                 let value = self.items[self.head]
                 self.items[self.head] = null
                 self.head = (self.head + 1) % self.limit
-                self.count = self.count - 1
+                self.count -= 1
                 self.notFull.signal()
                 (:ok, value)
             }

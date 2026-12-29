@@ -21,7 +21,6 @@ pub mod proxy;
 pub mod reference;
 pub mod script_context;
 pub mod string;
-pub mod symbol;
 pub mod thread;
 pub mod transition_array;
 pub mod tuple;
@@ -66,7 +65,6 @@ pub use string::{
     DenseString, DenseStringInit, Encoding, ExternalString, ExternalStringInit, StringData,
     StringOwn, StringRef, Utf8String, Utf8StringInit,
 };
-pub use symbol::{Symbol, SymbolInit};
 pub use thread::{
     ThreadKind, ThreadLifecycle, ThreadObject, ThreadObjectInit, WakePortObject, WakePortObjectInit,
 };

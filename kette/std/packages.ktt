@@ -1,8 +1,7 @@
 let splitPath = |name| {
     let parts = []
     let start = 0
-    let i = 0
-    while i < name.size() {
+    for i in 0..name.size() {
         if name[i] == '.' {
             if i == start {
                 signal "invalid package path: " + name
@@ -10,30 +9,12 @@ let splitPath = |name| {
             parts.push(name.byteSlice(start, i))
             start = i + 1
         }
-        i = i + 1
     }
     if start == name.size() {
         signal "invalid package path: " + name
     }
     parts.push(name.byteSlice(start, name.size()))
     parts
-}
-
-let endsWith = |text, suffix| {
-    if suffix.size() > text.size() {
-        return false
-    }
-    let offset = text.size() - suffix.size()
-    let index = 0
-    let matched = true
-    while index < suffix.size() {
-        if text[offset + index] != suffix[index] {
-            matched = false
-            break
-        }
-        index = index + 1
-    }
-    matched
 }
 
 let packageDir = |rootPath, rest| {
@@ -89,12 +70,10 @@ let packages = {
         }
         name = name.orElse({
             let start = 0
-            let index = 0
-            while index < path.size() {
+            for index in 0..path.size() {
                 if path[index] == '/' {
                     start = index + 1
                 }
-                index = index + 1
             }
             path.byteSlice(start, path.size())
         })
@@ -175,21 +154,15 @@ let packages = {
         if entries == null {
             return 0
         }
-        let index = 0
-        while index < entries.length {
-            let entry = entries[index]
+        for entry in entries {
             self.owners.get?(entry.targetPath).ifNotNull(|owner| {
-                let nameIndex = 0
-                while nameIndex < entry.names.length {
-                    let name = entry.names[nameIndex]
+                for name in entry.names {
                     if owner.get?(name) == file {
                         Object.deleteProperty(self.ensureObject(entry.targetPath), name)
                         owner.delete(name)
                     }
-                    nameIndex = nameIndex + 1
                 }
             })
-            index = index + 1
         }
         self.unitFiles.delete(file)
         0
@@ -275,22 +248,15 @@ let packages = {
     }
 
     packageForFile: |file| {
-        let names = self.packages.keys()
-        let index = 0
-        while index < names.length {
-            let name = names[index]
+        for name in self.packages.keys() {
             let info = self.packages.get?(name)
             if info != null {
-                let fileIndex = 0
-                while fileIndex < info.files.length {
-                    let candidate = info.files[fileIndex]
-                    if candidate == file or endsWith(file, candidate) {
+                for candidate in info.files {
+                    if candidate == file or file.endsWith(candidate) {
                         return name
                     }
-                    fileIndex = fileIndex + 1
                 }
             }
-            index = index + 1
         }
         null
     }
@@ -307,10 +273,8 @@ let packages = {
         if info == null {
             return self.ensure(name)
         }
-        let index = 0
-        while index < info.files.length {
-            self.removeFile(info.files[index])
-            index = index + 1
+        for file in info.files {
+            self.removeFile(file)
         }
         self.loaded.delete(name)
         self.loading.delete(name)

@@ -2,7 +2,7 @@ use crate::{
     Alloc, Atom, Cell, DenseString, Dynamic, EdgeVisitable, ExternalString, FixedArray, GcAlloc,
     GcInit, GcSlot, Header, Heap, HeapRef, InlineArray, InlineLen, MaybeWeak, MaybeWeakVal, Name,
     NativeIndex, Object, ObjectVtable, PrototypeInfo, RawValue, RefMode, RefTypes, SlotName, Smi,
-    StringRef, Symbol, TransitionArray, Utf8String, Value, Visitor, WeakFixedArray, WithMap,
+    StringRef, TransitionArray, Utf8String, Value, Visitor, WeakFixedArray, WithMap,
     gc_object,
 };
 use bitflags::bitflags;
@@ -483,6 +483,8 @@ bitflags! {
         const BY_REF = 1 << 33;
         /// Frozen object or array: elements, array length, and parent slots are immutable.
         const FROZEN = 1 << 34;
+        /// ECMAScript Symbol primitive (concrete type lives in js_runtime).
+        const SYMBOL = 1 << 35;
 
         /// Flags indicating hidden VM internal slots stored in `Object::slots[0..k]`.
         const INTERNAL_SLOTS = Self::CALLABLE.bits()
@@ -669,6 +671,11 @@ impl MapKind {
     pub const fn is_frozen(self) -> bool {
         self.contains(Self::FROZEN)
     }
+
+    #[inline(always)]
+    pub const fn is_symbol(self) -> bool {
+        self.contains(Self::SYMBOL)
+    }
 }
 
 bitflags! {
@@ -768,8 +775,8 @@ impl<'a> Value<'a> {
 #[cold]
 #[inline(never)]
 fn classify_non_dense_key<'a>(heap: &'a Heap, obj: WithMap<'a>) -> Option<Key<'a>> {
-    if let Some(s) = obj.cast::<Symbol>() {
-        return Some(Key::Name(s.into()));
+    if obj.map().kind().is_symbol() {
+        return Some(Key::Name(obj.object().erase().as_name()));
     }
     if let Some(atom) = obj.cast::<Atom>() {
         return Some(Key::Name(atom.into()));

@@ -25,10 +25,10 @@ while argumentIndex < arguments.length {
     if argument == "--tcp" or argument == "--port" {
         if argumentIndex + 1 < arguments.length {
             tcpPort = arguments[argumentIndex + 1] * 1
-            argumentIndex = argumentIndex + 1
+            argumentIndex += 1
         }
     }
-    argumentIndex = argumentIndex + 1
+    argumentIndex += 1
 }
 
 let connection = if tcpPort > 0 {

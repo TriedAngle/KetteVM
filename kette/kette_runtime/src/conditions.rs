@@ -81,6 +81,7 @@ pub fn unwind_handler<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> 
 }
 
 pub fn invoke_restart<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> Result<Value<'a>> {
+    let realm = ctx.realm();
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -88,7 +89,8 @@ pub fn invoke_restart<'a>(ctx: HostCtx<'a>, _call: CallInfo<'_>, args: Args) -> 
         let target = args.get_handle(heap, 0);
         let rest: Vec<Value<'_>> = (1..args.len()).map(|i| args.get(heap, i)).collect();
         let staged = scope.stage(&rest);
-        let packed = scope.handle(Array::from_values(heap, scope, staged).erase());
+        let packed =
+            scope.handle(Array::from_values_in_realm(heap, scope, realm, staged).erase());
         invoke_restart_target(vm, heap, state, target, packed)
     })
 }
@@ -130,7 +132,8 @@ pub fn compute_restarts<'a>(
             }
         }
         let staged = scope.stage_handles(&items);
-        Ok(Array::from_values(heap, scope, staged).erase())
+        let array_map = kette.realm.array_map.get_handle(heap, scope);
+        Ok(Array::from_values_with_map(heap, scope, array_map, staged).erase())
     })
 }
 
@@ -151,13 +154,15 @@ pub fn restart_report<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> 
 }
 
 pub fn restart_invoke<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> Result<Value<'a>> {
+    let realm = ctx.realm();
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
     state.handle_scope(|scope| {
         let rest: Vec<Value<'_>> = (0..args.len()).map(|i| args.get(heap, i)).collect();
         let staged = scope.stage(&rest);
-        let packed = scope.handle(Array::from_values(heap, scope, staged).erase());
+        let packed =
+            scope.handle(Array::from_values_in_realm(heap, scope, realm, staged).erase());
         invoke_restart_target(vm, heap, state, call.receiver, packed)
     })
 }

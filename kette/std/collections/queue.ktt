@@ -26,10 +26,8 @@ let QueueTraits = {
         let capacity = self.capacity * 2
         let items = []
         items[capacity - 1] = null
-        let index = 0
-        while index < self.count {
+        for index in 0..self.count {
             items[index] = self.items[(self.head + index) % self.capacity]
-            index = index + 1
         }
         self.items = items
         self.head = 0
@@ -45,7 +43,7 @@ let QueueTraits = {
             }
             let index = (self.head + self.count) % self.capacity
             self.items[index] = value
-            self.count = self.count + 1
+            self.count += 1
             self.notEmpty.signal()
             true
         })
@@ -61,7 +59,7 @@ let QueueTraits = {
                 let value = self.items[self.head]
                 self.items[self.head] = null
                 self.head = (self.head + 1) % self.capacity
-                self.count = self.count - 1
+                self.count -= 1
                 (:ok, value)
             }
         }) {
@@ -78,7 +76,7 @@ let QueueTraits = {
                 let value = self.items[self.head]
                 self.items[self.head] = null
                 self.head = (self.head + 1) % self.capacity
-                self.count = self.count - 1
+                self.count -= 1
                 (:ok, value)
             }
         }) {

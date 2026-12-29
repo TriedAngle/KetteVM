@@ -9,18 +9,23 @@ let IllegalLockState = {
     message: ""
 }
 
-// 3-state futex mutex: 0 = unlocked, 1 = locked (uncontended), 2 = locked (contended).
+let UNLOCKED = 0
+let LOCKED = 1
+let CONTENDED = 2
+let NO_OWNER = -1
+
+// 3-state futex mutex.
 let Mutex = Object.shared({
     traits*: {
         new: {
-            self.clone({ state: AtomicI64() })
+            self.clone({ state: AtomicI64(UNLOCKED) })
         }
         lock: {
-            if self.state.compareExchange(0, 1) == 0 {
+            if self.state.compareExchange(UNLOCKED, LOCKED) == UNLOCKED {
                 return 0
             }
-            while self.state.swap(2) != 0 {
-                if Thread.wait(self.state, 2) == :cancelled {
+            while self.state.swap(CONTENDED) != UNLOCKED {
+                if Thread.wait(self.state, CONTENDED) == :cancelled {
                     Thread.yield()
                 }
             }
@@ -28,7 +33,7 @@ let Mutex = Object.shared({
         }
         tryLock: |timeout| {
             Duration.check(timeout)
-            if self.state.compareExchange(0, 1) == 0 {
+            if self.state.compareExchange(UNLOCKED, LOCKED) == UNLOCKED {
                 return true
             }
             if timeout == null {
@@ -40,16 +45,16 @@ let Mutex = Object.shared({
             }
             let deadline = Thread.nanoTime() + nanos
             while true {
-                if self.state.swap(2) == 0 {
+                if self.state.swap(CONTENDED) == UNLOCKED {
                     return true
                 }
                 let remaining = deadline - Thread.nanoTime()
                 if remaining <= 0 {
                     return false
                 }
-                let outcome = Thread.wait(self.state, 2, remaining)
+                let outcome = Thread.wait(self.state, CONTENDED, remaining)
                 if outcome == :timedOut or outcome == :cancelled {
-                    if self.state.compareExchange(1, 2) == 0 {
+                    if self.state.compareExchange(LOCKED, CONTENDED) == UNLOCKED {
                         Thread.wakeOne(self.state)
                     }
                     return false
@@ -57,7 +62,7 @@ let Mutex = Object.shared({
             }
         }
         unlock: {
-            if self.state.swap(0) == 2 {
+            if self.state.swap(UNLOCKED) == CONTENDED {
                 Thread.wakeOne(self.state)
             }
             0
@@ -82,7 +87,7 @@ let RecursiveMutex = Object.shared({
         new: {
             self.clone({
                 inner: Mutex.new()
-                owner: AtomicI64(-1)
+                owner: AtomicI64(NO_OWNER)
                 recursions: AtomicI64()
             })
         }
@@ -120,7 +125,7 @@ let RecursiveMutex = Object.shared({
                 self.recursions.add(-1)
                 return 0
             }
-            self.owner.store(-1)
+            self.owner.store(NO_OWNER)
             self.recursions.store(0)
             self.inner.unlock()
         }
@@ -134,7 +139,7 @@ let RecursiveMutex = Object.shared({
                 return (signal IllegalLockState("await without lock"))
             }
             let depth = self.recursions.load()
-            self.owner.store(-1)
+            self.owner.store(NO_OWNER)
             self.recursions.store(0)
             self.inner.unlock()
             depth
@@ -146,7 +151,7 @@ let RecursiveMutex = Object.shared({
         }
     }
     inner: Mutex
-    owner: AtomicI64(-1)
+    owner: AtomicI64(NO_OWNER)
     recursions: AtomicI64()
 })
 

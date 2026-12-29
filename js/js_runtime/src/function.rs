@@ -272,11 +272,18 @@ fn function_bind<'a>(
                 .map(|value| value.get(heap))
                 .collect::<Vec<_>>(),
         );
-        let bound_args = scope.handle(Array::from_values(heap, &scope, staged));
+        let js = vm.runtime::<JSRuntime>();
+        let bound_args = scope.handle(Array::from_values_in_realm(
+            heap,
+            &scope,
+            Some(&js.realm),
+            staged,
+        ));
+        let js_known = &js.known;
         let map = scope.handle(if constructable {
-            vm.known().bound_constructor_map.get(heap)
+            js_known.bound_constructor_map.get(heap)
         } else {
-            vm.known().bound_function_map.get(heap)
+            js_known.bound_function_map.get(heap)
         });
         let slots = heap.alloc_handle(
             &scope,

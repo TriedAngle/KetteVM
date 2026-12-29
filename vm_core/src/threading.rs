@@ -80,19 +80,11 @@ impl ThreadObject {
 
         let mut thread = vm.attach();
         thread.handle_scope(|thread_vm, heap, state, scope| {
-            let object_prototype = heap
-                .known()
-                .object_prototype
-                .get_handle(heap, &scope)
-                .erase();
+            let hole = heap.known().the_hole.get_handle(heap, &scope).erase();
             let make_prototype = |heap: &mut Heap| {
                 let map = heap.alloc_handle(
                     &scope,
-                    MapInit::object(
-                        MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                        &[],
-                        object_prototype,
-                    ),
+                    MapInit::object(MapKind::OBJECT.union(MapKind::EXTENDABLE), &[], hole),
                 );
                 heap.alloc_handle(&scope, ObjectInit::new(map))
             };
@@ -111,7 +103,7 @@ impl ThreadObject {
                              new_index: NativeIndex,
                              arity: u32,
                              name: &str| {
-                let fn_map = heap.known().function_map.get_handle(heap, &scope);
+                let fn_map = heap.known().native_function_map.get_handle(heap, &scope);
                 let ctor = Object::native_function(
                     thread_vm,
                     heap,
@@ -211,8 +203,7 @@ impl ThreadObject {
                     SlotFlags::DATA,
                 );
             }
-            let primitives = KetteTools::primitives(heap, thread_vm.interner(), &scope)
-                .expect("KetteTools primitives are installed before threading");
+            let primitives = KetteTools::primitives(heap, &scope);
             for (name, value) in [
                 ("thread", main_object.erase()),
                 ("wakePort", wake_port.erase()),

@@ -18,16 +18,11 @@ pub fn install(vm: &mut VM) -> Result<(), SetupError> {
 
     let mut thread = vm.attach();
     thread.handle_scope(|vm, heap, _, scope| {
-        let primitives = KetteTools::primitives(heap, vm.interner(), &scope)
-            .expect("KetteTools primitives are installed before the poller");
-        let prototype = heap
-            .known()
-            .object_prototype
-            .get_handle(heap, &scope)
-            .erase();
+        let primitives = KetteTools::primitives(heap, &scope);
+        let hole = heap.known().the_hole.get_handle(heap, &scope).erase();
         let map = heap.alloc_handle(
             &scope,
-            MapInit::object(MapKind::OBJECT.union(MapKind::EXTENDABLE), &[], prototype),
+            MapInit::object(MapKind::OBJECT.union(MapKind::EXTENDABLE), &[], hole),
         );
         let namespace = heap.alloc_handle(&scope, ObjectInit::new(map));
         Object::install_methods(vm, heap, &scope, namespace, &methods);
@@ -77,13 +72,14 @@ fn number(heap: &Heap, args: Args, index: usize) -> Option<i64> {
 fn poller_create<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, _args: Args) -> VmResult<Value<'h>> {
     match poller::create() {
         Ok((fd, wake)) => {
+            let realm = ctx.realm();
             let HostCtx { heap, state, .. } = ctx;
             Ok(state.handle_scope(|scope| {
                 let values = scope.stage(&[
                     Smi::new(fd as i64).into_value(),
                     Smi::new(wake as i64).into_value(),
                 ]);
-                Array::from_values(heap, &scope, values).erase()
+                Array::from_values_in_realm(heap, &scope, realm, values).erase()
             }))
         }
         Err(error) => os_error(ctx, error),
@@ -145,6 +141,7 @@ fn poller_wait<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResul
         .enter_syscall(|| poller::wait(fd as i32, wake as i32, timeout));
     match events {
         Ok(events) => {
+            let realm = ctx.realm();
             let HostCtx { heap, state, .. } = ctx;
             Ok(state.handle_scope(|scope| {
                 let mut values = Vec::with_capacity(events.len() * 2);
@@ -153,7 +150,7 @@ fn poller_wait<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResul
                     values.push(Smi::new(mask.bits()).into_value());
                 }
                 let values = scope.stage(&values);
-                Array::from_values(heap, &scope, values).erase()
+                Array::from_values_in_realm(heap, &scope, realm, values).erase()
             }))
         }
         Err(error) => os_error(ctx, error),

@@ -115,7 +115,7 @@ let drawCubes = |time| {
         rb.DrawCube(pos, 0.5, 0.5, 0.5, rb.LIME)
         rb.DrawCubeWires(pos, 0.52, 0.52, 0.52, rb.DARKGREEN)
         freeAll([posOffset, pos])
-        i = i + 1
+        i += 1
     }
 }
 

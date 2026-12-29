@@ -1,8 +1,5 @@
-use vm_core::{
-    Args, CallInfo, Convert, HostCtx, Object, Value, VmError, WrapperKind, bail, extend_lifetime,
-};
-
-use crate::register_natives;
+use crate::{JSRuntime, JsConvert, WrapperKind, register_natives};
+use vm_core::{Args, CallInfo, Convert, HostCtx, Object, Value, VmError, bail, extend_lifetime};
 
 register_natives! {
     boolean -> boolean_constructor,
@@ -27,7 +24,11 @@ fn boolean_constructor<'a>(
     };
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
         let arg = args.get(heap, 0);
-        let map = vm.known().boolean_wrapper_map.get_handle(heap, &scope);
+        let map = vm
+            .runtime::<JSRuntime>()
+            .known
+            .boolean_wrapper_map
+            .get_handle(heap, &scope);
         let slots = scope.stage(&[Convert::boolean(heap, arg.is_truthy(heap))]);
         let obj = Object::create_from_constructor(vm, heap, state, &scope, new_target, map, slots)?;
         Ok(obj.get(heap).erase())
@@ -45,11 +46,12 @@ fn boolean_value_of<'a>(
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    match call
-        .receiver
-        .get(heap)
-        .wrapper_value(heap, vm.known(), WrapperKind::Boolean)
-    {
+    match JsConvert::wrapper_value(
+        call.receiver.get(heap),
+        heap,
+        vm.known(),
+        WrapperKind::Boolean,
+    ) {
         Some(v) => Ok(extend_lifetime!(heap, v)),
         None => bail!(heap, state, VmError::IncompatibleBooleanReceiver),
     }
@@ -66,11 +68,12 @@ fn boolean_to_string<'a>(
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    let Some(v) = call
-        .receiver
-        .get(heap)
-        .wrapper_value(heap, vm.known(), WrapperKind::Boolean)
-    else {
+    let Some(v) = JsConvert::wrapper_value(
+        call.receiver.get(heap),
+        heap,
+        vm.known(),
+        WrapperKind::Boolean,
+    ) else {
         bail!(heap, state, VmError::IncompatibleBooleanReceiver);
     };
     let value = v == vm.known().true_object.get(heap);

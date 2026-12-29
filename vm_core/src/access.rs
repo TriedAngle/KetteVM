@@ -12,7 +12,7 @@ use crate::{
     AccessorInfo, AccessorPairInit, Args, CallInfo, DenseString, Dynamic, ElementsKind, FixedArray,
     FixedArrayInit, Handle, HandleScope, Heap, HeapRef, HostCtx, Key, LanguageMode, Map, MapKind,
     Name, NameDictionary, NativeIndex, Object, PartialDescriptor, PropertyDescriptor, Realm,
-    Result, SetApplied, SlotFlags, SlotName, Smi, StringOwn, Symbol, ThreadState, VM, Value,
+    Result, SetApplied, SlotFlags, SlotName, Smi, StringOwn, ThreadState, VM, Value,
     VmError, bail,
 };
 
@@ -406,10 +406,11 @@ impl Object {
                 } else {
                     if req.contextual
                         && req.mode.is_strict()
-                        && req
-                            .receiver
-                            .get(heap)
-                            .ptr_eq(vm.known().global_object.get(heap).erase())
+                        && state.runtime(vm, heap).realm().is_some_and(|r| {
+                            req.receiver
+                                .get(heap)
+                                .ptr_eq(r.global_object.get(heap).erase())
+                        })
                     {
                         bail!(heap, state, VmError::UninitializedVariable);
                     }
@@ -818,10 +819,14 @@ impl Object {
         value: Handle<'_, Dynamic>,
     ) -> Result<Handle<'s, Dynamic>> {
         let raw = value.get(heap);
-        if let Some(proto) = raw.primitive_prototype(heap) {
-            return Ok(scope.handle(proto));
-        }
-        if raw.is_primitive(heap) {
+        if let Some(kind) = raw.primitive_kind(heap) {
+            if let Some(proto) = state
+                .runtime(vm, heap)
+                .realm()
+                .and_then(|r| r.primitive_prototype(heap, kind))
+            {
+                return Ok(scope.handle(proto));
+            }
             bail!(heap, state, VmError::CannotConvertNullishToObject);
         }
         (ExoticOps::for_value(heap, raw).get_prototype_of)(vm, heap, state, scope, value)
@@ -1094,7 +1099,7 @@ impl Object {
         let length_sym = heap.known().strings.length.get(heap).erase();
         let push_name = |name: Name<'_>, symbols: bool, keys: &mut Vec<Handle<'s, Dynamic>>| {
             let word = name.erase();
-            if word.cast::<Symbol>(heap).is_some() != symbols {
+            if word.is_symbol(heap) != symbols {
                 return;
             }
             if skip_length && word.ptr_eq(length_sym) {

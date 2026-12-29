@@ -241,10 +241,7 @@ impl Conditions {
         info: Handle<'_, CallableInfoObject>,
     ) -> Handle<'s, Dynamic> {
         let context = scope.handle(state.stack().frame_header(base).context(heap));
-        let map = heap
-            .known()
-            .non_constructor_function_map
-            .get_handle(heap, scope);
+        let map = heap.known().native_function_map.get_handle(heap, scope);
         scope.handle(Object::create_closure_with_map(heap, scope, info, context, map).erase())
     }
 

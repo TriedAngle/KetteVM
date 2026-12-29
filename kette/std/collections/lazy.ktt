@@ -45,7 +45,7 @@ let LazyTraits = {
                         false
                     } else {
                         let more = downstream(value, key)
-                        remaining = remaining - 1
+                        remaining -= 1
                         more and remaining > 0
                     }
                 }
@@ -58,7 +58,7 @@ let LazyTraits = {
             let remaining = count
             |value, key| {
                 if remaining > 0 {
-                    remaining = remaining - 1
+                    remaining -= 1
                     true
                 } else {
                     downstream(value, key)
@@ -181,13 +181,11 @@ let LazyTraits = {
                 counts.push(0)
                 next
             })
-            counts[idx] = counts[idx] + 1
+            counts[idx] += 1
         })
         let result = self.source.emptyCopy()
-        let index = 0
-        while index < keys.length {
+        for index in 0..keys.length {
             result.addWithKey({ key: keys[index], count: counts[index] }, result.size())
-            index = index + 1
         }
         result
     }
@@ -206,10 +204,8 @@ let LazyTraits = {
             }
         })
         let result = self.source.emptyCopy()
-        let index = 0
-        while index < values.length {
-            result.addWithKey(values[index], result.size())
-            index = index + 1
+        for value in values {
+            result.addWithKey(value, result.size())
         }
         result
     }

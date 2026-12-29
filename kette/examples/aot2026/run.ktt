@@ -10,9 +10,9 @@ let Test = {
     failed: 0
 
     assert: |name, condition| {
-        self.passed = self.passed + 1
+        self.passed += 1
         if !condition {
-            self.failed = self.failed + 1
+            self.failed += 1
             print("FAIL " + name)
         }
     }

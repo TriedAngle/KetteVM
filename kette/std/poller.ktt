@@ -147,10 +147,8 @@ let PollerTraits = {
                         base: grown.length * SLOT_BLOCK
                         slots: []
                     }
-                    let index = 0
-                    while index < SLOT_BLOCK {
+                    for _ in 0..SLOT_BLOCK {
                         block.slots.push(AtomicRef())
-                        index = index + 1
                     }
                     grown.push(block)
                 }
@@ -178,20 +176,14 @@ let PollerTraits = {
     }
 
     closeWaiters: {
-        let blocks = self.blocks.load()
-        let blockIndex = 0
-        while blockIndex < blocks.length {
-            let block = blocks[blockIndex]
-            let offset = 0
-            while offset < SLOT_BLOCK {
-                let waiter = block.slots[offset].swap(null)
+        for block in self.blocks.load() {
+            for slot in block.slots {
+                let waiter = slot.swap(null)
                 if waiter != null {
                     waiter.released.store(1)
                     waiter.close()
                 }
-                offset = offset + 1
             }
-            blockIndex = blockIndex + 1
         }
     }
 
@@ -246,7 +238,7 @@ let PollerTraits = {
                     }
                 }
             }
-            index = index + 2
+            index += 2
         }
     }
 

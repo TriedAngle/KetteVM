@@ -3,6 +3,7 @@
 
 use std { ui }
 use std.actors { ActorTraits }
+use std.error.traits { NotificationTraits }
 use std.ffi { NullHandle }
 use std.threads { Thread, NullThread }
 use tool.environment.render {
@@ -22,6 +23,13 @@ use tool.environment.render {
 
 let MAX_EVENT_BATCH = 64
 
+let isFatal = |err| {
+    match err {
+        NotificationTraits _ => false
+        _ => true
+    }
+}
+
 let failedScene = |width, height| {
     let space = ui.Space.new(width, height)
     space.root.color = ui.rgb(96, 40, 40)
@@ -34,7 +42,7 @@ let FpsHudTraits = {
     place: |sceneWidth| {
         if self.width != sceneWidth {
             self.width = sceneWidth
-            let x = (8).max(sceneWidth - 136)
+            let x = 8.max(sceneWidth - 136)
             self.node.constraints.position.x = x
             self.node.constraints.position.y = 10
             self.node.x = x
@@ -74,7 +82,7 @@ let FpsHudTraits = {
 
     update: |now, rendered| {
         if rendered {
-            self.frames = self.frames + 1
+            self.frames += 1
         }
         let elapsed = now - self.start
         if elapsed >= 0.5 {
@@ -130,7 +138,7 @@ let UiActorTraits = {
 
     loadScene: |phase| {
         try tool.environment.build(self.width, self.height, self.renderer.font) catch {
-            err if err.isFatal => {
+            err if isFatal(err) => {
                 let fallback = if phase == :start { failedScene(self.width, self.height) } else { null }
                 signal SceneErrorNotice.of(phase, err) restart {
                     :useFallback "use fallback scene" => fallback
@@ -258,7 +266,7 @@ let UiActorTraits = {
         let reloaded = try {
             std.packages.reload("tool.environment")
             true
-        } catch { err if err.isFatal => {
+        } catch { err if isFatal(err) => {
             signal SceneErrorNotice.of(:reload, err) restart {
                 :useFallback "keep current scene" => false
             }
@@ -273,7 +281,7 @@ let UiActorTraits = {
         let outcome = try {
             std.packages.reloadFile(path)
             :ok
-        } catch { err if err.isFatal => {
+        } catch { err if isFatal(err) => {
             signal SceneErrorNotice.of(:reloadFile, err) restart {
                 :useFallback "return reload error" => (:err, err)
             }
@@ -297,7 +305,7 @@ let UiActorTraits = {
 
     onMessage: |msg| {
         msg.dispatch(self)
-        self.pendingEvents = self.pendingEvents + 1
+        self.pendingEvents += 1
         self.idleTimeout = 0
         if !self.stopping and self.pendingEvents >= MAX_EVENT_BATCH {
             self.stepFrame()

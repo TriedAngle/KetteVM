@@ -17,7 +17,6 @@ let Error = {
 
 let NotificationTraits = {
     traits*: ErrorTraits
-    isFatal: false
     defaultAction: || {}
 }
 

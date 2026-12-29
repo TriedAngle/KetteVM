@@ -40,14 +40,14 @@ let NATIVE_DOCS = {
 let bindingIsFunction = |source, map, declaration| {
     let index = kls.unitAt(map, declaration.end)
     while index < source.unitSize and (source.unitAt(index) == " " or source.unitAt(index) == "\t" or source.unitAt(index) == "\n" or source.unitAt(index) == "\r") {
-        index = index + 1
+        index += 1
     }
     if index >= source.unitSize or source.unitAt(index) != "=" {
         return false
     }
-    index = index + 1
+    index += 1
     while index < source.unitSize and (source.unitAt(index) == " " or source.unitAt(index) == "\t" or source.unitAt(index) == "\n" or source.unitAt(index) == "\r") {
-        index = index + 1
+        index += 1
     }
     index < source.unitSize and source.unitAt(index) == "|"
 }
@@ -138,6 +138,7 @@ let parseDocument = |connection, uri, source| {
     if cached != null and cached.text == source {
         return cached
     }
+    invalidateResolution(connection, uri)
     if cached != null {
         cached.tree.dispose()
     }
@@ -197,11 +198,7 @@ let docForUnit = |connection, unit, offset| {
     }
 }
 let unitMatchesFile = |unit, file| {
-    if file == null {
-        return false
-    }
-    let offset = unit.size() - file.size()
-    offset >= 0 and kls.findSubstring(unit, file, offset) == offset
+    file != null and unit.endsWith(file)
 }
 let packageUnits = |connection, path| {
     let owner = std.packages.owners[path]
@@ -292,12 +289,9 @@ let receiverUnits = |connection, tree, resolved, key, token| {
     [key]
 }
 let suffixAfterDot = |text| {
-    let dot = kls.findSubstring(text, ".", 0)
-    if dot < 0 {
-        ""
-    } else {
-        kls.sliceText(text, dot, text.size())
-    }
+    text.find?(".").ifNullOrElse({ "" }, |dot| {
+        text.byteSlice(dot, text.size())
+    })
 }
 let bindingValueNode = |tree, declaration| {
     let token = kls.tokenAtOffset(tree, declaration.start)
@@ -315,7 +309,7 @@ let bindingValueNode = |tree, declaration| {
                 if !syntax.isTokenChild(child) {
                     return child
                 }
-                index = index + 1
+                index += 1
             }
             return null
         }
@@ -333,7 +327,7 @@ let bindingValueNode = |tree, declaration| {
                 } else if after {
                     value = child
                 }
-                index = index + 1
+                index += 1
             }
             return value
         }
@@ -382,7 +376,7 @@ let useSource = |tree, declaration| {
                 key: key.text,
             }
         }
-        index = index + 1
+        index += 1
     }
     null
 }
@@ -526,7 +520,7 @@ let indexUnit = |connection, name, source| {
             let binding = resolved.binding(index)
             addIndex(connection.index.globals, binding.name, name, binding.start, binding.end)
         }
-        index = index + 1
+        index += 1
     }
     tree.tokens.forEach(|token| {
         if token.kind == :Ident {
@@ -596,7 +590,7 @@ let sourceTarget = |targets| {
             if targets[i][1] != "" {
                 return targets[i]
             }
-            i = i + 1
+            i += 1
         }
     }
     null
@@ -666,22 +660,22 @@ let TokenSink = {
     add: |line, character, length, kind| {
         if self.first {
             self.chunk[self.at] = line
-            self.at = self.at + 1
+            self.at += 1
             self.chunk[self.at] = character
-            self.at = self.at + 1
+            self.at += 1
             self.first = false
         } else {
             self.chunk[self.at] = line - self.previousLine
-            self.at = self.at + 1
+            self.at += 1
             self.chunk[self.at] = if line == self.previousLine { character - self.previousCharacter } else { character }
-            self.at = self.at + 1
+            self.at += 1
         }
         self.chunk[self.at] = length
-        self.at = self.at + 1
+        self.at += 1
         self.chunk[self.at] = kind
-        self.at = self.at + 1
+        self.at += 1
         self.chunk[self.at] = 0
-        self.at = self.at + 1
+        self.at += 1
         if self.at >= TOKEN_CHUNK_ELEMENTS {
             self.chunks.push(self.chunk)
             self.chunk = Array(TOKEN_CHUNK_ELEMENTS)
@@ -697,7 +691,7 @@ let TokenSink = {
             let index = 0
             while index < self.at {
                 tail[index] = self.chunk[index]
-                index = index + 1
+                index += 1
             }
             self.chunks.push(tail)
         }
@@ -729,7 +723,7 @@ let addSegments = |sink, map, token, kind| {
         if to > from {
             sink.add(line, from - lineStart, to - from, kind)
         }
-        line = line + 1
+        line += 1
     }
 }
 let semanticTokens = |tree, map, resolved, source| {
@@ -773,7 +767,7 @@ let diagnosticsFrom = |tree, map| {
             source: "kette"
             message: tree.errorMessage(i)
         })
-        i = i + 1
+        i += 1
     }
     diagnostics
 }

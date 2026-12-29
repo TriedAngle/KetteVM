@@ -2,7 +2,8 @@ use super::{JitInstall, JitInstallResult, JitState};
 use crate::{
     Args, Array, CallInfo, CallableInfoObject, Convert, Dynamic, Errors, FixedByteArray,
     FixedByteArrayInit, Handle, HandleScope, Heap, HostCtx, KetteTools, MapInit, MapKind, Object,
-    ObjectInit, Result as VmResult, SetupError, SlotFlags, Smi, StringRef, VM, Value, VmError,
+    ObjectInit, Realm, Result as VmResult, SetupError, SlotFlags, Smi, StringRef, VM, Value,
+    VmError,
 };
 use bytecode::{OPERAND_SIZES_NARROW, OPERAND_SIZES_WIDE, Opcode, Operand};
 use std::time::Duration;
@@ -25,16 +26,11 @@ impl JitState {
 
         let mut thread = vm.attach();
         thread.handle_scope(|vm, heap, _, scope| {
-            let primitives = KetteTools::primitives(heap, vm.interner(), &scope)
-                .expect("KetteTools primitives are installed before the jit tools");
-            let prototype = heap
-                .known()
-                .object_prototype
-                .get_handle(heap, &scope)
-                .erase();
+            let primitives = KetteTools::primitives(heap, &scope);
+            let hole = heap.known().the_hole.get_handle(heap, &scope).erase();
             let map = heap.alloc_handle(
                 &scope,
-                MapInit::object(MapKind::OBJECT.union(MapKind::EXTENDABLE), &[], prototype),
+                MapInit::object(MapKind::OBJECT.union(MapKind::EXTENDABLE), &[], hole),
             );
             let namespace = heap.alloc_handle(&scope, ObjectInit::new(map));
             Object::install_methods(vm, heap, &scope, namespace, &methods);
@@ -85,6 +81,7 @@ fn jit_wait<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<V
 }
 
 fn jit_next_batch<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
+    let realm = ctx.realm();
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -103,14 +100,17 @@ fn jit_next_batch<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmRe
                 scope.handle(Smi::new(item.reason as i64).into_value()),
             ];
             let staged = scope.stage_handles(&values);
-            records.push(scope.handle(Array::from_values(heap, &scope, staged)));
+            records.push(scope.handle(Array::from_values_in_realm(
+                heap, &scope, realm, staged,
+            )));
         }
         let staged = scope.stage_handles(&records);
-        Array::from_values(heap, &scope, staged).erase()
+        Array::from_values_in_realm(heap, &scope, realm, staged).erase()
     }))
 }
 
 fn jit_install_batch<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
+    let realm = ctx.realm();
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -182,10 +182,12 @@ fn jit_install_batch<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> V
                 }
             }
             let staged = scope.stage_handles(&values);
-            records.push(scope.handle(Array::from_values(heap, &scope, staged)));
+            records.push(scope.handle(Array::from_values_in_realm(
+                heap, &scope, realm, staged,
+            )));
         }
         let staged = scope.stage_handles(&records);
-        Array::from_values(heap, &scope, staged).erase()
+        Array::from_values_in_realm(heap, &scope, realm, staged).erase()
     }))
 }
 
@@ -224,6 +226,7 @@ fn jit_retry<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<
 }
 
 fn jit_describe<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
+    let realm = ctx.realm();
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -246,7 +249,7 @@ fn jit_describe<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResu
             .jit_entry()
             .map(|entry| unsafe { entry.as_ref() }.token())
             .map_or(-1, |token| token as i64);
-        match snapshot(vm, heap, &scope, scope.handle(info), token, -1) {
+        match snapshot(vm, heap, &scope, realm, scope.handle(info), token, -1) {
             Some(record) => Ok(record.get(heap)),
             None => Err(Errors::throw_with(
                 heap,
@@ -259,6 +262,7 @@ fn jit_describe<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResu
 }
 
 fn jit_request_info<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
+    let realm = ctx.realm();
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -288,7 +292,7 @@ fn jit_request_info<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> Vm
                 "jit.requestInfo expects an active request token",
             ));
         };
-        match snapshot(vm, heap, &scope, info, token as i64, -1) {
+        match snapshot(vm, heap, &scope, realm, info, token as i64, -1) {
             Some(record) => Ok(record.get(heap)),
             None => Err(Errors::throw_with(
                 heap,
@@ -304,6 +308,7 @@ fn snapshot<'s>(
     vm: &VM,
     heap: &mut Heap,
     scope: &'s HandleScope<'_>,
+    realm: Option<&Realm>,
     info: Handle<'s, CallableInfoObject>,
     token: i64,
     reason: i64,
@@ -340,13 +345,13 @@ fn snapshot<'s>(
     let tail_callable = info.tail_callable();
 
     let bytecode = heap.alloc_handle(scope, FixedByteArrayInit(&code));
-    let constants = scope.handle(Array::from_values(heap, scope, constants));
-    let handlers = scope.handle(Array::from_values(heap, scope, handlers));
+    let constants = scope.handle(Array::from_values_in_realm(heap, scope, realm, constants));
+    let handlers = scope.handle(Array::from_values_in_realm(heap, scope, realm, handlers));
     let name = match name {
         Some(text) => vm.interner().intern_str(heap, scope, &text).erase(),
         None => heap.known().null.get_handle(heap, scope).erase(),
     };
-    let feedback = KetteTools::feedback_snapshot(vm, heap, scope, info_handle);
+    let feedback = KetteTools::feedback_snapshot(vm, heap, scope, realm, info_handle);
 
     let values = [
         scope.handle(Smi::new(token).into_value()),
@@ -366,10 +371,11 @@ fn snapshot<'s>(
         feedback,
     ];
     let staged = scope.stage_handles(&values);
-    Some(scope.handle(Array::from_values(heap, scope, staged).erase()))
+    Some(scope.handle(Array::from_values_in_realm(heap, scope, realm, staged).erase()))
 }
 
 fn jit_opcode_table<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, _args: Args) -> VmResult<Value<'h>> {
+    let realm = ctx.realm();
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -421,14 +427,17 @@ fn jit_opcode_table<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, _args: Args) -> V
                 }
             }
             let staged = scope.stage_handles(&values);
-            records.push(scope.handle(Array::from_values(heap, &scope, staged)));
+            records.push(scope.handle(Array::from_values_in_realm(
+                heap, &scope, realm, staged,
+            )));
         }
         let staged = scope.stage_handles(&records);
-        Array::from_values(heap, &scope, staged).erase()
+        Array::from_values_in_realm(heap, &scope, realm, staged).erase()
     }))
 }
 
 fn jit_stats<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, _args: Args) -> VmResult<Value<'h>> {
+    let realm = ctx.realm();
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -446,6 +455,6 @@ fn jit_stats<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, _args: Args) -> VmResult
             Smi::new(stats.code_used as i64).into_value(),
         ];
         let staged = scope.stage(&values);
-        Array::from_values(heap, &scope, staged).erase()
+        Array::from_values_in_realm(heap, &scope, realm, staged).erase()
     }))
 }

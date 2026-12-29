@@ -352,11 +352,10 @@ impl ScriptContextTable {
     }
 
     pub fn lexical_get<'a>(
-        realm_table: Option<HeapRef<'_, ScriptContextTable>>,
+        table: HeapRef<'_, ScriptContextTable>,
         heap: &'a Heap,
         name: Value<'_>,
     ) -> Result<Option<(Value<'a>, GlobalLexicalBinding<'a>)>, VmError> {
-        let table = realm_table.unwrap_or_else(|| heap.known().script_context_table.get(heap));
         let Some(found) = table.lookup(heap, name) else {
             return Ok(None);
         };
@@ -380,12 +379,11 @@ impl ScriptContextTable {
     }
 
     pub fn lexical_set<'a>(
-        realm_table: Option<HeapRef<'_, ScriptContextTable>>,
+        table: HeapRef<'_, ScriptContextTable>,
         heap: &'a Heap,
         name: Value<'_>,
         value: Value<'_>,
     ) -> Result<Option<GlobalLexicalBinding<'a>>, VmError> {
-        let table = realm_table.unwrap_or_else(|| heap.known().script_context_table.get(heap));
         let Some(found) = table.lookup(heap, name) else {
             return Ok(None);
         };

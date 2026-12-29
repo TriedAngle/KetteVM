@@ -656,7 +656,12 @@ pub fn bit_match<'a>(
             return heap.known().null.get(heap).erase();
         }
         let staged = scope.stage_handles(&captures);
-        Array::from_values(heap, &scope, staged).erase()
+        let array_map = vm
+            .runtime::<KetteRuntime>()
+            .realm
+            .array_map
+            .get_handle(heap, &scope);
+        Array::from_values_with_map(heap, &scope, array_map, staged).erase()
     }))
 }
 

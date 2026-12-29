@@ -1,7 +1,7 @@
 use vm_core::{
     Args, Array, Atom, CallInfo, DenseString, Dynamic, Errors, Float, GetRequest, Handle,
-    HandleScope, Heap, HostCtx, MapInit, MapKind, Object, ObjectInit, PropertyDescriptor, Result,
-    SetupError, SlotFlags, Smi, StringRef, Symbol, ThreadState, VM, Value, VmError, bail,
+    HandleScope, Heap, HostCtx, MapInit, MapKind, Object, ObjectInit, PropertyDescriptor, Realm,
+    Result, SetupError, SlotFlags, Smi, StringRef, ThreadState, VM, Value, VmError, bail,
 };
 
 type ParseResult<T> = std::result::Result<T, String>;
@@ -11,6 +11,7 @@ type ParseResult<T> = std::result::Result<T, String>;
 /// Parses one JSON text; strings are normalized to UTF-8 first.
 // TODO: the reviver argument is not implemented.
 pub fn parse_native<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> Result<Value<'h>> {
+    let realm = ctx.realm();
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -30,6 +31,7 @@ pub fn parse_native<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> Re
                 vm,
                 heap,
                 scope: &scope,
+                realm,
                 input: &text,
                 pos: 0,
                 depth: 0,
@@ -87,6 +89,7 @@ struct Parser<'i, 'h, 's, 'd> {
     vm: &'i VM,
     heap: &'h mut Heap,
     scope: &'s HandleScope<'d>,
+    realm: Option<&'i Realm>,
     input: &'i str,
     pos: usize,
     depth: usize,
@@ -205,15 +208,13 @@ impl<'i, 'h, 's, 'd> Parser<'i, 'h, 's, 'd> {
         self.skip_whitespace();
         if self.consume(b']') {
             self.depth -= 1;
-            let map = self
-                .heap
-                .known()
-                .js_array_map
-                .get_handle(self.heap, self.scope);
-            return Ok(self
-                .heap
-                .alloc_handle(self.scope, ObjectInit::new(map))
-                .erase());
+            let array = Array::from_values_in_realm(
+                self.heap,
+                self.scope,
+                self.realm,
+                self.scope.stage(&[]),
+            );
+            return Ok(self.scope.handle(array.erase()));
         }
         loop {
             values.push(self.value()?);
@@ -226,7 +227,8 @@ impl<'i, 'h, 's, 'd> Parser<'i, 'h, 's, 'd> {
                     self.pos += 1;
                     self.depth -= 1;
                     let staged = self.scope.stage_handles(&values);
-                    let array = Array::from_values(self.heap, self.scope, staged);
+                    let array =
+                        Array::from_values_in_realm(self.heap, self.scope, self.realm, staged);
                     return Ok(self.scope.handle(array.erase()));
                 }
                 _ => return self.fail("expected ',' or ']'"),
@@ -388,19 +390,11 @@ impl<'i, 'h, 's, 'd> Parser<'i, 'h, 's, 'd> {
     }
 
     fn new_object(&mut self) -> Handle<'s, Dynamic> {
-        let prototype = self
-            .heap
-            .known()
-            .object_prototype
+        let map = self
+            .realm
+            .expect("JSON.parse requires an active realm")
+            .object_initial_map
             .get_handle(self.heap, self.scope);
-        let map = self.heap.alloc_handle(
-            self.scope,
-            MapInit::object(
-                MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                &[],
-                prototype.erase(),
-            ),
-        );
         self.heap
             .alloc_handle(self.scope, ObjectInit::new(map))
             .erase()
@@ -498,7 +492,7 @@ fn stringify_value<'s, 'd>(
         let mut members = Vec::new();
         for key in keys {
             let key_value = key.get(heap);
-            if key_value.cast::<Symbol>(heap).is_some() {
+            if key_value.is_symbol(heap) {
                 continue;
             }
             let key_text = if let Some(smi) = key_value.as_smi() {
@@ -535,7 +529,11 @@ pub fn install(vm: &mut VM) -> std::result::Result<(), SetupError> {
     ]);
     let mut thread = vm.attach();
     thread.handle_scope(|vm, heap, _, scope| {
-        let prototype = heap.known().object_prototype.get_handle(heap, &scope);
+        let Some(realm) = vm.runtime_by_language("js").and_then(|r| r.realm()) else {
+            return;
+        };
+        let prototype = realm.object_prototype.get_handle(heap, &scope);
+        let fn_map = realm.callable_map.get_handle(heap, &scope);
         let map = heap.alloc_handle(
             &scope,
             MapInit::object(
@@ -545,8 +543,8 @@ pub fn install(vm: &mut VM) -> std::result::Result<(), SetupError> {
             ),
         );
         let json = heap.alloc_handle(&scope, ObjectInit::new(map));
-        Object::install_methods(vm, heap, &scope, json, &methods);
-        let global = heap.known().global_object.get_handle(heap, &scope);
+        Object::install_methods_with_map(vm, heap, &scope, json, fn_map, &methods);
+        let global = realm.global_object.get_handle(heap, &scope);
         Object::install_data(
             vm,
             heap,

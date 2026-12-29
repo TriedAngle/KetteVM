@@ -1,11 +1,10 @@
 //! ES 21.1: the Number constructor and prototype methods.
 
+use crate::{JSRuntime, JsConvert, WrapperKind, register_natives};
 use vm_core::{
-    Args, CallInfo, Convert, DenseString, Float, HostCtx, Object, Smi, Value, VmError, WrapperKind,
-    bail, extend_lifetime,
+    Args, CallInfo, Convert, DenseString, Float, HostCtx, Object, Smi, Value, VmError, bail,
+    extend_lifetime,
 };
-
-use crate::register_natives;
 
 register_natives! {
     number -> number_constructor,
@@ -19,7 +18,6 @@ register_natives! {
     number_to_fixed,
     number_to_locale_string,
     number_to_precision,
-    number_from_string,
 }
 
 /// `Number ( value )`
@@ -45,59 +43,14 @@ fn number_constructor<'a>(
         return Ok(Float::from_f64(heap, n));
     };
     state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
-        let map = vm.known().number_wrapper_map.get_handle(heap, &scope);
+        let map = vm
+            .runtime::<JSRuntime>()
+            .known
+            .number_wrapper_map
+            .get_handle(heap, &scope);
         let slots = scope.stage(&[Float::from_f64(heap, n)]);
         let obj = Object::create_from_constructor(vm, heap, state, &scope, new_target, map, slots)?;
         Ok(obj.get(heap).erase())
-    })
-}
-
-/// `Number.fromString ( string )`
-/// Kette extension: parse a strict base-10 integer string.
-/// Returns `null` for empty, fractional, or non-digit input.
-fn number_from_string<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Value<'a>> {
-    let HostCtx {
-        vm, heap, state, ..
-    } = ctx;
-    let input = args.get_handle(heap, 0);
-    state.handle_scope(|scope| -> vm_core::Result<Value<'_>> {
-        let text = scope.handle(Object::to_string(vm, heap, state, input)?);
-        let Some(dense) = text.get(heap).cast::<DenseString>(heap) else {
-            return Ok(heap.known().null.get(heap).erase());
-        };
-        let text = dense.to_rust_string(heap);
-        let bytes = text.as_bytes();
-        if bytes.is_empty() {
-            return Ok(heap.known().null.get(heap).erase());
-        }
-        let mut index = 0;
-        let mut negative = false;
-        if bytes[0] == b'-' || bytes[0] == b'+' {
-            negative = bytes[0] == b'-';
-            index = 1;
-        }
-        if index == bytes.len() {
-            return Ok(heap.known().null.get(heap).erase());
-        }
-        let mut value: i64 = 0;
-        while index < bytes.len() {
-            let byte = bytes[index];
-            if !byte.is_ascii_digit() {
-                return Ok(heap.known().null.get(heap).erase());
-            }
-            let digit = i64::from(byte - b'0');
-            let Some(next) = value.checked_mul(10).and_then(|n| n.checked_add(digit)) else {
-                return Ok(heap.known().null.get(heap).erase());
-            };
-            value = next;
-            index += 1;
-        }
-        let value = if negative { -value } else { value };
-        Ok(Float::from_f64(heap, value as f64))
     })
 }
 
@@ -173,11 +126,12 @@ fn number_value_of<'a>(
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    match call
-        .receiver
-        .get(heap)
-        .wrapper_value(heap, vm.known(), WrapperKind::Number)
-    {
+    match JsConvert::wrapper_value(
+        call.receiver.get(heap),
+        heap,
+        vm.known(),
+        WrapperKind::Number,
+    ) {
         Some(v) => Ok(extend_lifetime!(heap, v)),
         None => bail!(heap, state, VmError::IncompatibleNumberReceiver),
     }
@@ -193,12 +147,13 @@ fn number_to_string<'a>(
 ) -> vm_core::Result<Value<'a>> {
     ctx.handle_scope(|vm, heap, state, scope| {
         // Root the receiver across the radix coercion (it can run user code).
-        let Some(x) = call
-            .receiver
-            .get(heap)
-            .wrapper_value(heap, vm.known(), WrapperKind::Number)
-            .and_then(|v| v.to_number(heap))
-        else {
+        let Some(x) = JsConvert::wrapper_value(
+            call.receiver.get(heap),
+            heap,
+            vm.known(),
+            WrapperKind::Number,
+        )
+        .and_then(|v| v.to_number(heap)) else {
             bail!(heap, state, VmError::IncompatibleNumberReceiver);
         };
         let radix = if !args.is_empty() {
@@ -239,12 +194,13 @@ fn number_to_exponential<'a>(
     args: Args,
 ) -> vm_core::Result<Value<'a>> {
     ctx.handle_scope(|vm, heap, state, scope| {
-        let Some(x) = call
-            .receiver
-            .get(heap)
-            .wrapper_value(heap, vm.known(), WrapperKind::Number)
-            .and_then(|v| v.to_number(heap))
-        else {
+        let Some(x) = JsConvert::wrapper_value(
+            call.receiver.get(heap),
+            heap,
+            vm.known(),
+            WrapperKind::Number,
+        )
+        .and_then(|v| v.to_number(heap)) else {
             bail!(heap, state, VmError::IncompatibleNumberReceiver);
         };
         let arg = args.get_handle(heap, 0);
@@ -295,12 +251,13 @@ fn number_to_fixed<'a>(
     args: Args,
 ) -> vm_core::Result<Value<'a>> {
     ctx.handle_scope(|vm, heap, state, scope| {
-        let Some(x) = call
-            .receiver
-            .get(heap)
-            .wrapper_value(heap, vm.known(), WrapperKind::Number)
-            .and_then(|v| v.to_number(heap))
-        else {
+        let Some(x) = JsConvert::wrapper_value(
+            call.receiver.get(heap),
+            heap,
+            vm.known(),
+            WrapperKind::Number,
+        )
+        .and_then(|v| v.to_number(heap)) else {
             bail!(heap, state, VmError::IncompatibleNumberReceiver);
         };
         let digits = if !args.is_empty() {
@@ -337,12 +294,13 @@ fn number_to_precision<'a>(
     args: Args,
 ) -> vm_core::Result<Value<'a>> {
     ctx.handle_scope(|vm, heap, state, scope| {
-        let Some(x) = call
-            .receiver
-            .get(heap)
-            .wrapper_value(heap, vm.known(), WrapperKind::Number)
-            .and_then(|v| v.to_number(heap))
-        else {
+        let Some(x) = JsConvert::wrapper_value(
+            call.receiver.get(heap),
+            heap,
+            vm.known(),
+            WrapperKind::Number,
+        )
+        .and_then(|v| v.to_number(heap)) else {
             bail!(heap, state, VmError::IncompatibleNumberReceiver);
         };
         let arg = args.get_handle(heap, 0);

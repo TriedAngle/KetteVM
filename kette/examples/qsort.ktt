@@ -34,13 +34,13 @@ let values = ffi.array(i32, count).new()
 let i = 0
 while i < count {
     values.set(i, (i * 37) % 17)
-    i = i + 1
+    i += 1
 }
 print("before")
 i = 0
 while i < count {
     print(values.get(i))
-    i = i + 1
+    i += 1
 }
 
 qsort(values, count, 4, compare)
@@ -49,7 +49,7 @@ print("after")
 i = 0
 while i < count {
     print(values.get(i))
-    i = i + 1
+    i += 1
 }
 
 values.free()

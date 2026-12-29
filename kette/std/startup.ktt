@@ -1,7 +1,6 @@
 // Bootstrap: default behavior, global helpers, and the filesystem package loader.
 Object.addParent(Object, "defaultBehavior", {
     parent*: null
-    isFatal: true
     orElse: |block| { self }
     ifNotNull: |block| { block(self) }
     ifNullOrElse: |nullBlock, notNullBlock| { notNullBlock(self) }
@@ -40,7 +39,7 @@ Object.addParent(Array.parent, "array", {
                     return null
                 }
                 let value = array[index]
-                index = index + 1
+                index += 1
                 value
             }
             nextKeyed: {
@@ -49,7 +48,7 @@ Object.addParent(Array.parent, "array", {
                 }
                 let key = index
                 let value = array[index]
-                index = index + 1
+                index += 1
                 [key, value]
             }
         }

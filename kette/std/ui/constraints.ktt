@@ -2,6 +2,14 @@
 use std { ffi }
 use ffi { NullBuffer }
 let MAX_SIZE = 1000000
+let MAX_COORD = 1000000000
+
+let BREAK_NONE = 0
+let BREAK_SPACE = 1
+let BREAK_NEWLINE = 2
+let BREAK_NO_START = 3
+let BREAK_CONT = 4
+let GLYPH_FLOATS = 10
 
 // Insets are used for both margin (outside) and padding (inside).
 let Insets = {
@@ -17,6 +25,128 @@ let Insets = {
     r: 0
     b: 0
 }
+
+let RectTraits = {
+    isEmpty: false
+
+    new: |x0, y0, x1, y1| {
+        self.clone({
+            x: x0
+            y: y0
+            width: x1 - x0
+            height: y1 - y0
+            x0,
+            y0,
+            x1,
+            y1,
+        })
+    }
+
+    viewport: |width, height| {
+        self.new(0, 0, width, height)
+    }
+
+    intersects: |other| {
+        self.x0 < other.x1 and self.y0 < other.y1 and self.x1 > other.x0 and self.y1 > other.y0
+    }
+
+    unionWith: |x0, y0, x1, y1| {
+        if x0 < self.x0 { self.x0 = x0 }
+        if y0 < self.y0 { self.y0 = y0 }
+        if x1 > self.x1 { self.x1 = x1 }
+        if y1 > self.y1 { self.y1 = y1 }
+        self.x = self.x0
+        self.y = self.y0
+        self.width = self.x1 - self.x0
+        self.height = self.y1 - self.y0
+        self
+    }
+
+    unionIntoRect: |dst| {
+        dst.unionWith(self.x0, self.y0, self.x1, self.y1)
+    }
+
+    unionRect: |other| {
+        other.unionIntoRect(self)
+    }
+
+    expandClamped: |triggerBox, padL, padT, padR, padB, clampBox| {
+        if !self.intersects(triggerBox) {
+            return self
+        }
+        let x0 = (self.x0 - padL).max(clampBox.x0)
+        let y0 = (self.y0 - padT).max(clampBox.y0)
+        let x1 = (self.x1 + padR).min(clampBox.x1)
+        let y1 = (self.y1 + padB).min(clampBox.y1)
+        if x1 > x0 and y1 > y0 {
+            self.unionWith(x0, y0, x1, y1)
+        }
+        self
+    }
+
+    clampScissor: |fx0, fy0, fx1, fy1, extentW, extentH| {
+        let x0 = 0.max(fx0.floor())
+        let y0 = 0.max(fy0.floor())
+        let x1 = extentW.min(fx1.ceil())
+        let y1 = extentH.min(fy1.ceil())
+        if x1 <= x0 or y1 <= y0 {
+            return EmptyRect
+        }
+        Rect.new(x0, y0, x1, y1)
+    }
+
+    scissor: |clip, extentW, extentH| {
+        self.clampScissor(
+            clip.x0.max(self.x0),
+            clip.y0.max(self.y0),
+            clip.x1.min(self.x1),
+            clip.y1.min(self.y1),
+            extentW,
+            extentH
+        )
+    }
+
+    scissorExpanded: |clip, extentW, extentH, margin| {
+        self.clampScissor(
+            clip.x0.max(self.x0) - margin,
+            clip.y0.max(self.y0) - margin,
+            clip.x1.min(self.x1) + margin,
+            clip.y1.min(self.y1) + margin,
+            extentW,
+            extentH
+        )
+    }
+
+    ifNonEmpty: |block| { block(self) }
+    ifEmptyOrElse: |onEmpty, onNonEmpty| { onNonEmpty(self) }
+}
+
+let Rect = {
+    traits*: RectTraits
+    x: 0
+    y: 0
+    width: 0
+    height: 0
+    x0: 0
+    y0: 0
+    x1: 0
+    y1: 0
+}
+
+let EmptyRect = Object.freeze({
+    oddball*: Oddball
+    traits*: RectTraits
+    isEmpty: true
+    intersects: |_| { false }
+    unionWith: |x0, y0, x1, y1| { Rect.new(x0, y0, x1, y1) }
+    unionIntoRect: |dst| { dst }
+    unionRect: |other| { other.clone() }
+    expandClamped: |_, _, _, _, _, _| { self }
+    scissor: |_, _, _| { EmptyRect }
+    scissorExpanded: |_, _, _, _| { EmptyRect }
+    ifNonEmpty: |_| {}
+    ifEmptyOrElse: |onEmpty, onNonEmpty| { onEmpty() }
+})
 
 // One axis: what a child asks its parent for.
 // All resizers share one shape so measure/arrange stay monomorphic.
@@ -134,7 +264,7 @@ let LayoutTraits = {
 
     // Bloc's measurementSpecFor:usedSize:resizer: mapping.
     childSpec: |parentSpec, resizer, used| {
-        let avail = (0).max(parentSpec.size - used)
+        let avail = 0.max(parentSpec.size - used)
         if resizer.kind == :exact {
             Spec.exact(resizer.value)
         } else if resizer.kind == :matchParent {
@@ -165,8 +295,8 @@ let LeafLayoutTraits = {
 
     measure: |n, wSpec, hSpec| {
         let pad = n.constraints.padding
-        let innerW = if wSpec.mode == :unbounded { 0 } else { (0).max(wSpec.size - pad.width) }
-        let innerH = if hSpec.mode == :unbounded { 0 } else { (0).max(hSpec.size - pad.height) }
+        let innerW = if wSpec.mode == :unbounded { 0 } else { 0.max(wSpec.size - pad.width) }
+        let innerH = if hSpec.mode == :unbounded { 0 } else { 0.max(hSpec.size - pad.height) }
         let innerWSpec = if wSpec.mode == :unbounded {
             Spec.unbounded(0)
         } else if wSpec.mode == :exact {
@@ -218,8 +348,8 @@ let LeafLayoutTraits = {
         n.w = w
         n.h = h
         let pad = n.constraints.padding
-        let innerW = (0).max(w - pad.width)
-        let innerH = (0).max(h - pad.height)
+        let innerW = 0.max(w - pad.width)
+        let innerH = 0.max(h - pad.height)
         let count = n.children.length
         let* visit = |i| {
             if i < count {
@@ -253,8 +383,8 @@ let FrameLayoutTraits = {
 
     measure: |n, wSpec, hSpec| {
         let pad = n.constraints.padding
-        let innerW = if wSpec.mode == :unbounded { 0 } else { (0).max(wSpec.size - pad.width) }
-        let innerH = if hSpec.mode == :unbounded { 0 } else { (0).max(hSpec.size - pad.height) }
+        let innerW = if wSpec.mode == :unbounded { 0 } else { 0.max(wSpec.size - pad.width) }
+        let innerH = if hSpec.mode == :unbounded { 0 } else { 0.max(hSpec.size - pad.height) }
         let innerWSpec = if wSpec.mode == :unbounded {
             Spec.unbounded(0)
         } else if wSpec.mode == :exact {
@@ -278,12 +408,12 @@ let FrameLayoutTraits = {
                 let c = n.children[i]
                 let mg = c.constraints.margin
                 let cw = if c.constraints.frame.h == :stretch and wSpec.mode != :unbounded {
-                    Spec.exact((0).max(innerW - mg.width))
+                    Spec.exact(0.max(innerW - mg.width))
                 } else {
                     self.childSpec(innerWSpec, c.constraints.width, mg.width)
                 }
                 let ch = if c.constraints.frame.v == :stretch and hSpec.mode != :unbounded {
-                    Spec.exact((0).max(innerH - mg.height))
+                    Spec.exact(0.max(innerH - mg.height))
                 } else {
                     self.childSpec(innerHSpec, c.constraints.height, mg.height)
                 }
@@ -315,8 +445,8 @@ let FrameLayoutTraits = {
         n.w = w
         n.h = h
         let pad = n.constraints.padding
-        let innerW = (0).max(w - pad.width)
-        let innerH = (0).max(h - pad.height)
+        let innerW = 0.max(w - pad.width)
+        let innerH = 0.max(h - pad.height)
         let count = n.children.length
         let* visit = |i| {
             if i < count {
@@ -468,7 +598,7 @@ let LinearLayoutTraits = {
     crossChildSpec: |n, crossSpec, child| {
         let align = child.constraints.linear.cross
         if align == :stretch and crossSpec.mode != :unbounded {
-            let size = (0).max(self.innerCross(n, crossSpec) - self.marginCross(child))
+            let size = 0.max(self.innerCross(n, crossSpec) - self.marginCross(child))
             Spec.exact(size)
         } else {
             self.childSpec(
@@ -494,7 +624,7 @@ let LinearLayoutTraits = {
     }
 
     measureWeighted: |n, child, mainSpec, crossSpec, share| {
-        let main = Spec.exact((0).max(share - self.marginMain(child)))
+        let main = Spec.exact(0.max(share - self.marginMain(child)))
         let cross = self.crossChildSpec(n, crossSpec, child)
         if self.isHorizontal() {
             child.measure(main, cross)
@@ -517,10 +647,10 @@ let LinearLayoutTraits = {
                 let child = n.children[i]
                 let weight = child.constraints.linear.weight
                 if weight > 0 {
-                    totalWeight = totalWeight + weight
+                    totalWeight += weight
                 } else {
                     self.measureChild(n, child, mainSpec, crossSpec, fixed + self.gap * i)
-                    fixed = fixed + self.mainOf(child.measured.w, child.measured.h) + self.marginMain(child)
+                    fixed += self.mainOf(child.measured.w, child.measured.h) + self.marginMain(child)
                 }
                 visitFixed(i + 1)
             }
@@ -540,7 +670,7 @@ let LinearLayoutTraits = {
                 }
                 visitWeighted(0)
             } else {
-                let avail = (0).max(self.innerMain(n, mainSpec) - fixed - gapTotal)
+                let avail = 0.max(self.innerMain(n, mainSpec) - fixed - gapTotal)
                 let* visitWeighted = |i| {
                     if i < count {
                         let child = n.children[i]
@@ -561,7 +691,7 @@ let LinearLayoutTraits = {
                     if i < count {
                         let child = n.children[i]
                         if child.constraints.linear.weight > 0 {
-                            allocated = allocated +
+                            allocated +=
                                 self.mainOf(child.measured.w, child.measured.h) +
                                 self.marginMain(child)
                             lastWeighted = i
@@ -587,7 +717,7 @@ let LinearLayoutTraits = {
             if i < count {
                 let child = n.children[i]
                 let m = child.measured
-                usedMain = usedMain + self.mainOf(m.w, m.h) + self.marginMain(child)
+                usedMain += self.mainOf(m.w, m.h) + self.marginMain(child)
                 let cross = self.crossOf(m.w, m.h) + self.marginCross(child)
                 if cross > maxCross { maxCross = cross }
                 if horizontal and m.baseline + child.constraints.margin.t > maxBaseline {
@@ -635,7 +765,7 @@ let LinearLayoutTraits = {
         let* sum = |i| {
             if i < count {
                 let child = n.children[i]
-                used = used + self.mainOf(child.measured.w, child.measured.h) + self.marginMain(child)
+                used += self.mainOf(child.measured.w, child.measured.h) + self.marginMain(child)
                 sum(i + 1)
             }
         }
@@ -669,7 +799,7 @@ let LinearLayoutTraits = {
                     if horizontal { child.constraints.margin.l } else { child.constraints.margin.t }
                 )
                 let crossSize = self.crossOf(mw, mh)
-                let crossExtra = (0).max(innerCross - crossSize - self.marginCross(child))
+                let crossExtra = 0.max(innerCross - crossSize - self.marginCross(child))
                 let align = child.constraints.linear.cross
                 let crossOffset = if align == :center {
                     (crossExtra / 2).floor()
@@ -688,7 +818,7 @@ let LinearLayoutTraits = {
                 } else {
                     child.arrange(crossPos, mainPos, mw, mh)
                 }
-                cursor = cursor + self.mainOf(mw, mh) + self.marginMain(child) + self.gap + extraGap
+                cursor += self.mainOf(mw, mh) + self.marginMain(child) + self.gap + extraGap
                 place(i + 1)
             }
         }
@@ -719,9 +849,8 @@ let TextLayoutTraits = {
         let wordChars = 0
         let lines = 1
         let lastSpace = -1
-        let i = 0
         let scalars = text.scalarCount
-        while i < scalars {
+        for i in 0..scalars {
             let ch = text.scalarCodeAt(i)
             if ch == '\n' {
                 if lineChars > maxLineChars { maxLineChars = lineChars }
@@ -729,29 +858,26 @@ let TextLayoutTraits = {
                 wordChars = 0
                 lineChars = 0
                 lastSpace = -1
-                lines = lines + 1
-                i = i + 1
+                lines += 1
             } else if ch == ' ' {
                 if wordChars > minWordChars { minWordChars = wordChars }
                 wordChars = 0
                 lastSpace = lineChars
-                lineChars = lineChars + 1
-                i = i + 1
+                lineChars += 1
             } else {
-                wordChars = wordChars + 1
+                wordChars += 1
                 if lineChars + 1 > maxChars and lineChars > 0 {
                     if lastSpace >= 0 {
                         lineChars = lineChars - lastSpace - 1
-                        lines = lines + 1
+                        lines += 1
                         lastSpace = -1
                     } else {
                         lineChars = 0
-                        lines = lines + 1
+                        lines += 1
                     }
                 }
-                lineChars = lineChars + 1
+                lineChars += 1
                 if lineChars > maxLineChars { maxLineChars = lineChars }
-                i = i + 1
             }
         }
         if lineChars > maxLineChars { maxLineChars = lineChars }
@@ -784,7 +910,7 @@ let TextLayoutTraits = {
         flags.length = count
         let glyphs = []
         glyphs.length = count
-        let glyphSlots = count * 10
+        let glyphSlots = count * GLYPH_FLOATS
         if t.glyphData == NullBuffer or t.glyphCapacity < glyphSlots {
             t.glyphData.free()
             t.glyphData = ffi.array(ffi.f32, glyphSlots).new()
@@ -815,17 +941,17 @@ let TextLayoutTraits = {
             let ch = t.text.byteSlice(byteIndex, end)
             let advance = t.font.advanceChar(ch)
             let glyph = t.font.glyphForChar(ch)
-            let base = byteIndex * 10
+            let base = byteIndex * GLYPH_FLOATS
             advances[byteIndex] = advance
             glyphs[byteIndex] = glyph
             let flag = if ch == "\n" {
-                2
+                BREAK_NEWLINE
             } else if ch == " " {
-                1
+                BREAK_SPACE
             } else if self.isNoStartPunct(ch) {
-                3
+                BREAK_NO_START
             } else {
-                0
+                BREAK_NONE
             }
             flags[byteIndex] = flag
             flagData[byteIndex] = flag
@@ -852,13 +978,12 @@ let TextLayoutTraits = {
                 glyphData[base + 8] = glyph.advance
                 glyphData[base + 9] = glyph.atlasPage
             }
-            let extraByte = 1
-            while extraByte <= extra {
-                let extraBase = (byteIndex + extraByte) * 10
+            for extraByte in 1..(extra + 1) {
+                let extraBase = (byteIndex + extraByte) * GLYPH_FLOATS
                 advances[byteIndex + extraByte] = 0
                 glyphs[byteIndex + extraByte] = null
-                flags[byteIndex + extraByte] = 4
-                flagData[byteIndex + extraByte] = 4
+                flags[byteIndex + extraByte] = BREAK_CONT
+                flagData[byteIndex + extraByte] = BREAK_CONT
                 glyphData[extraBase + 0] = 0
                 glyphData[extraBase + 1] = 0
                 glyphData[extraBase + 2] = 0
@@ -869,7 +994,6 @@ let TextLayoutTraits = {
                 glyphData[extraBase + 7] = 0
                 glyphData[extraBase + 8] = 0
                 glyphData[extraBase + 9] = 0
-                extraByte = extraByte + 1
             }
             byteIndex = end
         }
@@ -909,16 +1033,10 @@ let TextLayoutTraits = {
 
     ensureLineData: |t| {
         let lines = t.lines
-        if lines == null {
-            t.lineCount = 0
-            return t
-        }
         self.ensureLineCapacity(t, lines.length * 2)
-        let i = 0
-        while i < lines.length {
+        for i in 0..lines.length {
             t.lineData[i * 2] = lines[i].start
             t.lineData[i * 2 + 1] = lines[i].end
-            i = i + 1
         }
         t.lineCount = lines.length
         t
@@ -941,14 +1059,12 @@ let TextLayoutTraits = {
             t.layoutMetrics
         )
         let lines = []
-        let i = 0
-        while i < lineCount {
+        for i in 0..lineCount {
             lines.push({
                 start: t.lineData[i * 2]
                 end: t.lineData[i * 2 + 1]
                 width: 0
             })
-            i = i + 1
         }
         t.lineCount = lineCount
         {
@@ -971,10 +1087,9 @@ let TextLayoutTraits = {
         let maxCharWidth = 0
         let naturalWidth = 0
         let paragraphWidth = 0
-        let i = 0
-        while i < count {
+        for i in 0..count {
             let flag = flags[i]
-            if flag == 2 {
+            if flag == BREAK_NEWLINE {
                 lines.push({ start: lineStart, end: i, width: lineWidth })
                 if lineWidth > maxLineWidth { maxLineWidth = lineWidth }
                 if paragraphWidth > naturalWidth { naturalWidth = paragraphWidth }
@@ -982,24 +1097,22 @@ let TextLayoutTraits = {
                 paragraphWidth = 0
                 lineStart = i + 1
                 lastSpace = -1
-                i = i + 1
             } else {
                 let advance = advances[i]
-                paragraphWidth = paragraphWidth + advance
+                paragraphWidth += advance
                 if advance > maxCharWidth { maxCharWidth = advance }
-                if flag == 1 {
+                if flag == BREAK_SPACE {
                     widthBeforeSpace = lineWidth
                     lastSpace = i
-                    lineWidth = lineWidth + advance
+                    lineWidth += advance
                     widthAtSpace = lineWidth
-                    i = i + 1
                 } else {
-                    if lineWidth + advance > maxWidth and lineWidth > 0 and flag != 3 {
+                    if lineWidth + advance > maxWidth and lineWidth > 0 and flag != BREAK_NO_START {
                         if lastSpace >= lineStart {
                             lines.push({ start: lineStart, end: lastSpace, width: widthBeforeSpace })
                             if widthBeforeSpace > maxLineWidth { maxLineWidth = widthBeforeSpace }
                             lineStart = lastSpace + 1
-                            lineWidth = lineWidth - widthAtSpace
+                            lineWidth -= widthAtSpace
                             lastSpace = -1
                         } else {
                             lines.push({ start: lineStart, end: i, width: lineWidth })
@@ -1008,8 +1121,7 @@ let TextLayoutTraits = {
                             lineWidth = 0
                         }
                     }
-                    lineWidth = lineWidth + advance
-                    i = i + 1
+                    lineWidth += advance
                 }
             }
         }
@@ -1021,7 +1133,7 @@ let TextLayoutTraits = {
 
     // Character index at a point local to the text content.
     indexAt: |t, x, y| {
-        if t.lines == null or t.lines.length == 0 {
+        if t.lines.length == 0 {
             return 0
         }
         self.ensureMetrics(t)
@@ -1030,14 +1142,14 @@ let TextLayoutTraits = {
         if lineIndex >= t.lines.length { lineIndex = t.lines.length - 1 }
         let line = t.lines[lineIndex]
         let pen = 0
-        let i = line.start
-        while i < line.end {
-            let advance = t.advances[i]
-            if x < pen + advance / 2 {
-                return i
+        if line.start < line.end {
+            for i in line.start..line.end {
+                let advance = t.advances[i]
+                if x < pen + advance / 2 {
+                    return i
+                }
+                pen += advance
             }
-            pen = pen + advance
-            i = i + 1
         }
         line.end
     }
@@ -1046,8 +1158,8 @@ let TextLayoutTraits = {
         let t = n.data
         let padW = n.constraints.padding.width
         let padH = n.constraints.padding.height
-        let specWidth = if wSpec.mode == :unbounded { MAX_SIZE } else { (1).max(wSpec.size - padW) }
-        let maxWidth = (1).max(specWidth.min(n.constraints.maxW - padW))
+        let specWidth = if wSpec.mode == :unbounded { MAX_SIZE } else { 1.max(wSpec.size - padW) }
+        let maxWidth = 1.max(specWidth.min(n.constraints.maxW - padW))
         let m = Measure.new()
         if t.font != null {
             self.ensureMetrics(t)
@@ -1062,7 +1174,7 @@ let TextLayoutTraits = {
             m.maxH = contentH
             m.baseline = t.font.ascender + n.constraints.padding.t
         } else {
-            let maxChars = (1).max((maxWidth / t.cw).floor())
+            let maxChars = 1.max((maxWidth / t.cw).floor())
             let wrapped = self.wrapCount(t.text, t.cw, maxChars)
             let natural = self.wrapCount(t.text, t.cw, (MAX_SIZE / t.cw).floor())
             let contentW = wrapped.maxLineChars * t.cw + padW
@@ -1075,7 +1187,7 @@ let TextLayoutTraits = {
             m.minH = t.ch + padH
             m.maxH = contentH
             m.baseline = t.ch * 0.8 + n.constraints.padding.t
-            t.lines = null
+            t.lines = Object.freeze([])
             t.lineCount = wrapped.lines
         }
         n.measured = m
@@ -1097,7 +1209,11 @@ let TextLayout = {
 
 {
     MAX_SIZE,
+    MAX_COORD,
     Insets,
+    Rect,
+    RectTraits,
+    EmptyRect,
     Resizer,
     Spec,
     Measure,

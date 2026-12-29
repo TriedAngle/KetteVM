@@ -35,7 +35,7 @@ let Animation = {
             let dt = (now - self.last).max(0)
             self.last = now
             if self.duration > 0 {
-                self.elapsed = self.elapsed + dt
+                self.elapsed += dt
                 let progress = (self.elapsed / self.duration).min(1)
                 self.apply(progress)
                 if progress >= 1 {

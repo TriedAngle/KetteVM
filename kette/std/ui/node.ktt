@@ -3,7 +3,7 @@ use std.error { IllegalStateError }
 use std.ffi { NullBuffer }
 use std.sys { copyText }
 use std.threads { Thread }
-use std.ui { Constraints, FrameLayout, Insets, LayoutTraits, LeafLayout, LinearLayout, MAX_SIZE, Measure, Resizer, Spec, TextLayout }
+use std.ui { Constraints, FrameLayout, Insets, LayoutTraits, LeafLayout, LinearLayout, MAX_COORD, MAX_SIZE, Measure, Resizer, Spec, TextLayout }
 use std.ui { ClickEvent, DoubleClickEvent, DragEndEvent, DragEvent, DragStartEvent, EventDispatch, EventTargetTraits, KeyDownEvent, MouseDownEvent, MouseEnterEvent, MouseLeaveEvent, MouseMoveEvent, ScrollEvent, TextInputEvent, setFields }
 
 let OP_RECT = 1
@@ -14,6 +14,16 @@ let OP_GLYPH = 5
 let OP_ROUND_RECT = 6
 let OP_ROUND_TOP = 7
 let OP_BACKDROP = 8
+
+let SEG_ROOT = 0
+let SEG_BOUNDARY = 1
+let SEG_LAYER_START = 2
+let SEG_LAYER_END = 3
+
+let MOD_SHIFT = 1
+let MOD_CTRL = 2
+let MOD_ALT = 4
+let MOD_SUPER = 8
 
 // Paint op metadata: arity and the indices of x/y payloads.
 let OP_ARITY = [0, 6, 5, 1, 12, 12, 7, 7, 9]
@@ -83,13 +93,13 @@ let TextVisual = {
                         let pen = 0
                         let i = line.start
                         while i < lineStart {
-                            pen = pen + data.advances[i]
-                            i = i + 1
+                            pen += data.advances[i]
+                            i += 1
                         }
                         let x0 = pen
                         while i < lineEnd {
-                            pen = pen + data.advances[i]
-                            i = i + 1
+                            pen += data.advances[i]
+                            i += 1
                         }
                         Paint.rect(
                             list,
@@ -100,7 +110,7 @@ let TextVisual = {
                             data.selectionColor
                         )
                     }
-                    lineIndex = lineIndex + 1
+                    lineIndex += 1
                 })
             }
             list.push({
@@ -123,6 +133,9 @@ let ShadowTraits = {
             offsetY: offsetY.orElse({ 8 }),
         })
     }
+
+    isActive: true
+    ifActive: |block| { block(self) }
 
     insets: |node| {
         let ambient = 6
@@ -166,6 +179,8 @@ let Shadow = {
 let NoShadow = Object.freeze({
     oddball*: Oddball
     traits*: ShadowTraits
+    isActive: false
+    ifActive: |_| {}
     color: 0
     radius: 0
     blur: 0
@@ -177,6 +192,8 @@ let NoShadow = Object.freeze({
 })
 
 let GlassTraits = {
+    isActive: true
+    ifActive: |block| { block(self) }
     new: |tint, tintAlpha, blur| {
         self.clone({
             tint,
@@ -208,6 +225,8 @@ let Glass = {
 let NoBackdrop = Object.freeze({
     oddball*: Oddball
     traits*: GlassTraits
+    isActive: false
+    ifActive: |_| {}
     tint: 0
     tintAlpha: 0
     blur: 0
@@ -216,6 +235,8 @@ let NoBackdrop = Object.freeze({
 })
 
 let BlurTraits = {
+    isActive: true
+    ifActive: |block| { block(self) }
     new: |radius| {
         self.clone({ radius: radius.orElse({ 16 }) })
     }
@@ -227,7 +248,7 @@ let BlurTraits = {
 
     emitAround: |child, out, body| {
         out.push({
-            kind: 2
+            kind: SEG_LAYER_START
             node: child
             from: 0
             to: 0
@@ -238,7 +259,7 @@ let BlurTraits = {
         })
         body()
         out.push({
-            kind: 3
+            kind: SEG_LAYER_END
             node: child
             from: 0
             to: 0
@@ -258,12 +279,15 @@ let Blur = {
 let NoBlur = Object.freeze({
     oddball*: Oddball
     traits*: BlurTraits
+    isActive: false
+    ifActive: |_| {}
     radius: 0
     insets: |node| { ZERO_INSETS }
     emitAround: |child, out, body| { body() }
 })
 
 let MergeTraits = {
+    isActive: true
     new: |radius| {
         self.clone({ radius: radius.orElse({ 16 }) })
     }
@@ -285,6 +309,7 @@ let Merge = {
 let NoMerge = Object.freeze({
     oddball*: Oddball
     traits*: MergeTraits
+    isActive: false
     radius: 0
     above: false
     ifActive: |block| {}
@@ -318,8 +343,8 @@ let EffectsTraits = {
     withMerge: |merge| { self.merge = merge; self }
 
     compact: {
-        if self.shadow == NoShadow and self.backdrop == NoBackdrop and
-            self.blur == NoBlur and self.merge == NoMerge {
+        if !self.shadow.isActive and !self.backdrop.isActive and
+            !self.blur.isActive and !self.merge.isActive {
             NoEffects
         } else {
             self
@@ -327,19 +352,19 @@ let EffectsTraits = {
     }
 
     withoutShadow: |onChange| {
-        if self.shadow != NoShadow { self.shadow = NoShadow; onChange() }
+        self.shadow.ifActive(|_| { self.shadow = NoShadow; onChange() })
         self.compact()
     }
     withoutBackdrop: |onChange| {
-        if self.backdrop != NoBackdrop { self.backdrop = NoBackdrop; onChange() }
+        self.backdrop.ifActive(|_| { self.backdrop = NoBackdrop; onChange() })
         self.compact()
     }
     withoutBlur: |onChange| {
-        if self.blur != NoBlur { self.blur = NoBlur; onChange() }
+        self.blur.ifActive(|_| { self.blur = NoBlur; onChange() })
         self.compact()
     }
     withoutMerge: |onChange| {
-        if self.merge != NoMerge { self.merge = NoMerge; onChange() }
+        self.merge.ifActive(|_| { self.merge = NoMerge; onChange() })
         self.compact()
     }
 }
@@ -643,7 +668,7 @@ let NodeTraits = {
         self.paintBody(0, 0, self.pList)
         self.pValid = true
         self.space.notePaint()
-        self.pInstanceRevision = self.pInstanceRevision + 1
+        self.pInstanceRevision += 1
         let shape = []
         let i = 0
         let ops = self.pList
@@ -651,13 +676,13 @@ let NodeTraits = {
             let item = ops[i]
             if item.ops != null {
                 shape.push(i)
-                i = i + 1
+                i += 1
             } else {
                 let arity = OP_ARITY[item]
                 if arity == null or arity <= 0 {
                     arity = 1
                 }
-                i = i + arity
+                i += arity
             }
         }
         if shape.length > 0 {
@@ -671,7 +696,7 @@ let NodeTraits = {
                     changedShape = true
                     break
                 }
-                k = k + 1
+                k += 1
             }
         }
         self.pPlanSig = shape
@@ -807,10 +832,8 @@ let NodeTraits = {
         if self.clip {
             Paint.clip(list, x, y, self.w, self.h)
         }
-        let index = 0
-        while index < self.children.length {
-            self.children[index].paint(x, y, list)
-            index = index + 1
+        for child in self.children {
+            child.paint(x, y, list)
         }
         if self.clip {
             list.push(OP_CLIP_POP)
@@ -839,9 +862,9 @@ let NodeTraits = {
         let i = index
         while i < self.children.length - 1 {
             self.children[i] = self.children[i + 1]
-            i = i + 1
+            i += 1
         }
-        self.children.length = self.children.length - 1
+        self.children.length -= 1
         child.owner = null
         child.setSpace(self.space.empty())
         self.requestLayout()
@@ -882,7 +905,7 @@ let NodeTraits = {
         }
         self.data.text = value
         self.data.metricsText = null
-        self.data.lines = null
+        self.data.lines = Object.freeze([])
         self.data.advances = null
         self.data.flags = null
         self.requestLayout()
@@ -896,8 +919,8 @@ let NodeTraits = {
         }
         self.data.items = items
         self.data.atoms = null
-        self.data.layout = null
-        self.data.layoutWidth = 0
+        self.data.layout = EmptyFlowLayout
+        self.data.layoutWidth = -1
         self.requestLayout()
         self.invalidate()
         self
@@ -952,14 +975,12 @@ let NodeTraits = {
         if !self.visuals.contains(self, x, y) {
             return null
         }
-        let index = self.children.length - 1
-        while index >= 0 {
-            let child = self.children[index]
+        for i in 0..self.children.length {
+            let child = self.children[self.children.length - 1 - i]
             let hit = child.hitTest(x - child.x, y - child.y)
             if hit != null {
                 return hit
             }
-            index = index - 1
         }
         self
     }
@@ -1032,10 +1053,10 @@ let Node = {
     updateViewport: |scrollY, viewportH| {}
     worldX: 0
     worldY: 0
-    clipX0: -1000000000
-    clipY0: -1000000000
-    clipX1: 1000000000
-    clipY1: 1000000000
+    clipX0: -MAX_COORD
+    clipY0: -MAX_COORD
+    clipX1: MAX_COORD
+    clipY1: MAX_COORD
     spatialValid: false
     effectL: 0
     effectT: 0
@@ -1113,23 +1134,21 @@ let Flow = {
 
     selectedText: |data, start, end| {
         let out = ""
-        let i = 0
-        while i < data.items.length {
+        for i in 0..data.items.length {
             let item = data.items[i]
             let itemStart = data.itemOffsets[i]
             let itemEnd = itemStart + (if item.kind == :text { item.text.size() } else { 1 })
             if item.kind == :embed {
                 if itemStart >= start and itemStart < end {
-                    out = out + " "
+                    out += " "
                 }
             } else {
                 let from = start.max(itemStart)
                 let to = end.min(itemEnd)
                 if from < to {
-                    out = out + item.text.byteSlice(from - itemStart, to - itemStart)
+                    out += item.text.byteSlice(from - itemStart, to - itemStart)
                 }
             }
-            i = i + 1
         }
         out
     }
@@ -1189,7 +1208,7 @@ let FlowLayoutTraits = {
         let length = 0
         items.forEach(|item| {
             itemOffsets.push(length)
-            length = length + (if item.kind == :text { item.text.size() } else { 1 })
+            length += (if item.kind == :text { item.text.size() } else { 1 })
         })
         let itemIndex = 0
         let cached = n.data.atoms
@@ -1224,7 +1243,7 @@ let FlowLayoutTraits = {
             let last = if a.runs.length > 0 { a.runs[a.runs.length - 1] } else { null }
             if last != null and last.item == item and last.end == index {
                 last.end = index + 1
-                last.width = last.width + advance
+                last.width += advance
             } else {
                 a.runs.push({
                     item: item
@@ -1234,7 +1253,7 @@ let FlowLayoutTraits = {
                     width: advance
                 })
             }
-            a.width = a.width + advance
+            a.width += advance
             if item.font.lineHeight > a.height { a.height = item.font.lineHeight }
             if item.font.lineHeight > a.textHeight { a.textHeight = item.font.lineHeight }
             if item.font.ascender > a.ascent { a.ascent = item.font.ascender }
@@ -1293,10 +1312,10 @@ let FlowLayoutTraits = {
                             ensureAtom().breakBefore = 0
                         }
                     }
-                    i = i + 1
+                    i += 1
                 }
             }
-            itemIndex = itemIndex + 1
+            itemIndex += 1
         })
         closeAtom()
         n.data.atoms = atoms
@@ -1344,7 +1363,7 @@ let FlowLayoutTraits = {
                             newline: 0
                         })
                         first = 0
-                        i = i + 1
+                        i += 1
                     }
                 })
             } else {
@@ -1418,14 +1437,14 @@ let FlowLayoutTraits = {
                         lineEntries.push(embed)
                         let next = itemOffsets[a.itemIndex] + 1
                         if next > endOffset { endOffset = next }
-                        penX = penX + a.width
+                        penX += a.width
                     } else {
                         a.runs.forEach(|run| {
                             let width = 0
                             let i = run.start
                             while i < run.end {
-                                width = width + run.item.advances[i]
-                                i = i + 1
+                                width += run.item.advances[i]
+                                i += 1
                             }
                             let previous = if lineRuns.length > 0 {
                                 lineRuns[lineRuns.length - 1]
@@ -1435,7 +1454,7 @@ let FlowLayoutTraits = {
                             if previous != null and previous.item == run.item and
                                 previous.end == run.start {
                                 previous.end = run.end
-                                previous.width = previous.width + width
+                                previous.width += width
                             } else {
                                 let placed = FlowEntry.clone({
                                     kind: :run
@@ -1455,7 +1474,7 @@ let FlowLayoutTraits = {
                             }
                             let next = itemOffsets[run.itemIndex] + run.end
                             if next > endOffset { endOffset = next }
-                            penX = penX + width
+                            penX += width
                         })
                     }
                 })
@@ -1472,7 +1491,7 @@ let FlowLayoutTraits = {
                     startOffset: line.startOffset
                     endOffset: endOffset
                 }))
-                lineY = lineY + line.height
+                lineY += line.height
                 line = null
             }
         }
@@ -1506,7 +1525,7 @@ let FlowLayoutTraits = {
                 }
                 target.atoms.push(a)
                 pendingEmptyLine = false
-                target.width = target.width + a.width
+                target.width += a.width
                 if a.height > target.height { target.height = a.height }
                 if a.ascent > target.ascent { target.ascent = a.ascent }
                 if a.textHeight > target.textHeight { target.textHeight = a.textHeight }
@@ -1552,9 +1571,9 @@ let FlowLayoutTraits = {
         let maxWidth = if !n.data.wrap or wSpec.mode == :unbounded {
             MAX_SIZE
         } else {
-            (1).max(wSpec.size - pad.width)
+            1.max(wSpec.size - pad.width)
         }
-        let layout = if n.data.layout != null and n.data.layoutWidth == maxWidth {
+        let layout = if n.data.layoutWidth == maxWidth {
             n.data.layout
         } else {
             let next = self.build(n, maxWidth)
@@ -1585,9 +1604,9 @@ let FlowLayoutTraits = {
         let innerW = if !n.data.wrap {
             MAX_SIZE
         } else {
-            (1).max(w - pad.width)
+            1.max(w - pad.width)
         }
-        let layout = if n.data.layout != null and n.data.layoutWidth == innerW {
+        let layout = if n.data.layoutWidth == innerW {
             n.data.layout
         } else {
             let next = self.build(n, innerW)
@@ -1605,7 +1624,7 @@ let FlowLayoutTraits = {
 
     caretRect: |t, index| {
         let layout = t.layout
-        if layout == null or layout.lines.length == 0 {
+        if layout.lines.length == 0 {
             return { x: 0, y: 0, w: 1, h: 0 }
         }
         let lines = layout.lines
@@ -1635,14 +1654,14 @@ let FlowLayoutTraits = {
                             let pen = entry.x
                             let j = entry.start
                             while j < entry.end and itemOffset + j < index {
-                                pen = pen + entry.item.advances[j]
-                                j = j + 1
+                                pen += entry.item.advances[j]
+                                j += 1
                             }
                             caretX = pen
                             found = true
                         }
                     }
-                    i = i + 1
+                    i += 1
                 }
                 if !found and index >= line.endOffset {
                     caretX = line.width
@@ -1652,14 +1671,14 @@ let FlowLayoutTraits = {
                     return { x: caretX, y: line.y, w: 1, h: line.height }
                 }
             }
-            lineIndex = lineIndex + 1
+            lineIndex += 1
         }
         { x: 0, y: 0, w: 1, h: 0 }
     }
 
     indexAt: |t, x, y| {
         let layout = t.layout
-        if layout == null or layout.lines.length == 0 {
+        if layout.lines.length == 0 {
             return 0
         }
         let lines = layout.lines
@@ -1673,7 +1692,7 @@ let FlowLayoutTraits = {
                 line = lines[i]
                 break
             }
-            i = i + 1
+            i += 1
         }
         let result = line.endOffset.orElse({ 0 })
         let found = false
@@ -1695,8 +1714,8 @@ let FlowLayoutTraits = {
                         if x < pen + entry.item.advances[index] * 0.5 {
                             break
                         }
-                        pen = pen + entry.item.advances[index]
-                        index = index + 1
+                        pen += entry.item.advances[index]
+                        index += 1
                     }
                     result = itemOffset + index
                     found = true
@@ -1712,25 +1731,23 @@ let FlowLayoutTraits = {
         let y0 = MAX_SIZE
         let x1 = -MAX_SIZE
         let y1 = -MAX_SIZE
-        if layout != null {
-            layout.runs.forEach(|run| {
-                if run.item == item {
-                    if run.x < x0 { x0 = run.x }
-                    if run.lineY < y0 { y0 = run.lineY }
-                    if run.x + run.width > x1 { x1 = run.x + run.width }
-                    if run.lineY + run.lineHeight > y1 { y1 = run.lineY + run.lineHeight }
+        layout.runs.forEach(|run| {
+            if run.item == item {
+                if run.x < x0 { x0 = run.x }
+                if run.lineY < y0 { y0 = run.lineY }
+                if run.x + run.width > x1 { x1 = run.x + run.width }
+                if run.lineY + run.lineHeight > y1 { y1 = run.lineY + run.lineHeight }
+            }
+        })
+        if item.embed != null {
+            layout.embeds.forEach(|embed| {
+                if embed.node == item.embed {
+                    if embed.x < x0 { x0 = embed.x }
+                    if embed.y < y0 { y0 = embed.y }
+                    if embed.x + embed.w > x1 { x1 = embed.x + embed.w }
+                    if embed.y + embed.h > y1 { y1 = embed.y + embed.h }
                 }
             })
-            if item.embed != null {
-                layout.embeds.forEach(|embed| {
-                    if embed.node == item.embed {
-                        if embed.x < x0 { x0 = embed.x }
-                        if embed.y < y0 { y0 = embed.y }
-                        if embed.x + embed.w > x1 { x1 = embed.x + embed.w }
-                        if embed.y + embed.h > y1 { y1 = embed.y + embed.h }
-                    }
-                })
-            }
         }
         if x1 < x0 {
             return { x: 0, y: 0, w: 0, h: 0 }
@@ -1745,9 +1762,6 @@ let FlowLayoutTraits = {
 
     nearItem: |t, item, x, y, slop| {
         let layout = t.layout
-        if layout == null {
-            return false
-        }
         let found = false
         layout.runs.forEach(|run| {
             if !found and run.item == item and
@@ -1768,6 +1782,18 @@ let FlowLayoutTraits = {
         found
     }
 }
+
+let EmptyFlowLayout = Object.freeze({
+    traits*: Oddball
+    lines: Object.freeze([])
+    runs: Object.freeze([])
+    embeds: Object.freeze([])
+    width: 0
+    height: 0
+    ascent: 0
+    itemOffsets: Object.freeze([])
+    length: 0
+})
 
 let FlowLayout = {
     traits*: FlowLayoutTraits
@@ -1830,7 +1856,7 @@ let Widgets = {
                 ch: 16
                 lineCount: 0
                 font: null
-                lines: null
+                lines: Object.freeze([])
                 advances: null
                 flags: null
                 flagData: NullBuffer
@@ -1880,7 +1906,7 @@ let Widgets = {
             }
         })
         n.on(KeyDownEvent, |e| {
-            let command = (e.modifiers &&& 8) != 0 or (e.modifiers &&& 2) != 0
+            let command = (e.modifiers &&& MOD_SUPER) != 0 or (e.modifiers &&& MOD_CTRL) != 0
             if command and e.key == 'C' {
                 let start = n.data.selectionStart.min(n.data.selectionEnd)
                 let end = n.data.selectionStart.max(n.data.selectionEnd)
@@ -2003,7 +2029,7 @@ let Widgets = {
                 if value.size() > 0 {
                     let i = value.size() - 1
                     while i > 0 and (value[i] &&& 192) == 128 {
-                        i = i - 1
+                        i -= 1
                     }
                     setValue(value.byteSlice(0, i))
                 }
@@ -2488,10 +2514,10 @@ let Paint = {
             let item = list[i]
             if item.run != null {
                 self.textRun(out, item, dx, dy)
-                i = i + 1
+                i += 1
             } else if item.ops != null {
                 self.flattenInto(out, item.ops, dx + item.x, dy + item.y)
-                i = i + 1
+                i += 1
             } else {
                 let op = item
                 let arity = OP_ARITY[op]
@@ -2502,14 +2528,14 @@ let Paint = {
                 while j < arity {
                     let value = list[i + j]
                     if j == xAt {
-                        value = value + dx
+                        value += dx
                     } else if j == yAt {
-                        value = value + dy
+                        value += dy
                     }
                     out.push(value)
-                    j = j + 1
+                    j += 1
                 }
-                i = i + arity
+                i += arity
             }
         }
         out
@@ -2548,11 +2574,11 @@ let Paint = {
                             font.atlasHandleOf(glyph.atlasPage)
                         )
                     }
-                    penX = penX + glyph.advance
+                    penX += glyph.advance
                 } else {
-                    penX = penX + font.fallbackAdvance
+                    penX += font.fallbackAdvance
                 }
-                i = i + 1
+                i += 1
             }
             return
         }
@@ -2587,13 +2613,13 @@ let Paint = {
                             font.atlasHandleOf(glyph.atlasPage)
                         )
                     }
-                    penX = penX + glyph.advance
+                    penX += glyph.advance
                 } else {
-                    penX = penX + font.fallbackAdvance
+                    penX += font.fallbackAdvance
                 }
-                i = i + 1
+                i += 1
             }
-            lineIndex = lineIndex + 1
+            lineIndex += 1
         })
     }
 
@@ -2618,15 +2644,14 @@ let RichTextVisual = {
     traits*: VisualTraits
     paint: |node, list, x, y| {
         let layout = node.data.layout
-        if layout != null {
-            let pad = node.constraints.padding
-            let viewTop = node.data.viewportY0
-            let viewBottom = node.data.viewportY1
-            let start = node.data.selectionStart.min(node.data.selectionEnd)
-            let end = node.data.selectionStart.max(node.data.selectionEnd)
-            if start < end {
-                layout.lines.forEach(|line| {
-                    if viewTop == null or (line.y + line.height >= viewTop and line.y <= viewBottom) {
+        let pad = node.constraints.padding
+        let viewTop = node.data.viewportY0
+        let viewBottom = node.data.viewportY1
+        let start = node.data.selectionStart.min(node.data.selectionEnd)
+        let end = node.data.selectionStart.max(node.data.selectionEnd)
+        if start < end {
+            layout.lines.forEach(|line| {
+                if viewTop == null or (line.y + line.height >= viewTop and line.y <= viewBottom) {
                     line.entries.forEach(|entry| {
                         let itemOffset = node.data.itemOffsets[entry.itemIndex]
                         if entry.kind == :embed {
@@ -2647,14 +2672,14 @@ let RichTextVisual = {
                                 let first = 0
                                 let i = entry.start
                                 while i < from {
-                                    first = first + entry.item.advances[i]
-                                    i = i + 1
+                                    first += entry.item.advances[i]
+                                    i += 1
                                 }
                                 let width = 0
                                 i = from
                                 while i < to {
-                                    width = width + entry.item.advances[i]
-                                    i = i + 1
+                                    width += entry.item.advances[i]
+                                    i += 1
                                 }
                                 Paint.rect(
                                     list,
@@ -2667,40 +2692,39 @@ let RichTextVisual = {
                             }
                         }
                     })
-                    }
-                })
-            }
-            layout.runs.forEach(|run| {
-                if (viewTop == null or (run.lineY + run.lineHeight >= viewTop and run.lineY <= viewBottom)) and
-                    run.item.font != null {
-                    list.push({
-                        run: run.item
-                        start: run.start
-                        end: run.end
-                        color: if run.item.hover and run.item.hoverColor != 0 {
-                            run.item.hoverColor
-                        } else {
-                            run.item.color
-                        }
-                        wobble: run.item.wobble
-                        x: x + pad.l + run.x
-                        y: y + pad.t + run.y
-                    })
                 }
             })
-            if node.data.selectionStart == node.data.selectionEnd and
-                node.data.showCaret and node.space.keyboard.focusOwner == node {
-                let caret = FlowLayout.caretRect(node.data, node.data.selectionEnd)
-                if caret.h > 0 {
-                    Paint.rect(
-                        list,
-                        x + pad.l + caret.x,
-                        y + pad.t + caret.y,
-                        1.5,
-                        caret.h,
-                        node.data.caretColor
-                    )
-                }
+        }
+        layout.runs.forEach(|run| {
+            if (viewTop == null or (run.lineY + run.lineHeight >= viewTop and run.lineY <= viewBottom)) and
+                run.item.font != null {
+                list.push({
+                    run: run.item
+                    start: run.start
+                    end: run.end
+                    color: if run.item.hover and run.item.hoverColor != 0 {
+                        run.item.hoverColor
+                    } else {
+                        run.item.color
+                    }
+                    wobble: run.item.wobble
+                    x: x + pad.l + run.x
+                    y: y + pad.t + run.y
+                })
+            }
+        })
+        if node.data.selectionStart == node.data.selectionEnd and
+            node.data.showCaret and node.space.keyboard.focusOwner == node {
+            let caret = FlowLayout.caretRect(node.data, node.data.selectionEnd)
+            if caret.h > 0 {
+                Paint.rect(
+                    list,
+                    x + pad.l + caret.x,
+                    y + pad.t + caret.y,
+                    1.5,
+                    caret.h,
+                    node.data.caretColor
+                )
             }
         }
         node
@@ -2721,8 +2745,8 @@ let RichText = {
             items: items
             wrap: wrapping
             atoms: null
-            layout: null
-            layoutWidth: 0
+            layout: EmptyFlowLayout
+            layoutWidth: -1
             itemOffsets: []
             length: 0
             selectionStart: 0
@@ -2740,7 +2764,7 @@ let RichText = {
         }
         n.updateViewport = |scrollY, viewportH| {
             let current = n.data.layout
-            if current != null and current.lines.length < 200 {
+            if current.lines.length < 200 {
                 if n.data.viewportY0 != null {
                     n.data.viewportY0 = null
                     n.data.viewportY1 = null
@@ -2751,14 +2775,14 @@ let RichText = {
                 }
                 return n
             }
-            let lineHeight = if n.data.layout != null and n.data.layout.lines.length > 0 {
-                n.data.layout.lines[0].height
+            let lineHeight = if current.lines.length > 0 {
+                current.lines[0].height
             } else {
                 32
             }
-            let chunk = (1).max(lineHeight * 4)
+            let chunk = 1.max(lineHeight * 4)
             let anchor = (scrollY / chunk).floor() * chunk
-            let y0 = (0).max(anchor - chunk)
+            let y0 = 0.max(anchor - chunk)
             let y1 = anchor + viewportH + chunk
             let changed = n.data.viewportY0 != y0 or n.data.viewportY1 != y1
             if changed {
@@ -2766,16 +2790,13 @@ let RichText = {
                 n.data.viewportY1 = y1
             }
             let embedsChanged = false
-            let layout = n.data.layout
-            if layout != null {
-                layout.embeds.forEach(|embed| {
-                    let visible = embed.y + embed.h >= y0 and embed.y <= y1
-                    if embed.node.visible != visible {
-                        embed.node.visible = visible
-                        embedsChanged = true
-                    }
-                })
-            }
+            current.embeds.forEach(|embed| {
+                let visible = embed.y + embed.h >= y0 and embed.y <= y1
+                if embed.node.visible != visible {
+                    embed.node.visible = visible
+                    embedsChanged = true
+                }
+            })
             if changed or embedsChanged {
                 n.ensureSpatial()
                 n.invalidate()
@@ -2804,8 +2825,7 @@ let RichText = {
             let index = selectionIndex(e)
             let items = n.data.items
             let item = null
-            let i = 0
-            while i < items.length {
+            for i in 0..items.length {
                 let itemStart = n.data.itemOffsets[i]
                 let itemEnd = itemStart + (if items[i].kind == :text { items[i].text.size() } else { 1 })
                 if (index >= itemStart and index < itemEnd) or
@@ -2813,7 +2833,6 @@ let RichText = {
                     item = items[i]
                     break
                 }
-                i = i + 1
             }
             if (item == null or (item != n.data.hoverItem and !item.interactive)) and
                 n.data.hoverItem != null and n.data.hoverSlop > 0 {
@@ -2874,7 +2893,7 @@ let RichText = {
             e.consume()
         })
         n.on(KeyDownEvent, |e| {
-            let command = (e.modifiers &&& 8) != 0 or (e.modifiers &&& 2) != 0
+            let command = (e.modifiers &&& MOD_SUPER) != 0 or (e.modifiers &&& MOD_CTRL) != 0
             if command and e.key == 'C' {
                 let start = n.data.selectionStart.min(n.data.selectionEnd)
                 let end = n.data.selectionStart.max(n.data.selectionEnd)
@@ -2917,7 +2936,7 @@ let ScrollLayoutTraits = {
         let availableW = if wSpec.mode == :unbounded {
             MAX_SIZE
         } else {
-            (1).max(wSpec.size - pad.width)
+            1.max(wSpec.size - pad.width)
         }
         let contentSpec = if n.data.content.constraints.width.kind == :exact {
             Spec.exact(n.data.content.constraints.width.value)
@@ -2936,7 +2955,7 @@ let ScrollLayoutTraits = {
         let viewportH = if hSpec.mode == :unbounded {
             cm.h
         } else {
-            (1).max(hSpec.size - pad.height)
+            1.max(hSpec.size - pad.height)
         }
         n.data.contentW = cm.w
         n.data.contentH = cm.h
@@ -2959,8 +2978,8 @@ let ScrollLayoutTraits = {
         n.w = w
         n.h = h
         let pad = n.constraints.padding
-        let viewportW = (1).max(w - pad.width)
-        let viewportH = (1).max(h - pad.height)
+        let viewportW = 1.max(w - pad.width)
+        let viewportH = 1.max(h - pad.height)
         let contentW = if n.data.horizontal {
             n.data.contentW.max(viewportW)
         } else {
@@ -2971,16 +2990,16 @@ let ScrollLayoutTraits = {
         n.data.contentH = contentH
         n.data.viewportW = viewportW
         n.data.viewportH = viewportH
-        let maxX = (0).max(contentW - viewportW)
-        let maxY = (0).max(contentH - viewportH)
+        let maxX = 0.max(contentW - viewportW)
+        let maxY = 0.max(contentH - viewportH)
         if n.data.scrollX > maxX { n.data.scrollX = maxX }
         if n.data.scrollY > maxY { n.data.scrollY = maxY }
         if n.data.targetX != null {
-            n.data.scrollX = maxX.min((0).max(n.data.targetX))
+            n.data.scrollX = maxX.min(0.max(n.data.targetX))
             n.data.targetX = null
         }
         if n.data.targetY != null {
-            n.data.scrollY = maxY.min((0).max(n.data.targetY))
+            n.data.scrollY = maxY.min(0.max(n.data.targetY))
             n.data.targetY = null
         }
         n.data.content.arrange(
@@ -3010,7 +3029,7 @@ let ScrollVisual = {
         let bar = 8
         if data.contentH > data.viewportH {
             let maxScroll = data.contentH - data.viewportH
-            let thumbHeight = (24).max((data.viewportH * data.viewportH / data.contentH).floor())
+            let thumbHeight = 24.max((data.viewportH * data.viewportH / data.contentH).floor())
             let travel = data.viewportH - thumbHeight
             let offset = if maxScroll > 0 {
                 (data.scrollY * travel / maxScroll).floor()
@@ -3023,7 +3042,7 @@ let ScrollVisual = {
         }
         if data.contentW > data.viewportW {
             let maxScroll = data.contentW - data.viewportW
-            let thumbWidth = (24).max((data.viewportW * data.viewportW / data.contentW).floor())
+            let thumbWidth = 24.max((data.viewportW * data.viewportW / data.contentW).floor())
             let travel = data.viewportW - thumbWidth
             let offset = if maxScroll > 0 {
                 (data.scrollX * travel / maxScroll).floor()
@@ -3040,10 +3059,10 @@ let ScrollVisual = {
 
 let scrollNode = |view, dx, dy| {
     let data = view.data
-    let maxX = (0).max(data.contentW - data.viewportW)
-    let maxY = (0).max(data.contentH - data.viewportH)
-    let nextX = maxX.min((0).max(data.scrollX + dx))
-    let nextY = maxY.min((0).max(data.scrollY + dy))
+    let maxX = 0.max(data.contentW - data.viewportW)
+    let maxY = 0.max(data.contentH - data.viewportH)
+    let nextX = maxX.min(0.max(data.scrollX + dx))
+    let nextY = maxY.min(0.max(data.scrollY + dy))
     if nextX != data.scrollX or nextY != data.scrollY {
         data.scrollX = nextX
         data.scrollY = nextY
@@ -3134,6 +3153,14 @@ let Windows = {
     OP_ARITY,
     OP_X,
     OP_Y,
+    SEG_ROOT,
+    SEG_BOUNDARY,
+    SEG_LAYER_START,
+    SEG_LAYER_END,
+    MOD_SHIFT,
+    MOD_CTRL,
+    MOD_ALT,
+    MOD_SUPER,
     rgb,
     NoEffects,
     NoShadow,

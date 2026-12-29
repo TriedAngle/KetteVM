@@ -409,6 +409,7 @@ dependencies = [
  "kette_compiler",
  "mark_sweep",
  "vm_core",
+ "vm_std",
 ]
 
 [[package]]

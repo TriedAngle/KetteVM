@@ -79,19 +79,11 @@ impl FfiState {
         thread.handle_scope(|thread_vm, heap, _, scope| {
             ffi.install(heap, &scope);
 
-            let object_prototype = heap
-                .known()
-                .object_prototype
-                .get_handle(heap, &scope)
-                .erase();
+            let hole = heap.known().the_hole.get_handle(heap, &scope).erase();
             let make_object = |heap: &mut Heap| {
                 let map = heap.alloc_handle(
                     &scope,
-                    MapInit::object(
-                        MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                        &[],
-                        object_prototype,
-                    ),
+                    MapInit::object(MapKind::OBJECT.union(MapKind::EXTENDABLE), &[], hole),
                 );
                 heap.alloc_handle(&scope, ObjectInit::new(map))
             };
@@ -195,8 +187,7 @@ impl FfiState {
                 SlotFlags::DATA,
             );
 
-            let primitives = KetteTools::primitives(heap, thread_vm.interner(), &scope)
-                .expect("KetteTools primitives are installed before the FFI bindings");
+            let primitives = KetteTools::primitives(heap, &scope);
             Object::install_data(
                 thread_vm,
                 heap,
@@ -872,14 +863,14 @@ fn ffi_enum<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<V
         };
 
         // `type` lives on a per-enum prototype so a variant may be named `type`.
-        let object_prototype = scope.handle(heap.known().object_prototype.get(heap));
+        let proto = state
+            .runtime(vm, heap)
+            .realm()
+            .map(|r| r.object_prototype.get_handle(heap, &scope).erase())
+            .unwrap_or_else(|| heap.known().the_hole.get_handle(heap, &scope).erase());
         let wrapper_map = heap.alloc_handle(
             &scope,
-            MapInit::object(
-                MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                &[],
-                scope.handle(object_prototype.get(heap).erase()),
-            ),
+            MapInit::object(MapKind::OBJECT.union(MapKind::EXTENDABLE), &[], proto),
         );
         let wrapper = heap.alloc_handle(&scope, ObjectInit::new(wrapper_map));
         let type_name = {

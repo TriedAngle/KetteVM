@@ -29,13 +29,13 @@ let parseIpv4 = |host| {
                     signal IoError.of(:invalidAddress, "invalid IPv4 address: " + host, host)
                 }
                 parts[part] = value
-                part = part + 1
+                part += 1
                 value = 0
                 digits = 0
             }
             48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 => {
                 value = value * 10 + (host[index] - 48)
-                digits = digits + 1
+                digits += 1
                 if value > 255 {
                     signal IoError.of(:invalidAddress, "invalid IPv4 address: " + host, host)
                 }
@@ -44,7 +44,7 @@ let parseIpv4 = |host| {
                 signal IoError.of(:invalidAddress, "invalid IPv4 address: " + host, host)
             }
         }
-        index = index + 1
+        index += 1
     }
     if digits == 0 or part != 3 {
         signal IoError.of(:invalidAddress, "invalid IPv4 address: " + host, host)
@@ -62,7 +62,7 @@ let makeAddress = |host, port| {
     let index = 0
     while index < 16 {
         address[index] = 0
-        index = index + 1
+        index += 1
     }
     if KetteTools.primitives.os.name == "macos" {
         address[0] = 16
@@ -128,7 +128,7 @@ let TcpStreamTraits = {
             }
             let count = raw.read(self.readFd, buffer.data.add(buffer.length), max)
             if count >= 0 {
-                buffer.length = buffer.length + count
+                buffer.length += count
                 return count
             }
             let code = errno()

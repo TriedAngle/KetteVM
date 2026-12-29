@@ -5,10 +5,9 @@
 #[cfg(feature = "jit")]
 use crate::JitState;
 use crate::{
-    AccessorInfo, Args, BindingMode, CallInfo, CallableInfoInit, CallableInfoObject, ContextObject,
-    Convert, Dynamic, EdgeVisitable, FixedArray, FixedArrayInit, FunctionKind, Handle, HandleScope,
-    Heap, HeapRef, HostCtx, INFO_GLOBAL, LanguageMode, LookupMode, MapInit, MapKind, Object,
-    ObjectInit, PropertyDescriptor, PropertyLocation, Result, Runtime, RuntimeId,
+    Args, BindingMode, CallInfo, CallableInfoObject, ContextObject, Convert, Dynamic,
+    EdgeVisitable, FixedArray, Handle, HandleScope, Heap, HeapRef, HostCtx, INFO_GLOBAL,
+    LookupMode, Object, PropertyDescriptor, PropertyLocation, Result, Runtime, RuntimeId,
     ScriptContextTable, SetupError, SlotFlags, Smi, ThreadObject, VM, Value, Visitor, VmError,
     bail, lookup::Hit, lookup::Lookup, tools::KetteTools,
 };
@@ -63,136 +62,19 @@ impl EdgeVisitable for VmCore {
     fn visit_edges(&self, _visitor: &mut dyn Visitor) {}
 }
 
-fn function_prototype_call<'h>(
-    ctx: HostCtx<'h>,
-    _call: CallInfo<'_>,
-    _args: Args,
-) -> Result<Value<'h>> {
-    Ok(ctx.vm.known().undefined.get(ctx.heap).erase())
-}
-
-fn throw_type_error<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, _args: Args) -> Result<Value<'h>> {
-    let HostCtx { heap, state, .. } = ctx;
-    bail!(heap, state, VmError::InvalidOperandType)
-}
-
 impl Runtime for VmCore {
     const ID: RuntimeId = RuntimeId(0);
 
     fn setup(vm: &mut VM, _state: &mut Self) -> Result<(), SetupError> {
-        let call_index = vm.register_native(function_prototype_call);
-        let throw_index = vm.register_native(throw_type_error);
         let getter = vm.register_native(array_length_get);
         let setter = vm.register_native(array_length_set);
         debug_assert_eq!(setter.0, getter.0 + 1);
         let mut thread = vm.attach();
-        thread.handle_scope(|vm, heap, _, scope| {
-            // the canonical empty function object: callable, non-constructable,
-            // [[Prototype]] = %Object.prototype%
-            let object_prototype = heap
-                .known()
-                .object_prototype
-                .get_handle(heap, &scope)
-                .erase();
-            let empty_context = heap.known().empty_context.get_handle(heap, &scope).erase();
-            let empty = heap.known().strings.empty.get_handle(heap, &scope);
-            let empty_str = vm.interner().intern_str(heap, &scope, "");
-            let info = heap.alloc_handle(
-                &scope,
-                CallableInfoInit::Native {
-                    index: call_index,
-                    mode: LanguageMode::Strict,
-                },
-            );
-            info.get(heap).set_metadata_full(
-                heap,
-                Some(empty_str.get(heap)),
-                0,
-                0,
-                FunctionKind::Normal,
-            );
-            let map = heap.alloc_handle(
-                &scope,
-                MapInit::object(
-                    MapKind::OBJECT
-                        .union(MapKind::CALLABLE)
-                        .union(MapKind::EXTENDABLE),
-                    &[],
-                    object_prototype,
-                )
-                .with_internal_slots(2),
-            );
-            let slots = heap.alloc_handle(
-                &scope,
-                FixedArrayInit::new(
-                    scope.stage(&[info.get(heap).erase(), empty_context.get(heap)]),
-                ),
-            );
-            let function_prototype =
-                heap.alloc_handle(&scope, ObjectInit::new(map).with_slots(slots));
-            vm.known()
-                .function_prototype
-                .init_value(function_prototype.get(heap));
-            for map in [
-                vm.known().function_map.get(heap),
-                vm.known().non_constructor_function_map.get(heap),
-                vm.known().class_constructor_map.get(heap),
-            ] {
-                map.prototype
-                    .set(heap, map, function_prototype.get(heap).erase());
-            }
-            let length_key = heap.known().strings.length.get_handle(heap, &scope);
-            let name_key = heap.known().strings.name.get_handle(heap, &scope);
-            for (key, value) in [
-                (length_key, scope.handle(Smi::new(0).into_value())),
-                (name_key, empty.erase()),
-            ] {
-                Object::define_own_property_ordinary(
-                    heap,
-                    &scope,
-                    function_prototype,
-                    key,
-                    PropertyDescriptor::from_flags(value, SlotFlags::CONFIGURABLE),
-                );
-            }
-
-            let fn_map = vm
-                .known()
-                .non_constructor_function_map
-                .get_handle(heap, &scope);
-            let throw_type_error =
-                Object::native_function(vm, heap, &scope, throw_index, 0, None, fn_map);
-            for (key, value) in [
-                (length_key, scope.handle(Smi::new(0).into_value())),
-                (name_key, empty.erase()),
-            ] {
-                Object::define_own_property_ordinary(
-                    heap,
-                    &scope,
-                    throw_type_error,
-                    key,
-                    PropertyDescriptor::from_flags(value, SlotFlags::VALUE),
-                );
-            }
-            if let Some(info) = throw_type_error.get(heap).callable_info(heap) {
-                info.set_name(heap, Some(empty_str.get(heap)));
-            }
-            Object::prevent_extensions_ordinary(heap, &scope, throw_type_error);
-            vm.known()
-                .throw_type_error
-                .init_value(throw_type_error.get(heap));
-
-            let map = heap.known().js_array_map.get_handle(heap, &scope);
-            let name = heap.known().strings.length.get_handle(heap, &scope);
-            if let Some(info) = map
+        thread.handle_scope(|_, heap, _, _| {
+            heap.known()
+                .array_length_accessor
                 .get(heap)
-                .descriptors()
-                .iter()
-                .find(|d| d.name(heap) == name.get(heap))
-                .and_then(|d| d.value.get(heap).cast::<AccessorInfo>(heap))
-            {
-                info.set_natives(heap, Some(getter), Some(setter));
-            }
+                .set_natives(heap, Some(getter), Some(setter));
         });
         drop(thread);
         KetteTools::install(vm)?;
@@ -253,15 +135,6 @@ impl VmCore {
         }
     }
 
-    pub fn can_declare_global_var(
-        heap: &Heap,
-        scope: &HandleScope<'_>,
-        name: Handle<'_, Dynamic>,
-    ) -> bool {
-        let global = heap.known().global_object.get_handle(heap, scope).erase();
-        Self::can_declare_global_var_in(heap, scope, global, name)
-    }
-
     pub fn can_declare_global_var_in(
         heap: &Heap,
         scope: &HandleScope<'_>,
@@ -275,15 +148,6 @@ impl VmCore {
             .get(heap)
             .as_heap_object()
             .is_some_and(|object| object.map(heap).kind().is_extendable())
-    }
-
-    pub fn can_declare_global_function(
-        heap: &Heap,
-        scope: &HandleScope<'_>,
-        name: Handle<'_, Dynamic>,
-    ) -> bool {
-        let global = heap.known().global_object.get_handle(heap, scope).erase();
-        Self::can_declare_global_function_in(heap, scope, global, name)
     }
 
     pub fn can_declare_global_function_in(
@@ -300,16 +164,6 @@ impl VmCore {
         };
         flags.is_configurable()
             || (!flags.is_accessor() && flags.is_writable() && flags.is_enumerable())
-    }
-
-    pub fn create_global_var_binding(
-        heap: &mut Heap,
-        scope: &HandleScope<'_>,
-        name: Handle<'_, Dynamic>,
-        deletable: bool,
-    ) -> bool {
-        let global = heap.known().global_object.get_handle(heap, scope).erase();
-        Self::create_global_var_binding_in(heap, scope, global, name, deletable)
     }
 
     pub fn create_global_var_binding_in(
@@ -342,17 +196,6 @@ impl VmCore {
                 configurable: deletable,
             },
         )
-    }
-
-    pub fn create_global_function_binding(
-        heap: &mut Heap,
-        scope: &HandleScope<'_>,
-        name: Handle<'_, Dynamic>,
-        value: Handle<'_, Dynamic>,
-        deletable: bool,
-    ) -> bool {
-        let global = heap.known().global_object.get_handle(heap, scope).erase();
-        Self::create_global_function_binding_in(heap, scope, global, name, value, deletable)
     }
 
     pub fn create_global_function_binding_in(
@@ -427,15 +270,10 @@ impl VmCore {
                     })
                     .collect()
             };
-            let global = match realm {
-                Some(realm) => realm.global_object.get_handle(heap, &scope),
-                None => heap.known().global_object.get_handle(heap, &scope),
-            };
+            let realm = realm.expect("declare_globals requires an active realm");
+            let global = realm.global_object.get_handle(heap, &scope);
             let global_value = global.erase();
-            let table = match realm {
-                Some(realm) => realm.script_context_table.get_handle(heap, &scope),
-                None => heap.known().script_context_table.get_handle(heap, &scope),
-            };
+            let table = realm.script_context_table.get_handle(heap, &scope);
             let repl_entry = context.get(heap).scope_info.get(heap).is_repl_context();
 
             for (name, mode) in &lexical {
@@ -482,20 +320,11 @@ impl VmCore {
 
             if !lexical.is_empty() {
                 let table = ScriptContextTable::add(heap, &scope, table, context);
-                match realm {
-                    Some(realm) => realm.script_context_table.init_value(table.get(heap)),
-                    None => vm.known().script_context_table.init_value(table.get(heap)),
-                }
+                realm.script_context_table.init_value(table.get(heap));
             }
 
             for (name, info) in func_names.iter().zip(func_infos.iter()) {
-                let value = match realm {
-                    Some(realm) => {
-                        let map = realm.callable_map.get_handle(heap, &scope);
-                        Object::create_closure_with_map(heap, &scope, *info, context, map)
-                    }
-                    None => Object::create_closure(heap, &scope, *info, context),
-                };
+                let value = Object::create_closure(heap, &scope, realm, *info, context);
                 let value = scope.handle(value.erase());
                 if !Self::create_global_function_binding_in(
                     heap,

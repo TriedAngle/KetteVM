@@ -63,18 +63,16 @@ let build = |font| {
         let text = buffer.name + marker + "  Ln " + buffer.line + ", Col " + buffer.column +
             "   Cmd/Ctrl+O open   Cmd/Ctrl+S save   Cmd/Ctrl+K keys   Cmd/Ctrl+B buffer"
         if state.message != "" {
-            text = text + "   " + state.message
+            text += "   " + state.message
         }
         state.status.setText(text)
     }
 
     let embedNode = |embed| {
-        let i = 0
-        while i < state.embedViews.length {
-            if state.embedViews[i].id == embed.id {
-                return state.embedViews[i].node
+        for entry in state.embedViews {
+            if entry.id == embed.id {
+                return entry.node
             }
-            i = i + 1
         }
         let node = ui.Widgets.Box(20, 20, ui.rgb(210, 60, 60))
         node.name = "embed-red-circle"
@@ -400,8 +398,8 @@ let build = |font| {
     state.rich.on(ui.KeyDownEvent, |e| {
         syncSelection()
         let buffer = state.set.currentBuffer
-        let command = (e.modifiers &&& 8) != 0 or (e.modifiers &&& 2) != 0
-        let shift = (e.modifiers &&& 1) != 0
+        let command = (e.modifiers &&& ui.MOD_SUPER) != 0 or (e.modifiers &&& ui.MOD_CTRL) != 0
+        let shift = (e.modifiers &&& ui.MOD_SHIFT) != 0
         let action = state.keymap.lookup(e.key, e.modifiers)
         if action == :saveAs {
             saveAs()
@@ -501,7 +499,7 @@ let build = |font| {
     let addCircle = ui.Widgets.Button(font, "Add red circle", 150, 28, || {
         let buffer = state.set.currentBuffer
         buffer.insertEmbed({ id: state.nextEmbed, kind: :redCircle })
-        state.nextEmbed = state.nextEmbed + 1
+        state.nextEmbed += 1
         render()
         state.rich.space.keyboard.focus(state.rich)
     })

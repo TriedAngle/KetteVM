@@ -285,10 +285,7 @@ fn global_load_slow<'a>(
 pub fn op_load_global(frame: Frame) {
     let heap = frame.ctx().heap();
     let fb = frame.unsigned::<1>();
-    let global = match frame.ctx().realm() {
-        Some(realm) => realm.global_object.get(heap),
-        None => roots.global_object.get(heap),
-    };
+    let global = frame.ctx().realm().expect("active realm").global_object.get(heap);
     let feedback = frame.regs().frame_header().feedback(heap);
     if let Some(vector) = feedback
         && let Some(v) = InlineCache::probe_own_field(heap, Site { vector, slot: fb }, global)
@@ -319,10 +316,7 @@ pub fn op_load_global(frame: Frame) {
 pub fn op_load_global_no_throw(frame: Frame) {
     let heap = frame.ctx().heap();
     let fb = frame.unsigned::<1>();
-    let global = match frame.ctx().realm() {
-        Some(realm) => realm.global_object.get(heap),
-        None => roots.global_object.get(heap),
-    };
+    let global = frame.ctx().realm().expect("active realm").global_object.get(heap);
     let feedback = frame.regs().frame_header().feedback(heap);
     if let Some(vector) = feedback
         && let Some(v) = InlineCache::probe_own_field(heap, Site { vector, slot: fb }, global)
@@ -803,11 +797,13 @@ pub fn op_store_global(frame: Frame) {
     let heap = frame.ctx().heap();
     let fb = frame.unsigned::<1>();
     let value = frame.acc();
-    let global = match frame.ctx().realm() {
-        Some(realm) => realm.global_object.get(heap),
-        None => roots.global_object.get(heap),
-    }
-    .erase();
+    let global = frame
+        .ctx()
+        .realm()
+        .expect("active realm")
+        .global_object
+        .get(heap)
+        .erase();
     if let Some(vector) = frame.regs().frame_header().feedback(heap) {
         if InlineCache::probe_store_fast(heap, &roots, Site { vector, slot: fb }, global, value) {
             frame.set_acc(value);
@@ -1491,6 +1487,7 @@ pub fn op_instance_of(frame: Frame) {
 pub fn op_array_slice(frame: Frame) {
     let from = frame.unsigned::<1>() as usize;
     let pc = frame.pc();
+    let realm = frame.ctx().realm().expect("active realm");
     let state = frame.ctx().state();
     let result = state.handle_scope(|scope| {
         let heap = frame.ctx().heap_mut();
@@ -1515,9 +1512,9 @@ pub fn op_array_slice(frame: Frame) {
                 values.push(scope.handle(value));
             }
             let values = scope.stage_handles(&values);
-            return Array::from_values(heap, &scope, values).erase();
+            return Array::from_values_in_realm(heap, &scope, Some(realm), values).erase();
         }
-        let map = roots.js_array_map.get_handle(heap, &scope);
+        let map = realm.array_map.get_handle(heap, &scope);
         let elements = heap.alloc_handle(&scope, HoleArrayInit { len: count });
         let result = heap.alloc_handle(&scope, ObjectInit::new(map).with_elements(elements, 0));
         Object::set_array_length(heap, &scope, &result, count);
@@ -1827,33 +1824,17 @@ pub fn op_create_closure(frame: Frame) {
             bail!(heap, state, VmError::InvalidOperandType);
         };
         let context = scope.handle(state.stack().frame_header(base).context(heap));
-        let map = match realm {
-            Some(realm) => realm.callable_map.get_handle(heap, scope),
-            None => {
-                let kind = info.get(heap).function_kind();
-                let known = heap.known();
-                if kind.is_class_constructor() {
-                    known.class_constructor_map.get_handle(heap, scope)
-                } else if kind.is_constructible() {
-                    known.function_map.get_handle(heap, scope)
-                } else {
-                    known.non_constructor_function_map.get_handle(heap, scope)
-                }
-            }
-        };
-        Ok(Object::create_closure_with_map(heap, scope, info, context, map).erase())
+        let realm = realm.expect("CreateClosure requires an active realm");
+        Ok(Object::create_closure(heap, scope, realm, info, context).erase())
     });
     reenter!(pc, v)
 }
 
 #[handler(CreateEmptyArrayLiteral)]
 pub fn op_create_empty_array_literal(frame: Frame) {
-    let realm = frame.ctx().realm();
+    let realm = frame.ctx().realm().expect("active realm");
     let heap = frame.ctx().heap();
-    let map = match realm {
-        Some(realm) => realm.array_map.get(heap),
-        None => roots.js_array_map.get(heap),
-    };
+    let map = realm.array_map.get(heap);
     if let Some(v) = heap.try_alloc(ObjectInit::new(map)) {
         frame.set_acc(v.erase());
         next!()
@@ -1862,10 +1843,7 @@ pub fn op_create_empty_array_literal(frame: Frame) {
     let state = frame.ctx().state();
     let v = state.handle_scope(|scope| {
         let heap = frame.ctx().heap_mut();
-        let map = match realm {
-            Some(realm) => realm.array_map.get_handle(heap, &scope),
-            None => roots.js_array_map.get_handle(heap, &scope),
-        };
+        let map = realm.array_map.get_handle(heap, &scope);
         heap.alloc(ObjectInit::new(map)).erase()
     });
     frame.set_acc(v);
@@ -1875,12 +1853,9 @@ pub fn op_create_empty_array_literal(frame: Frame) {
 #[handler(CreateSizedArrayLiteral)]
 pub fn op_create_sized_array_literal(frame: Frame) {
     let capacity = frame.unsigned::<0>();
-    let realm = frame.ctx().realm();
+    let realm = frame.ctx().realm().expect("active realm");
     let heap = frame.ctx().heap();
-    let map = match realm {
-        Some(realm) => realm.array_map.get(heap),
-        None => roots.js_array_map.get(heap),
-    };
+    let map = realm.array_map.get(heap);
     let fast = if capacity == 0 {
         heap.try_alloc(ObjectInit::new(map))
     } else {
@@ -1896,10 +1871,7 @@ pub fn op_create_sized_array_literal(frame: Frame) {
     let state = frame.ctx().state();
     let val = state.handle_scope(|scope| {
         let heap = frame.ctx().heap_mut();
-        let map = match realm {
-            Some(realm) => realm.array_map.get_handle(heap, &scope),
-            None => roots.js_array_map.get_handle(heap, &scope),
-        };
+        let map = realm.array_map.get_handle(heap, &scope);
         let elements = heap.alloc_handle(&scope, HoleArrayInit { len: capacity });
         heap.alloc(ObjectInit::new(map).with_elements(elements, 0))
             .erase()
@@ -1912,6 +1884,7 @@ pub fn op_create_sized_array_literal(frame: Frame) {
 pub fn op_create_rest_parameter(frame: Frame) {
     let first = frame.unsigned::<0>() as usize;
     let base = frame.ctx().frame_base();
+    let realm = frame.ctx().realm();
     let state = frame.ctx().state();
     let pc = frame.pc();
     let val = state.handle_scope(|scope| {
@@ -1923,7 +1896,7 @@ pub fn op_create_rest_parameter(frame: Frame) {
             values.push(scope.handle(state.stack().reg(heap, base, (first + i + 1) as i32)));
         }
         let values = scope.stage_handles(&values);
-        Array::from_values(heap, &scope, values).erase()
+        Array::from_values_in_realm(heap, &scope, realm, values).erase()
     });
     frame.set_acc(val);
     reenter!(pc)
@@ -1931,12 +1904,9 @@ pub fn op_create_rest_parameter(frame: Frame) {
 
 #[handler(CreateEmptyObjectLiteral)]
 pub fn op_create_empty_object_literal(frame: Frame) {
-    let realm = frame.ctx().realm();
+    let realm = frame.ctx().realm().expect("active realm");
     let heap = frame.ctx().heap();
-    let map = match realm {
-        Some(realm) => realm.object_initial_map.get(heap),
-        None => roots.object_initial_map.get(heap),
-    };
+    let map = realm.object_initial_map.get(heap);
     if let Some(v) = heap.try_alloc(ObjectInit::new(map)) {
         frame.set_acc(v.erase());
         next!()
@@ -1945,10 +1915,7 @@ pub fn op_create_empty_object_literal(frame: Frame) {
     let state = frame.ctx().state();
     let val = state.handle_scope(|scope| {
         let heap = frame.ctx().heap_mut();
-        let map = match realm {
-            Some(realm) => realm.object_initial_map.get_handle(heap, &scope),
-            None => roots.object_initial_map.get_handle(heap, &scope),
-        };
+        let map = realm.object_initial_map.get_handle(heap, &scope);
         heap.alloc(ObjectInit::new(map)).erase()
     });
     frame.set_acc(val);
@@ -1973,14 +1940,11 @@ pub fn op_create_object_literal(frame: Frame) {
     // Cold literal site: build the empty object and let the property stores
     // publish the final shape for the next execution.
     let pc = frame.pc();
-    let realm = frame.ctx().realm();
+    let realm = frame.ctx().realm().expect("active realm");
     let state = frame.ctx().state();
     let val = state.handle_scope(|scope| {
         let heap = frame.ctx().heap_mut();
-        let map = match realm {
-            Some(realm) => realm.object_initial_map.get_handle(heap, &scope),
-            None => roots.object_initial_map.get_handle(heap, &scope),
-        };
+        let map = realm.object_initial_map.get_handle(heap, &scope);
         heap.alloc(ObjectInit::new(map)).erase()
     });
     frame.set_acc(val);

@@ -150,6 +150,7 @@ let Token = {
 }
 
 let TokensTraits = {
+    traits*: Clonable
     collection*: Collection
 
     size: { self.end - self.start }

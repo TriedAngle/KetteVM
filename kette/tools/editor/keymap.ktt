@@ -5,16 +5,17 @@ use std.sys.file { File }
 let SHIFT = 1
 let COMMAND = 2
 let ALT = 4
+let SUPER = 8
 
 let normalizeMods = |mods| {
     let normalized = 0
-    if (mods &&& 1) != 0 {
+    if (mods &&& SHIFT) != 0 {
         normalized = normalized ||| SHIFT
     }
-    if (mods &&& 4) != 0 {
+    if (mods &&& ALT) != 0 {
         normalized = normalized ||| ALT
     }
-    if (mods &&& 8) != 0 or (mods &&& 2) != 0 {
+    if (mods &&& SUPER) != 0 or (mods &&& COMMAND) != 0 {
         normalized = normalized ||| COMMAND
     }
     normalized
@@ -216,47 +217,29 @@ let KeyMapTraits = {
     }
 
     bindingFor: |action| {
-        let i = 0
-        while i < self.bindings.length {
-            if self.bindings[i].action == action {
-                return self.bindings[i]
-            }
-            i = i + 1
-        }
-        null
+        self.bindings.findFirstOrElse(|b| { b.action == action }, { null })
     }
 
     conflict: |key, mods, except| {
-        let i = 0
-        while i < self.bindings.length {
-            let binding = self.bindings[i]
-            if binding.action != except and binding.key == key and binding.mods == mods {
-                return binding
-            }
-            i = i + 1
-        }
-        null
+        self.bindings.findFirstOrElse(
+            |b| { b.action != except and b.key == key and b.mods == mods },
+            { null }
+        )
     }
 
     lookup: |key, mods| {
         let normalized = normalizeMods(mods)
-        let i = 0
-        while i < self.bindings.length {
-            let binding = self.bindings[i]
+        for binding in self.bindings {
             if binding.key == key and binding.mods == normalized {
                 return binding.action
             }
-            i = i + 1
         }
         if (normalized &&& SHIFT) != 0 {
             let withoutShift = normalized &&& (COMMAND ||| ALT)
-            i = 0
-            while i < self.bindings.length {
-                let binding = self.bindings[i]
+            for binding in self.bindings {
                 if binding.key == key and binding.mods == withoutShift {
                     return binding.action
                 }
-                i = i + 1
             }
         }
         null

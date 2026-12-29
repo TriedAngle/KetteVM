@@ -294,7 +294,7 @@ while window.isOpen() {
         command,
     })
 
-    frame_count = frame_count + 1
+    frame_count += 1
 }
 
 gpu.dispose()

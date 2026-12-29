@@ -21,7 +21,7 @@ let part2 = |input| {
 
     let remaining = program.fold([0, 0, 0, 0, 0, 0], |remaining, c| {
         let index = colors.indexOf(c)
-        remaining[index] = remaining[index] + 1
+        remaining[index] += 1
         remaining
     })
 
@@ -33,8 +33,8 @@ let part2 = |input| {
         })
 
         let chosen = (state.pos - offset + 6) % 6
-        state.remaining[chosen] = state.remaining[chosen] - 1
-        state.total = state.total + (6 - offset)
+        state.remaining[chosen] -= 1
+        state.total += (6 - offset)
         state.pos = chosen
         state
     })

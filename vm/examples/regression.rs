@@ -154,10 +154,10 @@ fn run_one(harness: &str, path: &Path) -> Result<(), String> {
         .map_err(|e| format!("{e:?}"))?
         .add::<VmCore>()
         .expect("vm core")
-        .with(vm_std::json::install)
-        .expect("json")
         .add::<JSRuntime>()
-        .map_err(|e| format!("{e:?}"))?;
+        .map_err(|e| format!("{e:?}"))?
+        .with(vm_std::json::install)
+        .expect("json");
     if std::env::var_os("KETTEVM_GC_STRESS").is_some() {
         vm.arm_gc_stress();
     }

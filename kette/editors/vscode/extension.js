@@ -641,6 +641,11 @@ async function start(context) {
     });
     client.notify("initialized", {});
     status.text = "Kette image: ready";
+    for (const document of vscode.workspace.textDocuments) {
+      if (document.languageId === "kette") {
+        await syncDocument(document);
+      }
+    }
     await refreshLoadedFiles();
   } catch (error) {
     output.appendLine(`initialize failed: ${error.message}`);
@@ -653,6 +658,9 @@ async function start(context) {
     { language: "kette" },
     {
       async provideDocumentSemanticTokens(document, token) {
+        if (!client) {
+          return undefined;
+        }
         try {
           const result = await client.request("kette/semanticTokens", {
             textDocument: { uri: document.uri.toString() },
@@ -777,6 +785,36 @@ async function start(context) {
   );
 
   context.subscriptions.push(
+    vscode.languages.registerDocumentFormattingEditProvider("kette", {
+      async provideDocumentFormattingEdits(document) {
+        if (!client) {
+          return undefined;
+        }
+        try {
+          const result = await client.request("textDocument/formatting", {
+            textDocument: { uri: document.uri.toString() },
+            options: { tabSize: 4, insertSpaces: true },
+          });
+          if (!Array.isArray(result)) {
+            return undefined;
+          }
+          return result.map((edit) => {
+            const range = new vscode.Range(
+              edit.range.start.line,
+              edit.range.start.character,
+              edit.range.end.line,
+              edit.range.end.character
+            );
+            return new vscode.TextEdit(range, edit.newText);
+          });
+        } catch (error) {
+          return undefined;
+        }
+      },
+    })
+  );
+
+  context.subscriptions.push(
     vscode.commands.registerCommand("kette.evalSelection", async () => {
       const editor = activeEditor();
       if (!editor) return;
@@ -876,12 +914,6 @@ async function start(context) {
       }
     })
   );
-
-  for (const document of vscode.workspace.textDocuments) {
-    if (document.languageId === "kette") {
-      await syncDocument(document);
-    }
-  }
 }
 
 function activate(context) {

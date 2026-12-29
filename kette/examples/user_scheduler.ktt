@@ -9,7 +9,7 @@ let guard = Mutex.new()
 let text = ""
 let append = |part| {
     guard.withLock({
-        text = text + part
+        text += part
     })
 }
 
@@ -18,7 +18,7 @@ let active = 0
 let spawn = |name, target| {
     let thread = Thread.newVirtual(name, target, port)
     thread.start()
-    active = active + 1
+    active += 1
     port.push(thread)
     thread
 }
@@ -42,7 +42,7 @@ let run_scheduler = {
         }
         match thread.mount() {
             :yielded => port.push(thread)
-            :terminated => active = active - 1
+            :terminated => active -= 1
             _ => {}
         }
     }

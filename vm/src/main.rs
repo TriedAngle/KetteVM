@@ -84,12 +84,12 @@ fn main() {
         .expect("failed to create heap")
         .add::<VmCore>()
         .expect("failed to install the VM core")
-        .with(vm_std::install)
-        .expect("failed to install vm std")
         .add::<vm_ffi::FfiState>()
         .expect("failed to install vm ffi")
         .add::<JSRuntime>()
         .expect("failed to install js runtime")
+        .with(vm_std::install)
+        .expect("failed to install vm std")
         .add::<KetteRuntime>()
         .expect("failed to install kette runtime");
 

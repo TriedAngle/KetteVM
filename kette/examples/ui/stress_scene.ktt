@@ -110,7 +110,7 @@ let makeSeparatorBody = |index, font, width| {
     left.constraints.width = ui.Resizer.exact(start)
     left.w = start
     let spanMin = 44
-    let spanMax = (52).max(width - 90)
+    let spanMax = 52.max(width - 90)
     let phase = index * 0.9
     let splitAt = AtomicI64(-1000)
     let vsplitAt = AtomicI64()
@@ -166,20 +166,20 @@ let launchWorker = |state, uiThread, index, win, motion, control| {
     let worker = Thread.newPlatform("ui-stress-" + index, {
         let frame = 0
         while stop.load() == 0 {
-            let maxW = (1).max(boundsW.load())
-            let maxH = (1).max(boundsH.load())
+            let maxW = 1.max(boundsW.load())
+            let maxH = 1.max(boundsH.load())
             let x = 0
             let y = 0
             if motion.kind == "circle" {
-                motion.angle = motion.angle + motion.speed
+                motion.angle += motion.speed
                 if motion.angle >= TURNS {
-                    motion.angle = motion.angle - TURNS
+                    motion.angle -= TURNS
                 }
                 x = motion.cx + motion.angle.cos() * motion.rx - motion.w / 2
                 y = motion.cy + motion.angle.sin() * motion.ry - motion.h / 2
             } else {
-                motion.x = motion.x + motion.vx
-                motion.y = motion.y + motion.vy
+                motion.x += motion.vx
+                motion.y += motion.vy
                 if motion.x < 0 {
                     motion.x = 0
                     motion.vx = -motion.vx
@@ -197,12 +197,12 @@ let launchWorker = |state, uiThread, index, win, motion, control| {
                 x = motion.x
                 y = motion.y
             }
-            x = clamp(x, 0, (0).max(maxW - motion.w))
-            y = clamp(y, 0, (0).max(maxH - motion.h))
+            x = clamp(x, 0, 0.max(maxW - motion.w))
+            y = clamp(y, 0, 0.max(maxH - motion.h))
 
             posX.store((x * 1000).floor())
             posY.store((y * 1000).floor())
-            frame = frame + 1
+            frame += 1
             control.tick(frame)
             dirty.store(1)
             if wakePending.compareExchange(0, 1) == 0 {
@@ -264,8 +264,7 @@ let build = |width, height, font| {
 
     let cellW = width / GRID_COLS
     let cellH = height / GRID_ROWS
-    let index = 0
-    while index < WINDOW_COUNT {
+    for index in 0..WINDOW_COUNT {
         let family = index % 5
         let separator = family == 2 or family == 4
         let wobble = family == 3
@@ -305,8 +304,8 @@ let build = |width, height, font| {
             startX = cx + angle.cos() * radiusX - w / 2
             startY = cy + angle.sin() * radiusY - h / 2
         }
-        startX = clamp(startX, 0, (0).max(width - w))
-        startY = clamp(startY, 0, (0).max(height - h))
+        startX = clamp(startX, 0, 0.max(width - w))
+        startY = clamp(startY, 0, 0.max(height - h))
 
         let win = ui.Widgets.Window("stress " + index, startX, startY, w, h, content)
         win.color = BODY_COLORS[index % BODY_COLORS.length]
@@ -344,7 +343,6 @@ let build = |width, height, font| {
             state.wobbleWindows.push(win)
         }
         launchWorker(state, uiThread, index, win, motion, control)
-        index = index + 1
     }
 
     state.wobbleWindows.forEach(|win| {
@@ -386,7 +384,7 @@ let build = |width, height, font| {
     space.animate(ui.Animation.loop(|| {
         state.wakePending.store(0)
         state.updaters.forEach(|apply| { apply() })
-        circleTick = circleTick + 1
+        circleTick += 1
         let time = circleTick * 0.02
         circles.forEach(|circle| {
             let angle = time * circle.speed + circle.phase

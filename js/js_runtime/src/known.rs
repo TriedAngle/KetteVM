@@ -1,12 +1,13 @@
 //! The well-known roots that only the JS runtime uses.
 //!
 //! The core [`WellKnown`](vm_core::WellKnown) keeps the heap schema every
-//! front end shares (maps, sentinels, the object prototype); everything here
-//! is reachable only from JS builtins, so it lives in the JS runtime's state
-//! and is rooted through its `EdgeVisitable` impl.
+//! front end shares; everything here is reachable only from JS builtins, so it
+//! lives in the JS runtime's state and is rooted through its `EdgeVisitable`
+//! impl.
 
+use crate::symbol::{Symbol, SymbolInit};
 use vm_core::{
-    DenseString, HandleScope, Heap, Map, MapInit, MapKind, Object, ObjectInit, Symbol, SymbolInit,
+    DenseString, FixedArray, Handle, HandleScope, Heap, Map, MapInit, MapKind, Object, ObjectInit,
     define_roots, define_well_known_strings,
 };
 
@@ -21,10 +22,27 @@ define_roots! {
         pub object_to_string: Object,
         /// `%Array.prototype.values%`, the arguments object's `@@iterator`.
         pub array_values: Object,
+        /// Map of `Symbol` primitives (`MapKind::SYMBOL | MapKind::BY_REF`).
+        pub symbol_map: Map,
+        /// `@@toPrimitive`
+        pub to_primitive_symbol: Symbol,
         /// `@@iterator`
         pub iterator_symbol: Symbol,
         /// `@@toStringTag`
         pub to_string_tag_symbol: Symbol,
+        /// Boxed primitive wrapper maps (`slots[0]` = primitive value).
+        pub number_wrapper_map: Map,
+        pub boolean_wrapper_map: Map,
+        pub string_wrapper_map: Map,
+        pub symbol_wrapper_map: Map,
+        /// Per-class JS Error instance maps.
+        pub error_map: Map,
+        pub eval_error_map: Map,
+        pub range_error_map: Map,
+        pub reference_error_map: Map,
+        pub syntax_error_map: Map,
+        pub type_error_map: Map,
+        pub uri_error_map: Map,
         /// `%Date.prototype%`
         pub date_prototype: Object,
         /// Map of Date instances: one value slot holding epoch milliseconds.
@@ -38,6 +56,13 @@ define_roots! {
         /// Hidden for-in enumerator: slots [level, keys, index, visited]
         /// (ES 14.7.5.9 EnumerateObjectProperties; unreachable from JS)
         pub for_in_enumerator_map: Map,
+        /// `%ThrowTypeError%` (ES 10.2.3).
+        pub throw_type_error: Object,
+        /// Bound-function maps (`slots` = `[target, boundThis, boundArgs]`).
+        pub bound_function_map: Map,
+        pub bound_constructor_map: Map,
+        /// `[[GlobalSymbolRegistry]]`: `[key, symbol]` pairs.
+        pub global_symbol_registry: FixedArray,
     } nested {
         pub strings: JsStrings,
     }
@@ -45,30 +70,39 @@ define_roots! {
 
 impl JsKnown {
     /// Create the values that are not interned names (called once, during
-    /// `JSRuntime::setup`; the slots are already reachable through the
-    /// runtime state).
-    pub fn init(&self, heap: &mut Heap, scope: &HandleScope<'_>) {
+    /// `JSRuntime::setup`, after `realm.object_prototype` is initialized).
+    pub fn init(
+        &self,
+        heap: &mut Heap,
+        scope: &HandleScope<'_>,
+        object_prototype: Handle<'_, Object>,
+    ) {
+        self.global_symbol_registry
+            .init_value(heap.known().empty_fixed_array.get(heap));
+        let hole = heap.known().the_hole.get_handle(heap, scope).erase();
+        let symbol_map = heap.alloc_handle(
+            scope,
+            MapInit::for_shared_type::<Symbol>(MapKind::SYMBOL, &[], hole),
+        );
+        self.symbol_map.init_value(symbol_map.get(heap));
         for (slot, description) in [
+            (&self.to_primitive_symbol, "Symbol.toPrimitive"),
             (&self.iterator_symbol, "Symbol.iterator"),
             (&self.to_string_tag_symbol, "Symbol.toStringTag"),
         ] {
             let description = DenseString::from_utf8(heap, scope, description);
             let symbol = heap.alloc(SymbolInit {
+                map: symbol_map,
                 description: Some(description),
             });
             slot.init_value(symbol);
         }
-        let object_prototype = heap
-            .known()
-            .object_prototype
-            .get_handle(heap, scope)
-            .erase();
         let date_prototype_map = heap.alloc_handle(
             scope,
             MapInit::object(
                 MapKind::OBJECT.union(MapKind::EXTENDABLE),
                 &[],
-                object_prototype,
+                object_prototype.erase(),
             ),
         );
         let date_prototype = heap.alloc_handle(scope, ObjectInit::new(date_prototype_map));

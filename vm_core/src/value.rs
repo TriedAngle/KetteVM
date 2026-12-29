@@ -1,4 +1,4 @@
-use crate::{Atom, DenseString, Handle, HandleScope, Header, Heap, Map, Object, Symbol};
+use crate::{Atom, DenseString, Handle, HandleScope, Header, Heap, Map, Object};
 use core::{cell::UnsafeCell, marker::PhantomData, ops::Deref, ptr::NonNull};
 
 pub use heap_api::{PTR_BIT, STRONG_PTR, TAG_MASK, TAG_SMI, WEAK_BIT, WEAK_PTR, Word};
@@ -597,6 +597,12 @@ impl<'h> Value<'h> {
     }
 
     #[inline(always)]
+    pub fn is_symbol(self, heap: &Heap) -> bool {
+        self.as_heap_object()
+            .is_some_and(|obj| obj.map(heap).kind().is_symbol())
+    }
+
+    #[inline(always)]
     pub fn as_name(self) -> Name<'h> {
         Name {
             raw: self.raw,
@@ -690,16 +696,6 @@ impl<'h> From<HeapRef<'h, Atom>> for Name<'h> {
     fn from(a: HeapRef<'h, Atom>) -> Self {
         Self {
             raw: a.raw(),
-            _anchor: PhantomData,
-        }
-    }
-}
-
-impl<'h> From<HeapRef<'h, Symbol>> for Name<'h> {
-    #[inline(always)]
-    fn from(s: HeapRef<'h, Symbol>) -> Self {
-        Self {
-            raw: s.raw(),
             _anchor: PhantomData,
         }
     }

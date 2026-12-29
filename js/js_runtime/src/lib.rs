@@ -7,6 +7,7 @@
 
 pub mod array;
 pub mod boolean;
+pub mod convert;
 pub mod date;
 pub mod error;
 pub mod function;
@@ -17,6 +18,9 @@ pub mod object;
 pub mod proxy;
 pub mod string;
 pub mod symbol;
+
+pub use convert::{JsConvert, WrapperKind};
+pub use symbol::{Symbol, SymbolInit};
 
 /// Generate a module's `register` function from native names.
 ///
@@ -48,9 +52,11 @@ macro_rules! register_natives {
 
 use js_compiler::native::NativeIds;
 use vm_core::{
-    Dynamic, EdgeVisitable, FixedArrayInit, FloatInit, Handle, HandleScope, Heap, Map, MapInit,
-    MapKind, NativeIndex, Object, ObjectInit, PropertyDescriptor, Runtime, RuntimeId, SetupError,
-    SlotFlags, SlotName, Smi, SymbolInit, VM, Visitor,
+    Args, CallInfo, CallableInfoInit, Dynamic, EdgeVisitable, Edit, ElementsKind, ErrorKind,
+    FixedArrayInit, FloatInit, FunctionKind, Handle, HandleScope, Heap, HostCtx, LanguageMode, Map,
+    MapInit, MapKind, NameToIndexHashTableInit, NativeIndex, Object, ObjectInit,
+    PropertyDescriptor, Realm, Runtime, RuntimeId, ScriptContextTableInit, SetupError, SlotFlags,
+    SlotName, Smi, ThreadState, Transition, VM, Value, Visitor, VmError, bail,
 };
 
 mod control_flow;
@@ -61,8 +67,41 @@ pub struct JSRuntime {
     pub indices: BuiltinIndices,
     /// Ids of the native functions the compiler emits in `CallNative`.
     pub ids: NativeIds,
+    /// JS realm roots (global object, prototypes, literal/closure/error maps, primitive traits).
+    pub realm: Realm,
     /// Well-known roots only JS uses.
     pub known: known::JsKnown,
+}
+
+impl JSRuntime {
+    fn install_method(
+        &self,
+        vm: &VM,
+        heap: &mut Heap,
+        scope: &HandleScope<'_>,
+        receiver: Handle<'_, Object>,
+        name: &str,
+        index: NativeIndex,
+        length: u32,
+    ) {
+        let fn_map = self.realm.callable_map.get_handle(heap, scope);
+        Object::install_methods_with_map(
+            vm,
+            heap,
+            scope,
+            receiver,
+            fn_map,
+            &[(name, index, length)],
+        );
+    }
+}
+
+fn function_prototype_call<'h>(
+    ctx: HostCtx<'h>,
+    _call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Value<'h>> {
+    Ok(ctx.vm.known().undefined.get(ctx.heap).erase())
 }
 
 impl Runtime for JSRuntime {
@@ -72,14 +111,225 @@ impl Runtime for JSRuntime {
     fn setup(vm: &mut VM, state: &mut Self) -> Result<(), SetupError> {
         state.ids = control_flow::native_ids(vm);
         state.indices = register_builtin_natives(vm);
+        let fn_proto_call_idx = vm.register_native(function_prototype_call);
+        let throw_type_error_idx = vm.register_native(throw_type_error_native);
         let mut thread = vm.attach();
         thread.handle_scope(|vm, heap, _, scope| {
+            let null = heap.known().null.get_handle(heap, &scope).erase();
+            let object_prototype_map = heap.alloc_handle(
+                &scope,
+                MapInit::object(
+                    MapKind::OBJECT
+                        .union(MapKind::EXTENDABLE)
+                        .union(MapKind::IMMUTABLE_PROTO),
+                    &[],
+                    null,
+                ),
+            );
+            let object_prototype = heap.alloc_handle(&scope, ObjectInit::new(object_prototype_map));
+            let object_initial_map = heap.alloc_handle(
+                &scope,
+                MapInit::object(
+                    MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                    &[],
+                    object_prototype.erase(),
+                ),
+            );
+            let global_object = heap.alloc_handle(&scope, ObjectInit::new(object_initial_map));
+            let kette_tools = heap.known().kette_tools.get_handle(heap, &scope);
+            Object::install_data(
+                vm,
+                heap,
+                &scope,
+                global_object,
+                "KetteTools",
+                kette_tools.erase(),
+                SlotFlags::DATA,
+            );
+
+            // %Function.prototype%: callable, non-constructable, [[Prototype]] = %Object.prototype%
+            let empty_context = heap.known().empty_context.get_handle(heap, &scope).erase();
+            let empty = heap.known().strings.empty.get_handle(heap, &scope);
+            let empty_str = vm.interner().intern_str(heap, &scope, "");
+            let fn_proto_info = heap.alloc_handle(
+                &scope,
+                CallableInfoInit::Native {
+                    index: fn_proto_call_idx,
+                    mode: LanguageMode::Strict,
+                },
+            );
+            fn_proto_info.get(heap).set_metadata_full(
+                heap,
+                Some(empty_str.get(heap)),
+                0,
+                0,
+                FunctionKind::Normal,
+            );
+            let fn_proto_map = heap.alloc_handle(
+                &scope,
+                MapInit::object(
+                    MapKind::OBJECT
+                        .union(MapKind::CALLABLE)
+                        .union(MapKind::EXTENDABLE),
+                    &[],
+                    object_prototype.erase(),
+                )
+                .with_internal_slots(2),
+            );
+            let fn_proto_slots = heap.alloc_handle(
+                &scope,
+                FixedArrayInit::new(scope.stage(&[
+                    fn_proto_info.get(heap).erase(),
+                    empty_context.get(heap),
+                ])),
+            );
+            let function_prototype = heap.alloc_handle(
+                &scope,
+                ObjectInit::new(fn_proto_map).with_slots(fn_proto_slots),
+            );
+            let length_key = heap.known().strings.length.get_handle(heap, &scope);
+            let name_key = heap.known().strings.name.get_handle(heap, &scope);
+            for (key, value) in [
+                (length_key, scope.handle(Smi::new(0).into_value())),
+                (name_key, empty.erase()),
+            ] {
+                Object::define_own_property_ordinary(
+                    heap,
+                    &scope,
+                    function_prototype,
+                    key,
+                    PropertyDescriptor::from_flags(value, SlotFlags::CONFIGURABLE),
+                );
+            }
+
+            let constructor_map = heap.alloc_handle(
+                &scope,
+                MapInit::object(
+                    MapKind::OBJECT
+                        .union(MapKind::CALLABLE)
+                        .union(MapKind::CONSTRUCTOR)
+                        .union(MapKind::EXTENDABLE),
+                    &[],
+                    function_prototype.erase(),
+                )
+                .with_internal_slots(2),
+            );
+            let callable_map = heap.alloc_handle(
+                &scope,
+                MapInit::object(
+                    MapKind::OBJECT
+                        .union(MapKind::CALLABLE)
+                        .union(MapKind::EXTENDABLE),
+                    &[],
+                    function_prototype.erase(),
+                )
+                .with_internal_slots(2),
+            );
+            let class_constructor_map = heap.alloc_handle(
+                &scope,
+                MapInit::object(
+                    MapKind::OBJECT
+                        .union(MapKind::CALLABLE)
+                        .union(MapKind::CONSTRUCTOR)
+                        .union(MapKind::EXTENDABLE)
+                        .union(MapKind::CLASS_CONSTRUCTOR),
+                    &[],
+                    function_prototype.erase(),
+                )
+                .with_internal_slots(3),
+            );
+
+            let array_prototype_map = heap.alloc_handle(
+                &scope,
+                MapInit::object(
+                    MapKind::ARRAY.union(MapKind::EXTENDABLE),
+                    &[],
+                    object_prototype.erase(),
+                ),
+            );
+            let array_prototype = heap.alloc_handle(&scope, ObjectInit::new(array_prototype_map));
+            let array_length_info = heap.known().array_length_accessor.get_handle(heap, &scope);
+            let array_length_descriptor: [(Handle<'_, SlotName>, SlotFlags, Handle<'_, Dynamic>);
+                1] = [(
+                length_key,
+                SlotFlags::ACCESSOR.union(SlotFlags::WRITABLE),
+                array_length_info.erase(),
+            )];
+            let array_map = heap.alloc_handle(
+                &scope,
+                MapInit::object(
+                    MapKind::ARRAY.union(MapKind::EXTENDABLE),
+                    &array_length_descriptor,
+                    array_prototype.erase(),
+                ),
+            );
+            let holey_array_map = Transition::install(
+                heap,
+                &scope,
+                array_map,
+                Edit::Elements(ElementsKind::Holey),
+            )
+            .target;
+            let script_names = heap.alloc_handle(&scope, NameToIndexHashTableInit { capacity: 16 });
+            let script_context_table = heap.alloc_handle(
+                &scope,
+                ScriptContextTableInit {
+                    capacity: 0,
+                    names: script_names,
+                },
+            );
+
+            state.realm.global_object.init_value(global_object.get(heap));
+            state
+                .realm
+                .object_prototype
+                .init_value(object_prototype.get(heap));
+            state
+                .realm
+                .array_prototype
+                .init_value(array_prototype.get(heap));
+            state
+                .realm
+                .callable_traits
+                .init_value(function_prototype.get(heap));
+            state.realm.callable_map.init_value(callable_map.get(heap));
+            state
+                .realm
+                .constructor_map
+                .init_value(constructor_map.get(heap));
+            state
+                .realm
+                .class_constructor_map
+                .init_value(class_constructor_map.get(heap));
+            state
+                .realm
+                .object_initial_map
+                .init_value(object_initial_map.get(heap));
+            state
+                .realm
+                .shared_object_initial_map
+                .init_value(object_initial_map.get(heap));
+            state.realm.array_map.init_value(array_map.get(heap));
+            state.realm.shared_array_map.init_value(array_map.get(heap));
+            state
+                .realm
+                .holey_array_map
+                .init_value(holey_array_map.get(heap));
+            state
+                .realm
+                .script_context_table
+                .init_value(script_context_table.get(heap));
+
             state.known.strings.intern_all(heap, vm.interner(), &scope);
-            state.known.init(heap, &scope);
+            state.known.init(heap, &scope, object_prototype);
+            install_throw_type_error(vm, heap, &scope, state, throw_type_error_idx);
             install_builtins(vm, heap, &scope, state);
-            install_primitive_map_prototypes(heap);
         });
         Ok(())
+    }
+
+    fn realm(&self) -> Option<&Realm> {
+        Some(&self.realm)
     }
 
     fn compile(
@@ -90,44 +340,82 @@ impl Runtime for JSRuntime {
     ) -> Option<Result<bytecode::Program, bytecode::FrontendError>> {
         Some(js_compiler::compile_js(source, mode, &self.ids))
     }
+
+    fn to_primitive_key<'h>(&self, heap: &'h Heap) -> Option<Value<'h>> {
+        Some(self.known.to_primitive_symbol.get(heap).erase())
+    }
+
+    fn bind_this<'h>(
+        &self,
+        vm: &'h VM,
+        heap: &'h mut Heap,
+        state: &'h ThreadState,
+        receiver: Handle<'_, Dynamic>,
+    ) -> vm_core::Result<Value<'h>> {
+        JsConvert::this_value(vm, heap, state, receiver)
+    }
 }
 
 impl Default for JSRuntime {
     fn default() -> Self {
         Self {
             indices: BuiltinIndices::default(),
-            known: known::JsKnown::default(),
             ids: NativeIds::default(),
+            realm: Realm::default(),
+            known: known::JsKnown::default(),
         }
     }
 }
 
 impl EdgeVisitable for JSRuntime {
     fn visit_edges(&self, visitor: &mut dyn Visitor) {
+        self.realm.visit_edges(visitor);
         self.known.visit_edges(visitor);
     }
 }
 
-/// Wire primitive maps' `[[Prototype]]` links to `%Number/Boolean/String.prototype%`.
-fn install_primitive_map_prototypes(heap: &Heap) {
-    let known = heap.known();
-    let number = known.number_prototype.get(heap).erase();
-    let boolean = known.boolean_prototype.get(heap).erase();
-    let string = known.string_prototype.get(heap).erase();
-    for map in [known.smi_map.get(heap), known.float_map.get(heap)] {
-        map.set_prototype(heap, number);
-    }
-    for map in [
-        known.dense_latin1_string_map.get(heap),
-        known.dense_utf16_string_map.get(heap),
-        known.utf8_string_map.get(heap),
-        known.external_latin1_string_map.get(heap),
-        known.external_utf16_string_map.get(heap),
-        known.external_utf8_string_map.get(heap),
+fn throw_type_error_native<'h>(
+    ctx: HostCtx<'h>,
+    _call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Value<'h>> {
+    let HostCtx { heap, state, .. } = ctx;
+    bail!(heap, state, VmError::InvalidOperandType)
+}
+
+fn install_throw_type_error(
+    vm: &VM,
+    heap: &mut Heap,
+    scope: &HandleScope<'_>,
+    state: &JSRuntime,
+    throw_index: NativeIndex,
+) {
+    let empty = heap.known().strings.empty.get_handle(heap, scope);
+    let empty_str = vm.interner().intern_str(heap, scope, "");
+    let length_key = heap.known().strings.length.get_handle(heap, scope);
+    let name_key = heap.known().strings.name.get_handle(heap, scope);
+    let fn_map = state.realm.callable_map.get_handle(heap, scope);
+    let throw_type_error = Object::native_function(vm, heap, scope, throw_index, 0, None, fn_map);
+    for (key, value) in [
+        (length_key, scope.handle(Smi::new(0).into_value())),
+        (name_key, empty.erase()),
     ] {
-        map.set_prototype(heap, string);
+        Object::define_own_property_ordinary(
+            heap,
+            scope,
+            throw_type_error,
+            key,
+            PropertyDescriptor::from_flags(value, SlotFlags::VALUE),
+        );
     }
-    known.boolean_map.get(heap).set_prototype(heap, boolean);
+    if let Some(info) = throw_type_error.get(heap).callable_info(heap) {
+        info.set_name(heap, Some(empty_str.get(heap)));
+    }
+    Object::prevent_extensions_ordinary(heap, scope, throw_type_error);
+    state
+        .known
+        .throw_type_error
+        .init_value(throw_type_error.get(heap));
 }
 
 pub fn register_builtin_natives(vm: &mut VM) -> BuiltinIndices {
@@ -153,6 +441,10 @@ pub struct BuiltinIndices {
     pub string: NativeIndex,
     pub string_value_of: NativeIndex,
     pub string_to_string: NativeIndex,
+    pub string_index_of: NativeIndex,
+    pub string_includes: NativeIndex,
+    pub string_starts_with: NativeIndex,
+    pub string_ends_with: NativeIndex,
     pub reference_error: NativeIndex,
     pub range_error: NativeIndex,
     pub syntax_error: NativeIndex,
@@ -196,7 +488,6 @@ pub struct BuiltinIndices {
     pub math_pow: NativeIndex,
     pub number_to_fixed: NativeIndex,
     pub number_to_precision: NativeIndex,
-    pub number_from_string: NativeIndex,
     pub date: NativeIndex,
     pub date_now: NativeIndex,
     pub date_value_of: NativeIndex,
@@ -308,17 +599,19 @@ pub struct BuiltinIndices {
 /// Install one NativeError class: constructor, prototype, and [[ErrorData]] map.
 type ErrorClass<'s> = (Handle<'s, Object>, Handle<'s, Object>, Handle<'s, Map>);
 
+#[allow(clippy::too_many_arguments)]
 fn install_constructor<'s>(
     vm: &VM,
     heap: &mut Heap,
     scope: &'s HandleScope<'_>,
+    state: &JSRuntime,
     index: NativeIndex,
     name: &str,
     proto_parent: Handle<'_, Object>,
     wrapper: Option<Handle<'_, Dynamic>>,
     length: u32,
 ) -> (Handle<'s, Object>, Handle<'s, Object>) {
-    let ctor_map = heap.known().function_map.get_handle(heap, scope);
+    let ctor_map = state.realm.constructor_map.get_handle(heap, scope);
     let fn_obj = Object::native_function(vm, heap, scope, index, length, Some(name), ctor_map);
 
     let kind = match wrapper {
@@ -361,7 +654,7 @@ fn install_constructor<'s>(
         },
     );
 
-    let global = heap.known().global_object.get_handle(heap, scope);
+    let global = state.realm.global_object.get_handle(heap, scope);
     Object::install_data(
         vm,
         heap,
@@ -378,12 +671,13 @@ fn install_error_class<'s>(
     vm: &VM,
     heap: &mut Heap,
     scope: &'s HandleScope<'_>,
+    state: &JSRuntime,
     index: NativeIndex,
     class: &str,
     parent: Handle<'_, Object>,
 ) -> ErrorClass<'s> {
     let (constructor, prototype) =
-        install_constructor(vm, heap, scope, index, class, parent, None, 1);
+        install_constructor(vm, heap, scope, state, index, class, parent, None, 1);
     let name = vm.interner().intern_str(heap, scope, class);
     let name_key = heap.known().strings.name.get_handle(heap, scope);
     Object::define_own_property_ordinary(
@@ -424,8 +718,8 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
     let wks_length: Handle<'_, SlotName> = scope.handle(wks.length.get(heap));
     let wks_constructor: Handle<'_, SlotName> = scope.handle(wks.constructor.get(heap));
     let wks_prototype: Handle<'_, SlotName> = scope.handle(wks.prototype.get(heap));
-    let fn_map = known.non_constructor_function_map.get_handle(heap, scope);
-    let ctor_map = known.function_map.get_handle(heap, scope);
+    let fn_map = state.realm.callable_map.get_handle(heap, scope);
+    let ctor_map = state.realm.constructor_map.get_handle(heap, scope);
 
     // `parseInt`/`parseFloat` are single intrinsic function objects shared
     // by the global object and `Number` (ES 21.1.2.13).
@@ -442,19 +736,20 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         Object::native_function(vm, heap, &scope, idx.parse_int, 2, Some("parseInt"), fn_map);
 
     // ---- Number ----------------------------------------------------------
-    let object_prototype = known.object_prototype.get_handle(heap, &scope);
+    let object_prototype = state.realm.object_prototype.get_handle(heap, &scope);
     let number_zero: Handle<'_, Dynamic> = scope.handle(Smi::new(0).into_value());
     let (number_fn, number_proto) = install_constructor(
         vm,
         heap,
         &scope,
+        state,
         idx.number,
         "Number",
         object_prototype,
         Some(number_zero),
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -463,7 +758,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.number_value_of,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -472,7 +767,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.number_to_string,
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -481,7 +776,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.number_to_exponential,
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -490,7 +785,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.number_to_fixed,
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -499,7 +794,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.number_to_locale_string,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -508,7 +803,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.number_to_precision,
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -517,7 +812,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.number_is_finite,
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -526,23 +821,14 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.number_is_integer,
         1,
     );
-    Object::install_method(vm, heap, &scope, number_fn, "isNaN", idx.number_is_nan, 1);
-    Object::install_method(
+    state.install_method(vm, heap, &scope, number_fn, "isNaN", idx.number_is_nan, 1);
+    state.install_method(
         vm,
         heap,
         &scope,
         number_fn,
         "isSafeInteger",
         idx.number_is_safe_integer,
-        1,
-    );
-    Object::install_method(
-        vm,
-        heap,
-        &scope,
-        number_fn,
-        "fromString",
-        idx.number_from_string,
         1,
     );
     for (name, value) in [("parseFloat", parse_float_fn), ("parseInt", parse_int_fn)] {
@@ -578,7 +864,13 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
             SlotFlags::VALUE,
         );
     }
-    known.number_prototype.init_value(number_proto.get(heap));
+    state.realm.smi_traits.init_value(number_proto.get(heap));
+    state
+        .realm
+        .integer_traits
+        .init_value(number_proto.get(heap));
+    state.realm.float_traits.init_value(number_proto.get(heap));
+    state.realm.number_traits.init_value(number_proto.get(heap));
     let number_wrapper_map = heap.alloc(
         MapInit::object(
             MapKind::OBJECT
@@ -589,7 +881,10 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         )
         .with_internal_slots(1),
     );
-    known.number_wrapper_map.init_value(number_wrapper_map);
+    state
+        .known
+        .number_wrapper_map
+        .init_value(number_wrapper_map);
     let _ = number_fn;
 
     // ---- Boolean ----------------------------------------------------------
@@ -598,13 +893,14 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         vm,
         heap,
         &scope,
+        state,
         idx.boolean,
         "Boolean",
         object_prototype,
         Some(boolean_false),
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -613,7 +909,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.boolean_value_of,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -622,7 +918,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.boolean_to_string,
         0,
     );
-    known.boolean_prototype.init_value(boolean_proto.get(heap));
+    state.realm.bool_traits.init_value(boolean_proto.get(heap));
     let boolean_wrapper_map = heap.alloc(
         MapInit::object(
             MapKind::OBJECT
@@ -633,20 +929,24 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         )
         .with_internal_slots(1),
     );
-    known.boolean_wrapper_map.init_value(boolean_wrapper_map);
+    state
+        .known
+        .boolean_wrapper_map
+        .init_value(boolean_wrapper_map);
 
     // ---- String -----------------------------------------------------------
     let (_, string_proto) = install_constructor(
         vm,
         heap,
         &scope,
+        state,
         idx.string,
         "String",
         object_prototype,
         Some(wks_empty),
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -655,7 +955,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.string_value_of,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -664,7 +964,43 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.string_to_string,
         0,
     );
-    known.string_prototype.init_value(string_proto.get(heap));
+    state.install_method(
+        vm,
+        heap,
+        &scope,
+        string_proto,
+        "indexOf",
+        idx.string_index_of,
+        1,
+    );
+    state.install_method(
+        vm,
+        heap,
+        &scope,
+        string_proto,
+        "includes",
+        idx.string_includes,
+        1,
+    );
+    state.install_method(
+        vm,
+        heap,
+        &scope,
+        string_proto,
+        "startsWith",
+        idx.string_starts_with,
+        1,
+    );
+    state.install_method(
+        vm,
+        heap,
+        &scope,
+        string_proto,
+        "endsWith",
+        idx.string_ends_with,
+        1,
+    );
+    state.realm.string_traits.init_value(string_proto.get(heap));
     let string_wrapper_map = heap.alloc(
         MapInit::object(
             MapKind::OBJECT
@@ -675,13 +1011,23 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         )
         .with_internal_slots(1),
     );
-    known.string_wrapper_map.init_value(string_wrapper_map);
+    state
+        .known
+        .string_wrapper_map
+        .init_value(string_wrapper_map);
 
     // ---- Error / TypeError / ReferenceError / RangeError / SyntaxError ------
-    let (error_fn, error_proto, error_map) =
-        install_error_class(vm, heap, &scope, idx.error, "Error", object_prototype);
-    known.error_map.init_value(error_map.get(heap));
-    Object::install_method(
+    let (error_fn, error_proto, error_map) = install_error_class(
+        vm,
+        heap,
+        &scope,
+        state,
+        idx.error,
+        "Error",
+        object_prototype,
+    );
+    state.known.error_map.init_value(error_map.get(heap));
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -691,50 +1037,105 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         0,
     );
 
-    let (_, _, type_error_map) =
-        install_error_class(vm, heap, &scope, idx.type_error, "TypeError", error_proto);
-    known.type_error_map.init_value(type_error_map.get(heap));
+    let (_, _, type_error_map) = install_error_class(
+        vm,
+        heap,
+        &scope,
+        state,
+        idx.type_error,
+        "TypeError",
+        error_proto,
+    );
+    state
+        .known
+        .type_error_map
+        .init_value(type_error_map.get(heap));
 
     let (_, _, reference_error_map) = install_error_class(
         vm,
         heap,
         &scope,
+        state,
         idx.reference_error,
         "ReferenceError",
         error_proto,
     );
-    known
+    state
+        .known
         .reference_error_map
         .init_value(reference_error_map.get(heap));
 
-    let (_, _, range_error_map) =
-        install_error_class(vm, heap, &scope, idx.range_error, "RangeError", error_proto);
-    known.range_error_map.init_value(range_error_map.get(heap));
+    let (_, _, range_error_map) = install_error_class(
+        vm,
+        heap,
+        &scope,
+        state,
+        idx.range_error,
+        "RangeError",
+        error_proto,
+    );
+    state
+        .known
+        .range_error_map
+        .init_value(range_error_map.get(heap));
 
     let (_, _, syntax_error_map) = install_error_class(
         vm,
         heap,
         &scope,
+        state,
         idx.syntax_error,
         "SyntaxError",
         error_proto,
     );
-    known
+    state
+        .known
         .syntax_error_map
         .init_value(syntax_error_map.get(heap));
 
-    let (_, _, eval_error_map) =
-        install_error_class(vm, heap, &scope, idx.eval_error, "EvalError", error_proto);
-    known.eval_error_map.init_value(eval_error_map.get(heap));
+    let (_, _, eval_error_map) = install_error_class(
+        vm,
+        heap,
+        &scope,
+        state,
+        idx.eval_error,
+        "EvalError",
+        error_proto,
+    );
+    state
+        .known
+        .eval_error_map
+        .init_value(eval_error_map.get(heap));
 
-    let (_, _, uri_error_map) =
-        install_error_class(vm, heap, &scope, idx.uri_error, "URIError", error_proto);
-    known.uri_error_map.init_value(uri_error_map.get(heap));
+    let (_, _, uri_error_map) = install_error_class(
+        vm,
+        heap,
+        &scope,
+        state,
+        idx.uri_error,
+        "URIError",
+        error_proto,
+    );
+    state
+        .known
+        .uri_error_map
+        .init_value(uri_error_map.get(heap));
 
-    Object::install_method(vm, heap, &scope, error_fn, "isError", idx.error_is_error, 1);
+    let mut error_map_slots = [error_map.get(heap).erase(); ErrorKind::COUNT];
+    error_map_slots[ErrorKind::Error.index()] = error_map.get(heap).erase();
+    error_map_slots[ErrorKind::Eval.index()] = eval_error_map.get(heap).erase();
+    error_map_slots[ErrorKind::Range.index()] = range_error_map.get(heap).erase();
+    error_map_slots[ErrorKind::Reference.index()] = reference_error_map.get(heap).erase();
+    error_map_slots[ErrorKind::Syntax.index()] = syntax_error_map.get(heap).erase();
+    error_map_slots[ErrorKind::Type.index()] = type_error_map.get(heap).erase();
+    error_map_slots[ErrorKind::Uri.index()] = uri_error_map.get(heap).erase();
+    let error_maps = heap.alloc(FixedArrayInit::new(scope.stage(&error_map_slots)));
+    state.realm.error_maps.init_value(error_maps);
+
+    state.install_method(vm, heap, &scope, error_fn, "isError", idx.error_is_error, 1);
 
     // ---- Function (constructor: dynamic bodies via eval, ES 20.2.1) --------
-    let function_prototype = known.function_prototype.get_handle(heap, scope);
+    let function_prototype = state.realm.callable_traits.get_handle(heap, scope);
     let function_fn = Object::native_function(
         vm,
         heap,
@@ -758,7 +1159,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         wks_prototype,
         PropertyDescriptor::from_flags(function_prototype.erase(), SlotFlags::VALUE),
     );
-    let global = known.global_object.get_handle(heap, scope);
+    let global = state.realm.global_object.get_handle(heap, scope);
     Object::install_data(
         vm,
         heap,
@@ -775,7 +1176,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         .union(MapKind::BOUND);
     let bound_map = heap
         .alloc(MapInit::object(bound_kind, &[], function_prototype.erase()).with_internal_slots(3));
-    known.bound_function_map.init_value(bound_map);
+    state.known.bound_function_map.init_value(bound_map);
     let bound_constructor_map = heap.alloc(
         MapInit::object(
             bound_kind.union(MapKind::CONSTRUCTOR),
@@ -784,12 +1185,13 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         )
         .with_internal_slots(3),
     );
-    known
+    state
+        .known
         .bound_constructor_map
         .init_value(bound_constructor_map);
 
     // ---- Function.prototype toString/call/apply/bind ------------------------
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -799,7 +1201,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         0,
     );
     // call/apply are plain (non-constructor) runtime functions
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -808,7 +1210,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.function_call,
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -817,7 +1219,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.function_apply,
         2,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -872,7 +1274,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         object_to_string_name,
         PropertyDescriptor::from_flags(object_to_string_fn.erase(), SlotFlags::METHOD),
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -881,7 +1283,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.object_has_own_property,
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -936,8 +1338,8 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         object_fn.erase(),
         SlotFlags::METHOD,
     );
-    Object::install_method(vm, heap, &scope, object_fn, "create", idx.object_create, 2);
-    Object::install_method(
+    state.install_method(vm, heap, &scope, object_fn, "create", idx.object_create, 2);
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -946,7 +1348,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.object_get_prototype_of,
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -955,7 +1357,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.object_get_own_property_names,
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -964,7 +1366,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.object_get_own_property_descriptor,
         2,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -973,7 +1375,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.object_define_property,
         3,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -982,7 +1384,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.object_define_properties,
         2,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -997,7 +1399,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
     // whose prototype is %Object.prototype%); just link the constructor
     let array_fn = Object::native_function(vm, heap, scope, idx.array, 1, Some("Array"), ctor_map);
     state.known.array_constructor.init_value(array_fn.get(heap));
-    let array_prototype = known.array_prototype.get_handle(heap, scope);
+    let array_prototype = state.realm.array_prototype.get_handle(heap, scope);
     Object::define_own_property_ordinary(
         heap,
         scope,
@@ -1023,10 +1425,10 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         SlotFlags::METHOD,
     );
 
-    Object::install_method(vm, heap, &scope, array_prototype, "push", idx.array_push, 1);
-    Object::install_method(vm, heap, &scope, array_prototype, "pop", idx.array_pop, 0);
-    Object::install_method(vm, heap, &scope, array_prototype, "map", idx.array_map, 1);
-    Object::install_method(
+    state.install_method(vm, heap, &scope, array_prototype, "push", idx.array_push, 1);
+    state.install_method(vm, heap, &scope, array_prototype, "pop", idx.array_pop, 0);
+    state.install_method(vm, heap, &scope, array_prototype, "map", idx.array_map, 1);
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1035,7 +1437,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.array_reduce,
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1044,8 +1446,8 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.array_for_each,
         1,
     );
-    Object::install_method(vm, heap, &scope, array_prototype, "join", idx.array_join, 1);
-    Object::install_method(
+    state.install_method(vm, heap, &scope, array_prototype, "join", idx.array_join, 1);
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1054,9 +1456,9 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.array_slice,
         2,
     );
-    Object::install_method(vm, heap, &scope, array_prototype, "sort", idx.array_sort, 1);
-    Object::install_method(vm, heap, &scope, array_prototype, "at", idx.array_at, 1);
-    Object::install_method(
+    state.install_method(vm, heap, &scope, array_prototype, "sort", idx.array_sort, 1);
+    state.install_method(vm, heap, &scope, array_prototype, "at", idx.array_at, 1);
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1065,7 +1467,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.array_includes,
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1074,7 +1476,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.array_index_of,
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1083,8 +1485,8 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.array_last_index_of,
         1,
     );
-    Object::install_method(vm, heap, &scope, array_prototype, "fill", idx.array_fill, 1);
-    Object::install_method(
+    state.install_method(vm, heap, &scope, array_prototype, "fill", idx.array_fill, 1);
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1093,7 +1495,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.array_reverse,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1102,7 +1504,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.array_shift,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1111,8 +1513,8 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.array_unshift,
         1,
     );
-    Object::install_method(vm, heap, &scope, array_fn, "of", idx.array_of, 0);
-    Object::install_method(
+    state.install_method(vm, heap, &scope, array_fn, "of", idx.array_of, 0);
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1149,7 +1551,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         wks_prototype,
         PropertyDescriptor::from_flags(date_prototype.erase(), SlotFlags::VALUE),
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1158,7 +1560,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_value_of,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1167,7 +1569,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_get_time,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1176,7 +1578,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_get_date,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1185,7 +1587,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_get_day,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1194,7 +1596,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_get_full_year,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1203,7 +1605,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_get_hours,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1212,7 +1614,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_get_milliseconds,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1221,7 +1623,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_get_minutes,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1230,7 +1632,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_get_month,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1239,7 +1641,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_get_seconds,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1248,7 +1650,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_get_timezone_offset,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1257,7 +1659,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_get_utc_date,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1266,7 +1668,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_get_utc_day,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1275,7 +1677,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_get_utc_full_year,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1284,7 +1686,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_get_utc_hours,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1293,7 +1695,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_get_utc_milliseconds,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1302,7 +1704,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_get_utc_minutes,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1311,7 +1713,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_get_utc_month,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1320,7 +1722,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_get_utc_seconds,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1329,7 +1731,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_get_year,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1338,7 +1740,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_set_date,
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1347,7 +1749,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_set_full_year,
         3,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1356,7 +1758,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_set_hours,
         4,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1365,7 +1767,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_set_milliseconds,
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1374,7 +1776,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_set_minutes,
         3,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1383,7 +1785,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_set_month,
         2,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1392,7 +1794,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_set_seconds,
         2,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1401,7 +1803,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_set_time,
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1410,7 +1812,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_set_utc_date,
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1419,7 +1821,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_set_utc_full_year,
         3,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1428,7 +1830,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_set_utc_hours,
         4,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1437,7 +1839,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_set_utc_milliseconds,
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1446,7 +1848,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_set_utc_minutes,
         3,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1455,7 +1857,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_set_utc_month,
         2,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1464,7 +1866,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_set_utc_seconds,
         2,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1473,7 +1875,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_set_year,
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1482,7 +1884,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_to_string,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1491,7 +1893,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_to_iso_string,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1500,7 +1902,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_to_json,
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1509,7 +1911,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_to_gmt_string,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1518,8 +1920,8 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.date_to_gmt_string,
         0,
     );
-    Object::install_method(vm, heap, scope, date_fn, "parse", idx.date_parse, 1);
-    Object::install_method(vm, heap, scope, date_fn, "now", idx.date_now, 0);
+    state.install_method(vm, heap, scope, date_fn, "parse", idx.date_parse, 1);
+    state.install_method(vm, heap, scope, date_fn, "now", idx.date_now, 0);
     Object::install_data(
         vm,
         heap,
@@ -1531,7 +1933,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
     );
 
     // Array.isArray
-    Object::install_method(vm, heap, scope, array_fn, "isArray", idx.array_is_array, 1);
+    state.install_method(vm, heap, scope, array_fn, "isArray", idx.array_is_array, 1);
 
     // ---- Array iteration (the iterator protocol minimum) ---------------------
     // %IteratorPrototype%: @@iterator (returns the receiver)
@@ -1576,7 +1978,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         ),
     );
     let array_iterator_prototype = heap.alloc_handle(&scope, ObjectInit::new(map));
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -1678,24 +2080,24 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         ),
     );
     let math_object = heap.alloc_handle(&scope, ObjectInit::new(map));
-    Object::install_method(vm, heap, &scope, math_object, "sqrt", idx.math_sqrt, 1);
-    Object::install_method(vm, heap, &scope, math_object, "sin", idx.math_sin, 1);
-    Object::install_method(vm, heap, &scope, math_object, "cos", idx.math_cos, 1);
-    Object::install_method(vm, heap, &scope, math_object, "tan", idx.math_tan, 1);
-    Object::install_method(vm, heap, &scope, math_object, "asin", idx.math_asin, 1);
-    Object::install_method(vm, heap, &scope, math_object, "acos", idx.math_acos, 1);
-    Object::install_method(vm, heap, &scope, math_object, "atan", idx.math_atan, 1);
-    Object::install_method(vm, heap, &scope, math_object, "atan2", idx.math_atan2, 2);
-    Object::install_method(vm, heap, &scope, math_object, "log", idx.math_log, 1);
-    Object::install_method(vm, heap, &scope, math_object, "pow", idx.math_pow, 2);
-    Object::install_method(vm, heap, &scope, math_object, "abs", idx.math_abs, 1);
-    Object::install_method(vm, heap, &scope, math_object, "floor", idx.math_floor, 1);
-    Object::install_method(vm, heap, &scope, math_object, "ceil", idx.math_ceil, 1);
-    Object::install_method(vm, heap, &scope, math_object, "trunc", idx.math_trunc, 1);
-    Object::install_method(vm, heap, &scope, math_object, "round", idx.math_round, 1);
-    Object::install_method(vm, heap, &scope, math_object, "min", idx.math_min, 2);
-    Object::install_method(vm, heap, &scope, math_object, "max", idx.math_max, 2);
-    Object::install_method(vm, heap, &scope, math_object, "random", idx.math_random, 0);
+    state.install_method(vm, heap, &scope, math_object, "sqrt", idx.math_sqrt, 1);
+    state.install_method(vm, heap, &scope, math_object, "sin", idx.math_sin, 1);
+    state.install_method(vm, heap, &scope, math_object, "cos", idx.math_cos, 1);
+    state.install_method(vm, heap, &scope, math_object, "tan", idx.math_tan, 1);
+    state.install_method(vm, heap, &scope, math_object, "asin", idx.math_asin, 1);
+    state.install_method(vm, heap, &scope, math_object, "acos", idx.math_acos, 1);
+    state.install_method(vm, heap, &scope, math_object, "atan", idx.math_atan, 1);
+    state.install_method(vm, heap, &scope, math_object, "atan2", idx.math_atan2, 2);
+    state.install_method(vm, heap, &scope, math_object, "log", idx.math_log, 1);
+    state.install_method(vm, heap, &scope, math_object, "pow", idx.math_pow, 2);
+    state.install_method(vm, heap, &scope, math_object, "abs", idx.math_abs, 1);
+    state.install_method(vm, heap, &scope, math_object, "floor", idx.math_floor, 1);
+    state.install_method(vm, heap, &scope, math_object, "ceil", idx.math_ceil, 1);
+    state.install_method(vm, heap, &scope, math_object, "trunc", idx.math_trunc, 1);
+    state.install_method(vm, heap, &scope, math_object, "round", idx.math_round, 1);
+    state.install_method(vm, heap, &scope, math_object, "min", idx.math_min, 2);
+    state.install_method(vm, heap, &scope, math_object, "max", idx.math_max, 2);
+    state.install_method(vm, heap, &scope, math_object, "random", idx.math_random, 0);
     for (name, value) in [
         ("E", std::f64::consts::E),
         ("LN10", std::f64::consts::LN_10),
@@ -1737,7 +2139,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         ),
     );
     let console_object = heap.alloc_handle(scope, ObjectInit::new(map));
-    Object::install_method(vm, heap, scope, console_object, "log", idx.console_log, 0);
+    state.install_method(vm, heap, scope, console_object, "log", idx.console_log, 0);
     Object::install_data(
         vm,
         heap,
@@ -1748,8 +2150,8 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         SlotFlags::METHOD,
     );
 
-    Object::install_method(vm, heap, scope, global, "isNaN", idx.is_nan, 1);
-    Object::install_method(vm, heap, scope, global, "isFinite", idx.is_finite, 1);
+    state.install_method(vm, heap, scope, global, "isNaN", idx.is_nan, 1);
+    state.install_method(vm, heap, scope, global, "isFinite", idx.is_finite, 1);
     Object::install_data(
         vm,
         heap,
@@ -1770,7 +2172,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
     );
 
     // ---- print / performance (shell conveniences; not ES) --------------------
-    Object::install_method(vm, heap, scope, global, "print", idx.print, 0);
+    state.install_method(vm, heap, scope, global, "print", idx.print, 0);
 
     let map = heap.alloc_handle(
         scope,
@@ -1781,7 +2183,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         ),
     );
     let performance_object = heap.alloc_handle(scope, ObjectInit::new(map));
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         scope,
@@ -1837,12 +2239,31 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         )
         .with_internal_slots(1),
     );
-    known
-        .symbol_prototype
-        .init_value(symbol_prototype.get(heap));
-    known
+    state
+        .known
         .symbol_wrapper_map
         .init_value(symbol_wrapper_map.get(heap));
+    state
+        .known
+        .symbol_map
+        .get(heap)
+        .set_prototype(heap, symbol_prototype.get(heap).erase());
+
+    let hole = known.the_hole.get_handle(heap, &scope).erase();
+    state.realm.null_traits.init_value(hole.get(heap));
+    state.realm.undefined_traits.init_value(hole.get(heap));
+
+    for (slot, proto) in [
+        (&state.realm.smi_identity_map, number_proto.erase()),
+        (&state.realm.float_identity_map, number_proto.erase()),
+        (&state.realm.string_identity_map, string_proto.erase()),
+        (&state.realm.bool_identity_map, boolean_proto.erase()),
+        (&state.realm.null_identity_map, hole),
+        (&state.realm.undefined_identity_map, hole),
+    ] {
+        let map = heap.alloc(MapInit::object(MapKind::OBJECT, &[], proto));
+        slot.init_value(map);
+    }
     // Symbol.prototype is non-writable, non-enumerable, non-configurable.
     Object::define_own_property_ordinary(
         heap,
@@ -1886,7 +2307,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
             configurable: true,
         },
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         scope,
@@ -1895,7 +2316,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.symbol_to_string,
         0,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         scope,
@@ -1914,7 +2335,11 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         Some("[Symbol.toPrimitive]"),
         fn_map,
     );
-    let to_primitive_key = known.to_primitive_symbol.get_handle(heap, scope).as_name();
+    let to_primitive_key = state
+        .known
+        .to_primitive_symbol
+        .get_handle(heap, scope)
+        .as_name();
     Object::define_own_property_ordinary(
         heap,
         scope,
@@ -1922,8 +2347,8 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         to_primitive_key,
         PropertyDescriptor::from_flags(to_primitive.erase(), SlotFlags::CONFIGURABLE),
     );
-    Object::install_method(vm, heap, &scope, symbol_fn, "for", idx.symbol_for, 1);
-    Object::install_method(vm, heap, &scope, symbol_fn, "keyFor", idx.symbol_key_for, 1);
+    state.install_method(vm, heap, &scope, symbol_fn, "for", idx.symbol_for, 1);
+    state.install_method(vm, heap, &scope, symbol_fn, "keyFor", idx.symbol_key_for, 1);
 
     // The engine's @@iterator/@@toPrimitive/@@toStringTag are the
     // well-known symbols; the other well-known symbols are only ever
@@ -1945,15 +2370,21 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         ("toStringTag", "Symbol.toStringTag"),
         ("unscopables", "Symbol.unscopables"),
     ] {
+        let symbol_map = state.known.symbol_map.get_handle(heap, &scope);
         let value = match name {
             "iterator" => state.known.iterator_symbol.get_handle(heap, &scope).erase(),
-            "toPrimitive" => known.to_primitive_symbol.get_handle(heap, &scope).erase(),
+            "toPrimitive" => state
+                .known
+                .to_primitive_symbol
+                .get_handle(heap, &scope)
+                .erase(),
             "toStringTag" => scope.handle(state.known.to_string_tag_symbol.get(heap).erase()),
             _ => {
                 let description = vm.interner().intern_str(heap, &scope, description);
                 heap.alloc_handle(
                     &scope,
                     SymbolInit {
+                        map: symbol_map,
                         description: Some(description),
                     },
                 )
@@ -1994,7 +2425,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
     // Proxy.revocable: a non-constructor function returning
     // { proxy, revoke }; the revoke closure is the JS template
     // installed by REVOKE_PRELUDE (natives cannot carry state).
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         scope,
@@ -2004,8 +2435,8 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         2,
     );
     // ---- Object extensibility statics --------------------------------------
-    Object::install_method(vm, heap, &scope, object_fn, "is", idx.object_is, 2);
-    Object::install_method(
+    state.install_method(vm, heap, &scope, object_fn, "is", idx.object_is, 2);
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -2014,7 +2445,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.object_prevent_extensions,
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -2023,9 +2454,9 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.object_is_extensible,
         1,
     );
-    Object::install_method(vm, heap, &scope, object_fn, "seal", idx.object_seal, 1);
-    Object::install_method(vm, heap, &scope, object_fn, "freeze", idx.object_freeze, 1);
-    Object::install_method(
+    state.install_method(vm, heap, &scope, object_fn, "seal", idx.object_seal, 1);
+    state.install_method(vm, heap, &scope, object_fn, "freeze", idx.object_freeze, 1);
+    state.install_method(
         vm,
         heap,
         &scope,
@@ -2034,7 +2465,7 @@ pub fn install_builtins(vm: &VM, heap: &mut Heap, scope: &HandleScope<'_>, state
         idx.object_is_frozen,
         1,
     );
-    Object::install_method(
+    state.install_method(
         vm,
         heap,
         &scope,

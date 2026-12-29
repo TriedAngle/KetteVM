@@ -18,8 +18,8 @@ let lsp = NullThread
 let onReady = |api| {
     kls.hooks.onSave = |uri, text| {
         let path = kls.pathOf(uri)
-        let rebuild = kls.findSubstring(uri, "kette/tools/environment/", 0) >= 0 or
-            kls.findSubstring(uri, "kette/tools/editor/", 0) >= 0
+        let rebuild = uri.includes("kette/tools/environment/") or
+            uri.includes("kette/tools/editor/")
         api.reloadFile(path, rebuild)
     }
     globals.KetteUi = {

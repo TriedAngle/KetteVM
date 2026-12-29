@@ -1,12 +1,10 @@
-use crate::JSRuntime;
+use crate::{JSRuntime, JsConvert, register_natives};
 use vm_core::{
     Args, Array, CallInfo, Compare, Convert, DenseString, Dynamic, FixedArrayInit, Float,
     GetRequest, Handle, HandleScope, Heap, HeapRef, HoleArrayInit, HostCtx, LanguageMode, Object,
-    ObjectInit, PartialDescriptor, Prototype, Result, SlotName, Smi, StoreSemantics, ThreadState,
-    Thrown, VM, Value, VmError, bail, extend_lifetime,
+    ObjectInit, PartialDescriptor, Prototype, Realm, Result, SlotName, Smi, StoreSemantics,
+    ThreadState, Thrown, VM, Value, VmError, bail, extend_lifetime,
 };
-
-use crate::register_natives;
 
 register_natives! {
     array -> array_constructor,
@@ -106,9 +104,10 @@ fn array_constructor_slow<'a>(
         };
         let proto = proto.and_then(|proto| scope.cast::<Object>(heap, proto.get(heap)));
 
+        let js_realm = &vm.runtime::<JSRuntime>().realm;
         let array = match single_len {
             Some(n) => {
-                let map = vm.known().js_array_map.get_handle(heap, &scope);
+                let map = js_realm.array_map.get_handle(heap, &scope);
                 let array = if n > 0 && n <= Array::MAX_PREALLOCATE {
                     let elements = heap.alloc_handle(&scope, HoleArrayInit { len: n });
                     heap.alloc_handle(&scope, ObjectInit::new(map).with_elements(elements, 0))
@@ -120,7 +119,7 @@ fn array_constructor_slow<'a>(
             }
             None => match args.len() {
                 0 => {
-                    let map = vm.known().js_array_map.get_handle(heap, &scope);
+                    let map = js_realm.array_map.get_handle(heap, &scope);
                     let elements = heap.alloc_handle(
                         &scope,
                         HoleArrayInit {
@@ -132,11 +131,13 @@ fn array_constructor_slow<'a>(
                 1 => {
                     let one = [args.get(heap, 0)];
                     let staged = scope.stage(&one);
-                    Array::from_values(heap, &scope, staged).as_handle(&scope)
+                    Array::from_values_in_realm(heap, &scope, Some(js_realm), staged)
+                        .as_handle(&scope)
                 }
                 _ => {
                     let staged = scope.stage_values(heap, args.len(), |i, h| args.get(h, i));
-                    Array::from_values(heap, &scope, staged).as_handle(&scope)
+                    Array::from_values_in_realm(heap, &scope, Some(js_realm), staged)
+                        .as_handle(&scope)
                 }
             },
         };
@@ -154,14 +155,15 @@ fn array_constructor_slow<'a>(
 fn alloc_plain_array_slow<'h>(
     heap: &'h mut Heap,
     state: &ThreadState,
+    realm: &Realm,
     capacity: usize,
     length: usize,
 ) -> HeapRef<'h, Object> {
     state.handle_scope(|scope| {
         let map = if length == 0 {
-            heap.known().js_array_map.get_handle(heap, &scope)
+            realm.array_map.get_handle(heap, &scope)
         } else {
-            heap.known().holey_array_map.get_handle(heap, &scope)
+            realm.holey_array_map.get_handle(heap, &scope)
         };
         let elements = heap.alloc_handle(&scope, HoleArrayInit { len: capacity });
         heap.alloc(ObjectInit::new(map).with_elements(elements, length))
@@ -203,13 +205,13 @@ fn array_constructor<'a>(
                 HoleArrayInit { len: capacity },
                 |heap, elements| {
                     let map = if length == 0 {
-                        heap.known().js_array_map.get(heap)
+                        js.realm.array_map.get(heap)
                     } else {
-                        heap.known().holey_array_map.get(heap)
+                        js.realm.holey_array_map.get(heap)
                     };
                     ObjectInit::new(map).with_elements(elements, length)
                 },
-                |heap| alloc_plain_array_slow(heap, state, capacity, length),
+                |heap| alloc_plain_array_slow(heap, state, &js.realm, capacity, length),
             )
             .erase());
     }
@@ -220,15 +222,16 @@ fn array_constructor<'a>(
 /// [ES 23.1.3.23](https://tc39.es/ecma262/#sec-array.prototype.push)
 /// Appends `items` and returns the new length.
 fn array_push<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Result<Value<'a>> {
+    let js_realm = &ctx.runtime::<JSRuntime>().realm;
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
-    if let Some(len) = array_push_fast(heap, state, call.receiver, args) {
+    if let Some(len) = array_push_fast(heap, state, js_realm, call.receiver, args) {
         return Ok(Smi::new(len as i64).into_value());
     }
     state.handle_scope(|scope| {
         let this = call.receiver;
-        let obj = match Convert::to_object(vm, heap, state, &scope, this) {
+        let obj = match JsConvert::to_object(vm, heap, state, &scope, this) {
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
@@ -291,6 +294,7 @@ fn array_push<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::
 fn array_push_fast(
     heap: &mut Heap,
     state: &ThreadState,
+    realm: &Realm,
     receiver: Handle<'_, Dynamic>,
     args: Args,
 ) -> Option<usize> {
@@ -309,7 +313,7 @@ fn array_push_fast(
         if len >= u32::MAX as usize {
             return None;
         }
-        if !fast_path_exact(heap, obj, len) {
+        if !fast_path_exact(heap, realm, obj, len) {
             return None;
         }
         if let Some(elements) = obj.as_ref().elements_array(heap)
@@ -334,14 +338,14 @@ fn array_push_fast(
 
 /// Whether a direct element store matches `Set(obj, index, item, true)`.
 #[inline]
-fn fast_path_exact(heap: &Heap, obj: HeapRef<'_, Object>, index: usize) -> bool {
+fn fast_path_exact(heap: &Heap, realm: &Realm, obj: HeapRef<'_, Object>, index: usize) -> bool {
     let known = heap.known();
     let kind = obj.map(heap).kind();
     if !kind.is_extendable() || kind.is_prototype() || !obj.map(heap).length_writable(heap) {
         return false;
     }
-    let array_proto = known.array_prototype.get(heap);
-    let object_proto = known.object_prototype.get(heap);
+    let array_proto = realm.array_prototype.get(heap);
+    let object_proto = realm.object_prototype.get(heap);
     obj.prototype(heap) == array_proto.erase()
         && array_proto.prototype(heap) == object_proto.erase()
         && object_proto.prototype(heap) == known.null.get(heap)
@@ -373,7 +377,7 @@ fn array_pop<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, _args: Args) -> vm_core::
         }
 
         let receiver = call.receiver;
-        let obj = Convert::to_object(vm, heap, state, &scope, receiver)?.erase();
+        let obj = JsConvert::to_object(vm, heap, state, &scope, receiver)?.erase();
 
         // LengthOfArrayLike (ES 7.3.18): Get(obj, "length") then ToLength.
         let length_key = vm.known().strings.length.get_handle(heap, &scope).erase();
@@ -478,7 +482,7 @@ fn array_values<'a>(
     } = ctx;
     state.handle_scope(|scope| {
         let receiver = call.receiver;
-        let obj = match Convert::to_object(vm, heap, state, &scope, receiver) {
+        let obj = match JsConvert::to_object(vm, heap, state, &scope, receiver) {
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
@@ -576,9 +580,10 @@ fn array_iterator_next<'a>(
                         if kind == ARRAY_ITERATOR_KIND_VALUE {
                             value
                         } else {
-                            let pair = Array::from_values(
+                            let pair = Array::from_values_in_realm(
                                 heap,
                                 &scope,
+                                Some(&vm.runtime::<JSRuntime>().realm),
                                 scope.stage(&[index_number, value.get(heap)]),
                             )
                             .as_handle(&scope);
@@ -637,7 +642,7 @@ fn array_map<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::R
     } = ctx;
     state.handle_scope(|scope| {
         let receiver = call.receiver;
-        let obj = match Convert::to_object(vm, heap, state, &scope, receiver) {
+        let obj = match JsConvert::to_object(vm, heap, state, &scope, receiver) {
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
@@ -657,7 +662,11 @@ fn array_map<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::R
         };
 
         // TODO: ArraySpeciesCreate (ES 23.1.3.34) once species is supported.
-        let map = vm.known().js_array_map.get_handle(heap, &scope);
+        let map = vm
+            .runtime::<JSRuntime>()
+            .realm
+            .array_map
+            .get_handle(heap, &scope);
         let result = heap.alloc_handle(&scope, ObjectInit::new(map));
         for k in 0..len {
             let value = match get_indexed_value(vm, heap, state, &scope, obj, k) {
@@ -703,7 +712,7 @@ fn array_for_each<'a>(
     } = ctx;
     state.handle_scope(|scope| {
         let receiver = call.receiver;
-        let obj = match Convert::to_object(vm, heap, state, &scope, receiver) {
+        let obj = match JsConvert::to_object(vm, heap, state, &scope, receiver) {
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
@@ -759,7 +768,7 @@ fn array_reduce<'a>(
     } = ctx;
     state.handle_scope(|scope| {
         let receiver = call.receiver;
-        let obj = match Convert::to_object(vm, heap, state, &scope, receiver) {
+        let obj = match JsConvert::to_object(vm, heap, state, &scope, receiver) {
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
@@ -838,7 +847,7 @@ fn array_to_string<'a>(
     } = ctx;
     let receiver = call.receiver;
     state.handle_scope(|scope| {
-        let obj = match Convert::to_object(vm, heap, state, &scope, receiver) {
+        let obj = match JsConvert::to_object(vm, heap, state, &scope, receiver) {
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
@@ -876,7 +885,7 @@ fn join_impl<'a>(
     separator: Option<Handle<'_, Dynamic>>,
 ) -> vm_core::Result<Value<'a>> {
     state.handle_scope(|scope| {
-        let obj = match Convert::to_object(vm, heap, state, &scope, receiver) {
+        let obj = match JsConvert::to_object(vm, heap, state, &scope, receiver) {
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
@@ -976,7 +985,7 @@ fn array_slice<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core:
     } = ctx;
     state.handle_scope(|scope| {
         let receiver = call.receiver;
-        let obj = match Convert::to_object(vm, heap, state, &scope, receiver) {
+        let obj = match JsConvert::to_object(vm, heap, state, &scope, receiver) {
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
@@ -1015,7 +1024,11 @@ fn array_slice<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core:
         }
 
         // TODO: ArraySpeciesCreate (ES 23.1.3.34) once species is supported.
-        let map = vm.known().js_array_map.get_handle(heap, &scope);
+        let map = vm
+            .runtime::<JSRuntime>()
+            .realm
+            .array_map
+            .get_handle(heap, &scope);
         let result = heap.alloc_handle(&scope, ObjectInit::new(map));
         for n in 0..count {
             let from = start + n;
@@ -1088,7 +1101,7 @@ fn array_sort<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::
         };
 
         let receiver = call.receiver;
-        let obj = match Convert::to_object(vm, heap, state, &scope, receiver) {
+        let obj = match JsConvert::to_object(vm, heap, state, &scope, receiver) {
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
@@ -1259,12 +1272,12 @@ fn array_at<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Re
     } = ctx;
     state.handle_scope(|scope| {
         let receiver = call.receiver;
-        let obj = match Convert::to_object(vm, heap, state, &scope, receiver) {
+        let obj = match JsConvert::to_object(vm, heap, state, &scope, receiver) {
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
         let len = Object::length_of_array_like(vm, heap, state, &scope, obj)?;
-        let k = Convert::to_absolute_index(vm, heap, state, args.get_handle(heap, 0), len)?;
+        let k = JsConvert::to_absolute_index(vm, heap, state, args.get_handle(heap, 0), len)?;
         if k < 0.0 || k >= len as f64 {
             return Ok(vm.known().undefined.get(heap).erase());
         }
@@ -1293,7 +1306,7 @@ fn array_includes<'a>(
     } = ctx;
     state.handle_scope(|scope| {
         let receiver = call.receiver;
-        let obj = match Convert::to_object(vm, heap, state, &scope, receiver) {
+        let obj = match JsConvert::to_object(vm, heap, state, &scope, receiver) {
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
@@ -1303,7 +1316,7 @@ fn array_includes<'a>(
         }
         let search = args.get_handle(heap, 0);
         let len_f = len as f64;
-        let mut k = Convert::to_clamped_index(vm, heap, state, args.get_handle(heap, 1), len)?;
+        let mut k = JsConvert::to_clamped_index(vm, heap, state, args.get_handle(heap, 1), len)?;
         while k < len_f {
             let key = index_key(vm, heap, state, &scope, k as u64)?;
             let value =
@@ -1333,7 +1346,7 @@ fn array_index_of<'a>(
     } = ctx;
     state.handle_scope(|scope| {
         let receiver = call.receiver;
-        let obj = match Convert::to_object(vm, heap, state, &scope, receiver) {
+        let obj = match JsConvert::to_object(vm, heap, state, &scope, receiver) {
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
@@ -1343,7 +1356,7 @@ fn array_index_of<'a>(
         }
         let search = args.get_handle(heap, 0);
         let len_f = len as f64;
-        let mut k = Convert::to_clamped_index(vm, heap, state, args.get_handle(heap, 1), len)?;
+        let mut k = JsConvert::to_clamped_index(vm, heap, state, args.get_handle(heap, 1), len)?;
         while k < len_f {
             let index = k as u64;
             match get_indexed_value(vm, heap, state, &scope, obj, index) {
@@ -1374,7 +1387,7 @@ fn array_last_index_of<'a>(
     } = ctx;
     state.handle_scope(|scope| {
         let receiver = call.receiver;
-        let obj = match Convert::to_object(vm, heap, state, &scope, receiver) {
+        let obj = match JsConvert::to_object(vm, heap, state, &scope, receiver) {
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
@@ -1386,7 +1399,7 @@ fn array_last_index_of<'a>(
         let len_f = len as f64;
         let mut k = if args.len() > 1 {
             let absolute =
-                Convert::to_absolute_index(vm, heap, state, args.get_handle(heap, 1), len)?;
+                JsConvert::to_absolute_index(vm, heap, state, args.get_handle(heap, 1), len)?;
             absolute.min(len_f - 1.0)
         } else {
             len_f - 1.0
@@ -1417,19 +1430,19 @@ fn array_fill<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::
     } = ctx;
     state.handle_scope(|scope| {
         let receiver = call.receiver;
-        let obj = match Convert::to_object(vm, heap, state, &scope, receiver) {
+        let obj = match JsConvert::to_object(vm, heap, state, &scope, receiver) {
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
         let len = Object::length_of_array_like(vm, heap, state, &scope, obj)?;
         let len_f = len as f64;
         let value = args.get_handle(heap, 0);
-        let mut k = Convert::to_clamped_index(vm, heap, state, args.get_handle(heap, 1), len)?;
+        let mut k = JsConvert::to_clamped_index(vm, heap, state, args.get_handle(heap, 1), len)?;
         let end_arg = args.get_handle(heap, 2);
         let final_index = if end_arg.get(heap) == vm.known().undefined.get(heap) {
             len_f
         } else {
-            Convert::to_clamped_index(vm, heap, state, end_arg, len)?
+            JsConvert::to_clamped_index(vm, heap, state, end_arg, len)?
         };
         while k < final_index {
             let key = index_key(vm, heap, state, &scope, k as u64)?;
@@ -1469,7 +1482,7 @@ fn array_reverse<'a>(
     } = ctx;
     state.handle_scope(|scope| {
         let receiver = call.receiver;
-        let obj = match Convert::to_object(vm, heap, state, &scope, receiver) {
+        let obj = match JsConvert::to_object(vm, heap, state, &scope, receiver) {
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
@@ -1602,7 +1615,7 @@ fn array_shift<'a>(
     } = ctx;
     state.handle_scope(|scope| {
         let receiver = call.receiver;
-        let obj = match Convert::to_object(vm, heap, state, &scope, receiver) {
+        let obj = match JsConvert::to_object(vm, heap, state, &scope, receiver) {
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
@@ -1714,7 +1727,7 @@ fn array_unshift<'a>(
     } = ctx;
     state.handle_scope(|scope| {
         let receiver = call.receiver;
-        let obj = match Convert::to_object(vm, heap, state, &scope, receiver) {
+        let obj = match JsConvert::to_object(vm, heap, state, &scope, receiver) {
             Ok(obj) => obj.erase(),
             Err(err) => return Err(err),
         };
@@ -1843,7 +1856,11 @@ fn array_of<'a>(ctx: HostCtx<'a>, call: CallInfo<'_>, args: Args) -> vm_core::Re
             if count > u32::MAX as u64 {
                 bail!(heap, state, VmError::IndexOutOfBounds);
             }
-            let map = vm.known().js_array_map.get_handle(heap, &scope);
+            let map = vm
+                .runtime::<JSRuntime>()
+                .realm
+                .array_map
+                .get_handle(heap, &scope);
             heap.alloc_handle(&scope, ObjectInit::new(map)).erase()
         };
         for j in 0..count {

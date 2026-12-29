@@ -103,16 +103,13 @@ let loadDefaultFont = {
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         ]
     }
-    let font = null
-    let i = 0
-    while i < paths.length and font == null {
-        font = try tgpu.NativeFont.load(paths[i], 0, 24, 4, 256, 4096) catch { _ => null }
-        i = i + 1
+    for path in paths {
+        let font = try tgpu.NativeFont.load(path, 0, 24, 4, 256, 4096) catch { _ => null }
+        if font != null {
+            return font
+        }
     }
-    if font == null {
-        signal "no usable font found"
-    }
-    font
+    signal "no usable font found"
 }
 
 let NullFont = Object.freeze({
@@ -311,8 +308,7 @@ let RendererTraits = {
         let pageCount = font.atlasPageCount
         let changed = pageCount != self.atlasPages.length
         let usage = tgpu.ImageUsage.sampled ||| tgpu.ImageUsage.copyDst
-        let i = 0
-        while i < pageCount {
+        for i in 0..pageCount {
             let generation = font.atlasGenerationOf(i)
             let width = font.atlasWidthOf(i)
             let height = font.atlasHeightOf(i)
@@ -340,7 +336,6 @@ let RendererTraits = {
                 }
                 changed = true
             }
-            i = i + 1
         }
         self.atlasVersion = font.version
         changed
@@ -393,10 +388,10 @@ let RendererTraits = {
         let extentH = self.extent.height
         self.uiPass.push.instance_base = first
         self.beginPass(recorder, view, loadOp, clearColor, self.uiPass, |r| {
-            let x = (0).max(clip.x0.floor())
-            let y = (0).max(clip.y0.floor())
-            let width = (0).max(extentW.min(clip.x1.ceil()) - x)
-            let height = (0).max(extentH.min(clip.y1.ceil()) - y)
+            let x = 0.max(clip.x0.floor())
+            let y = 0.max(clip.y0.floor())
+            let width = 0.max(extentW.min(clip.x1.ceil()) - x)
+            let height = 0.max(extentH.min(clip.y1.ceil()) - y)
             gpu.recorderScissor({ recorder: r, x, y, width, height, })
             if count > 0 {
                 gpu.recorderDraw({
@@ -488,7 +483,7 @@ let RendererTraits = {
                 data[base + 5] = node.color
                 data[base + 6] = 0.0
                 data[base + 7] = 0.0
-                count = count + 1
+                count += 1
             }
         })
         if count > 0 {
@@ -504,97 +499,91 @@ let RendererTraits = {
 
     drawMerge: |recorder, group, targetView, loadOp, clip| {
         if self.fillMerge(group, self.mergeBuffer) == 0 {
-            return false
+            return
         }
-        let scissor = group.bounds.scissor(clip, self.extent.width, self.extent.height)
-        if scissor == null {
-            return false
-        }
-        let push = self.mergePass.push
-        push.shapes = self.mergeIndex
-        push.glass = 0
-        self.drawFullscreen(recorder, targetView, loadOp, TRANSPARENT_CLEAR, self.mergePass, scissor)
-        true
+        group.bounds.scissor(clip, self.extent.width, self.extent.height).ifNonEmpty(|scissor| {
+            let push = self.mergePass.push
+            push.shapes = self.mergeIndex
+            push.glass = 0
+            self.drawFullscreen(recorder, targetView, loadOp, TRANSPARENT_CLEAR, self.mergePass, scissor)
+        })
     }
 
     drawMergeGlass: |recorder, group, material, targetView, loadOp, clip| {
         if self.fillMerge(group, self.mergeGlassBuffer) == 0 {
-            return false
+            return
         }
         let margin = (material.blur * 1.5 + 1).max(group.radius)
-        let capture = group.bounds.scissorExpanded(clip, self.extent.width, self.extent.height, margin)
-        let scissor = group.bounds.scissor(clip, self.extent.width, self.extent.height)
-        if capture == null or scissor == null {
-            return false
-        }
-        self.blurOffscreen(recorder, material.blur * 0.5, capture)
+        group.bounds.scissorExpanded(
+            clip, self.extent.width, self.extent.height, margin
+        ).ifNonEmpty(|capture| {
+            group.bounds.scissor(clip, self.extent.width, self.extent.height).ifNonEmpty(|scissor| {
+                self.blurOffscreen(recorder, material.blur * 0.5, capture)
 
-        let push = self.mergePass.push
-        push.shapes = self.mergeGlassIndex
-        push.glass = 1
-        push.backdrop = self.scratchVSampled
-        push.sampler = self.uiPass.push.sampler
-        push.tint = material.tint
-        push.tint_alpha = material.tintAlpha
-        self.drawFullscreen(recorder, targetView, loadOp, TRANSPARENT_CLEAR, self.mergePass, scissor)
-        true
+                let push = self.mergePass.push
+                push.shapes = self.mergeGlassIndex
+                push.glass = 1
+                push.backdrop = self.scratchVSampled
+                push.sampler = self.uiPass.push.sampler
+                push.tint = material.tint
+                push.tint_alpha = material.tintAlpha
+                self.drawFullscreen(recorder, targetView, loadOp, TRANSPARENT_CLEAR, self.mergePass, scissor)
+            })
+        })
     }
 
     blurCapture: |recorder, barrier, dirty| {
-        let scissor = barrier.nodeBounds.scissorExpanded(
+        barrier.nodeBounds.scissorExpanded(
             dirty, self.extent.width, self.extent.height, barrier.margin
-        )
-        if scissor != null {
+        ).ifNonEmpty(|scissor| {
             self.blurOffscreen(recorder, barrier.sigma, scissor)
-        }
+        })
     }
 
     renderLayer: |recorder, layer, clip| {
-        let scissor = layer.bounds.scissor(clip, self.extent.width, self.extent.height)
-        if scissor == null {
-            return
-        }
-        let composite = layer.nodeBounds.scissor(clip, self.extent.width, self.extent.height)
-        let gpu = self.gpu
+        layer.bounds.scissor(clip, self.extent.width, self.extent.height).ifNonEmpty(|scissor| {
+            let composite = layer.nodeBounds.scissor(clip, self.extent.width, self.extent.height)
+            let gpu = self.gpu
 
-        gpu.recorderTransitionImage({
-            recorder,
-            image: self.layerImage
-            layout: tgpu.ImageLayout.color
-        })
-        self.drawInstances(
-            recorder,
-            self.layerView,
-            layer.start,
-            layer.end - layer.start,
-            tgpu.LoadOp.clear,
-            scissor,
-            TRANSPARENT_CLEAR
-        )
-        gpu.recorderTransitionImage({
-            recorder,
-            image: self.layerImage
-            layout: tgpu.ImageLayout.fragment
-        })
-
-        let sigma = layer.node.effects.blur.radius * 0.5
-        self.runBlur(recorder, self.layerSampled, sigma, scissor, TRANSPARENT_CLEAR)
-
-        if composite != null {
-            let push = self.layerPass.push
-            push.image = self.scratchVSampled
-            push.sampler = self.uiPass.push.sampler
-            push.screen_x = self.extent.width
-            push.screen_y = self.extent.height
-            push.x = layer.nodeBounds.x0
-            push.y = layer.nodeBounds.y0
-            push.width = layer.nodeBounds.x1 - layer.nodeBounds.x0
-            push.height = layer.nodeBounds.y1 - layer.nodeBounds.y0
-            push.radius = layer.node.radius
-            self.drawFullscreen(
-                recorder, self.offscreenView, tgpu.LoadOp.load, BG_CLEAR, self.layerPass, composite
+            gpu.recorderTransitionImage({
+                recorder,
+                image: self.layerImage
+                layout: tgpu.ImageLayout.color
+            })
+            self.drawInstances(
+                recorder,
+                self.layerView,
+                layer.start,
+                layer.end - layer.start,
+                tgpu.LoadOp.clear,
+                scissor,
+                TRANSPARENT_CLEAR
             )
-        }
+            gpu.recorderTransitionImage({
+                recorder,
+                image: self.layerImage
+                layout: tgpu.ImageLayout.fragment
+            })
+
+            let sigma = layer.node.effects.blur.radius * 0.5
+            self.runBlur(recorder, self.layerSampled, sigma, scissor, TRANSPARENT_CLEAR)
+
+            composite.ifNonEmpty(|comp| {
+                let push = self.layerPass.push
+                push.image = self.scratchVSampled
+                push.sampler = self.uiPass.push.sampler
+                push.screen_x = self.extent.width
+                push.screen_y = self.extent.height
+                push.x = layer.nodeBounds.x0
+                push.y = layer.nodeBounds.y0
+                push.width = layer.nodeBounds.x1 - layer.nodeBounds.x0
+                push.height = layer.nodeBounds.y1 - layer.nodeBounds.y0
+                push.radius = layer.node.radius
+                self.drawFullscreen(
+                    recorder, self.offscreenView, tgpu.LoadOp.load, BG_CLEAR, self.layerPass, comp
+                )
+            })
+        })
     }
 
     renderFrame: |space, baseChanged, resized, exposed, now| {
@@ -640,9 +629,11 @@ let RendererTraits = {
 
             let shaderDirty = collectShaderDirty(space)
             let effects = collectEffects(space, self.instanceData, self.groupData, merges)
-            let full = space.damageFull or resized or exposed or
-                (space.damage == null and shaderDirty == null)
-            let dirty = computeDirty(space, shaderDirty, effects, full, viewport)
+            let pass = computeDirty(
+                space, shaderDirty, effects, space.damageFull or resized or exposed, viewport
+            )
+            let dirty = pass.clip
+            let firstLoad = pass.loadOp
 
             gpu.recorderTransitionImage({
                 recorder,
@@ -650,7 +641,6 @@ let RendererTraits = {
                 layout: tgpu.ImageLayout.color
             })
 
-            let firstLoad = if full { tgpu.LoadOp.clear } else { tgpu.LoadOp.load }
             let cleared = false
             let cursor = 0
             effects.forEach(|effect| {
@@ -691,14 +681,14 @@ let RendererTraits = {
             recorder, frameView, tgpu.LoadOp.dontCare, BG_CLEAR, self.compositePass, viewport
         )
 
-        if merges.solidAbove != null {
-            self.drawMerge(recorder, merges.solidAbove, frameView, tgpu.LoadOp.load, viewport)
-        }
-        if merges.glassAbove != null {
+        merges.solidAbove.ifNonEmpty(|group| {
+            self.drawMerge(recorder, group, frameView, tgpu.LoadOp.load, viewport)
+        })
+        merges.glassAbove.ifNonEmpty(|group| {
             self.drawMergeGlass(
-                recorder, merges.glassAbove, merges.materialAbove, frameView, tgpu.LoadOp.load, viewport
+                recorder, group, group.material, frameView, tgpu.LoadOp.load, viewport
             )
-        }
+        })
 
         gpu.recorderTransitionFrame({
             recorder,

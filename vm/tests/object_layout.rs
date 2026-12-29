@@ -1,5 +1,6 @@
 use bytecode::HandlerKind;
 use mark_sweep::{MarkSweep, MarkSweepConfig};
+use vm::js_runtime::{JSRuntime, SymbolInit};
 use vm::vm_ffi::{
     CValueFlags, CValueInit, FfiState, ForeignLibraryInit, TypeFlags, TypeId, TypeInfoInit,
     TypeKind,
@@ -11,7 +12,7 @@ use vm::{
     FloatInit, HandlerEntryInit, HandlerTableInit, HeapObject, HeapPtr, HeapRef, LanguageMode,
     MapInit, MapKind, MaybeWeakVal, NameToIndexHashTableInit, NativeIndex, NumberDictionaryInit,
     ObjectInit, PrototypeInfoInit, ProxyInit, RawCell, RefInit, RuntimeId, ScopeInfoInit,
-    ScriptContextTableInit, Smi, SymbolInit, ThreadId, ThreadKind, ThreadLifecycle,
+    ScriptContextTableInit, Smi, ThreadId, ThreadKind, ThreadLifecycle,
     ThreadObjectInit, TupleInit, TypedArrayInit, Utf8String, VM, Visitor, VmCore,
     WakePortObjectInit,
 };
@@ -52,18 +53,21 @@ fn test_vm() -> VM {
         .expect("vm core")
         .add::<FfiState>()
         .expect("vm ffi")
+        .add::<JSRuntime>()
+        .expect("js runtime")
 }
 
 #[test]
 fn every_object_kind_visits_its_entire_layout() {
     let vm = test_vm();
     let mut thread = vm.attach();
-    thread.handle_scope(|_, heap, _, scope| {
+    thread.handle_scope(|vm, heap, _, scope| {
         let null = heap.known().null.get_handle(heap, &scope).erase();
         let undefined = heap.known().undefined.get_handle(heap, &scope).erase();
         let empty_array = heap.known().empty_fixed_array.get_handle(heap, &scope);
-        let object_map = heap.known().object_initial_map.get_handle(heap, &scope);
-        let array_map = heap.known().js_array_map.get_handle(heap, &scope);
+        let js = vm.runtime::<JSRuntime>();
+        let object_map = js.realm.object_initial_map.get_handle(heap, &scope);
+        let array_map = js.realm.array_map.get_handle(heap, &scope);
 
         let atomic = heap.alloc_handle(&scope, AtomicI64ObjectInit { value: 7 });
         assert_edges!(
@@ -203,9 +207,11 @@ fn every_object_kind_visits_its_entire_layout() {
             [float.get(heap).header.map,]
         );
 
+        let symbol_map = js.known.symbol_map.get_handle(heap, &scope);
         let symbol = heap.alloc_handle(
             &scope,
             SymbolInit {
+                map: symbol_map,
                 description: Some(dense),
             },
         );

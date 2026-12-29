@@ -3,6 +3,7 @@ use crate::{
     Map, MapKind, Name, RawCell, RawValue, RefMode, RefTypes, SlotName, Smi, Value, gc_object,
 };
 use core::{alloc::Layout, cmp::Ordering};
+use std::borrow::Cow;
 
 /// A String exotic own key (ES 10.4.3.4 StringGetOwnProperty): `length` or
 /// an in-range code-unit index. The one-code-unit value is materialized by
@@ -222,6 +223,46 @@ impl StringData<'_> {
     }
 }
 
+fn find_slice<T: Copy + Eq>(haystack: &[T], needle: &[T]) -> Option<usize> {
+    let m = needle.len();
+    if m == 0 {
+        return Some(0);
+    }
+    if m > haystack.len() {
+        return None;
+    }
+    if m == 1 {
+        return haystack.iter().position(|&c| c == needle[0]);
+    }
+    let mut lps = vec![0usize; m];
+    let mut len = 0usize;
+    let mut i = 1usize;
+    while i < m {
+        if needle[i] == needle[len] {
+            len += 1;
+            lps[i] = len;
+            i += 1;
+        } else if len != 0 {
+            len = lps[len - 1];
+        } else {
+            i += 1;
+        }
+    }
+    let mut j = 0usize;
+    for (idx, &ch) in haystack.iter().enumerate() {
+        while j > 0 && ch != needle[j] {
+            j = lps[j - 1];
+        }
+        if ch == needle[j] {
+            j += 1;
+            if j == m {
+                return Some(idx + 1 - m);
+            }
+        }
+    }
+    None
+}
+
 fn string_hash_units(units: impl IntoIterator<Item = u16>) -> i64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for unit in units {
@@ -374,6 +415,101 @@ impl<'a> StringRef<'a> {
             },
             Self::External(s) => s.as_ref().utf8_bytes(heap),
         }
+    }
+
+    pub fn utf8_cow(&self, heap: &'a Heap) -> Cow<'a, [u8]> {
+        match self.utf8_bytes(heap) {
+            Some(bytes) => Cow::Borrowed(bytes),
+            None => Cow::Owned(self.to_rust_string(heap).into_bytes()),
+        }
+    }
+
+    pub fn find_bytes(&self, heap: &'a Heap, needle: Self, from: usize) -> Option<usize> {
+        let hay = self.utf8_cow(heap);
+        if from > hay.len() {
+            return None;
+        }
+        let ned = needle.utf8_cow(heap);
+        if ned.is_empty() {
+            return Some(from);
+        }
+        let tail = &hay[from..];
+        if let (Ok(h), Ok(n)) = (core::str::from_utf8(tail), core::str::from_utf8(&ned)) {
+            return h.find(n).map(|i| from + i);
+        }
+        find_slice(tail, &ned).map(|i| from + i)
+    }
+
+    pub fn starts_with_bytes(&self, heap: &'a Heap, prefix: Self, from: usize) -> bool {
+        let hay = self.utf8_cow(heap);
+        if from > hay.len() {
+            return false;
+        }
+        let pre = prefix.utf8_cow(heap);
+        hay[from..].starts_with(&pre)
+    }
+
+    pub fn ends_with_bytes(&self, heap: &'a Heap, suffix: Self, end: usize) -> bool {
+        let hay = self.utf8_cow(heap);
+        let end = end.min(hay.len());
+        let suf = suffix.utf8_cow(heap);
+        hay[..end].ends_with(&suf)
+    }
+
+    pub fn find_units(&self, heap: &'a Heap, needle: Self, from: usize) -> Option<usize> {
+        if from > self.len() {
+            return None;
+        }
+        if needle.is_empty() {
+            return Some(from);
+        }
+        let offset = match (self.data(heap), needle.data(heap)) {
+            (Some(StringData::Latin1(h)), Some(StringData::Latin1(n))) => find_slice(&h[from..], n),
+            // Compressed DenseString invariant: Utf16 always has a unit > 0xFF.
+            (Some(StringData::Latin1(_)), Some(StringData::Utf16(_))) => None,
+            (Some(StringData::Utf16(h)), Some(StringData::Utf16(n))) => find_slice(&h[from..], n),
+            (Some(StringData::Utf16(h)), Some(StringData::Latin1(n))) => {
+                let n_units: Vec<u16> = n.iter().map(|&b| b as u16).collect();
+                find_slice(&h[from..], &n_units)
+            }
+            _ => {
+                let h = self.to_units(heap);
+                let n = needle.to_units(heap);
+                find_slice(&h[from..], &n)
+            }
+        };
+        offset.map(|i| from + i)
+    }
+
+    pub fn starts_with_units(&self, heap: &'a Heap, prefix: Self, from: usize) -> bool {
+        let n = prefix.len();
+        if n == 0 {
+            return from <= self.len();
+        }
+        let Some(end) = from.checked_add(n) else {
+            return false;
+        };
+        if end > self.len() {
+            return false;
+        }
+        match (self.data(heap), prefix.data(heap)) {
+            (Some(StringData::Latin1(h)), Some(StringData::Latin1(p))) => &h[from..end] == p,
+            (Some(StringData::Latin1(_)), Some(StringData::Utf16(_))) => false,
+            (Some(StringData::Utf16(h)), Some(StringData::Utf16(p))) => &h[from..end] == p,
+            (Some(StringData::Utf16(h)), Some(StringData::Latin1(p))) => {
+                h[from..end].iter().zip(p.iter()).all(|(&u, &b)| u == b as u16)
+            }
+            _ => self.to_units(heap)[from..end] == prefix.to_units(heap),
+        }
+    }
+
+    pub fn ends_with_units(&self, heap: &'a Heap, suffix: Self, end: usize) -> bool {
+        let end = end.min(self.len());
+        let n = suffix.len();
+        if n > end {
+            return false;
+        }
+        self.starts_with_units(heap, suffix, end - n)
     }
 
     /// Classify `name` as a String exotic own key (ES 10.4.3.4): `length` or

@@ -2,7 +2,7 @@ use crate::JSRuntime;
 use js_compiler::native::NativeIds;
 use vm_core::{
     Args, CallInfo, DenseString, Dynamic, FixedArray, FixedArrayInit, Handle, HandleScope, Heap,
-    HostCtx, Object, ObjectInit, Result, Smi, StringRef, Symbol, ThreadState, VM, Value, VmError,
+    HostCtx, Object, ObjectInit, Realm, Result, Smi, StringRef, ThreadState, VM, Value, VmError,
     bail, proxy::Proxy,
 };
 
@@ -27,7 +27,9 @@ pub fn for_in_enumerate<'a>(
     _call: CallInfo<'_>,
     args: Args,
 ) -> vm_core::Result<Value<'a>> {
-    let known = &ctx.runtime::<JSRuntime>().known;
+    let js = ctx.runtime::<JSRuntime>();
+    let known = &js.known;
+    let realm = &js.realm;
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -36,7 +38,7 @@ pub fn for_in_enumerate<'a>(
         if subject.get(heap).is_nullish(heap) {
             return Ok(vm.known().undefined.get(heap).erase());
         }
-        let Some(level) = for_in_initial_level(heap, subject.get(heap)) else {
+        let Some(level) = for_in_initial_level(heap, realm, subject.get(heap)) else {
             return Ok(vm.known().undefined.get(heap).erase());
         };
         let level = scope.handle(level);
@@ -59,12 +61,21 @@ pub fn for_in_enumerate<'a>(
 
 /// Level 0: the subject itself (a string keeps its virtual index keys), or
 /// the intrinsic prototype for the other primitives.
-fn for_in_initial_level<'a>(heap: &'a Heap, subject: Value<'a>) -> Option<Value<'a>> {
+fn for_in_initial_level<'a>(heap: &'a Heap, realm: &Realm, subject: Value<'a>) -> Option<Value<'a>> {
     if StringRef::from_receiver(heap, subject).is_some() {
         return Some(subject);
     }
-    if subject.is_primitive(heap) {
-        return subject.primitive_prototype(heap);
+    if let Some(kind) = subject.primitive_kind(heap) {
+        return realm.primitive_prototype(heap, kind);
+    }
+    if subject.is_symbol(heap) {
+        let proto = subject
+            .as_heap_object()?
+            .map(heap)
+            .prototype
+            .get_acquire(heap);
+        return (!proto.is_nullish(heap) && proto != heap.known().the_hole.get(heap))
+            .then_some(proto);
     }
     Some(subject)
 }
@@ -82,7 +93,7 @@ fn for_in_level_keys<'s>(
     let mut keys: Vec<Handle<'s, Dynamic>> = Vec::with_capacity(own.len());
     for key in own {
         let key = key.get(heap);
-        if key.cast::<Symbol>(heap).is_some() {
+        if key.is_symbol(heap) {
             continue;
         }
         let interned = match Smi::decode(key.raw()) {
@@ -229,8 +240,11 @@ fn for_in_next_level<'a>(
     state: &ThreadState,
     level: Handle<'_, Dynamic>,
 ) -> Result<Option<Value<'a>>> {
-    if level.get(heap).is_primitive(heap) {
-        return Ok(level.get(heap).primitive_prototype(heap));
+    if let Some(kind) = level.get(heap).primitive_kind(heap) {
+        return Ok(vm
+            .runtime::<JSRuntime>()
+            .realm
+            .primitive_prototype(heap, kind));
     }
     if level.get(heap).cast::<vm_core::ProxyObject>(heap).is_some() {
         return state.handle_scope(|scope| {
@@ -243,10 +257,10 @@ fn for_in_next_level<'a>(
             Ok((proto.raw() != null).then_some(proto))
         });
     }
-    let Some(object) = level.get(heap).as_object(heap) else {
+    let Some(any) = level.get(heap).as_heap_object() else {
         return Ok(None);
     };
-    let proto = object.prototype(heap);
+    let proto = any.map(heap).prototype.get_acquire(heap);
     let known = heap.known();
     if proto == known.the_hole.get(heap) || proto == known.null.get(heap) {
         return Ok(None);

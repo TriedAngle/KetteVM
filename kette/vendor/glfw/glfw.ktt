@@ -249,7 +249,7 @@ let WindowTraits = {
             }
             signal "glfwCreateWindow failed"
         }
-        state.windows = state.windows + 1
+        state.windows += 1
         self.clone({
             handle,
             disposed: false
@@ -559,7 +559,7 @@ let WindowTraits = {
         self.cursorHandles = {}
         raw.destroy_window(self.handle)
         self.handle = NullHandle
-        state.windows = state.windows - 1
+        state.windows -= 1
         if state.windows == 0 {
             raw.terminate()
             state.initialized = false

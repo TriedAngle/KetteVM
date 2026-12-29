@@ -64,9 +64,9 @@ pub use bootstrap::{WellKnown, WellKnownStrings};
 pub use cloning::{CloneError, Cloner};
 pub use compare::Compare;
 pub use conditions::{ActiveRestart, Conditions, SignalAction};
-pub use convert::{Convert, Hint, WrapperKind};
+pub use convert::{Convert, Hint};
 pub use errors::{ErrorKind, Errors, VmError};
-pub use handle::{GlobalHandle, Handle, HandleScope, HandleSlice, WeakHandle};
+pub use handle::{GlobalHandle, Handle, HandleScope, HandleSlice, IsSlotName, WeakHandle};
 
 /// Marker indicating a pending guest exception on the current thread.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -125,7 +125,7 @@ pub use objects::{
     NumberDictionaryInit, Object, ObjectInit, ObjectVtable, PrototypeInfo, PrototypeInfoInit,
     ProxyInit, ProxyObject, Ref, RefInit, RefMode, RefTypes, Rooted, ScopeFlags, ScopeInfo,
     ScopeInfoInit, ScriptContextTable, ScriptContextTableInit, SiteRead, SlotDescriptor, SlotFlags,
-    StringData, StringOwn, StringRef, Symbol, SymbolInit, ThreadKind, ThreadLifecycle,
+    StringData, StringOwn, StringRef, ThreadKind, ThreadLifecycle,
     ThreadObject, ThreadObjectInit, TransitionArray, Tuple, TupleInit, TypedArrayInit, Utf8String,
     Utf8StringInit, WakePortObject, WakePortObjectInit, WeakFixedArray, gc_object,
 };
@@ -211,6 +211,20 @@ impl ErasedRuntimeState for UninstalledRuntime {
 
     fn range_bounds(&self, _heap: &Heap, _value: Value<'_>) -> Option<(i64, i64, bool)> {
         None
+    }
+
+    fn to_primitive_key<'h>(&self, _heap: &'h Heap) -> Option<Value<'h>> {
+        None
+    }
+
+    fn bind_this<'h>(
+        &self,
+        _vm: &'h VM,
+        heap: &'h mut Heap,
+        _state: &'h ThreadState,
+        receiver: Handle<'_, Dynamic>,
+    ) -> Result<Value<'h>> {
+        Ok(receiver.get(heap))
     }
 }
 
@@ -423,6 +437,7 @@ pub struct ThreadState {
     outer_mailbox: OnceCell<Arc<OuterMailbox>>,
     mailbox: RefCell<Option<Box<LocalMailbox>>>,
     conditions: RefCell<ConditionState>,
+    realm_error_maps: Register<Option<FixedArray>>,
 }
 
 impl ThreadState {
@@ -459,6 +474,7 @@ impl ThreadState {
                 outer_mailbox: OnceCell::new(),
                 mailbox: RefCell::new(None),
                 conditions: RefCell::new(ConditionState::new()),
+                realm_error_maps: Register::new_none(),
             }
         }
     }
@@ -851,6 +867,24 @@ impl ThreadState {
         self.termination.set(Some(termination));
     }
 
+    #[inline(always)]
+    pub fn set_realm_error_maps(&self, heap: &Heap, maps: Option<HeapRef<'_, FixedArray>>) {
+        self.realm_error_maps.set(heap, maps);
+    }
+
+    #[inline(always)]
+    pub fn realm_error_maps<'h>(&self, heap: &'h Heap) -> Option<HeapRef<'h, FixedArray>> {
+        self.realm_error_maps.get(heap)
+    }
+
+    pub fn realm_error_map<'h>(&self, heap: &'h Heap, kind: ErrorKind) -> Option<HeapRef<'h, Map>> {
+        let maps = self.realm_error_maps.get(heap)?;
+        let idx = kind.index();
+        (idx < maps.len())
+            .then(|| maps.at(heap, idx).cast::<Map>(heap))
+            .flatten()
+    }
+
     pub fn clear_termination(&self) {
         self.termination.set(None);
     }
@@ -941,6 +975,7 @@ impl EdgeVisitable for ThreadState {
         visitor.visit_root(self.acc.as_cell());
         visitor.visit_root(self.pending_exception.as_cell());
         visitor.visit_root(self.construct_cache.as_cell());
+        visitor.visit_root(self.realm_error_maps.as_cell());
         if let Some(mailbox) = self.mailbox.borrow().as_deref() {
             mailbox.visit_edges(visitor);
         }

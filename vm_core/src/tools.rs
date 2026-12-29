@@ -6,8 +6,8 @@ use crate::materialize::Materialize;
 use crate::{
     Args, Array, CallInfo, CallableInfoObject, Dynamic, Errors, FixedArray, Handle, HandleScope,
     HandleSlice, Heap, HostCtx, InlineCache, MapInit, MapKind, Object, ObjectInit, RawCell,
-    RawValue, Result, ScriptContextTable, SetupError, SlotFlags, Smi, SourceFunction, SourceUnit,
-    StringInterner, StringRef, ThreadState, Thrown, VM, Value, VmError, WeakFixedArray, ic,
+    RawValue, Realm, Result, ScriptContextTable, SetupError, SlotFlags, Smi, SourceFunction,
+    SourceUnit, StringRef, ThreadState, Thrown, VM, Value, VmError, WeakFixedArray, ic,
 };
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -290,6 +290,7 @@ impl KetteTools {
     /// from the live inline caches. Returns `[state, unit, hash, targets]`,
     /// where each target is `[name, unit, start, end, kind]`.
     pub fn send_target<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> Result<Value<'h>> {
+        let realm = ctx.realm();
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
@@ -341,10 +342,13 @@ impl KetteTools {
                         kind.get(heap).erase(),
                     ];
                     let staged = scope.stage(&values);
-                    targets.push(scope.handle(Array::from_values(heap, &scope, staged)));
+                    targets.push(scope.handle(Array::from_values_in_realm(
+                        heap, &scope, realm, staged,
+                    )));
                 }
                 let staged = scope.stage_handles(&targets);
-                let targets = scope.handle(Array::from_values(heap, &scope, staged));
+                let targets =
+                    scope.handle(Array::from_values_in_realm(heap, &scope, realm, staged));
                 let values = [
                     state_text.get(heap).erase(),
                     unit_text.get(heap).erase(),
@@ -352,13 +356,17 @@ impl KetteTools {
                     targets.get(heap).erase(),
                 ];
                 let staged = scope.stage(&values);
-                Array::from_values(heap, &scope, staged).erase()
+                Array::from_values_in_realm(heap, &scope, realm, staged).erase()
             }
             None => {
                 let state_text = vm.interner().intern_str(heap, &scope, "missing");
                 let empty = vm.interner().intern_str(heap, &scope, "");
-                let array_map = heap.known().js_array_map.get_handle(heap, &scope);
-                let targets = heap.alloc_handle(&scope, ObjectInit::new(array_map));
+                let targets = scope.handle(Array::from_values_in_realm(
+                    heap,
+                    &scope,
+                    realm,
+                    scope.stage(&[]),
+                ));
                 let values = [
                     state_text.get(heap).erase(),
                     empty.get(heap).erase(),
@@ -366,7 +374,7 @@ impl KetteTools {
                     targets.get(heap).erase(),
                 ];
                 let staged = scope.stage(&values);
-                Array::from_values(heap, &scope, staged).erase()
+                Array::from_values_in_realm(heap, &scope, realm, staged).erase()
             }
         }))
     }
@@ -431,6 +439,7 @@ impl KetteTools {
 
     /// `KetteTools.unitNames()` — names of the live compile units.
     pub fn unit_names<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, _args: Args) -> Result<Value<'h>> {
+        let realm = ctx.realm();
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
@@ -447,7 +456,7 @@ impl KetteTools {
                 entries.push(scope.handle(text.get(heap).erase()));
             }
             let staged = scope.stage_handles(&entries);
-            Array::from_values(heap, &scope, staged).erase()
+            Array::from_values_in_realm(heap, &scope, realm, staged).erase()
         }))
     }
 
@@ -492,11 +501,12 @@ impl KetteTools {
         vm: &VM,
         heap: &mut Heap,
         scope: &'s HandleScope<'_>,
+        realm: Option<&Realm>,
         info: Handle<'_, CallableInfoObject>,
     ) -> Handle<'s, Dynamic> {
         let Some(feedback) = info.get(heap).feedback(heap) else {
-            let map = heap.known().js_array_map.get_handle(heap, scope);
-            return heap.alloc_handle(scope, ObjectInit::new(map)).erase();
+            return scope
+                .handle(Array::from_values_in_realm(heap, scope, realm, scope.stage(&[])).erase());
         };
         let vector = scope.handle(feedback);
         let sites = vector.get(heap).len() / 2;
@@ -553,7 +563,9 @@ impl KetteTools {
                     };
                     (
                         "poly",
-                        scope.handle(Array::from_values(heap, scope, staged).erase()),
+                        scope.handle(
+                            Array::from_values_in_realm(heap, scope, realm, staged).erase(),
+                        ),
                     )
                 } else {
                     ("strong", scope.handle(identity(strong)))
@@ -570,10 +582,10 @@ impl KetteTools {
                 handler_handle.get(heap),
             ];
             let staged = scope.stage(&words);
-            entries.push(scope.handle(Array::from_values(heap, scope, staged)));
+            entries.push(scope.handle(Array::from_values_in_realm(heap, scope, realm, staged)));
         }
         let staged = scope.stage_handles(&entries);
-        scope.handle(Array::from_values(heap, scope, staged).erase())
+        scope.handle(Array::from_values_in_realm(heap, scope, realm, staged).erase())
     }
 
     pub fn read_feedback_vector<'h>(
@@ -581,6 +593,7 @@ impl KetteTools {
         _call: CallInfo<'_>,
         args: Args,
     ) -> Result<Value<'h>> {
+        let realm = ctx.realm();
         let HostCtx {
             vm, heap, state, ..
         } = ctx;
@@ -609,12 +622,12 @@ impl KetteTools {
                     "readFeedbackVector expects a function",
                 ));
             };
-            Ok(Self::feedback_snapshot(vm, heap, &scope, scope.handle(info)).get(heap))
+            Ok(Self::feedback_snapshot(vm, heap, &scope, realm, scope.handle(info)).get(heap))
         })
     }
 
-    pub fn install(vm: &mut VM) -> std::result::Result<(), SetupError> {
-        let methods = vm.register_methods([
+    pub fn register_methods(vm: &mut VM) -> Vec<(&'static str, crate::NativeIndex, u32)> {
+        vm.register_methods([
             ("forceMinorGC", Self::force_minor_gc, 0),
             ("forceMajorGC", Self::force_major_gc, 0),
             ("shutdown", Self::shutdown, 0),
@@ -628,18 +641,18 @@ impl KetteTools {
             ("unitText", Self::unit_text, 0),
             ("unitNames", Self::unit_names, 0),
             ("unitHash", Self::unit_hash, 0),
-        ]);
+        ])
+        .to_vec()
+    }
+
+    pub fn install(vm: &mut VM) -> std::result::Result<(), SetupError> {
+        let methods = Self::register_methods(vm);
         let mut thread = vm.attach();
         thread.handle_scope(|vm, heap, _, scope| {
-            let roots = vm.known();
-            let global = roots.global_object.get_handle(heap, &scope);
+            let hole = heap.known().the_hole.get_handle(heap, &scope).erase();
             let map = heap.alloc_handle(
                 &scope,
-                MapInit::object(
-                    MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                    &[],
-                    roots.object_prototype.get_handle(heap, &scope).erase(),
-                ),
+                MapInit::object(MapKind::OBJECT.union(MapKind::EXTENDABLE), &[], hole),
             );
             let tools = heap.alloc_handle(&scope, ObjectInit::new(map));
             let primitives = heap.alloc_handle(&scope, ObjectInit::new(map));
@@ -653,36 +666,18 @@ impl KetteTools {
                 primitives.erase(),
                 SlotFlags::DATA,
             );
-            Object::install_data(
-                vm,
-                heap,
-                &scope,
-                global,
-                "KetteTools",
-                tools.erase(),
-                SlotFlags::DATA,
-            );
+            let roots = vm.known();
+            roots.kette_tools.init_value(tools.get(heap));
+            roots.primitives.init_value(primitives.get(heap));
         });
         Ok(())
     }
 
     pub fn primitives<'s>(
-        heap: &mut Heap,
-        interner: &StringInterner,
+        heap: &Heap,
         scope: &'s HandleScope<'_>,
-    ) -> Option<Handle<'s, Object>> {
-        let global = heap.known().global_object.get_handle(heap, scope);
-        let tools_name = interner.intern_str(heap, scope, "KetteTools");
-        let tools =
-            Object::get_data_property(heap, global.get(heap).erase(), tools_name.get(heap).erase());
-        let tools = scope.handle(tools.cast::<Object>(heap)?);
-        let primitives_name = interner.intern_str(heap, scope, "primitives");
-        let primitives = Object::get_data_property(
-            heap,
-            tools.get(heap).erase(),
-            primitives_name.get(heap).erase(),
-        );
-        Some(scope.handle(primitives.cast::<Object>(heap)?))
+    ) -> Handle<'s, Object> {
+        heap.known().primitives.get_handle(heap, scope)
     }
 }
 

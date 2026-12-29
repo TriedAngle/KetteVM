@@ -1,7 +1,7 @@
 use crate::objects::CustomHash;
 use crate::{
     Atom, DenseString, ExternalString, Float, GcAlloc, GcSlot, Heap, Object, ProxyObject, Ref, Smi,
-    Symbol, Utf8String, Value,
+    Utf8String, Value,
 };
 use core::sync::atomic::Ordering;
 
@@ -82,7 +82,7 @@ macro_rules! impl_identity_hash {
     };
 }
 
-impl_identity_hash!(Object, ProxyObject, Symbol, Atom, Ref);
+impl_identity_hash!(Object, ProxyObject, Atom, Ref);
 
 impl<T: GcAlloc + IdentityHash> CustomHash for T {
     #[inline]
