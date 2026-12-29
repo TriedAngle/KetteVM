@@ -101,6 +101,31 @@ impl Map {
         self.mark_flags(MapKind::PROTOTYPE, heap);
     }
 
+    /// Eagerly marks `proto` (or every parent in a multi-parent list) with
+    /// `MapKind::PROTOTYPE`. Bootstrap-safe: checks `is_receiver` rather than
+    /// well-known oddball handles.
+    pub fn mark_prototype_value(heap: &Heap, proto: Value<'_>) {
+        let Some(any) = proto.as_heap_object() else {
+            return;
+        };
+        let map = any.map(heap);
+        if map.kind().is_receiver() {
+            map.mark_prototype(heap);
+        } else if let Some(pairs) = any.cast::<FixedArray>(heap) {
+            let len = pairs.len();
+            let mut i = 1;
+            while i < len {
+                Self::mark_prototype_value(heap, pairs.at(heap, i));
+                i += 2;
+            }
+        }
+    }
+
+    pub fn set_prototype(&self, heap: &Heap, proto: Value<'_>) {
+        self.prototype.set_release(heap, self, proto);
+        Self::mark_prototype_value(heap, proto);
+    }
+
     /// Monotonic union of `flags` into this map.
     pub fn mark_flags(&self, flags: MapKind, _heap: &Heap) {
         if flags == MapKind::NONE {
@@ -314,6 +339,7 @@ impl<M: RefTypes> GcInit<M> for MapInit<'_, M> {
         );
         dst.flags.set_smi(Smi::new(self.kind.bits() as i64));
         dst.prototype.write_init::<YOUNG>(heap, &*dst, prototype);
+        Map::mark_prototype_value(heap, prototype);
         dst.pred.clear(heap);
         dst.transitions.clear(heap);
         let validity_cell = if self.kind.is_receiver() {

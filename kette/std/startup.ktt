@@ -1,9 +1,30 @@
-// Bootstrap: global helpers and the filesystem package loader.
-globalThis.Disposable = {
+// Bootstrap: default behavior, global helpers, and the filesystem package loader.
+Object.addParent(Object, "defaultBehavior", {
+    parent*: null
+    isFatal: true
+    orElse: |block| { self }
+    ifNotNull: |block| { block(self) }
+    ifNullOrElse: |nullBlock, notNullBlock| { notNullBlock(self) }
+})
+
+Object.addParent(NullTraits, "nullBehavior", {
+    parent*: null
+    toString: { "null" }
+    orElse: |block| { block() }
+    ifNotNull: |block| { self }
+    ifNullOrElse: |nullBlock, notNullBlock| { nullBlock() }
+})
+
+Object.addParent(UndefinedTraits, "undefinedBehavior", {
+    parent*: null
+    toString: { "undefined" }
+})
+
+globals.Disposable = {
     dispose: { signal "dispose is not implemented" }
 }
 
-globalThis.with = |resource, block| {
+globals.with = |resource, block| {
     try block(resource) finally { resource.dispose() }
 }
 

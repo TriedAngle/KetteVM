@@ -1,29 +1,34 @@
 // Layout constraints, measurement specs, and layout strategies.
 use std { ffi }
+use ffi { NullBuffer }
 let MAX_SIZE = 1000000
 
 // Insets are used for both margin (outside) and padding (inside).
 let Insets = {
+    traits*: {
+        width>>: { self.l + self.r }
+        height>>: { self.t + self.b }
+        all: |n| { self.clone({ l: n, t: n, r: n, b: n }) }
+        xy: |x, y| { self.clone({ l: x, t: y, r: x, b: y }) }
+        new: |l, t, r, b| { self.clone({ l, t, r, b }) }
+    }
     l: 0
     t: 0
     r: 0
     b: 0
-    width>>: { self.l + self.r }
-    height>>: { self.t + self.b }
-    all: |n| { self.clone({ l: n, t: n, r: n, b: n }) }
-    xy: |x, y| { self.clone({ l: x, t: y, r: x, b: y }) }
-    new: |l, t, r, b| { self.clone({ l, t, r, b }) }
 }
 
 // One axis: what a child asks its parent for.
 // All resizers share one shape so measure/arrange stay monomorphic.
 let Resizer = {
+    traits*: {
+        fit>>: { self.clone({ kind: :fit, value: 0 }) }
+        matchParent>>: { self.clone({ kind: :matchParent, value: 0 }) }
+        exact: |n| { self.clone({ kind: :exact, value: n }) }
+        fitLimited: |n| { self.clone({ kind: :fitLimited, value: n }) }
+    }
     kind: :fit
     value: 0
-    fit>>: { self.clone({ kind: :fit, value: 0 }) }
-    matchParent>>: { self.clone({ kind: :matchParent, value: 0 }) }
-    exact: |n| { self.clone({ kind: :exact, value: n }) }
-    fitLimited: |n| { self.clone({ kind: :fitLimited, value: n }) }
 }
 
 // What a parent may impose while measuring a child.
@@ -35,12 +40,44 @@ let Spec = {
 
 // Result of a measure pass.
 let Measure = {
-    new: {
-        { w: 0, h: 0, baseline: 0, minW: 0, maxW: 0, minH: 0, maxH: 0 }
+    traits*: {
+        new: { self.clone() }
     }
+    w: 0
+    h: 0
+    baseline: 0
+    minW: 0
+    maxW: 0
+    minH: 0
+    maxH: 0
 }
 
 let Constraints = {
+    traits*: {
+        new: {
+            self.clone({
+                width: Resizer.fit
+                height: Resizer.fit
+                margin: Insets.all(0)
+                padding: Insets.all(0)
+                position: { x: 0, y: 0 }
+                linear: { weight: 0, cross: :auto }
+                frame: { h: :center, v: :center }
+            })
+        }
+
+        copy: {
+            self.clone({
+                width: self.width.clone()
+                height: self.height.clone()
+                margin: self.margin.clone()
+                padding: self.padding.clone()
+                position: { x: self.position.x, y: self.position.y }
+                linear: { weight: self.linear.weight, cross: self.linear.cross }
+                frame: { h: self.frame.h, v: self.frame.v }
+            })
+        }
+    }
     width: Resizer.fit
     height: Resizer.fit
     minW: 0
@@ -49,38 +86,16 @@ let Constraints = {
     maxH: MAX_SIZE
     margin: Insets.all(0)
     padding: Insets.all(0)
-    position: { x: 0, y: 0 }
-    linear: { weight: 0, cross: :auto }
-    frame: { h: :center, v: :center }
-
-    new: {
-        self.clone({
-            width: Resizer.fit
-            height: Resizer.fit
-            margin: Insets.all(0)
-            padding: Insets.all(0)
-            position: { x: 0, y: 0 }
-            linear: { weight: 0, cross: :auto }
-            frame: { h: :center, v: :center }
-        })
-    }
-
-    copy: {
-        self.clone({
-            width: self.width.clone()
-            height: self.height.clone()
-            margin: self.margin.clone()
-            padding: self.padding.clone()
-            position: { x: self.position.x, y: self.position.y }
-            linear: { weight: self.linear.weight, cross: self.linear.cross }
-            frame: { h: self.frame.h, v: self.frame.v }
-        })
-    }
+    position: Object.freeze({ x: 0, y: 0 })
+    linear: Object.freeze({ weight: 0, cross: :auto })
+    frame: Object.freeze({ h: :center, v: :center })
 }
 
 // Shared layout helpers. Layouts are polymorphic; node/constraints/spec/measure
 // stay monomorphic data shapes.
 let LayoutTraits = {
+    invalidate: |n| { n }
+
     resolve: |content, spec| {
         if spec.mode == :exact {
             spec.size
@@ -146,7 +161,7 @@ let LayoutTraits = {
 
 // Free layout: leaves have no content; children keep their requested positions.
 let LeafLayoutTraits = {
-    parent*: LayoutTraits
+    traits*: LayoutTraits
 
     measure: |n, wSpec, hSpec| {
         let pad = n.constraints.padding
@@ -234,7 +249,7 @@ let LeafLayout = {
 
 // Frame layout: children are aligned in the parent's content box.
 let FrameLayoutTraits = {
-    parent*: LayoutTraits
+    traits*: LayoutTraits
 
     measure: |n, wSpec, hSpec| {
         let pad = n.constraints.padding
@@ -339,7 +354,7 @@ let FrameLayout = {
 }
 
 let LinearLayoutTraits = {
-    parent*: LayoutTraits
+    traits*: LayoutTraits
     orientation: :horizontal
     gap: 0
     mainAlign: :start
@@ -694,7 +709,7 @@ let LinearLayout = {
 }
 
 let TextLayoutTraits = {
-    parent*: LayoutTraits
+    traits*: LayoutTraits
 
     // Counts wrapped lines and widths without allocating line strings.
     wrapCount: |text, cw, maxChars| {
@@ -770,25 +785,19 @@ let TextLayoutTraits = {
         let glyphs = []
         glyphs.length = count
         let glyphSlots = count * 10
-        let glyphData = t.glyphData
-        if glyphData == null or t.glyphCapacity < glyphSlots {
-            if glyphData != null {
-                glyphData.free()
-            }
-            glyphData = ffi.array(ffi.f32, glyphSlots).new()
-            t.glyphData = glyphData
+        if t.glyphData == NullBuffer or t.glyphCapacity < glyphSlots {
+            t.glyphData.free()
+            t.glyphData = ffi.array(ffi.f32, glyphSlots).new()
             t.glyphCapacity = glyphSlots
         }
-        let flagData = t.flagData
-        if flagData == null or t.flagCapacity < count {
-            if flagData != null {
-                flagData.free()
-            }
-            flagData = ffi.array(ffi.u8, count).new()
-            t.flagData = flagData
+        let glyphData = t.glyphData
+        if t.flagData == NullBuffer or t.flagCapacity < count {
+            t.flagData.free()
+            t.flagData = ffi.array(ffi.u8, count).new()
             t.flagCapacity = count
         }
-        let fallback = if t.font.fallbackAdvance != null { t.font.fallbackAdvance } else { 0 }
+        let flagData = t.flagData
+        let fallback = t.font.fallbackAdvance
         let byteIndex = 0
         let byteCount = t.text.size()
         while byteIndex < byteCount {
@@ -874,34 +883,24 @@ let TextLayoutTraits = {
     }
 
     release: |t| {
-        if t.glyphData != null {
-            t.glyphData.free()
-            t.glyphData = null
-            t.glyphCapacity = 0
-        }
-        if t.flagData != null {
-            t.flagData.free()
-            t.flagData = null
-            t.flagCapacity = 0
-        }
-        if t.lineData != null {
-            t.lineData.free()
-            t.lineData = null
-            t.lineCapacity = 0
-        }
-        if t.layoutMetrics != null {
-            t.layoutMetrics.free()
-            t.layoutMetrics = null
-        }
+        t.glyphData.free()
+        t.glyphData = NullBuffer
+        t.glyphCapacity = 0
+        t.flagData.free()
+        t.flagData = NullBuffer
+        t.flagCapacity = 0
+        t.lineData.free()
+        t.lineData = NullBuffer
+        t.lineCapacity = 0
+        t.layoutMetrics.free()
+        t.layoutMetrics = NullBuffer
         t
     }
 
     // Rebuild the compact line ranges consumed by native text expansion.
     ensureLineCapacity: |t, capacity| {
-        if t.lineData == null or t.lineCapacity < capacity {
-            if t.lineData != null {
-                t.lineData.free()
-            }
+        if t.lineData == NullBuffer or t.lineCapacity < capacity {
+            t.lineData.free()
             t.lineData = ffi.array(ffi.u32, capacity).new()
             t.lineCapacity = capacity
         }
@@ -929,7 +928,7 @@ let TextLayoutTraits = {
     layoutNative: |t, maxWidth| {
         let count = t.glyphCount
         self.ensureLineCapacity(t, (count + 1) * 2)
-        if t.layoutMetrics == null {
+        if t.layoutMetrics == NullBuffer {
             t.layoutMetrics = ffi.array(ffi.f32, 3).new()
         }
         let lineCount = t.font.layoutText(
@@ -1052,12 +1051,7 @@ let TextLayoutTraits = {
         let m = Measure.new()
         if t.font != null {
             self.ensureMetrics(t)
-            let nativeLayout = t.font.layoutText != null
-            let layout = if nativeLayout {
-                self.layoutNative(t, maxWidth)
-            } else {
-                self.layoutFont(t.text.size(), t.advances, t.flags, maxWidth)
-            }
+            let layout = t.font.layoutRun(t, maxWidth, self)
             let contentW = layout.maxLineWidth + padW
             let contentH = layout.lines.length * t.font.lineHeight + padH
             m.w = self.limitW(n, self.resolve(contentW, wSpec), wSpec)
@@ -1067,11 +1061,6 @@ let TextLayoutTraits = {
             m.minH = t.font.lineHeight + padH
             m.maxH = contentH
             m.baseline = t.font.ascender + n.constraints.padding.t
-            t.lines = layout.lines
-            t.lineCount = layout.lines.length
-            if !nativeLayout {
-                self.ensureLineData(t)
-            }
         } else {
             let maxChars = (1).max((maxWidth / t.cw).floor())
             let wrapped = self.wrapCount(t.text, t.cw, maxChars)

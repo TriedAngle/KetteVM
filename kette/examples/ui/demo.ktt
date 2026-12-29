@@ -69,11 +69,6 @@ let down3 = ui.MouseDownEvent.create({ x: 80, y: 100 })
 space.enqueueEvent(down3)
 space.pulse()
 
-print("is node: " + Object.isType(inspector, ui.Node))
-print("same type: " + Object.isType(inspector, transcript))
-print("is traits: " + Object.isType(inspector, ui.NodeTraits))
-print("is number: " + Object.isType(inspector, 1))
-
 let finalOps = space.pulse()
 ui.Dump.tree(space.root, 0, 0, 0)
 if TERMINAL > 0 { ui.Term.render(finalOps, 800, 600, 80, 30, TERMINAL) }

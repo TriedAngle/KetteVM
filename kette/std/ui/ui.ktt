@@ -3,8 +3,8 @@ use std.atomic { AtomicI64 }
 use std.collections.queue { Queue }
 use std.error { IllegalStateError }
 use std.sync { Condition, Mutex }
-use std.threads { Thread }
-use std.ui { Resizer, Spec }
+use std.threads { Thread, NullThread }
+use std.ui { Animation, Resizer, Spec }
 use std.ui { ClickEvent, DoubleClickEvent, DragEndEvent, DragEvent, DragEventValue, DragStartEvent, Event, EventDispatch, EventTargetTraits, EventTraits, EventType, EventTypeTraits, KeyDownEvent, KeyEvent, KeyEventValue, KeyUpEvent, MouseDownEvent, MouseEnterEvent, MouseEvent, MouseEventValue, MouseLeaveEvent, MouseMoveEvent, MouseUpEvent, ScrollEvent, SpaceEvent, SpaceEventValue, SpaceRefreshEvent, SpaceResizeEvent, TextInputEvent, UIEventValue, defineFields }
 use std.ui { Node, NodeTraits, OP_ARITY, OP_BACKDROP, OP_CLIP, OP_CLIP_POP, OP_GLYPH, OP_RECT, OP_ROUND_RECT, OP_ROUND_TOP, OP_SHADOW, Paint, RectVisual, Splitter, VisualTraits, Widgets, Windows, rgb }
 
@@ -80,9 +80,6 @@ let MouseProcessorTraits = {
     down: |event| {
         self.pressedMask = self.pressedMask ||| (1 <<< event.button)
         let target = self.space.pick(event.x, event.y)
-        if target == null {
-            target = self.space.root
-        }
         self.space.keyboard.focus(target)
         self.fillTarget(event, target)
         target.dispatchEvent(event)
@@ -92,9 +89,6 @@ let MouseProcessorTraits = {
 
     move: |event| {
         let target = self.space.pick(event.x, event.y)
-        if target == null {
-            target = self.space.root
-        }
         self.fillTarget(event, target)
         if self.dragging {
             self.dragMove(event)
@@ -103,7 +97,7 @@ let MouseProcessorTraits = {
         let cursor = "arrow"
         let node = target
         while node != null {
-            if node.cursor != null {
+            if node.cursor != "" {
                 cursor = node.cursor
                 break
             }
@@ -129,9 +123,6 @@ let MouseProcessorTraits = {
 
     wheel: |event| {
         let target = self.space.pick(event.x, event.y)
-        if target == null {
-            target = self.space.root
-        }
         self.fillTarget(event, target)
         target.dispatchEvent(event)
     }
@@ -168,9 +159,6 @@ let MouseProcessorTraits = {
         }
         self.pressedMask = self.pressedMask &&& ~~~bit
         let target = self.space.pick(event.x, event.y)
-        if target == null {
-            target = self.space.root
-        }
         self.fillTarget(event, target)
         if self.dragging {
             self.dragEnd(event)
@@ -270,7 +258,7 @@ let MouseProcessor = {
     traits*: MouseProcessorTraits
     space: null
     pressedMask: 0
-    lastEnteredTargets: null
+    lastEnteredTargets: Object.freeze([])
     lastMouseDownEvent: null
     lastMouseDownTarget: null
     lastClickEvent: null
@@ -282,16 +270,16 @@ let MouseProcessor = {
 
 let KeyboardProcessorTraits = {
     new: |space| {
-        self.clone({ space, buffer: [] })
+        self.clone({ space, focusOwner: space.root, buffer: [] })
     }
 
     focus: |target| {
-        self.focusOwner = target
+        self.focusOwner = target.orElse({ self.space.root })
         self
     }
 
     targetNode: {
-        if self.focusOwner != null and self.focusOwner.space == self.space {
+        if self.focusOwner.space == self.space {
             self.focusOwner
         } else {
             self.space.root
@@ -341,12 +329,12 @@ let KeyboardProcessorTraits = {
 let KeyboardProcessor = {
     traits*: KeyboardProcessorTraits
     space: null
-    focusOwner: null
-    buffer: null
+    focusOwner: Node
+    buffer: Object.freeze([])
 }
 
 let SpaceTraits = {
-    parent*: EventTargetTraits
+    traits*: EventTargetTraits
 
     new: |w, h| {
         let root = Node.new()
@@ -357,7 +345,7 @@ let SpaceTraits = {
         root.constraints.width = Resizer.matchParent
         root.constraints.height = Resizer.matchParent
         root.pGroup = 0
-        root.spatialValid = 0
+        root.spatialValid = false
         let s = self.clone({
             root,
             list: [],
@@ -366,15 +354,17 @@ let SpaceTraits = {
             events: Queue.new(),
             animations: [],
             shaderNodes: [],
-            pulseRequested: AtomicI64.new(1),
+            filters: [],
+            handlers: [],
+            pulseRequested: AtomicI64(1),
             settleLock: Mutex.new(),
             settleWaiters: Condition.new(),
-            groupChanges: [],
-            dirtyGroups: [],
+            elementsNeedingLayout: [],
+            paintDirty: [],
+            damages: [],
+            damageFull: true,
+            damageQueued: [],
             boundaries: [],
-            plan: [],
-            segmentChanges: [],
-            segmentDirty: [],
             groups: [{
                 id: 0
                 x: 0
@@ -385,11 +375,11 @@ let SpaceTraits = {
                 y1: h
                 version: 0
             }],
-            elementsNeedingLayout: [],
-            paintDirty: [],
-            damages: [],
-            damageQueued: [],
-            damageFull: 1,
+            dirtyGroups: [],
+            groupChanges: [],
+            plan: [],
+            segmentChanges: [],
+            segmentDirty: [],
         })
         s.keyboard = KeyboardProcessor.new(s)
         s.mouse = MouseProcessor.new(s)
@@ -419,12 +409,103 @@ let SpaceTraits = {
             s.markAllGroups()
         })
         root.space = s
-        root.layoutQueued = 1
-        root.paintQueued = 1
+        root.layoutQueued = true
+        root.paintQueued = true
         s.elementsNeedingLayout.push(root)
         s.paintDirty.push(root)
         s.queueGroup(root)
         s
+    }
+
+    empty: { NullSpace }
+
+    assertOwner: {
+        if self.owner != Thread.current() {
+            signal IllegalStateError("dispatchEvent must run on the space owner thread")
+        }
+    }
+
+    setCursor: |name| {
+        self.cursor = name
+        self
+    }
+
+    raiseWindow: |node| {
+        Windows.raise(self.root, node)
+        self
+    }
+
+    invalidateRoot: {
+        self.root.invalidate()
+        self
+    }
+
+    invalidateOwnerBoundary: |node| {
+        let owner = node.owner
+        while owner != null and !owner.paintBoundary {
+            owner = owner.owner
+        }
+        owner.orElse({ self.root }).invalidate()
+        self
+    }
+
+    markPlanCheck: {
+        self.planCheck = true
+        self
+    }
+
+    notePaint: {
+        self.paintVersion = self.paintVersion + 1
+        self
+    }
+
+    queueLayout: |node| {
+        if !node.layoutQueued {
+            node.layoutQueued = true
+            self.elementsNeedingLayout.push(node)
+            self.requestPulse()
+        }
+        self
+    }
+
+    layoutDirty: |node, source| {
+        if node != source and node.isLayoutBoundary() and
+            node.previousWSpec != null and node.previousHSpec != null {
+            self.queueLayout(node)
+        } else if node.owner != null {
+            node.owner.requestLayoutFrom(source)
+        } else {
+            self.queueLayout(node)
+        }
+        self
+    }
+
+    queuePaint: |node| {
+        if !node.paintQueued {
+            node.paintQueued = true
+            self.paintDirty.push(node)
+            self.requestPulse()
+        }
+        self
+    }
+
+    removeChildDamage: |child| {
+        child.ensureSpatial()
+        let b = child.invalidationBoundsInSpace()
+        let x0 = b.x0.max(child.clipX0)
+        let y0 = b.y0.max(child.clipY0)
+        let x1 = b.x1.min(child.clipX1)
+        let y1 = b.y1.min(child.clipY1)
+        self.damageRect(x0, y0, x1, y1)
+        self.unregisterBoundary(child)
+        self
+    }
+
+    attachWindow: |node| {
+        if node.owner == null {
+            self.root.addChild(node)
+        }
+        self
     }
 
     requestPulse: {
@@ -465,7 +546,7 @@ let SpaceTraits = {
     animateShader: |node, padding| {
         self.shaderNodes.push({
             node: node
-            padding: if padding == null { 0 } else { padding }
+            padding: padding.orElse({ 0 })
         })
         self.requestPulse()
         self
@@ -518,7 +599,7 @@ let SpaceTraits = {
     }
 
     isSettled: {
-        self.inPulse == 0 and
+        !self.inPulse and
             self.pulseRequested.load() == 0 and
             self.tasks.isEmpty() and
             self.events.isEmpty()
@@ -526,7 +607,7 @@ let SpaceTraits = {
 
     settle: {
         if self.owner == Thread.current() {
-            while !self.isSettled() and self.inPulse == 0 {
+            while !self.isSettled() and !self.inPulse {
                 self.pulse()
             }
             return self
@@ -541,14 +622,17 @@ let SpaceTraits = {
     }
 
     setWaker: |target| {
-        self.waker = target
+        self.waker = target.orElse({ || {} })
+        self
+    }
+
+    clearWaker: {
+        self.waker = || {}
         self
     }
 
     wake: {
-        if self.waker != null {
-            self.waker()
-        }
+        self.waker()
         self
     }
 
@@ -586,18 +670,16 @@ let SpaceTraits = {
     extractRoots: |list| {
         let out = []
         list.forEach(|n| {
-            if n.dirtyLayout == 1 {
-                if self.hasAncestorIn(n, list) == false {
-                    out.push(n)
-                }
+            if n.dirtyLayout and !self.hasAncestorIn(n, list) {
+                out.push(n)
             }
         })
         out
     }
 
     clearLayout: |n| {
-        n.dirtyLayout = 0
-        n.layoutQueued = 0
+        n.dirtyLayout = false
+        n.layoutQueued = false
         n.children.forEach(|child| {
             self.clearLayout(child)
         })
@@ -605,7 +687,7 @@ let SpaceTraits = {
 
     clearPaintQueue: {
         self.paintDirty.forEach(|node| {
-            node.paintQueued = 0
+            node.paintQueued = false
         })
         self.paintDirty = []
     }
@@ -637,10 +719,7 @@ let SpaceTraits = {
     }
 
     pick: |x, y| {
-        if self.root == null {
-            return null
-        }
-        self.root.hitTest(x, y)
+        self.root.hitTest(x, y).orElse({ self.root })
     }
 
     pointerLeave: {
@@ -653,25 +732,21 @@ let SpaceTraits = {
         let* runRoots = |roots, i| {
             if i < roots.length {
                 let r = roots[i]
-                r.layoutQueued = 0
-                if r.dirtyLayout == 1 {
+                r.layoutQueued = false
+                if r.dirtyLayout {
                     let w = r.w
                     let h = r.h
                     if r.constraints.width.kind == :exact { w = r.constraints.width.value }
                     if r.constraints.height.kind == :exact { h = r.constraints.height.value }
                     let wSpec = if r == self.root {
                         Spec.exact(w)
-                    } else if r.previousWSpec != null {
-                        r.previousWSpec
                     } else {
-                        Spec.exact(w)
+                        r.previousWSpec.orElse({ Spec.exact(w) })
                     }
                     let hSpec = if r == self.root {
                         Spec.exact(h)
-                    } else if r.previousHSpec != null {
-                        r.previousHSpec
                     } else {
-                        Spec.exact(h)
+                        r.previousHSpec.orElse({ Spec.exact(h) })
                     }
                     let m = r.measure(wSpec, hSpec)
                     if r == self.root {
@@ -699,10 +774,10 @@ let SpaceTraits = {
     }
 
     invalidatePaint: {
-        self.damageFull = 1
+        self.damageFull = true
         self.root.invalidatePaintTree()
         self.paintDirty = []
-        self.root.paintQueued = 0
+        self.root.paintQueued = false
         self.root.invalidate()
         self.renderVersion = self.renderVersion + 1
         self
@@ -732,8 +807,8 @@ let SpaceTraits = {
             node.pGroup = -1
         }
         node.pSegments = []
-        node.groupQueued = 0
-        node.segmentQueued = 0
+        node.groupQueued = false
+        node.segmentQueued = false
         let index = self.boundaries.indexOfOrElse(node, { -1 })
         if index >= 0 {
             let i = index
@@ -746,15 +821,15 @@ let SpaceTraits = {
         node.children.forEach(|child| {
             self.unregisterBoundary(child)
         })
-        self.planCheck = 1
-        self.planForce = 1
+        self.planCheck = true
+        self.planForce = true
         self.renderVersion = self.renderVersion + 1
         self
     }
 
     queueGroup: |node| {
-        if node.pGroup >= 0 and node.groupQueued == 0 {
-            node.groupQueued = 1
+        if node.pGroup >= 0 and !node.groupQueued {
+            node.groupQueued = true
             self.dirtyGroups.push(node)
         }
         self
@@ -763,7 +838,7 @@ let SpaceTraits = {
     // Nested boundaries need their own offset when an ancestor moves.
     markSubtreeGroups: |node| {
         node.children.forEach(|child| {
-            if child.paintBoundary == 1 {
+            if child.paintBoundary {
                 self.queueGroup(child)
             }
             self.markSubtreeGroups(child)
@@ -784,7 +859,7 @@ let SpaceTraits = {
         let i = 0
         while i < self.dirtyGroups.length {
             let node = self.dirtyGroups[i]
-            node.groupQueued = 0
+            node.groupQueued = false
             let group = self.groups[node.pGroup]
             if group != null {
                 if node == self.root {
@@ -829,12 +904,12 @@ let SpaceTraits = {
                 return out
             }
             if owner != null {
-                let hasBoundary = 0
+                let hasBoundary = false
                 let scan = from
                 while scan < to {
                     let item = ops[scan]
                     if item.ops != null {
-                        hasBoundary = 1
+                        hasBoundary = true
                         break
                     }
                     let arity = OP_ARITY[item]
@@ -843,7 +918,7 @@ let SpaceTraits = {
                     }
                     scan = scan + arity
                 }
-                if hasBoundary == 0 {
+                if !hasBoundary {
                     out.push({
                         kind: 1
                         node: owner
@@ -871,43 +946,14 @@ let SpaceTraits = {
                             start: 0
                             count: 0
                             capacity: 0
-                            revision: if owner == null { 0 } else { owner.pInstanceRevision }
+                            revision: owner.ifNullOrElse({ 0 }, |o| { o.pInstanceRevision })
                         })
                     }
                     let child = item.node
                     let childOps = child.pList
-                    let blurred = child.effects != null and child.effects.blur != null
-                    if blurred {
-                        out.push({
-                            kind: 2
-                            node: child
-                            from: 0
-                            to: 0
-                            start: 0
-                            count: 0
-                            capacity: 0
-                            revision: 0
-                        })
-                    }
-                    emit(
-                        child,
-                        childOps,
-                        0,
-                        if childOps == null { 0 } else { childOps.length },
-                        out
-                    )
-                    if blurred {
-                        out.push({
-                            kind: 3
-                            node: child
-                            from: 0
-                            to: 0
-                            start: 0
-                            count: 0
-                            capacity: 0
-                            revision: 0
-                        })
-                    }
+                    child.effects.blur.emitAround(child, out, {
+                        emit(child, childOps, 0, childOps.length, out)
+                    })
                     i = i + 1
                     runStart = i
                 } else {
@@ -927,46 +973,42 @@ let SpaceTraits = {
                     start: 0
                     count: 0
                     capacity: 0
-                    revision: if owner == null { 0 } else { owner.pInstanceRevision }
+                    revision: owner.ifNullOrElse({ 0 }, |o| { o.pInstanceRevision })
                 })
             }
             out
         }
         let list = self.list
-        emit(null, list, 0, if list == null { 0 } else { list.length }, plan)
+        emit(null, list, 0, list.length, plan)
 
         old.forEach(|seg| {
-            if seg.node != null {
-                seg.node.pSegments = []
-            }
+            seg.node.ifNotNull(|n| { n.pSegments = [] })
         })
         plan.forEach(|seg| {
-            if seg.node != null {
-                seg.node.pSegments = []
-            }
+            seg.node.ifNotNull(|n| { n.pSegments = [] })
         })
 
         let same = if old.length != plan.length {
-            0
+            false
         } else {
             let index = 0
-            let equal = 1
+            let equal = true
             while index < plan.length {
                 let a = old[index]
                 let b = plan[index]
                 if a.kind != b.kind or a.node != b.node or a.from != b.from or a.to != b.to {
-                    equal = 0
+                    equal = false
                     break
                 }
                 index = index + 1
             }
             equal
         }
-        let full = if force == 1 or same == 0 { 1 } else { 0 }
+        let full = force or !same
         let index = 0
         while index < plan.length {
             let seg = plan[index]
-            if full == 0 {
+            if !full {
                 let prev = old[index]
                 seg.start = prev.start
                 seg.count = prev.count
@@ -979,7 +1021,7 @@ let SpaceTraits = {
             index = index + 1
         }
         self.plan = plan
-        if full == 1 {
+        if full {
             self.planVersion = self.planVersion + 1
             self.segmentChanges = []
             self.renderVersion = self.renderVersion + 1
@@ -989,33 +1031,31 @@ let SpaceTraits = {
 
     // Track boundary content revisions without scanning the whole plan.
     queueSegment: |node| {
-        if node.pSegments != null and node.pSegments.length > 0 and node.segmentQueued == 0 {
-            node.segmentQueued = 1
+        if node.pSegments.length > 0 and !node.segmentQueued {
+            node.segmentQueued = true
             self.segmentDirty.push(node)
         }
         self
     }
 
     syncPlan: {
-        if self.planCheck == 1 {
+        if self.planCheck {
             let force = self.planForce
-            self.planCheck = 0
-            self.planForce = 0
+            self.planCheck = false
+            self.planForce = false
             self.rebuildPlan(force)
         }
         let i = 0
         while i < self.segmentDirty.length {
             let node = self.segmentDirty[i]
-            node.segmentQueued = 0
-            if node.pSegments != null {
-                node.pSegments.forEach(|seg| {
-                    if seg.revision != node.pInstanceRevision {
-                        seg.revision = node.pInstanceRevision
-                        self.segmentChanges.push(seg)
-                        self.renderVersion = self.renderVersion + 1
-                    }
-                })
-            }
+            node.segmentQueued = false
+            node.pSegments.forEach(|seg| {
+                if seg.revision != node.pInstanceRevision {
+                    seg.revision = node.pInstanceRevision
+                    self.segmentChanges.push(seg)
+                    self.renderVersion = self.renderVersion + 1
+                }
+            })
             i = i + 1
         }
         self.segmentDirty = []
@@ -1040,8 +1080,8 @@ let SpaceTraits = {
 
     // Bounds are computed after layout, so queue the node instead of a rect.
     queueDamage: |node| {
-        if node.damageQueued == 0 {
-            node.damageQueued = 1
+        if !node.damageQueued {
+            node.damageQueued = true
             self.damageQueued.push(node)
             self.renderVersion = self.renderVersion + 1
         }
@@ -1067,11 +1107,11 @@ let SpaceTraits = {
             if b > self.damage.y1 { self.damage.y1 = b }
         }
         if self.damages.length > DAMAGE_LIMIT {
-            self.damageFull = 1
+            self.damageFull = true
         }
         let area = (self.damage.x1 - self.damage.x0) * (self.damage.y1 - self.damage.y0)
         if area > self.root.w * self.root.h * DAMAGE_FULL_RATIO {
-            self.damageFull = 1
+            self.damageFull = true
         }
         self.renderVersion = self.renderVersion + 1
         self
@@ -1082,27 +1122,19 @@ let SpaceTraits = {
         let i = 0
         while i < self.damageQueued.length {
             let node = self.damageQueued[i]
-            node.damageQueued = 0
+            node.damageQueued = false
             node.ensureSpatial()
             let b = node.invalidationBoundsInSpace()
-            let l = if b.x0 > node.clipX0 { b.x0 } else { node.clipX0 }
-            let t = if b.y0 > node.clipY0 { b.y0 } else { node.clipY0 }
-            let r = if b.x1 < node.clipX1 { b.x1 } else { node.clipX1 }
-            let bb = if b.y1 < node.clipY1 { b.y1 } else { node.clipY1 }
+            let l = b.x0.max(node.clipX0)
+            let t = b.y0.max(node.clipY0)
+            let r = b.x1.min(node.clipX1)
+            let bb = b.y1.min(node.clipY1)
             self.damageRect(l, t, r, bb)
-            if node.lastValid == 1 {
-                let lx0 = if node.lastX > node.clipX0 { node.lastX } else { node.clipX0 }
-                let ly0 = if node.lastY > node.clipY0 { node.lastY } else { node.clipY0 }
-                let lx1 = if node.lastX + node.lastW < node.clipX1 {
-                    node.lastX + node.lastW
-                } else {
-                    node.clipX1
-                }
-                let ly1 = if node.lastY + node.lastH < node.clipY1 {
-                    node.lastY + node.lastH
-                } else {
-                    node.clipY1
-                }
+            if node.lastValid {
+                let lx0 = node.lastX.max(node.clipX0)
+                let ly0 = node.lastY.max(node.clipY0)
+                let lx1 = (node.lastX + node.lastW).min(node.clipX1)
+                let ly1 = (node.lastY + node.lastH).min(node.clipY1)
                 self.damageRect(lx0, ly0, lx1, ly1)
             }
             i = i + 1
@@ -1114,32 +1146,34 @@ let SpaceTraits = {
     clearDamage: {
         self.damage = null
         self.damages = []
-        self.damageFull = 0
+        self.damageFull = false
         self
     }
 
     runPaint: {
         self.flushDamage()
-        let rebuildRoot = if self.root.dirtyPaint == 1 { 1 } else { 0 }
+        let rebuildRoot = self.root.dirtyPaint
         let i = 0
         while i < self.paintDirty.length {
             let node = self.paintDirty[i]
-            if node == self.root {
-                rebuildRoot = 1
-            } else if node.paintBoundary == 1 {
-                node.repaintBoundary()
-            } else {
-                rebuildRoot = 1
+            if node.space == self {
+                if node == self.root {
+                    rebuildRoot = true
+                } else if node.paintBoundary {
+                    node.repaintBoundary()
+                } else {
+                    rebuildRoot = true
+                }
             }
             i = i + 1
         }
         self.clearPaintQueue()
-        if rebuildRoot == 1 {
+        if rebuildRoot {
             self.list = []
             self.root.paint(0, 0, self.list)
-            self.root.dirtyPaint = 0
-            self.planCheck = 1
-            self.planForce = 1
+            self.root.dirtyPaint = false
+            self.planCheck = true
+            self.planForce = true
         }
         self.syncGroups()
         self.syncPlan()
@@ -1153,10 +1187,10 @@ let SpaceTraits = {
         if !self.hasWork() {
             return self.list
         }
-        if self.inPulse == 1 {
+        if self.inPulse {
             signal IllegalStateError("space is already pulsing")
         }
-        self.settleLock.withLock({ self.inPulse = 1 })
+        self.settleLock.withLock({ self.inPulse = true })
         self.pulseRequested.store(0)
 
         try {
@@ -1171,7 +1205,7 @@ let SpaceTraits = {
             }
 
             self.settleLock.withLock({
-                self.inPulse = 0
+                self.inPulse = false
                 self.frameId = self.frameId + 1
                 self.settleWaiters.signalAll()
             })
@@ -1180,50 +1214,96 @@ let SpaceTraits = {
     }
 }
 
+let NullKeyboardProcessor = Object.freeze({
+    oddball*: Oddball
+    traits*: KeyboardProcessorTraits
+    focusOwner: null
+    buffer: Object.freeze([])
+    focus: |_| {}
+    handle: |event| { event }
+})
+
+let NullSpace = Object.freeze({
+    oddball*: Oddball
+    traits*: SpaceTraits
+    time: 0
+    filters: Object.freeze([])
+    handlers: Object.freeze([])
+    keyboard: NullKeyboardProcessor
+    clearWaker: || {}
+    onDispose: || {}
+    requestPulse: || {}
+    assertOwner: || {}
+    setCursor: |_| {}
+    raiseWindow: |_| {}
+    invalidateRoot: || {}
+    invalidateOwnerBoundary: |_| {}
+    markPlanCheck: || {}
+    notePaint: || {}
+    queueLayout: |_| {}
+    layoutDirty: |_, _| {}
+    queuePaint: |_| {}
+    queueDamage: |_| {}
+    queueGroup: |_| {}
+    queueSegment: |_| {}
+    markSubtreeGroups: |_| {}
+    damageRect: |_, _, _, _| {}
+    unregisterBoundary: |_| {}
+    registerGroup: |_| {}
+    removeChildDamage: |_| {}
+    attachWindow: |_| {}
+})
+
+Node.space = NullSpace
+Animation.space = NullSpace
+MouseProcessor.space = NullSpace
+KeyboardProcessor.space = NullSpace
+
 let Space = {
     traits*: SpaceTraits
-    root: null
-    list: null
-    owner: null
+    root: Node
+    list: Object.freeze([])
+    owner: NullThread
     time: 0
-    tasks: null
-    events: null
-    animations: null
-    shaderNodes: null
+    tasks: Queue
+    events: Queue
+    animations: Object.freeze([])
+    shaderNodes: Object.freeze([])
     overlayVersion: 0
-    filters: null
-    handlers: null
-    mouse: null
-    keyboard: null
-    pulseRequested: null
-    inPulse: 0
+    filters: Object.freeze([])
+    handlers: Object.freeze([])
+    mouse: MouseProcessor
+    keyboard: KeyboardProcessor
+    pulseRequested: AtomicI64()
+    inPulse: false
     frameId: 0
-    settleLock: null
-    settleWaiters: null
-    elementsNeedingLayout: null
-    paintDirty: null
+    settleLock: Mutex
+    settleWaiters: Condition
+    elementsNeedingLayout: Object.freeze([])
+    paintDirty: Object.freeze([])
     paintVersion: 0
     cursor: "arrow"
     // Damage in space coordinates: merged rectangle, raw list and full fallback.
     damage: null
-    damages: null
-    damageFull: 0
-    damageQueued: null
+    damages: Object.freeze([])
+    damageFull: false
+    damageQueued: Object.freeze([])
     // Retained groups and render plan; the renderer consumes only changes.
-    boundaries: null
-    groups: null
-    dirtyGroups: null
-    groupChanges: null
-    plan: null
+    boundaries: Object.freeze([])
+    groups: Object.freeze([])
+    dirtyGroups: Object.freeze([])
+    groupChanges: Object.freeze([])
+    plan: Object.freeze([])
     planVersion: 0
-    planCheck: 0
-    planForce: 0
+    planCheck: false
+    planForce: false
     consumedPlanVersion: 0
-    segmentChanges: null
-    segmentDirty: null
+    segmentChanges: Object.freeze([])
+    segmentDirty: Object.freeze([])
     renderVersion: 1
     nextGroupId: 1
-    waker: null
+    waker: || {}
+    onDispose: || {}
 }
 
 let Dump = {
@@ -1450,9 +1530,9 @@ let Term = {
     cols: 0
     rows: 0
     mode: 0
-    cells: null
-    colors: null
-    stack: null
+    cells: Object.freeze([])
+    colors: Object.freeze([])
+    stack: Object.freeze([])
     depth: 0
     clipX: 0
     clipY: 0
@@ -1475,6 +1555,7 @@ let Term = {
     KeyboardProcessor,
     SpaceTraits,
     Space,
+    NullSpace,
     Dump,
     TermTraits,
     Term,

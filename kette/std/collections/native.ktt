@@ -2,7 +2,7 @@ use std.collections.traits { Indexable }
 use std.collections.hash_map { HashMap }
 
 let arrayCollection = {
-    parent*: Indexable
+    traits*: Indexable
     size: { self.length }
     get: |index| { self[index] }
     drive: |sink| {
@@ -59,7 +59,7 @@ let arrayCollection = {
 }
 
 let stringCollection = {
-    parent*: Indexable
+    traits*: Indexable
     size: { self.size() }
     get: |index| { self[index] }
     drive: |sink| {
@@ -89,7 +89,7 @@ let stringCollection = {
 }
 
 let rangeCollection = {
-    parent*: Indexable
+    traits*: Indexable
     drive: |sink| {
         let count = self.size()
         let* visit = |index| {
@@ -109,12 +109,9 @@ Object.addParent(String.parent, "collection", stringCollection)
 Object.addParent(Range.parent, "collection", rangeCollection)
 
 Object.addParent(String.parent, "text", {
+    parent*: null
     toInt: {
-        let value = Number.fromString(self)
-        if value == null {
-            signal "not an integer: " + self
-        }
-        value
+        NumberTraits.fromString(self).orElse({ signal "not an integer: " + self })
     }
 
     lines: {
@@ -148,9 +145,7 @@ Object.addParent(String.parent, "text", {
 })
 
 let* inspect = |value, depth| {
-    if value == null {
-        "null"
-    } else if Array.isArray(value) {
+    if Array.isArray(value) {
         if depth <= 0 {
             "[...]"
         } else {
@@ -181,9 +176,9 @@ let* inspect = |value, depth| {
     }
 }
 
-globalThis.inspect = inspect
+globals.inspect = inspect
 let nativePrint = print
-globalThis.print = |value| {
+globals.print = |value| {
     nativePrint(inspect(value, 4))
 }
 

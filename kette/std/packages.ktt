@@ -44,16 +44,41 @@ let packageDir = |rootPath, rest| {
     }
 }
 
-let packages = {
-    roots: {}
-    packages: {}
-    loaded: {}
-    loading: {}
-    owners: {}
-    unitFiles: {}
-    upgraded: 0
+let DefaultManifest = {
+    requires: Object.freeze([])
+    units: Object.freeze([])
+    open: false
+    init: || {}
+    target: ""
+}
 
-    addRoot: |a, b, c| {
+let BootstrapMap = {
+    traits*: {
+        new: { self.clone({ entries: {} }) }
+        `get?`: |key| {
+            if Object.getOwnPropertyNames(self.entries).includes(key) {
+                self.entries[key]
+            }
+        }
+        set: |key, value| {
+            Object.setProperty(self.entries, key, value)
+            self
+        }
+        delete: |key| {
+            Object.deleteProperty(self.entries, key)
+        }
+        keys: { Object.getOwnPropertyNames(self.entries) }
+        `[]`: |key| { self.get?(key) }
+        `[]=`: |key, value| { self.set(key, value); value }
+    }
+    entries: {}
+}
+
+let packages = {
+    traits*: {
+        makeMap: { BootstrapMap.new() }
+
+        addRoot: |a, b, c| {
         let object = a
         let path = b
         let name = c
@@ -62,8 +87,7 @@ let packages = {
             object = b
             path = c
         }
-        if name == null {
-            name = ""
+        name = name.orElse({
             let start = 0
             let index = 0
             while index < path.size() {
@@ -72,19 +96,19 @@ let packages = {
                 }
                 index = index + 1
             }
-            name = path.byteSlice(start, path.size())
-        }
-        self.roots[name] = {
+            path.byteSlice(start, path.size())
+        })
+        self.roots.set(name, {
             object,
             path,
-        }
+        })
         object
     }
 
     resolve: |name| {
         let parts = splitPath(name)
         let first = parts[0]
-        let root = self.roots[first]
+        let root = self.roots.get?(first)
         if root == null {
             signal "unknown package root: " + first
         }
@@ -99,8 +123,8 @@ let packages = {
         let target = self.resolve(name)
         let current = target.root.object
         target.rest.forEach(|part| {
-            if current[part] == null {
-                current[part] = {}
+            if !Object.getOwnPropertyNames(current).includes(part) {
+                Object.setProperty(current, part, {})
             }
             current = current[part]
         })
@@ -126,23 +150,19 @@ let packages = {
     }
 
     merge: |targetPath, target, values, file, open| {
-        let owner = self.owners[targetPath]
-        if owner == null {
-            owner = if self.upgraded == 1 {
-                std.collections.hash_map.HashMap.new()
-            } else {
-                {}
-            }
-            self.owners[targetPath] = owner
-        }
+        let owner = self.owners.get?(targetPath).orElse({
+            let created = self.makeMap()
+            self.owners.set(targetPath, created)
+            created
+        })
         let names = Object.getOwnPropertyNames(values)
         names.forEach(|name| {
-            let existing = owner[name]
+            let existing = owner.get?(name)
             if existing != null and existing != file and !open {
                 signal "package definition conflict: " + targetPath + "." + name
             }
-            owner[name] = file
-            target[name] = values[name]
+            owner.set(name, file)
+            Object.setProperty(target, name, values[name])
         })
         {
             targetPath,
@@ -151,41 +171,33 @@ let packages = {
     }
 
     removeFile: |file| {
-        let entries = self.unitFiles[file]
+        let entries = self.unitFiles.get?(file)
         if entries == null {
             return 0
         }
         let index = 0
         while index < entries.length {
             let entry = entries[index]
-            let owner = self.owners[entry.targetPath]
-            if owner != null {
+            self.owners.get?(entry.targetPath).ifNotNull(|owner| {
                 let nameIndex = 0
                 while nameIndex < entry.names.length {
                     let name = entry.names[nameIndex]
-                    if owner[name] == file {
+                    if owner.get?(name) == file {
                         Object.deleteProperty(self.ensureObject(entry.targetPath), name)
-                        if self.upgraded == 1 {
-                            owner.delete(name)
-                        } else {
-                            Object.deleteProperty(owner, name)
-                        }
+                        owner.delete(name)
                     }
                     nameIndex = nameIndex + 1
                 }
-            }
+            })
             index = index + 1
         }
-        self.unitFiles[file] = null
+        self.unitFiles.delete(file)
         0
     }
 
     loadUnit: |packageName, dir, entry, defaultTarget, open| {
-        let file = if entry != null and entry.file != null { entry.file } else { entry }
-        let targetPath = defaultTarget
-        if entry != null and entry.into != null {
-            targetPath = entry.into
-        }
+        let file = entry.file.orElse({ entry })
+        let targetPath = entry.into.orElse({ defaultTarget })
         let path = dir + "/" + file
         let values = KetteTools.evalFile(path)
         self.removeFile(path)
@@ -194,66 +206,63 @@ let packages = {
         }
         let target = self.ensureObject(targetPath)
         let record = self.merge(targetPath, target, values, path, open)
-        let entries = self.unitFiles[path]
-        if entries == null {
-            entries = []
-            self.unitFiles[path] = entries
-        }
+        let entries = self.unitFiles.get?(path).orElse({
+            let list = []
+            self.unitFiles.set(path, list)
+            list
+        })
         entries.push(record)
         0
     }
 
     ensure: |name| {
-        let loaded = self.loaded[name]
+        let loaded = self.loaded.get?(name)
         if loaded != null {
             return loaded
         }
-        let loading = self.loading[name]
+        let loading = self.loading.get?(name)
         if loading != null {
             return loading
         }
 
         let targetInfo = self.resolve(name)
         let dir = packageDir(targetInfo.root.path, targetInfo.rest)
-        let manifest = KetteTools.evalFile(dir + "/package.ktt")
-        self.validate(name, manifest)
+        let rawManifest = KetteTools.evalFile(dir + "/package.ktt")
+        self.validate(name, rawManifest)
+        let manifest = DefaultManifest.clone(rawManifest)
 
-        let targetPath = if manifest.target != null { manifest.target } else { name }
+        let targetPath = if manifest.target != "" { manifest.target } else { name }
         let target = self.ensureObject(targetPath)
         let open = manifest.open == true
 
-        self.loading[name] = target
-        let requires = if manifest.requires != null { manifest.requires } else { [] }
-        let units = if manifest.units != null { manifest.units } else { [] }
+        self.loading.set(name, target)
 
         try {
-            requires.forEach(|dependency| {
+            manifest.requires.forEach(|dependency| {
                 self.ensure(dependency)
             })
             let files = []
-            units.forEach(|entry| {
-                let file = if entry != null and entry.file != null { entry.file } else { entry }
+            manifest.units.forEach(|entry| {
+                let file = entry.file.orElse({ entry })
                 files.push(dir + "/" + file)
                 self.loadUnit(name, dir, entry, targetPath, open)
             })
-            self.packages[name] = {
+            self.packages.set(name, {
                 name,
                 dir,
                 targetPath,
                 target,
                 files,
                 manifest,
-            }
-            if manifest.init != null {
-                manifest.init()
-            }
+            })
+            manifest.init()
         } catch { error => {
-            self.loading[name] = null
+            self.loading.delete(name)
             signal error
         } }
 
-        self.loading[name] = null
-        self.loaded[name] = target
+        self.loading.delete(name)
+        self.loaded.set(name, target)
         target
     }
 
@@ -266,15 +275,11 @@ let packages = {
     }
 
     packageForFile: |file| {
-        let names = if self.packages.keys != null {
-            self.packages.keys()
-        } else {
-            Object.getOwnPropertyNames(self.packages)
-        }
+        let names = self.packages.keys()
         let index = 0
         while index < names.length {
             let name = names[index]
-            let info = self.packages[name]
+            let info = self.packages.get?(name)
             if info != null {
                 let fileIndex = 0
                 while fileIndex < info.files.length {
@@ -291,15 +296,14 @@ let packages = {
     }
 
     reloadFile: |file| {
-        let name = self.packageForFile(file)
-        if name == null {
-            return KetteTools.evalFile(file)
-        }
-        self.reload(name)
+        self.packageForFile(file).ifNullOrElse(
+            { KetteTools.evalFile(file) },
+            |name| { self.reload(name) }
+        )
     }
 
     reload: |name| {
-        let info = self.packages[name]
+        let info = self.packages.get?(name)
         if info == null {
             return self.ensure(name)
         }
@@ -308,44 +312,53 @@ let packages = {
             self.removeFile(info.files[index])
             index = index + 1
         }
-        self.loaded[name] = null
-        self.loading[name] = null
-        self.packages[name] = null
+        self.loaded.delete(name)
+        self.loading.delete(name)
+        self.packages.delete(name)
         self.ensure(name)
     }
 
     upgrade: {
-        if self.upgraded == 1 {
+        if self.upgraded {
             return self
         }
         let HashMap = std.collections.hash_map.HashMap
         let toMap = |source| {
             let map = HashMap.new()
-            Object.getOwnPropertyNames(source).forEach(|key| {
-                map.set(key, source[key])
+            source.keys().forEach(|key| {
+                map.set(key, source.get?(key))
             })
             map
         }
+        self.makeMap = { HashMap.new() }
         self.roots = toMap(self.roots)
         self.packages = toMap(self.packages)
         self.loaded = toMap(self.loaded)
         self.loading = toMap(self.loading)
         self.unitFiles = toMap(self.unitFiles)
         let owners = HashMap.new()
-        Object.getOwnPropertyNames(self.owners).forEach(|path| {
-            owners.set(path, toMap(self.owners[path]))
+        self.owners.keys().forEach(|path| {
+            owners.set(path, toMap(self.owners.get?(path)))
         })
         self.owners = owners
-        self.upgraded = 1
+        self.upgraded = true
         self
     }
+    }
+    roots: BootstrapMap.new()
+    packages: BootstrapMap.new()
+    loaded: BootstrapMap.new()
+    loading: BootstrapMap.new()
+    owners: BootstrapMap.new()
+    unitFiles: BootstrapMap.new()
+    upgraded: false
 }
 
-if globalThis.std == null {
-    globalThis.std = {}
+if globals.std == null {
+    globals.std = {}
 }
-if globalThis.vendor == null {
-    globalThis.vendor = {}
+if globals.vendor == null {
+    globals.vendor = {}
 }
 
 std.packages = packages

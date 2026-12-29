@@ -149,7 +149,9 @@ impl LocalHeap for DummyLocalHeap {
         false
     }
 
-    fn unblock(&self) {}
+    fn unblock(&self) -> bool {
+        false
+    }
 
     /// The dummy heap has no safepoint barrier: shutdown only terminates
     /// the calling thread's execution itself.

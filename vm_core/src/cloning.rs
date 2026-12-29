@@ -264,15 +264,10 @@ impl<'s> Cloner<'s> {
         scope: &'s HandleScope<'_>,
         src: Handle<'s, ContextObject>,
     ) -> Result<Handle<'s, Dynamic>, CloneError> {
-        let src_ref = src.get(heap);
-        if src_ref.ptr_eq(heap.known().empty_context.get(heap)) {
+        if is_shared_context(heap, src.get(heap)) {
             return Ok(src.erase());
         }
-        let info = src_ref.scope_info.get(heap);
-        if info.is_script_context() || info.is_repl_context() {
-            return Ok(src.erase());
-        }
-        let info = scope.handle(info);
+        let info = scope.handle(src.get(heap).scope_info.get(heap));
         let empty = scope.handle(heap.known().empty_fixed_array.get(heap));
         let cloned = heap.alloc_handle(
             scope,
@@ -652,6 +647,37 @@ fn for_each_own_child<'h>(
     pure_data
 }
 
+fn is_shared_context(heap: &Heap, ctx: HeapRef<'_, ContextObject>) -> bool {
+    if ctx.ptr_eq(heap.known().empty_context.get(heap)) {
+        return true;
+    }
+    let info = ctx.scope_info.get(heap);
+    info.is_script_context() || info.is_repl_context() || info.is_module_context()
+}
+
+fn is_freezable_object(heap: &Heap, obj: HeapRef<'_, Object>, kind: MapKind) -> bool {
+    if !kind.is_plain_object_or_array() {
+        return false;
+    }
+    let internal = kind.intersection(MapKind::INTERNAL_SLOTS);
+    if internal == MapKind::NONE {
+        return true;
+    }
+    if internal != MapKind::CALLABLE {
+        return false;
+    }
+    let Some(info) = obj.as_ref().callable_info(heap) else {
+        return false;
+    };
+    if info.as_ref().native_index(heap).is_some() {
+        return true;
+    }
+    obj.slots(heap)
+        .at(heap, 1)
+        .cast::<ContextObject>(heap)
+        .is_some_and(|ctx| is_shared_context(heap, ctx))
+}
+
 fn collect_freezable<'s>(
     heap: &Heap,
     scope: &'s HandleScope<'_>,
@@ -680,24 +706,15 @@ fn collect_freezable<'s>(
         }
         if let Some(obj) = with_map.cast::<Object>() {
             let kind = obj.map(heap).kind();
-            if kind.is_frozen()
-                || !kind.is_plain_object_or_array()
-                || kind.intersects(MapKind::INTERNAL_SLOTS)
-            {
-                if !kind.is_by_ref() {
-                    all_by_ref = false;
-                }
+            if kind.is_frozen() || !is_freezable_object(heap, obj, kind) {
+                all_by_ref &= kind.is_by_ref();
                 continue;
             }
             nodes.push(scope.handle(any));
-            if !for_each_own_child(heap, any, |v| stack.push(v)) {
-                all_by_ref = false;
-            }
+            all_by_ref &= for_each_own_child(heap, any, |v| stack.push(v));
             continue;
         }
-        if !Cloner::is_by_ref(heap, value) {
-            all_by_ref = false;
-        }
+        all_by_ref &= Cloner::is_by_ref(heap, value);
     }
 
     (nodes, all_by_ref)

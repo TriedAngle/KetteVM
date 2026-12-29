@@ -1,5 +1,7 @@
 // Flat node, visuals, widgets and paint operations.
 use std.error { IllegalStateError }
+use std.ffi { NullBuffer }
+use std.sys { copyText }
 use std.threads { Thread }
 use std.ui { Constraints, FrameLayout, Insets, LayoutTraits, LeafLayout, LinearLayout, MAX_SIZE, Measure, Resizer, Spec, TextLayout }
 use std.ui { ClickEvent, DoubleClickEvent, DragEndEvent, DragEvent, DragStartEvent, EventDispatch, EventTargetTraits, KeyDownEvent, MouseDownEvent, MouseEnterEvent, MouseLeaveEvent, MouseMoveEvent, ScrollEvent, TextInputEvent, setFields }
@@ -18,13 +20,13 @@ let OP_ARITY = [0, 6, 5, 1, 12, 12, 7, 7, 9]
 let OP_X = [0, 1, 1, 0, 1, 1, 1, 1, 1]
 let OP_Y = [0, 2, 2, 0, 2, 2, 2, 2, 2]
 
+let ZERO_INSETS = Object.freeze({ l: 0, t: 0, r: 0, b: 0 })
+
 let rgb = |r, g, b| { r * 65536 + g * 256 + b }
 
 let VisualTraits = {
     paint: |node, list, x, y| {
-        if node.effects != null and node.effects.merge != null {
-            return node
-        }
+        node.effects.merge.ifActive(|_| { return node })
         if node.color != 0 {
             if node.roundTop > 0 {
                 Paint.roundTop(list, x, y, node.w, node.h, node.roundTop, node.color)
@@ -113,51 +115,12 @@ let TextVisual = {
     }
 }
 
-let EffectsTraits = {
-    insets: |node| {
-        let l = 0
-        let t = 0
-        let r = 0
-        let b = 0
-        if self.shadow != null {
-            let shadow = self.shadow.insets(node)
-            if shadow.l > l { l = shadow.l }
-            if shadow.t > t { t = shadow.t }
-            if shadow.r > r { r = shadow.r }
-            if shadow.b > b { b = shadow.b }
-        }
-        if self.blur != null {
-            let blur = self.blur.insets(node)
-            if blur.l > l { l = blur.l }
-            if blur.t > t { t = blur.t }
-            if blur.r > r { r = blur.r }
-            if blur.b > b { b = blur.b }
-        }
-        if self.merge != null {
-            let merge = self.merge.radius
-            if merge > l { l = merge }
-            if merge > t { t = merge }
-            if merge > r { r = merge }
-            if merge > b { b = merge }
-        }
-        { l, t, r, b }
-    }
-}
-
-let Effects = {
-    traits*: EffectsTraits
-    shadow: null
-    backdrop: null
-    blur: null
-    merge: null
-}
-
 let ShadowTraits = {
     new: |color, blur, offsetY| {
         self.clone({
             color,
-            blur: if blur == null { 20 } else { blur },
-            offsetY: if offsetY == null { 8 } else { offsetY },
+            blur: blur.orElse({ 20 }),
+            offsetY: offsetY.orElse({ 8 }),
         })
     }
 
@@ -200,14 +163,29 @@ let Shadow = {
     offsetY: 8
 }
 
+let NoShadow = Object.freeze({
+    oddball*: Oddball
+    traits*: ShadowTraits
+    color: 0
+    radius: 0
+    blur: 0
+    spread: 0
+    offsetX: 0
+    offsetY: 0
+    insets: |node| { ZERO_INSETS }
+    paintBelow: |node, list, x, y| { node }
+})
+
 let GlassTraits = {
     new: |tint, tintAlpha, blur| {
         self.clone({
             tint,
-            tintAlpha: if tintAlpha == null { 0.18 } else { tintAlpha },
-            blur: if blur == null { 20 } else { blur },
+            tintAlpha: tintAlpha.orElse({ 0.18 }),
+            blur: blur.orElse({ 20 }),
         })
     }
+
+    ifActiveOrElse: |onActive, onNone| { onActive(self) }
 
     paintBackdrop: |node, list, x, y| {
         Paint.glass(
@@ -227,14 +205,48 @@ let Glass = {
     blur: 20
 }
 
+let NoBackdrop = Object.freeze({
+    oddball*: Oddball
+    traits*: GlassTraits
+    tint: 0
+    tintAlpha: 0
+    blur: 0
+    ifActiveOrElse: |onActive, onNone| { onNone() }
+    paintBackdrop: |node, list, x, y| { node }
+})
+
 let BlurTraits = {
     new: |radius| {
-        self.clone({ radius: if radius == null { 16 } else { radius } })
+        self.clone({ radius: radius.orElse({ 16 }) })
     }
 
     insets: |node| {
         let margin = (self.radius * 1.5).ceil()
         { l: margin, t: margin, r: margin, b: margin }
+    }
+
+    emitAround: |child, out, body| {
+        out.push({
+            kind: 2
+            node: child
+            from: 0
+            to: 0
+            start: 0
+            count: 0
+            capacity: 0
+            revision: 0
+        })
+        body()
+        out.push({
+            kind: 3
+            node: child
+            from: 0
+            to: 0
+            start: 0
+            count: 0
+            capacity: 0
+            revision: 0
+        })
     }
 }
 
@@ -243,28 +255,129 @@ let Blur = {
     radius: 16
 }
 
+let NoBlur = Object.freeze({
+    oddball*: Oddball
+    traits*: BlurTraits
+    radius: 0
+    insets: |node| { ZERO_INSETS }
+    emitAround: |child, out, body| { body() }
+})
+
 let MergeTraits = {
     new: |radius| {
-        self.clone({ radius: if radius == null { 16 } else { radius } })
+        self.clone({ radius: radius.orElse({ 16 }) })
     }
 
     over: |radius| {
-        self.clone({ radius: if radius == null { 16 } else { radius }, above: 1 })
+        self.clone({ radius: radius.orElse({ 16 }), above: true })
     }
+
+    ifActive: |block| { block(self) }
+    paintBackdrop: |backdrop, node, list, x, y| { node }
 }
 
 let Merge = {
     traits*: MergeTraits
     radius: 16
-    above: 0
+    above: false
 }
+
+let NoMerge = Object.freeze({
+    oddball*: Oddball
+    traits*: MergeTraits
+    radius: 0
+    above: false
+    ifActive: |block| {}
+    paintBackdrop: |backdrop, node, list, x, y| {
+        backdrop.paintBackdrop(node, list, x, y)
+    }
+})
+
+let EffectsTraits = {
+    insets: |node| {
+        let shadow = self.shadow.insets(node)
+        let blur = self.blur.insets(node)
+        let merge = self.merge.radius
+        {
+            l: (shadow.l.max(blur.l)).max(merge)
+            t: (shadow.t.max(blur.t)).max(merge)
+            r: (shadow.r.max(blur.r)).max(merge)
+            b: (shadow.b.max(blur.b)).max(merge)
+        }
+    }
+
+    paintBelow: |node, list, x, y| {
+        self.shadow.paintBelow(node, list, x, y)
+        self.merge.paintBackdrop(self.backdrop, node, list, x, y)
+        node
+    }
+
+    withShadow: |shadow| { self.shadow = shadow; self }
+    withBackdrop: |backdrop| { self.backdrop = backdrop; self }
+    withBlur: |blur| { self.blur = blur; self }
+    withMerge: |merge| { self.merge = merge; self }
+
+    compact: {
+        if self.shadow == NoShadow and self.backdrop == NoBackdrop and
+            self.blur == NoBlur and self.merge == NoMerge {
+            NoEffects
+        } else {
+            self
+        }
+    }
+
+    withoutShadow: |onChange| {
+        if self.shadow != NoShadow { self.shadow = NoShadow; onChange() }
+        self.compact()
+    }
+    withoutBackdrop: |onChange| {
+        if self.backdrop != NoBackdrop { self.backdrop = NoBackdrop; onChange() }
+        self.compact()
+    }
+    withoutBlur: |onChange| {
+        if self.blur != NoBlur { self.blur = NoBlur; onChange() }
+        self.compact()
+    }
+    withoutMerge: |onChange| {
+        if self.merge != NoMerge { self.merge = NoMerge; onChange() }
+        self.compact()
+    }
+}
+
+let Effects = {
+    traits*: EffectsTraits
+    shadow: NoShadow
+    backdrop: NoBackdrop
+    blur: NoBlur
+    merge: NoMerge
+}
+
+// Shared immutable default; any `with*` allocates a private `Effects` on first write.
+let NoEffects = Object.freeze({
+    oddball*: Oddball
+    traits*: EffectsTraits
+    shadow: NoShadow
+    backdrop: NoBackdrop
+    blur: NoBlur
+    merge: NoMerge
+    insets: |node| { ZERO_INSETS }
+    paintBelow: |node, list, x, y| { node }
+    withShadow: |shadow| { Effects.clone({ shadow, }) }
+    withBackdrop: |backdrop| { Effects.clone({ backdrop, }) }
+    withBlur: |blur| { Effects.clone({ blur, }) }
+    withMerge: |merge| { Effects.clone({ merge, }) }
+    withoutShadow: |onChange| { self }
+    withoutBackdrop: |onChange| { self }
+    withoutBlur: |onChange| { self }
+    withoutMerge: |onChange| { self }
+})
 
 let SplitterVisual = {
     traits*: VisualTraits
     paint: |node, list, x, y| {
         let data = node.data
-        let color = if data.hover == 1 { data.hoverColor } else { data.color }
-        if data.horizontal == 1 {
+        let color = if data.hover { data.hoverColor } else { data.color }
+        if data.horizontal {
             let cy = y + ((node.h - 6) / 2).floor()
             Paint.rect(list, x, cy, node.w, 6, color)
             if node.w > 28 {
@@ -288,13 +401,11 @@ let SplitterVisual = {
 }
 
 let NodeTraits = {
-    parent*: EventTargetTraits
+    traits*: EventTargetTraits
 
     new: {
         self.clone({
             children: []
-            layout: LeafLayout
-            visuals: RectVisual
             constraints: Constraints.new()
             measured: Measure.new()
             pSegments: []
@@ -303,21 +414,23 @@ let NodeTraits = {
 
     create: |fields| {
         let n = self.new()
-        setFields(n, fields)
-        if fields != null and fields.constraints != null {
-            n.constraints = fields.constraints.copy()
-        }
-        if fields != null and fields.x != null {
-            n.constraints.position.x = fields.x
-        }
-        if fields != null and fields.y != null {
-            n.constraints.position.y = fields.y
-        }
-        if fields != null and fields.w != null {
-            n.constraints.width = Resizer.exact(fields.w)
-        }
-        if fields != null and fields.h != null {
-            n.constraints.height = Resizer.exact(fields.h)
+        if fields != null {
+            setFields(n, fields)
+            if fields.constraints != null {
+                n.constraints = fields.constraints.copy()
+            }
+            if fields.x != null {
+                n.constraints.position.x = fields.x
+            }
+            if fields.y != null {
+                n.constraints.position.y = fields.y
+            }
+            if fields.w != null {
+                n.constraints.width = Resizer.exact(fields.w)
+            }
+            if fields.h != null {
+                n.constraints.height = Resizer.exact(fields.h)
+            }
         }
         n
     }
@@ -346,7 +459,7 @@ let NodeTraits = {
     // World position and ancestor clip are cached and refreshed lazily for
     // invalidated subtrees only.
     ensureSpatial: {
-        if self.spatialValid == 1 {
+        if self.spatialValid {
             return self
         }
         let parent = self.owner
@@ -365,7 +478,7 @@ let NodeTraits = {
             let y0 = parent.clipY0
             let x1 = parent.clipX1
             let y1 = parent.clipY1
-            if parent.clip == 1 {
+            if parent.clip {
                 if parent.worldX > x0 { x0 = parent.worldX }
                 if parent.worldY > y0 { y0 = parent.worldY }
                 if parent.worldX + parent.w < x1 { x1 = parent.worldX + parent.w }
@@ -376,36 +489,29 @@ let NodeTraits = {
             self.clipX1 = x1
             self.clipY1 = y1
         }
-        self.spatialValid = 1
+        self.spatialValid = true
         self
     }
 
     invalidateSpatial: {
-        self.spatialValid = 0
-        self.invalidValid = 0
+        self.spatialValid = false
+        self.invalidValid = false
         self.children.forEach(|child| {
             child.invalidateSpatial()
         })
         let n = self.owner
         while n != null {
-            n.invalidValid = 0
+            n.invalidValid = false
             n = n.owner
         }
         self
     }
 
-    ensureEffects: {
-        if self.effects == null {
-            self.effects = Effects.clone()
-        }
-        self.effects
-    }
-
     effectsChanged: {
-        self.invalidValid = 0
+        self.invalidValid = false
         let n = self.owner
         while n != null {
-            n.invalidValid = 0
+            n.invalidValid = false
             n = n.owner
         }
         self.invalidate()
@@ -413,85 +519,59 @@ let NodeTraits = {
     }
 
     setShadow: |shadow| {
-        self.ensureEffects()
-        self.effects.shadow = shadow
+        self.effects = self.effects.withShadow(shadow)
         self.effectsChanged()
     }
 
     clearShadow: {
-        if self.effects != null and self.effects.shadow != null {
-            self.effects.shadow = null
-            self.effectsChanged()
-        }
+        self.effects = self.effects.withoutShadow({ self.effectsChanged() })
         self
     }
 
     setBackdrop: |backdrop| {
-        self.ensureEffects()
-        self.effects.backdrop = backdrop
+        self.effects = self.effects.withBackdrop(backdrop)
         self.effectsChanged()
     }
 
     clearBackdrop: {
-        if self.effects != null and self.effects.backdrop != null {
-            self.effects.backdrop = null
-            self.effectsChanged()
-        }
+        self.effects = self.effects.withoutBackdrop({ self.effectsChanged() })
         self
     }
 
     setBlur: |blur| {
-        self.ensureEffects()
-        self.effects.blur = blur
-        self.paintBoundary = 1
+        self.effects = self.effects.withBlur(blur)
+        self.paintBoundary = true
         self.effectsChanged()
     }
 
     clearBlur: {
-        if self.effects != null and self.effects.blur != null {
-            self.effects.blur = null
-            self.effectsChanged()
-        }
+        self.effects = self.effects.withoutBlur({ self.effectsChanged() })
         self
     }
 
     setMerge: |merge| {
-        self.ensureEffects()
-        self.effects.merge = merge
+        self.effects = self.effects.withMerge(merge)
         self.effectsChanged()
     }
 
     clearMerge: {
-        if self.effects != null and self.effects.merge != null {
-            self.effects.merge = null
-            self.effectsChanged()
-        }
+        self.effects = self.effects.withoutMerge({ self.effectsChanged() })
         self
     }
 
     ensureEffectInsets: {
-        let l = 0
-        let t = 0
-        let r = 0
-        let b = 0
-        if self.effects != null {
-            let insets = self.effects.insets(self)
-            l = insets.l
-            t = insets.t
-            r = insets.r
-            b = insets.b
-        }
-        self.effectL = l
-        self.effectT = t
-        self.effectR = r
-        self.effectB = b
+        let insets = self.effects.insets(self)
+        self.effectL = insets.l
+        self.effectT = insets.t
+        self.effectR = insets.r
+        self.effectB = insets.b
         self
     }
 
     // Invalidation bounds in local coordinates. Children only contribute when
     // they are not clipped by this node.
     ensureInvalidLocal: {
-        if self.invalidValid == 1 {
+        if self.invalidValid {
             return self
         }
         self.ensureEffectInsets()
@@ -499,7 +579,7 @@ let NodeTraits = {
         let y0 = -self.effectT
         let x1 = self.w + self.effectR
         let y1 = self.h + self.effectB
-        if self.clip == 0 {
+        if !self.clip {
             self.children.forEach(|child| {
                 child.ensureInvalidLocal()
                 let cx0 = child.x + child.invalidX0
@@ -516,7 +596,7 @@ let NodeTraits = {
         self.invalidY0 = y0
         self.invalidX1 = x1
         self.invalidY1 = y1
-        self.invalidValid = 1
+        self.invalidValid = true
         self
     }
 
@@ -538,7 +618,7 @@ let NodeTraits = {
         self.lastY = self.worldY - self.effectT
         self.lastW = self.w + self.effectL + self.effectR
         self.lastH = self.h + self.effectT + self.effectB
-        self.lastValid = 1
+        self.lastValid = true
         self
     }
 
@@ -562,7 +642,7 @@ let NodeTraits = {
         self.pList = []
         self.paintBody(0, 0, self.pList)
         self.pValid = true
-        self.space.paintVersion = self.space.paintVersion + 1
+        self.space.notePaint()
         self.pInstanceRevision = self.pInstanceRevision + 1
         let shape = []
         let i = 0
@@ -583,7 +663,7 @@ let NodeTraits = {
         if shape.length > 0 {
             shape.push(ops.length)
         }
-        let changedShape = self.pPlanSig == null or self.pPlanSig.length != shape.length
+        let changedShape = self.pPlanSig.length != shape.length
         if !changedShape {
             let k = 0
             while k < shape.length {
@@ -596,24 +676,22 @@ let NodeTraits = {
         }
         self.pPlanSig = shape
         if changedShape {
-            self.space.planCheck = 1
+            self.space.markPlanCheck()
         }
         self.space.queueSegment(self)
-        if self.pItem != null {
-            self.pItem.ops = self.pList
-        }
+        self.pItem.ifNotNull(|item| { item.ops = self.pList })
         self
     }
 
     // Repaint a cached boundary in place, without rebuilding the root list.
     repaintBoundary: {
-        self.dirtyPaint = 0
+        self.dirtyPaint = false
         self.registerGroup()
         if !self.pValid {
             self.rebuildLayer()
         }
-        if self.pMoved == 1 {
-            self.pMoved = 0
+        if self.pMoved {
+            self.pMoved = false
             self.children.forEach(|child| {
                 child.refreshLastBounds()
             })
@@ -623,7 +701,7 @@ let NodeTraits = {
         let originY = 0
         let n = self.owner
         while n != null {
-            if n.paintBoundary == 1 {
+            if n.paintBoundary {
                 n.ensureSpatial()
                 originX = n.worldX
                 originY = n.worldY
@@ -631,11 +709,11 @@ let NodeTraits = {
             }
             n = n.owner
         }
-        if self.pItem != null {
-            self.pItem.ops = self.pList
-            self.pItem.x = self.worldX - originX
-            self.pItem.y = self.worldY - originY
-        }
+        self.pItem.ifNotNull(|item| {
+            item.ops = self.pList
+            item.x = self.worldX - originX
+            item.y = self.worldY - originY
+        })
         self.rememberBounds()
         self
     }
@@ -650,35 +728,33 @@ let NodeTraits = {
         self.arrangeH = h
         if changed {
             self.invalidateSpatial()
-            if self.space != null {
-                if self.paintBoundary == 1 {
-                    self.space.queueGroup(self)
-                }
-                if resized {
-                    self.invalidate()
-                }
-                self.space.markSubtreeGroups(self)
+            if self.paintBoundary {
+                self.space.queueGroup(self)
             }
+            if resized {
+                self.invalidate()
+            }
+            self.space.markSubtreeGroups(self)
         }
         self
     }
 
     paint: |ox, oy, list| {
-        if self.visible == 0 {
-            self.dirtyPaint = 0
+        if !self.visible {
+            self.dirtyPaint = false
             return self
         }
         let x = ox + self.x
         let y = oy + self.y
-        self.dirtyPaint = 0
+        self.dirtyPaint = false
         self.rememberBounds()
-        if self.paintBoundary == 1 {
+        if self.paintBoundary {
             self.registerGroup()
             if !self.pValid {
                 self.rebuildLayer()
             }
-            if self.pMoved == 1 {
-                self.pMoved = 0
+            if self.pMoved {
+                self.pMoved = false
                 self.children.forEach(|child| {
                     child.refreshLastBounds()
                 })
@@ -696,14 +772,12 @@ let NodeTraits = {
     // cached boundary must invalidate that boundary instead.
     requestPaint: {
         self.invalidateSpatial()
-        if self.space != null {
-            self.space.queueDamage(self)
-            self.space.markSubtreeGroups(self)
-        }
+        self.space.queueDamage(self)
+        self.space.markSubtreeGroups(self)
         let* boundaryOf = |n| {
             if n == null {
                 null
-            } else if n.paintBoundary == 1 {
+            } else if n.paintBoundary {
                 n
             } else {
                 boundaryOf(n.owner)
@@ -711,21 +785,15 @@ let NodeTraits = {
         }
         let boundary = boundaryOf(self)
         if boundary == null {
-            if self.space != null {
-                self.space.root.invalidate()
-            }
+            self.space.invalidateRoot()
         } else if boundary == self {
-            self.pMoved = 1
-            if self.space != null {
-                self.space.queueGroup(self)
-            }
+            self.pMoved = true
+            self.space.queueGroup(self)
             let parent = boundaryOf(self.owner)
             if parent != null {
                 parent.invalidate()
-            } else if self.space != null and self.paintQueued == 0 {
-                self.paintQueued = 1
-                self.space.paintDirty.push(self)
-                self.space.requestPulse()
+            } else {
+                self.space.queuePaint(self)
             }
         } else {
             boundary.invalidate()
@@ -734,16 +802,9 @@ let NodeTraits = {
     }
 
     paintBody: |x, y, list| {
-        if self.effects != null {
-            if self.effects.shadow != null {
-                self.effects.shadow.paintBelow(self, list, x, y)
-            }
-            if self.effects.backdrop != null and self.effects.merge == null {
-                self.effects.backdrop.paintBackdrop(self, list, x, y)
-            }
-        }
+        self.effects.paintBelow(self, list, x, y)
         self.visuals.paint(self, list, x, y)
-        if self.clip == 1 {
+        if self.clip {
             Paint.clip(list, x, y, self.w, self.h)
         }
         let index = 0
@@ -751,7 +812,7 @@ let NodeTraits = {
             self.children[index].paint(x, y, list)
             index = index + 1
         }
-        if self.clip == 1 {
+        if self.clip {
             list.push(OP_CLIP_POP)
         }
         self
@@ -774,16 +835,7 @@ let NodeTraits = {
         if index < 0 {
             return self
         }
-        if self.space != null {
-            child.ensureSpatial()
-            let b = child.invalidationBoundsInSpace()
-            let x0 = if b.x0 > child.clipX0 { b.x0 } else { child.clipX0 }
-            let y0 = if b.y0 > child.clipY0 { b.y0 } else { child.clipY0 }
-            let x1 = if b.x1 < child.clipX1 { b.x1 } else { child.clipX1 }
-            let y1 = if b.y1 < child.clipY1 { b.y1 } else { child.clipY1 }
-            self.space.damageRect(x0, y0, x1, y1)
-            self.space.unregisterBoundary(child)
-        }
+        self.space.removeChildDamage(child)
         let i = index
         while i < self.children.length - 1 {
             self.children[i] = self.children[i + 1]
@@ -791,50 +843,32 @@ let NodeTraits = {
         }
         self.children.length = self.children.length - 1
         child.owner = null
-        child.setSpace(null)
+        child.setSpace(self.space.empty())
         self.requestLayout()
         self.invalidate()
         self
     }
 
     requestLayout: {
-        if self.layout != null and self.layout.invalidate != null {
-            self.layout.invalidate(self)
-        }
+        self.layout.invalidate(self)
         self.invalidateSpatial()
         self.requestLayoutFrom(self)
     }
 
     requestLayoutFrom: |source| {
-        self.dirtyLayout = 1
-        if self.layout != null and self.layout.invalidate != null {
-            self.layout.invalidate(self)
-        }
-        if self.space == null {
-            return self
-        }
-        if self != source and self.isLayoutBoundary() and
-            self.previousWSpec != null and self.previousHSpec != null {
-            self.enqueueLayout()
-        } else if self.owner != null {
-            self.owner.requestLayoutFrom(source)
-        } else {
-            self.enqueueLayout()
-        }
+        self.dirtyLayout = true
+        self.layout.invalidate(self)
+        self.space.layoutDirty(self, source)
         self
     }
 
     enqueueLayout: {
-        if self.layoutQueued == 0 {
-            self.layoutQueued = 1
-            self.space.elementsNeedingLayout.push(self)
-            self.space.requestPulse()
-        }
+        self.space.queueLayout(self)
         self
     }
 
     invalidatePaintTree: {
-        self.dirtyPaint = 1
+        self.dirtyPaint = true
         self.pValid = false
         self.children.forEach(|child| {
             child.invalidatePaintTree()
@@ -880,26 +914,20 @@ let NodeTraits = {
         if self.visible != value {
             self.visible = value
             self.invalidate()
-            if self.paintBoundary == 1 and self.space != null {
-                let owner = self.owner
-                while owner != null and owner.paintBoundary != 1 {
-                    owner = owner.owner
-                }
-                (if owner != null { owner } else { self.space.root }).invalidate()
+            if self.paintBoundary {
+                self.space.invalidateOwnerBoundary(self)
             }
         }
         self
     }
 
     invalidate: {
-        if self.space != null {
-            self.space.queueDamage(self)
-        }
+        self.space.queueDamage(self)
         let* visit = |n, root| {
             if n != null {
-                n.dirtyPaint = 1
+                n.dirtyPaint = true
                 n.pValid = false
-                if n.paintBoundary == 1 {
+                if n.paintBoundary {
                     n
                 } else {
                     visit(n.owner, n)
@@ -908,24 +936,17 @@ let NodeTraits = {
                 root
             }
         }
-        let root = visit(self, null)
-        if root != null and root.space != null and root.paintQueued == 0 {
-            root.paintQueued = 1
-            root.space.paintDirty.push(root)
-            root.space.requestPulse()
-        }
+        visit(self, null).ifNotNull(|root| { root.space.queuePaint(root) })
         self
     }
 
     dispatchEvent: |event| {
-        if self.space != null and self.space.owner != Thread.current() {
-            signal IllegalStateError("dispatchEvent must run on the space owner thread")
-        }
+        self.space.assertOwner()
         EventDispatch.node(self, event)
     }
 
     hitTest: |x, y| {
-        if self.visible == 0 or self.mouseEnabled == 0 {
+        if !self.visible or !self.mouseEnabled {
             return null
         }
         if !self.visuals.contains(self, x, y) {
@@ -945,16 +966,14 @@ let NodeTraits = {
 
     dispose: {
         if self.data != null {
-            if self.data.glyphData != null {
-                TextLayout.release(self.data)
-            }
-            if self.data.items != null {
-                self.data.items.forEach(|item| {
+            self.data.glyphData.ifNotNull(|_| { TextLayout.release(self.data) })
+            self.data.items.ifNotNull(|items| {
+                items.forEach(|item| {
                     if item.kind == :text {
                         TextLayout.release(item)
                     }
                 })
-            }
+            })
         }
         self.children.forEach(|child| {
             child.dispose()
@@ -967,13 +986,13 @@ let Node = {
     traits*: NodeTraits
     name: "box"
     owner: null
-    children: null
-    filters: null
-    handlers: null
+    children: Object.freeze([])
+    filters: Object.freeze([])
+    handlers: Object.freeze([])
     data: null
-    mouseEnabled: 1
-    visible: 1
-    cursor: null
+    mouseEnabled: true
+    visible: true
+    cursor: ""
     x: 0
     y: 0
     w: 0
@@ -982,40 +1001,42 @@ let Node = {
     arrangeY: 0
     arrangeW: 0
     arrangeH: 0
-    constraints: null
-    measured: null
+    constraints: Constraints
+    measured: Measure
     previousWSpec: null
     previousHSpec: null
-    layout: null
-    visuals: null
-    clip: 0
+    layout: LeafLayout
+    visuals: RectVisual
+    clip: false
     radius: 0
     roundTop: 0
     borderColor: 0
     borderWidth: 0
-    effects: null
+    effects: NoEffects
     color: 0
-    dirtyLayout: 1
-    dirtyPaint: 1
-    layoutQueued: 0
-    paintQueued: 0
+    dirtyLayout: true
+    dirtyPaint: true
+    layoutQueued: false
+    paintQueued: false
     space: null
-    paintBoundary: 0
-    pList: null
+    paintBoundary: false
+    pList: Object.freeze([])
     pValid: false
     pGroup: -1
     pItem: null
-    groupQueued: 0
-    pSegments: null
-    pPlanSig: null
-    segmentQueued: 0
+    groupQueued: false
+    pSegments: Object.freeze([])
+    pPlanSig: Object.freeze([-1])
+    segmentQueued: false
+    onResize: |w, h| {}
+    updateViewport: |scrollY, viewportH| {}
     worldX: 0
     worldY: 0
     clipX0: -1000000000
     clipY0: -1000000000
     clipX1: 1000000000
     clipY1: 1000000000
-    spatialValid: 0
+    spatialValid: false
     effectL: 0
     effectT: 0
     effectR: 0
@@ -1024,14 +1045,14 @@ let Node = {
     invalidY0: 0
     invalidX1: 0
     invalidY1: 0
-    invalidValid: 0
+    invalidValid: false
     lastX: 0
     lastY: 0
     lastW: 0
     lastH: 0
-    lastValid: 0
-    damageQueued: 0
-    pMoved: 0
+    lastValid: false
+    damageQueued: false
+    pMoved: false
     pInstanceRevision: 0
 }
 
@@ -1042,19 +1063,23 @@ let FlowItem = {
     font: null
     color: 0
     hoverColor: 0
-    hover: 0
-    onEnter: null
-    onLeave: null
+    hover: false
+    interactive: false
+    onEnter: |item, e| {}
+    onLeave: |item, e| {}
     wobble: 0
     embed: null
     advances: null
     flags: null
-    flagData: null
+    flagData: NullBuffer
     glyphs: null
-    glyphData: null
+    glyphData: NullBuffer
     glyphCapacity: 0
     glyphCount: 0
     flagCapacity: 0
+    lineData: NullBuffer
+    lineCapacity: 0
+    layoutMetrics: NullBuffer
     metricsText: null
     metricsFont: null
 }
@@ -1065,7 +1090,7 @@ let Flow = {
             text,
             color,
             font,
-            wobble: if wobble == null { 0 } else { wobble },
+            wobble: wobble.orElse({ 0 }),
         })
     }
 
@@ -1076,8 +1101,9 @@ let Flow = {
     link: |text, color, hoverColor, font, onEnter, onLeave| {
         let item = self.text(text, color, font, 0)
         item.hoverColor = hoverColor
-        item.onEnter = onEnter
-        item.onLeave = onLeave
+        item.interactive = hoverColor != 0 or onEnter != null or onLeave != null
+        item.onEnter = onEnter.orElse({ |item, e| {} })
+        item.onLeave = onLeave.orElse({ |item, e| {} })
         item
     }
 
@@ -1148,7 +1174,7 @@ let FlowLineBuilder = {
 }
 
 let FlowLayoutTraits = {
-    parent*: LayoutTraits
+    traits*: LayoutTraits
 
     invalidate: |n| {
         n.data.atoms = null
@@ -1523,7 +1549,7 @@ let FlowLayoutTraits = {
 
     measure: |n, wSpec, hSpec| {
         let pad = n.constraints.padding
-        let maxWidth = if n.data.wrap == 0 or wSpec.mode == :unbounded {
+        let maxWidth = if !n.data.wrap or wSpec.mode == :unbounded {
             MAX_SIZE
         } else {
             (1).max(wSpec.size - pad.width)
@@ -1556,7 +1582,7 @@ let FlowLayoutTraits = {
         n.w = w
         n.h = h
         let pad = n.constraints.padding
-        let innerW = if n.data.wrap == 0 {
+        let innerW = if !n.data.wrap {
             MAX_SIZE
         } else {
             (1).max(w - pad.width)
@@ -1588,19 +1614,19 @@ let FlowLayoutTraits = {
             let line = lines[lineIndex]
             let last = lineIndex == lines.length - 1
             if (index >= line.startOffset and index <= line.endOffset) or last {
-                let found = 0
+                let found = false
                 let caretX = 0
                 let i = 0
-                while i < line.entries.length and found == 0 {
+                while i < line.entries.length and !found {
                     let entry = line.entries[i]
                     let itemOffset = t.itemOffsets[entry.itemIndex]
                     if entry.kind == :embed {
                         if index == itemOffset {
                             caretX = entry.x
-                            found = 1
+                            found = true
                         } else if index == itemOffset + 1 {
                             caretX = entry.x + entry.w
-                            found = 1
+                            found = true
                         }
                     } else {
                         let from = itemOffset + entry.start
@@ -1613,16 +1639,16 @@ let FlowLayoutTraits = {
                                 j = j + 1
                             }
                             caretX = pen
-                            found = 1
+                            found = true
                         }
                     }
                     i = i + 1
                 }
-                if found == 0 and index >= line.endOffset {
+                if !found and index >= line.endOffset {
                     caretX = line.width
-                    found = 1
+                    found = true
                 }
-                if found == 1 {
+                if found {
                     return { x: caretX, y: line.y, w: 1, h: line.height }
                 }
             }
@@ -1649,18 +1675,18 @@ let FlowLayoutTraits = {
             }
             i = i + 1
         }
-        let result = if line.endOffset != null { line.endOffset } else { 0 }
-        let found = 0
+        let result = line.endOffset.orElse({ 0 })
+        let found = false
         line.entries.forEach(|entry| {
-            if found == 0 {
+            if !found {
                 let itemOffset = t.itemOffsets[entry.itemIndex]
                 if x < entry.x {
                     result = itemOffset + (if entry.kind == :run { entry.start } else { 0 })
-                    found = 1
+                    found = true
                 } else if entry.kind == :embed {
                     if x < entry.x + entry.w {
                         result = itemOffset
-                        found = 1
+                        found = true
                     }
                 } else if x <= entry.x + entry.width {
                     let pen = entry.x
@@ -1673,7 +1699,7 @@ let FlowLayoutTraits = {
                         index = index + 1
                     }
                     result = itemOffset + index
-                    found = 1
+                    found = true
                 }
             }
         })
@@ -1720,22 +1746,22 @@ let FlowLayoutTraits = {
     nearItem: |t, item, x, y, slop| {
         let layout = t.layout
         if layout == null {
-            return 0
+            return false
         }
-        let found = 0
+        let found = false
         layout.runs.forEach(|run| {
-            if found == 0 and run.item == item and
+            if !found and run.item == item and
                 x >= run.x - slop and x <= run.x + run.width + slop and
                 y >= run.lineY - slop and y <= run.lineY + run.lineHeight + slop {
-                found = 1
+                found = true
             }
         })
-        if found == 0 and item.embed != null {
+        if !found and item.embed != null {
             layout.embeds.forEach(|embed| {
-                if found == 0 and embed.node == item.embed and
+                if !found and embed.node == item.embed and
                     x >= embed.x - slop and x <= embed.x + embed.w + slop and
                     y >= embed.y - slop and y <= embed.y + embed.h + slop {
-                    found = 1
+                    found = true
                 }
             })
         }
@@ -1773,7 +1799,7 @@ let Widgets = {
             name: "row"
             layout: LinearLayout.horizontal(gap)
         })
-        row.constraints.padding = if padding == null { Insets.all(0) } else { padding.clone() }
+        row.constraints.padding = padding.ifNullOrElse({ Insets.all(0) }, |p| { p.clone() })
         children.forEach(|child| {
             row.addChild(child)
         })
@@ -1785,7 +1811,7 @@ let Widgets = {
             name: "col"
             layout: LinearLayout.vertical(gap)
         })
-        col.constraints.padding = if padding == null { Insets.all(0) } else { padding.clone() }
+        col.constraints.padding = padding.ifNullOrElse({ Insets.all(0) }, |p| { p.clone() })
         children.forEach(|child| {
             col.addChild(child)
         })
@@ -1807,20 +1833,20 @@ let Widgets = {
                 lines: null
                 advances: null
                 flags: null
-                flagData: null
+                flagData: NullBuffer
                 glyphs: null
-                glyphData: null
+                glyphData: NullBuffer
                 glyphCapacity: 0
                 glyphCount: 0
                 flagCapacity: 0
-                lineData: null
+                lineData: NullBuffer
                 lineCapacity: 0
-                layoutMetrics: null
+                layoutMetrics: NullBuffer
                 metricsText: null
                 metricsFont: null
                 selectionStart: 0
                 selectionEnd: 0
-                selecting: 0
+                selecting: false
                 selectionColor: rgb(190, 210, 240)
                 wobble: 0
             }
@@ -1838,16 +1864,16 @@ let Widgets = {
             let index = selectionIndex(e)
             n.data.selectionStart = index
             n.data.selectionEnd = index
-            n.data.selecting = 1
+            n.data.selecting = true
             n.invalidate()
             e.consume()
         })
         n.on(DragStartEvent, |e| {
-            n.data.selecting = 1
+            n.data.selecting = true
             e.consume()
         })
         n.on(DragEvent, |e| {
-            if n.data.selecting == 1 {
+            if n.data.selecting {
                 n.data.selectionEnd = selectionIndex(e)
                 n.invalidate()
                 e.consume()
@@ -1856,18 +1882,10 @@ let Widgets = {
         n.on(KeyDownEvent, |e| {
             let command = (e.modifiers &&& 8) != 0 or (e.modifiers &&& 2) != 0
             if command and e.key == 'C' {
-                let start = if n.data.selectionStart < n.data.selectionEnd {
-                    n.data.selectionStart
-                } else {
-                    n.data.selectionEnd
-                }
-                let end = if n.data.selectionStart < n.data.selectionEnd {
-                    n.data.selectionEnd
-                } else {
-                    n.data.selectionStart
-                }
-                if start < end and std.sys != null and std.sys.copyText != null {
-                    std.sys.copyText(n.data.text.byteSlice(start, end))
+                let start = n.data.selectionStart.min(n.data.selectionEnd)
+                let end = n.data.selectionStart.max(n.data.selectionEnd)
+                if start < end {
+                    copyText(n.data.text.byteSlice(start, end))
                 }
                 e.consume()
             } else if command and e.key == 'A' {
@@ -1894,13 +1912,13 @@ let Widgets = {
         n.constraints.width = Resizer.exact(w)
         n.constraints.height = Resizer.exact(h)
         n.radius = 6
-        n.clip = 1
+        n.clip = true
         n.cursor = "hand"
         let text = self.Text(label, rgb(250, 250, 250))
         text.data.font = font
         text.constraints.frame.h = :center
         text.constraints.frame.v = :center
-        text.mouseEnabled = 0
+        text.mouseEnabled = false
         n.addChild(text)
         n.data = {
             base: rgb(62, 92, 140)
@@ -1914,11 +1932,10 @@ let Widgets = {
             n.color = n.data.base
             n.invalidate()
         })
+        let click = onClick.orElse({ || {} })
         n.on(ClickEvent, |e| {
             e.consume()
-            if onClick != null {
-                onClick()
-            }
+            click()
         })
         n
     }
@@ -1927,13 +1944,13 @@ let Widgets = {
         let text = self.Text(value, rgb(24, 24, 24))
         text.data.font = font
         text.constraints.width = Resizer.fitLimited(MAX_SIZE)
-        text.mouseEnabled = 0
+        text.mouseEnabled = false
         let caretHeight = font.lineHeight.floor()
         let caret = self.Box(2, caretHeight, rgb(40, 40, 40))
-        caret.mouseEnabled = 0
+        caret.mouseEnabled = false
         let content = self.Row(Insets.all(0), 0, [text, caret])
         content.name = "textinput-content"
-        let viewport = Scroll.new(content, 1)
+        let viewport = Scroll.new(content, true)
         viewport.name = "textinput-viewport"
         viewport.cursor = "text"
         viewport.constraints.width = Resizer.matchParent
@@ -1942,11 +1959,18 @@ let Widgets = {
         row.name = "textinput"
         row.color = rgb(250, 250, 250)
         row.radius = 6
-        row.clip = 1
+        row.clip = true
         row.cursor = "text"
         row.constraints.width = Resizer.exact(width)
         row.constraints.height = Resizer.exact(caretHeight + 16)
-        row.data = { value, text, caret, viewport, onSubmit, keyText: null }
+        row.data = {
+            value,
+            text,
+            caret,
+            viewport,
+            onSubmit: onSubmit.orElse({ |_| {} })
+            keyText: ""
+        }
         let scrollToEnd = || {
             Scroll.scrollTo(viewport, MAX_SIZE, 0)
         }
@@ -1958,22 +1982,20 @@ let Widgets = {
         row.data.setValue = setValue
         row.data.scrollToEnd = scrollToEnd
         row.on(MouseDownEvent, |e| {
-            if row.space != null {
-                row.space.keyboard.focus(row)
-            }
+            row.space.keyboard.focus(row)
             scrollToEnd()
             e.consume()
         })
         row.on(TextInputEvent, |e| {
-            if e.text != null and e.text != "" and e.text != row.data.keyText {
+            if e.text != "" and e.text != row.data.keyText {
                 setValue(row.data.value + e.text)
             }
-            row.data.keyText = null
+            row.data.keyText = ""
             e.consume()
         })
         row.on(KeyDownEvent, |e| {
             let value = row.data.value
-            if e.text != null and e.text != "" and e.ime != true {
+            if e.text != "" and e.ime != true {
                 row.data.keyText = e.text
                 setValue(value + e.text)
                 e.consume()
@@ -1987,9 +2009,7 @@ let Widgets = {
                 }
                 e.consume()
             } else if e.key == :enter {
-                if row.data.onSubmit != null {
-                    row.data.onSubmit(row.data.value)
-                }
+                row.data.onSubmit(row.data.value)
                 e.consume()
             }
         })
@@ -2004,8 +2024,8 @@ let Widgets = {
             radius: 10
             borderColor: 0
             borderWidth: 0
-            clip: 1
-            paintBoundary: 1
+            clip: true
+            paintBoundary: true
         })
         n.setShadow(Shadow.new(rgb(0, 0, 0), 20, 8))
         n.constraints.width = Resizer.exact(w)
@@ -2021,21 +2041,19 @@ let Widgets = {
         bar.name = "titlebar"
         bar.layout = FrameLayout
         bar.roundTop = n.radius
-        bar.cursor = null
+        bar.cursor = ""
         bar.constraints.width = Resizer.matchParent
-        let move = { active: 0, dx: 0, dy: 0 }
+        let move = { active: false, dx: 0, dy: 0 }
         bar.on(DragStartEvent, |e| {
             e.consume()
-            move.active = 1
+            move.active = true
             move.dx = e.x - n.x
             move.dy = e.y - n.y
             bar.cursor = "move"
-            if n.space != null {
-                n.space.cursor = "move"
-            }
+            n.space.setCursor("move")
         })
         bar.on(DragEvent, |e| {
-            if move.active == 1 {
+            if move.active {
                 e.consume()
                 n.constraints.position.x = (e.x - move.dx).floor()
                 n.constraints.position.y = (e.y - move.dy).floor()
@@ -2045,19 +2063,15 @@ let Widgets = {
             }
         })
         bar.on(DragEndEvent, |e| {
-            if move.active == 1 {
+            if move.active {
                 e.consume()
-                move.active = 0
-                bar.cursor = null
-                if n.space != null {
-                    n.space.cursor = "arrow"
-                }
+                move.active = false
+                bar.cursor = ""
+                n.space.setCursor("arrow")
             }
         })
         n.filter(MouseDownEvent, |e| {
-            if n.space != null {
-                Windows.raise(n.space.root, n)
-            }
+            n.space.raiseWindow(n)
         })
 
         let body = self.Col(Insets.all(0), 0, [])
@@ -2089,69 +2103,63 @@ let Widgets = {
         minimizeMark.constraints.height = Resizer.exact(2)
         minimizeMark.constraints.frame.h = :center
         minimizeMark.constraints.frame.v = :center
-        minimizeMark.mouseEnabled = 0
+        minimizeMark.mouseEnabled = false
         let restoreMark = self.Box(7, 7, rgb(236, 238, 244))
         restoreMark.name = "restore-mark"
         restoreMark.constraints.width = Resizer.exact(7)
         restoreMark.constraints.height = Resizer.exact(7)
         restoreMark.constraints.frame.h = :center
         restoreMark.constraints.frame.v = :center
-        restoreMark.mouseEnabled = 0
-        restoreMark.visible = 0
+        restoreMark.mouseEnabled = false
+        restoreMark.visible = false
         control.addChild(minimizeMark)
         control.addChild(restoreMark)
 
         let chrome = {
-            minimized: 0
+            minimized: false
             restoreH: h
             bar: bar
             body: body
             content: content
-            minimize: null
-            restore: null
-            toggleMinimize: null
+            minimize: {
+                if self.minimized {
+                    return n
+                }
+                self.minimized = true
+                self.restoreH = n.h
+                body.removeChild(content)
+                n.constraintsDo(|c| {
+                    c.height = Resizer.exact(barHeight)
+                })
+                n.h = barHeight
+                minimizeMark.setVisible(false)
+                restoreMark.setVisible(true)
+                n
+            }
+            restore: {
+                if !self.minimized {
+                    return n
+                }
+                self.minimized = false
+                content.constraintsDo(|c| {
+                    c.width = Resizer.matchParent
+                    c.height = Resizer.fit
+                    c.linear.weight = 1
+                })
+                body.addChild(content)
+                n.constraintsDo(|c| {
+                    c.height = Resizer.exact(self.restoreH)
+                })
+                n.h = self.restoreH
+                minimizeMark.setVisible(true)
+                restoreMark.setVisible(false)
+                n
+            }
+            toggleMinimize: {
+                if self.minimized { self.restore() } else { self.minimize() }
+            }
         }
         n.data = chrome
-        let minimize = || {
-            if chrome.minimized == 1 {
-                return n
-            }
-            chrome.minimized = 1
-            chrome.restoreH = n.h
-            body.removeChild(content)
-            n.constraintsDo(|c| {
-                c.height = Resizer.exact(barHeight)
-            })
-            n.h = barHeight
-            minimizeMark.setVisible(0)
-            restoreMark.setVisible(1)
-            n
-        }
-        let restore = || {
-            if chrome.minimized == 0 {
-                return n
-            }
-            chrome.minimized = 0
-            content.constraintsDo(|c| {
-                c.width = Resizer.matchParent
-                c.height = Resizer.fit
-                c.linear.weight = 1
-            })
-            body.addChild(content)
-            n.constraintsDo(|c| {
-                c.height = Resizer.exact(chrome.restoreH)
-            })
-            n.h = chrome.restoreH
-            minimizeMark.setVisible(1)
-            restoreMark.setVisible(0)
-            n
-        }
-        let toggleMinimize = || {
-            if chrome.minimized == 1 { restore() } else { minimize() }
-        }
-        chrome.minimize = minimize
-        chrome.restore = restore
-        chrome.toggleMinimize = toggleMinimize
 
         control.on(MouseEnterEvent, |e| {
             control.color = rgb(82, 116, 168)
@@ -2163,22 +2171,22 @@ let Widgets = {
         })
         control.on(ClickEvent, |e| {
             e.consume()
-            toggleMinimize()
+            chrome.toggleMinimize()
         })
         control.on(DoubleClickEvent, |e| {
             e.consume()
         })
         bar.on(DoubleClickEvent, |e| {
             e.consume()
-            toggleMinimize()
+            chrome.toggleMinimize()
         })
 
         let resize = {
-            active: 0
-            left: 0
-            right: 0
-            top: 0
-            bottom: 0
+            active: false
+            left: false
+            right: false
+            top: false
+            bottom: false
             startX: 0
             startY: 0
             startW: 0
@@ -2198,11 +2206,11 @@ let Widgets = {
             handle.constraints.height = Resizer.exact(hh)
             handle.on(DragStartEvent, |e| {
                 e.consume()
-                resize.active = 1
-                resize.left = if edge == "left" or edge == "tl" or edge == "bl" { 1 } else { 0 }
-                resize.right = if edge == "right" or edge == "tr" or edge == "br" { 1 } else { 0 }
-                resize.top = if edge == "top" or edge == "tl" or edge == "tr" { 1 } else { 0 }
-                resize.bottom = if edge == "bottom" or edge == "bl" or edge == "br" { 1 } else { 0 }
+                resize.active = true
+                resize.left = edge == "left" or edge == "tl" or edge == "bl"
+                resize.right = edge == "right" or edge == "tr" or edge == "br"
+                resize.top = edge == "top" or edge == "tl" or edge == "tr"
+                resize.bottom = edge == "bottom" or edge == "bl" or edge == "br"
                 resize.startX = e.x
                 resize.startY = e.y
                 resize.startW = n.w
@@ -2211,34 +2219,34 @@ let Widgets = {
                 resize.winY = n.y
             })
             handle.on(DragEvent, |e| {
-                if resize.active == 1 {
+                if resize.active {
                     e.consume()
                     let dx = e.x - resize.startX
                     let dy = e.y - resize.startY
-                    let lockedH = if chrome.minimized == 1 { 1 } else { 0 }
-                    let minH = if lockedH == 1 { barHeight } else { resize.minH }
+                    let lockedH = chrome.minimized
+                    let minH = if lockedH { barHeight } else { resize.minH }
                     let ww = resize.startW
                     let hh = resize.startH
                     let xx = resize.winX
                     let yy = resize.winY
-                    if resize.right == 1 { ww = resize.startW + dx }
-                    if resize.bottom == 1 and lockedH == 0 { hh = resize.startH + dy }
-                    if resize.left == 1 {
+                    if resize.right { ww = resize.startW + dx }
+                    if resize.bottom and !lockedH { hh = resize.startH + dy }
+                    if resize.left {
                         ww = resize.startW - dx
                         xx = resize.winX + dx
                     }
-                    if resize.top == 1 and lockedH == 0 {
+                    if resize.top and !lockedH {
                         hh = resize.startH - dy
                         yy = resize.winY + dy
                     }
                     if ww < resize.minW {
-                        if resize.left == 1 {
+                        if resize.left {
                             xx = resize.winX + resize.startW - resize.minW
                         }
                         ww = resize.minW
                     }
                     if hh < minH {
-                        if resize.top == 1 {
+                        if resize.top {
                             yy = resize.winY + resize.startH - minH
                         }
                         hh = minH
@@ -2253,14 +2261,14 @@ let Widgets = {
                     n.y = yy
                     n.w = ww
                     n.h = hh
-                    if lockedH == 0 and content.data != null and content.data.onResize != null {
-                        content.data.onResize(ww, hh)
+                    if !lockedH {
+                        content.onResize(ww, hh)
                     }
                 }
             })
             handle.on(DragEndEvent, |e| {
-                if resize.active == 1 {
-                    resize.active = 0
+                if resize.active {
+                    resize.active = false
                     e.consume()
                 }
             })
@@ -2281,12 +2289,12 @@ let Widgets = {
 
 let Splitter = {
     new: |left, right, color, horizontal| {
-        let horizontal = if horizontal == null { 0 } else { horizontal }
-        let s = if horizontal == 1 { Widgets.Box(0, 8, 0) } else { Widgets.Box(8, 0, 0) }
-        s.name = if horizontal == 1 { "splitter-h" } else { "splitter" }
-        s.cursor = if horizontal == 1 { "ns" } else { "ew" }
+        let horizontal = horizontal.orElse({ false })
+        let s = if horizontal { Widgets.Box(0, 8, 0) } else { Widgets.Box(8, 0, 0) }
+        s.name = if horizontal { "splitter-h" } else { "splitter" }
+        s.cursor = if horizontal { "ns" } else { "ew" }
         s.visuals = SplitterVisual
-        if horizontal == 1 {
+        if horizontal {
             s.constraints.width = Resizer.matchParent
             s.constraints.height = Resizer.exact(8)
         } else {
@@ -2299,36 +2307,36 @@ let Splitter = {
             color: color
             horizontal: horizontal
             hoverColor: rgb(183, 183, 42)
-            hover: 0
+            hover: false
             minLeft: 40
             minRight: 40
         }
         s.on(MouseEnterEvent, |e| {
-            s.data.hover = 1
+            s.data.hover = true
             s.invalidate()
         })
         s.on(MouseLeaveEvent, |e| {
-            s.data.hover = 0
+            s.data.hover = false
             s.invalidate()
         })
-        let drag = { active: 0, last: 0 }
+        let drag = { active: false, last: 0 }
         s.on(DragStartEvent, |e| {
             e.consume()
-            drag.active = 1
-            drag.last = if horizontal == 1 { e.y } else { e.x }
+            drag.active = true
+            drag.last = if horizontal { e.y } else { e.x }
         })
         s.on(DragEvent, |e| {
-            if drag.active == 1 {
+            if drag.active {
                 e.consume()
-                let current = if horizontal == 1 { e.y } else { e.x }
+                let current = if horizontal { e.y } else { e.x }
                 self.resize(s, current - drag.last)
                 drag.last = current
             }
         })
         s.on(DragEndEvent, |e| {
-            if drag.active == 1 {
+            if drag.active {
                 e.consume()
-                drag.active = 0
+                drag.active = false
             }
         })
         s
@@ -2360,7 +2368,7 @@ let Splitter = {
         if bottom.constraints.linear.cross == :auto {
             bottom.constraints.linear.cross = :stretch
         }
-        let col = Widgets.Col(padding, 0, [top, self.new(top, bottom, color, 1), bottom])
+        let col = Widgets.Col(padding, 0, [top, self.new(top, bottom, color, true), bottom])
         col.constraints.width = Resizer.matchParent
         col.constraints.height = Resizer.fit
         col
@@ -2372,7 +2380,7 @@ let Splitter = {
         let first = s.data.left
         let count = parent.children.length
         let gaps = if count > 1 { parent.layout.gap * (count - 1) } else { 0 }
-        if s.data.horizontal == 1 {
+        if s.data.horizontal {
             let max = parent.h - parent.constraints.padding.height - gaps -
                 s.h - s.constraints.margin.height -
                 s.data.right.constraints.margin.height - s.data.minRight
@@ -2669,7 +2677,7 @@ let RichTextVisual = {
                         run: run.item
                         start: run.start
                         end: run.end
-                        color: if run.item.hover == 1 and run.item.hoverColor != 0 {
+                        color: if run.item.hover and run.item.hoverColor != 0 {
                             run.item.hoverColor
                         } else {
                             run.item.color
@@ -2681,8 +2689,7 @@ let RichTextVisual = {
                 }
             })
             if node.data.selectionStart == node.data.selectionEnd and
-                node.data.showCaret == 1 and node.space != null and
-                node.space.keyboard != null and node.space.keyboard.focusOwner == node {
+                node.data.showCaret and node.space.keyboard.focusOwner == node {
                 let caret = FlowLayout.caretRect(node.data, node.data.selectionEnd)
                 if caret.h > 0 {
                     Paint.rect(
@@ -2702,7 +2709,7 @@ let RichTextVisual = {
 
 let RichText = {
     new: |items, wrap| {
-        let wrapping = if wrap == null { 1 } else { wrap }
+        let wrapping = wrap.orElse({ true })
         let n = Node.create({
             name: "richtext"
             layout: FlowLayout
@@ -2720,26 +2727,25 @@ let RichText = {
             length: 0
             selectionStart: 0
             selectionEnd: 0
-            selecting: 0
+            selecting: false
             selectionColor: rgb(190, 210, 240)
-            onSelectionChanged: null
+            onSelectionChanged: |start, end| {}
             caretColor: rgb(40, 40, 40)
-            showCaret: 1
+            showCaret: true
             hoverItem: null
             hoverSlop: 6
             viewportY0: null
             viewportY1: null
-            updateViewport: null
             emptyLineHeight: 20
         }
-        n.data.updateViewport = |scrollY, viewportH| {
+        n.updateViewport = |scrollY, viewportH| {
             let current = n.data.layout
             if current != null and current.lines.length < 200 {
                 if n.data.viewportY0 != null {
                     n.data.viewportY0 = null
                     n.data.viewportY1 = null
                     current.embeds.forEach(|embed| {
-                        embed.node.visible = 1
+                        embed.node.visible = true
                     })
                     n.invalidate()
                 }
@@ -2759,18 +2765,18 @@ let RichText = {
                 n.data.viewportY0 = y0
                 n.data.viewportY1 = y1
             }
-            let embedsChanged = 0
+            let embedsChanged = false
             let layout = n.data.layout
             if layout != null {
                 layout.embeds.forEach(|embed| {
                     let visible = embed.y + embed.h >= y0 and embed.y <= y1
-                    if (embed.node.visible == 1) != visible {
-                        embed.node.visible = if visible { 1 } else { 0 }
-                        embedsChanged = 1
+                    if embed.node.visible != visible {
+                        embed.node.visible = visible
+                        embedsChanged = true
                     }
                 })
             }
-            if changed or embedsChanged == 1 {
+            if changed or embedsChanged {
                 n.ensureSpatial()
                 n.invalidate()
             }
@@ -2783,17 +2789,13 @@ let RichText = {
             FlowLayout.indexAt(n.data, p.x - pad.l, p.y - pad.t)
         }
         let notifySelection = || {
-            if n.data.onSelectionChanged != null {
-                n.data.onSelectionChanged(n.data.selectionStart, n.data.selectionEnd)
-            }
+            n.data.onSelectionChanged(n.data.selectionStart, n.data.selectionEnd)
         }
         let clearHover = |e| {
             let old = n.data.hoverItem
             if old != null {
-                old.hover = 0
-                if old.onLeave != null {
-                    old.onLeave(old, e)
-                }
+                old.hover = false
+                old.onLeave(old, e)
                 n.data.hoverItem = null
                 n.invalidate()
             }
@@ -2813,7 +2815,7 @@ let RichText = {
                 }
                 i = i + 1
             }
-            if (item == null or (item != n.data.hoverItem and item.hoverColor == 0 and item.onEnter == null)) and
+            if (item == null or (item != n.data.hoverItem and !item.interactive)) and
                 n.data.hoverItem != null and n.data.hoverSlop > 0 {
                 let p = e.localPosition()
                 let pad = n.constraints.padding
@@ -2830,18 +2832,14 @@ let RichText = {
             let old = n.data.hoverItem
             if item != old {
                 if old != null {
-                    old.hover = 0
-                    if old.onLeave != null {
-                        old.onLeave(old, e)
-                    }
+                    old.hover = false
+                    old.onLeave(old, e)
                 }
                 n.data.hoverItem = null
-                if item != null and (item.hoverColor != 0 or item.onEnter != null) {
-                    item.hover = 1
+                if item != null and item.interactive {
+                    item.hover = true
                     n.data.hoverItem = item
-                    if item.onEnter != null {
-                        item.onEnter(item, e)
-                    }
+                    item.onEnter(item, e)
                 }
                 n.invalidate()
             }
@@ -2850,23 +2848,21 @@ let RichText = {
             clearHover(e)
         })
         n.on(MouseDownEvent, |e| {
-            if n.space != null {
-                n.space.keyboard.focus(n)
-            }
+            n.space.keyboard.focus(n)
             let index = selectionIndex(e)
             n.data.selectionStart = index
             n.data.selectionEnd = index
-            n.data.selecting = 1
+            n.data.selecting = true
             notifySelection()
             n.invalidate()
             e.consume()
         })
         n.on(DragStartEvent, |e| {
-            n.data.selecting = 1
+            n.data.selecting = true
             e.consume()
         })
         n.on(DragEvent, |e| {
-            if n.data.selecting == 1 {
+            if n.data.selecting {
                 n.data.selectionEnd = selectionIndex(e)
                 notifySelection()
                 n.invalidate()
@@ -2874,7 +2870,7 @@ let RichText = {
             }
         })
         n.on(DragEndEvent, |e| {
-            n.data.selecting = 0
+            n.data.selecting = false
             e.consume()
         })
         n.on(KeyDownEvent, |e| {
@@ -2882,8 +2878,8 @@ let RichText = {
             if command and e.key == 'C' {
                 let start = n.data.selectionStart.min(n.data.selectionEnd)
                 let end = n.data.selectionStart.max(n.data.selectionEnd)
-                if start < end and std.sys != null and std.sys.copyText != null {
-                    std.sys.copyText(Flow.selectedText(n.data, start, end))
+                if start < end {
+                    copyText(Flow.selectedText(n.data, start, end))
                 }
                 e.consume()
             } else if command and e.key == 'A' {
@@ -2914,7 +2910,7 @@ let RichText = {
 }
 
 let ScrollLayoutTraits = {
-    parent*: LayoutTraits
+    traits*: LayoutTraits
 
     measure: |n, wSpec, hSpec| {
         let pad = n.constraints.padding
@@ -2925,7 +2921,7 @@ let ScrollLayoutTraits = {
         }
         let contentSpec = if n.data.content.constraints.width.kind == :exact {
             Spec.exact(n.data.content.constraints.width.value)
-        } else if n.data.horizontal == 1 {
+        } else if n.data.horizontal {
             Spec.unbounded(0)
         } else {
             Spec.atMost(availableW)
@@ -2965,7 +2961,7 @@ let ScrollLayoutTraits = {
         let pad = n.constraints.padding
         let viewportW = (1).max(w - pad.width)
         let viewportH = (1).max(h - pad.height)
-        let contentW = if n.data.horizontal == 1 {
+        let contentW = if n.data.horizontal {
             n.data.contentW.max(viewportW)
         } else {
             viewportW
@@ -2993,9 +2989,7 @@ let ScrollLayoutTraits = {
             contentW,
             contentH
         )
-        if n.data.content.data != null and n.data.content.data.updateViewport != null {
-            n.data.content.data.updateViewport(n.data.scrollY, viewportH)
-        }
+        n.data.content.updateViewport(n.data.scrollY, viewportH)
         n
     }
 }
@@ -3058,14 +3052,10 @@ let scrollNode = |view, dx, dy| {
         content.x = pad.l - nextX
         content.y = pad.t - nextY
         content.invalidateSpatial()
-        if content.data != null and content.data.updateViewport != null {
-            content.data.updateViewport(nextY, data.viewportH)
-        }
+        content.updateViewport(nextY, data.viewportH)
         content.requestPaint()
         view.invalidate()
-        if view.space != null {
-            view.space.requestPulse()
-        }
+        view.space.requestPulse()
     }
     view
 }
@@ -3077,11 +3067,11 @@ let Scroll = {
             layout: ScrollLayout
             visuals: ScrollVisual
         })
-        n.clip = 1
-        n.paintBoundary = 1
+        n.clip = true
+        n.paintBoundary = true
         n.constraints.width = Resizer.matchParent
         n.constraints.height = Resizer.matchParent
-        content.paintBoundary = 1
+        content.paintBoundary = true
         n.data = {
             content: content
             scrollX: 0
@@ -3092,7 +3082,7 @@ let Scroll = {
             contentH: 0
             viewportW: 0
             viewportH: 0
-            horizontal: if horizontal == null { 0 } else { horizontal }
+            horizontal: horizontal.orElse({ false })
             wheelStep: 48
         }
         n.addChild(content)
@@ -3145,10 +3135,20 @@ let Windows = {
     OP_X,
     OP_Y,
     rgb,
+    NoEffects,
+    NoShadow,
+    NoBackdrop,
+    NoBlur,
+    NoMerge,
+    EffectsTraits,
     Effects,
+    ShadowTraits,
     Shadow,
+    GlassTraits,
     Glass,
+    BlurTraits,
     Blur,
+    MergeTraits,
     Merge,
     VisualTraits,
     RectVisual,

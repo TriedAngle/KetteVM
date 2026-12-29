@@ -1,0 +1,116 @@
+// Main-thread entry point and runner for tool.environment.
+// Creates WindowHost on thread 0, spawns UiActor, and drives the OS event loop.
+// Run: cargo +nightly run --release -p vm --features fast -- kette/tools/environment/main.ktt
+
+let standalone = globals.std == null
+if standalone {
+    KetteTools.evalFile("kette/std/startup.ktt")
+    globals.tool = {}
+    std.packages.addRoot(tool, "kette/tools", "tool")
+    std.packages.ensure("tool.environment")
+}
+
+use std.threads { Thread, NullThread }
+use tool.environment.render {
+    ReadyRequest,
+    ReloadCommand,
+    ReloadFileCommand,
+    AddWindowCommand,
+    CloseRequestCommand,
+    SetTitleCommand,
+    HostEffect,
+    WindowHost,
+    UiActor,
+}
+
+let DefaultRunOptions = {
+    title: "kette ui"
+    width: 800
+    height: 600
+    showFps: false
+    onReady: |api| {}
+    onClose: || {}
+}
+
+let EnvironmentHandleTraits = {
+    new: |ui, hostThread, state| {
+        self.clone({ ui, hostThread, state, })
+    }
+
+    reload: { self.ui.send(ReloadCommand) }
+
+    reloadFile: |path, rebuild| {
+        self.ui.call(
+            ReloadFileCommand.clone({ path, rebuild: rebuild == true }),
+            10000.ms
+        )
+    }
+
+    addWindow: |title, x, y, width, height| {
+        self.ui.send(AddWindowCommand.clone({ title, x, y, width, height, }))
+    }
+
+    setTitle: |title| {
+        signal HostEffect.of(self.hostThread, SetTitleCommand.clone({ title, }))
+    }
+
+    close: { self.ui.send(CloseRequestCommand) }
+}
+
+let EnvironmentHandle = {
+    traits*: EnvironmentHandleTraits
+    ui: NullThread
+    hostThread: NullThread
+    state: Object.freeze({})
+}
+
+let stopUiThread = |uiThread, uiRef, crashed| {
+    uiThread.demonitor(uiRef)
+    if crashed { return }
+    let stopped = try {
+        uiThread.stop(5000.ms, :normal)
+        true
+    } catch { _ => false }
+    if !stopped {
+        uiThread.cancel()
+        try uiThread.join() catch { _ => null }
+    }
+}
+
+let run = |options| {
+    let options = DefaultRunOptions.clone(options)
+    let hostThread = Thread.current()
+    let host = WindowHost.new(options)
+    let state = { space: null, font: null }
+
+    try {
+        let uiThread = UiActor.start(hostThread, host, state, options)
+        let uiRef = uiThread.monitor()
+        let crash = try {
+            host.bindUi(uiThread)
+            uiThread.call(ReadyRequest, 30000.ms)
+            options.onReady(EnvironmentHandle.new(uiThread, hostThread, state))
+            host.runLoop(uiRef)
+        } finally {
+            stopUiThread(uiThread, uiRef, host.uiCrash != null)
+        }
+        if crash != null { signal crash }
+        state.space
+    } finally {
+        options.onClose()
+        host.dispose()
+    }
+}
+
+tool.environment.run = run
+tool.environment.EnvironmentHandle = EnvironmentHandle
+
+if standalone {
+    run({})
+}
+
+{
+    run,
+    EnvironmentHandle,
+    EnvironmentHandleTraits,
+}

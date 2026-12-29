@@ -208,12 +208,7 @@ let packageUnits = |connection, path| {
     let units = []
     if owner != null {
         ensureIndex(connection)
-        let names = if owner.keys != null {
-            owner.keys()
-        } else {
-            Object.getOwnPropertyNames(owner)
-        }
-        names.forEach(|name| {
+        owner.keys().forEach(|name| {
             let file = owner[name]
             let locations = connection.index.globals[name]
             if locations != null {
@@ -483,7 +478,7 @@ let resolveAccess = |connection, tree, resolved, key, source, token| {
     } else {
         null
     }
-    let targets = if result == null { [] } else { result[3] }
+    let targets = result.ifNullOrElse({ [] }, |r| { r[3] })
     let target = sourceTarget(targets)
     let member = packageMember(connection, tree, resolved, key, token)
     let slot = if target == null and member.length == 0 {
@@ -658,20 +653,14 @@ let invalidateResolution = |connection, uri| {
     if cached != null {
         cached.resolved.dispose()
     }
-    connection.index.resolutions[uri] = null
+    connection.index.resolutions.delete(uri)
 }
 
 // Multiple of 5 so a token never straddles two chunks.
 let TOKEN_CHUNK_ELEMENTS = 510
 let TokenSink = {
-    chunks: null
-    chunk: null
-    at: 0
-    previousLine: 0
-    previousCharacter: 0
-    first: true
-
-    new: {
+    traits*: {
+        new: {
         self.clone({ chunks: [], chunk: Array(TOKEN_CHUNK_ELEMENTS) })
     }
     add: |line, character, length, kind| {
@@ -714,6 +703,13 @@ let TokenSink = {
         }
         self.chunks
     }
+    }
+    chunks: Object.freeze([])
+    chunk: Object.freeze([])
+    at: 0
+    previousLine: 0
+    previousCharacter: 0
+    first: true
 }
 let addSegments = |sink, map, token, kind| {
     let startUnit = kls.unitAt(map, token.start)

@@ -24,11 +24,15 @@ define_roots! {
         pub number_traits: Object,
         pub string_traits: Object,
         pub bool_traits: Object,
+        pub null_traits: Object,
+        pub undefined_traits: Object,
 
         pub smi_identity_map: Map,
         pub float_identity_map: Map,
         pub string_identity_map: Map,
         pub bool_identity_map: Map,
+        pub null_identity_map: Map,
+        pub undefined_identity_map: Map,
     }
 }
 
@@ -44,6 +48,8 @@ impl Realm {
             PrimitiveKind::Float => self.float_traits.get(heap).erase(),
             PrimitiveKind::String => self.string_traits.get(heap).erase(),
             PrimitiveKind::Bool => self.bool_traits.get(heap).erase(),
+            PrimitiveKind::Null => self.null_traits.get(heap).erase(),
+            PrimitiveKind::Undefined => self.undefined_traits.get(heap).erase(),
         })
     }
 
@@ -58,6 +64,8 @@ impl Realm {
             PrimitiveKind::Float => self.float_identity_map.get(heap),
             PrimitiveKind::String => self.string_identity_map.get(heap),
             PrimitiveKind::Bool => self.bool_identity_map.get(heap),
+            PrimitiveKind::Null => self.null_identity_map.get(heap),
+            PrimitiveKind::Undefined => self.undefined_identity_map.get(heap),
         }
     }
 }
@@ -69,6 +77,8 @@ pub enum PrimitiveKind {
     Float,
     String,
     Bool,
+    Null,
+    Undefined,
 }
 
 impl Value<'_> {
@@ -86,6 +96,12 @@ impl Value<'_> {
         let known = heap.known();
         if self == known.true_object.get(heap) || self == known.false_object.get(heap) {
             return Some(PrimitiveKind::Bool);
+        }
+        if self == known.null.get(heap) {
+            return Some(PrimitiveKind::Null);
+        }
+        if self == known.undefined.get(heap) {
+            return Some(PrimitiveKind::Undefined);
         }
         None
     }

@@ -8,6 +8,7 @@ use std::{
 /// `parked` is the acknowledged collection epoch, not a counter.
 pub struct LocalNode {
     parked: AtomicUsize,
+    blocked_epoch: AtomicUsize,
     blocked: AtomicBool,
     cancelled: AtomicBool,
     linked: AtomicBool,
@@ -17,6 +18,7 @@ impl LocalNode {
     pub const fn detached() -> Self {
         Self {
             parked: AtomicUsize::new(0),
+            blocked_epoch: AtomicUsize::new(0),
             blocked: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             linked: AtomicBool::new(false),
@@ -131,20 +133,31 @@ impl Safepoint {
 
     /// Mark the mutator host-blocked; it must not touch the heap.
     pub fn block(&self, node: &LocalNode) -> bool {
-        let _state = self.lock();
+        let state = self.lock();
+        let epoch = if state.running {
+            state.epoch.wrapping_sub(1)
+        } else {
+            state.epoch
+        };
+        node.blocked_epoch.store(epoch, Ordering::Relaxed);
         node.blocked.store(true, Ordering::Release);
         self.cv.notify_all();
         node.cancelled()
     }
 
     /// Leave the blocked state and wait out a running collection.
-    pub fn unblock(&self, node: &LocalNode) {
-        {
-            let _state = self.lock();
-            node.blocked.store(false, Ordering::Release);
-            self.cv.notify_all();
+    /// Returns `true` if a stop-the-world epoch ran while blocked.
+    pub fn unblock(&self, node: &LocalNode) -> bool {
+        let state = self.lock();
+        let before = node.blocked_epoch.load(Ordering::Relaxed);
+        node.blocked.store(false, Ordering::Release);
+        self.cv.notify_all();
+        if state.running {
+            drop(state);
+            self.park_for_collection(node);
+            return true;
         }
-        self.park_for_collection(node);
+        state.epoch != before
     }
 
     /// Park until the current collection ends.

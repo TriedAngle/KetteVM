@@ -113,12 +113,12 @@ impl Runtime for KetteRuntime {
         let clone = state.clone;
         let print = vm.register_native(console_print);
         let write = vm.register_native(console_write);
-        let is_type = vm.register_native(object_is_type);
         let is_plain = vm.register_native(object_is_plain);
         let is_indexable = vm.register_native(object_is_indexable);
         let is_callable = vm.register_native(object_is_callable);
         let obj_eq = vm.register_leaf_native(object_eq);
         let obj_to_string = vm.register_native(object_to_string);
+        let oddball_clone_fn = vm.register_leaf_native(oddball_clone);
         let set_indexable = vm.register_native(object_set_indexable);
         let object_shared_fn = vm.register_native(object_shared);
         let object_freeze_fn = vm.register_native(object_freeze);
@@ -249,6 +249,20 @@ impl Runtime for KetteRuntime {
                 shared_object_prototype.erase(),
             );
             let object_prototype = realm_object(heap, &scope, object_prototype_map);
+            let clonable_traits_map = realm_map(
+                heap,
+                &scope,
+                MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                object_prototype.erase(),
+            );
+            let clonable_traits = realm_object(heap, &scope, clonable_traits_map);
+            let oddball_traits_map = realm_map(
+                heap,
+                &scope,
+                MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                object_prototype.erase(),
+            );
+            let oddball_traits = realm_object(heap, &scope, oddball_traits_map);
             let array_prototype_map = realm_map(
                 heap,
                 &scope,
@@ -260,7 +274,7 @@ impl Runtime for KetteRuntime {
                 heap,
                 &scope,
                 MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                object_prototype.erase(),
+                clonable_traits.erase(),
             );
             let shared_object_initial_map = realm_map(
                 heap,
@@ -268,9 +282,15 @@ impl Runtime for KetteRuntime {
                 MapKind::OBJECT
                     .union(MapKind::EXTENDABLE)
                     .union(MapKind::BY_REF),
+                clonable_traits.erase(),
+            );
+            let callable_traits_map = realm_map(
+                heap,
+                &scope,
+                MapKind::OBJECT.union(MapKind::EXTENDABLE),
                 object_prototype.erase(),
             );
-            let callable_traits = realm_object(heap, &scope, object_initial_map);
+            let callable_traits = realm_object(heap, &scope, callable_traits_map);
             let callable_map = heap.alloc_handle(
                 &scope,
                 MapInit::object(
@@ -311,7 +331,13 @@ impl Runtime for KetteRuntime {
                 Transition::install(heap, &scope, array_map, Edit::Elements(ElementsKind::Holey))
                     .target;
 
-            let global = realm_object(heap, &scope, object_initial_map);
+            let global_map = realm_map(
+                heap,
+                &scope,
+                MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                oddball_traits.erase(),
+            );
+            let global = realm_object(heap, &scope, global_map);
             let names = heap.alloc_handle(&scope, NameToIndexHashTableInit { capacity: 16 });
             let script_context_table =
                 heap.alloc_handle(&scope, ScriptContextTableInit { capacity: 0, names });
@@ -320,7 +346,7 @@ impl Runtime for KetteRuntime {
                 heap,
                 &scope,
                 MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                object_prototype.erase(),
+                oddball_traits.erase(),
             );
             let number_traits = realm_object(heap, &scope, number_traits_map);
             let integer_traits_map = realm_map(
@@ -348,16 +374,30 @@ impl Runtime for KetteRuntime {
                 heap,
                 &scope,
                 MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                object_prototype.erase(),
+                oddball_traits.erase(),
             );
             let string_traits = realm_object(heap, &scope, string_traits_map);
             let bool_traits_map = realm_map(
                 heap,
                 &scope,
                 MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                object_prototype.erase(),
+                oddball_traits.erase(),
             );
             let bool_traits = realm_object(heap, &scope, bool_traits_map);
+            let null_traits_map = realm_map(
+                heap,
+                &scope,
+                MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                oddball_traits.erase(),
+            );
+            let null_traits = realm_object(heap, &scope, null_traits_map);
+            let undefined_traits_map = realm_map(
+                heap,
+                &scope,
+                MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                null_traits.erase(),
+            );
+            let undefined_traits = realm_object(heap, &scope, undefined_traits_map);
             let smi_identity_map = realm_map(
                 heap,
                 &scope,
@@ -381,6 +421,18 @@ impl Runtime for KetteRuntime {
                 &scope,
                 MapKind::OBJECT.union(MapKind::EXTENDABLE),
                 bool_traits.erase(),
+            );
+            let null_identity_map = realm_map(
+                heap,
+                &scope,
+                MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                null_traits.erase(),
+            );
+            let undefined_identity_map = realm_map(
+                heap,
+                &scope,
+                MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                undefined_traits.erase(),
             );
 
             state.realm.global_object.init_value(global.get(heap));
@@ -433,6 +485,11 @@ impl Runtime for KetteRuntime {
                 .string_traits
                 .init_value(string_traits.get(heap));
             state.realm.bool_traits.init_value(bool_traits.get(heap));
+            state.realm.null_traits.init_value(null_traits.get(heap));
+            state
+                .realm
+                .undefined_traits
+                .init_value(undefined_traits.get(heap));
             state
                 .realm
                 .smi_identity_map
@@ -449,21 +506,28 @@ impl Runtime for KetteRuntime {
                 .realm
                 .bool_identity_map
                 .init_value(bool_identity_map.get(heap));
+            state
+                .realm
+                .null_identity_map
+                .init_value(null_identity_map.get(heap));
+            state
+                .realm
+                .undefined_identity_map
+                .init_value(undefined_identity_map.get(heap));
 
             let module_map = realm_map(
                 heap,
                 &scope,
                 MapKind::OBJECT.union(MapKind::EXTENDABLE),
-                object_prototype.erase(),
+                oddball_traits.erase(),
             );
-            let object_module = realm_object(heap, &scope, module_map);
             if let Some(shared) = shared_global_get(thread_vm, heap, thread_state, &scope, "Object")
             {
                 for name in ["getOwnPropertyNames", "getPrototypeOf"] {
                     if let Some(value) =
                         property_of(thread_vm, heap, thread_state, &scope, shared, name)
                     {
-                        define_value(thread_vm, heap, &scope, object_module, name, value);
+                        define_value(thread_vm, heap, &scope, object_prototype, name, value);
                     }
                 }
             }
@@ -471,16 +535,8 @@ impl Runtime for KetteRuntime {
                 thread_vm,
                 heap,
                 &scope,
-                object_module,
-                "prototype",
-                object_prototype.erase(),
-            );
-            define_value(
-                thread_vm,
-                heap,
-                &scope,
-                object_module,
-                "parent",
+                global,
+                "Object",
                 object_prototype.erase(),
             );
             define_value(
@@ -488,8 +544,16 @@ impl Runtime for KetteRuntime {
                 heap,
                 &scope,
                 global,
-                "Object",
-                object_module.erase(),
+                "Clonable",
+                clonable_traits.erase(),
+            );
+            define_value(
+                thread_vm,
+                heap,
+                &scope,
+                global,
+                "Oddball",
+                oddball_traits.erase(),
             );
             install_methods(
                 thread_vm,
@@ -536,14 +600,6 @@ impl Runtime for KetteRuntime {
                 heap,
                 &scope,
                 array_module,
-                "prototype",
-                array_prototype.erase(),
-            );
-            define_value(
-                thread_vm,
-                heap,
-                &scope,
-                array_module,
                 "parent",
                 array_prototype.erase(),
             );
@@ -562,14 +618,6 @@ impl Runtime for KetteRuntime {
                 heap,
                 &scope,
                 string_module,
-                "prototype",
-                string_traits.erase(),
-            );
-            define_value(
-                thread_vm,
-                heap,
-                &scope,
-                string_module,
                 "parent",
                 string_traits.erase(),
             );
@@ -582,7 +630,6 @@ impl Runtime for KetteRuntime {
                 string_module.erase(),
             );
 
-            let number_module = realm_object(heap, &scope, module_map);
             if let Some(shared) = shared_global_get(thread_vm, heap, thread_state, &scope, "Number")
                 && let Some(from_string) =
                     property_of(thread_vm, heap, thread_state, &scope, shared, "fromString")
@@ -591,35 +638,21 @@ impl Runtime for KetteRuntime {
                     thread_vm,
                     heap,
                     &scope,
-                    number_module,
+                    number_traits,
                     "fromString",
                     from_string,
                 );
             }
-            define_value(
-                thread_vm,
-                heap,
-                &scope,
-                number_module,
-                "prototype",
-                number_traits.erase(),
-            );
-            define_value(
-                thread_vm,
-                heap,
-                &scope,
-                number_module,
-                "parent",
-                number_traits.erase(),
-            );
-            define_value(
-                thread_vm,
-                heap,
-                &scope,
-                global,
-                "Number",
-                number_module.erase(),
-            );
+            for (name, traits) in [
+                ("NumberTraits", number_traits),
+                ("IntegerTraits", integer_traits),
+                ("SmiTraits", smi_traits),
+                ("FloatTraits", float_traits),
+                ("NullTraits", null_traits),
+                ("UndefinedTraits", undefined_traits),
+            ] {
+                define_value(thread_vm, heap, &scope, global, name, traits.erase());
+            }
 
             for name in ["Math", "JSON", "KetteTools"] {
                 if let Some(value) = shared_global_get(thread_vm, heap, thread_state, &scope, name)
@@ -631,8 +664,8 @@ impl Runtime for KetteRuntime {
                 thread_vm,
                 heap,
                 &scope,
-                global,
-                "globalThis",
+                object_prototype,
+                "globals",
                 global.erase(),
             );
             define_value(
@@ -640,7 +673,7 @@ impl Runtime for KetteRuntime {
                 heap,
                 &scope,
                 global,
-                "jsGlobal",
+                "JsGlobalThis",
                 heap.known().global_object.get_handle(heap, &scope).erase(),
             );
             define_value(
@@ -688,7 +721,13 @@ impl Runtime for KetteRuntime {
                     ("computeRestarts", cond_compute_restarts, 0),
                 ],
             );
-            let restart_proto = heap.alloc_handle(&scope, ObjectInit::new(map));
+            let restart_proto_map = realm_map(
+                heap,
+                &scope,
+                MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                object_prototype.erase(),
+            );
+            let restart_proto = heap.alloc_handle(&scope, ObjectInit::new(restart_proto_map));
             install_methods(
                 thread_vm,
                 heap,
@@ -751,7 +790,7 @@ impl Runtime for KetteRuntime {
             );
 
             // Operator protocol: primitives resolve through their realm
-            // trait chain; ordinary objects use the Kette object prototype.
+            // trait chain; ordinary objects inherit Clonable -> Object.
             install_methods(
                 thread_vm,
                 heap,
@@ -759,13 +798,28 @@ impl Runtime for KetteRuntime {
                 object_prototype,
                 callable_map,
                 &[
-                    ("clone", clone, 1),
                     ("toString", obj_to_string, 0),
                     ("eq", obj_eq, 1),
                     ("==", eq, 1),
                     ("!=", ne, 1),
                     ("!", not, 0),
                 ],
+            );
+            install_methods(
+                thread_vm,
+                heap,
+                &scope,
+                clonable_traits,
+                callable_map,
+                &[("clone", clone, 1)],
+            );
+            install_methods(
+                thread_vm,
+                heap,
+                &scope,
+                oddball_traits,
+                callable_map,
+                &[("clone", oddball_clone_fn, 0)],
             );
             install_methods(
                 thread_vm,
@@ -792,34 +846,32 @@ impl Runtime for KetteRuntime {
                     ("toChar", text_char_from_scalar, 0),
                 ],
             );
-            for traits in [float_traits, number_traits] {
-                install_methods(
-                    thread_vm,
-                    heap,
-                    &scope,
-                    traits,
-                    callable_map,
-                    &[
-                        ("sin", sin, 0),
-                        ("cos", cos, 0),
-                        ("tan", tan, 0),
-                        ("asin", asin, 0),
-                        ("acos", acos, 0),
-                        ("atan", atan, 0),
-                        ("atan2", atan2, 1),
-                        ("sqrt", num_sqrt, 0),
-                        ("log", num_log, 0),
-                        ("pow", num_pow, 1),
-                        ("floor", num_floor, 0),
-                        ("ceil", num_ceil, 0),
-                        ("round", num_round, 0),
-                        ("trunc", num_trunc, 0),
-                        ("abs", num_abs, 0),
-                        ("min", num_min, 1),
-                        ("max", num_max, 1),
-                    ],
-                );
-            }
+            install_methods(
+                thread_vm,
+                heap,
+                &scope,
+                number_traits,
+                callable_map,
+                &[
+                    ("sin", sin, 0),
+                    ("cos", cos, 0),
+                    ("tan", tan, 0),
+                    ("asin", asin, 0),
+                    ("acos", acos, 0),
+                    ("atan", atan, 0),
+                    ("atan2", atan2, 1),
+                    ("sqrt", num_sqrt, 0),
+                    ("log", num_log, 0),
+                    ("pow", num_pow, 1),
+                    ("floor", num_floor, 0),
+                    ("ceil", num_ceil, 0),
+                    ("round", num_round, 0),
+                    ("trunc", num_trunc, 0),
+                    ("abs", num_abs, 0),
+                    ("min", num_min, 1),
+                    ("max", num_max, 1),
+                ],
+            );
             // String operands coerce for arithmetic and bitwise operators.
             install_methods(
                 thread_vm,
@@ -885,7 +937,7 @@ impl Runtime for KetteRuntime {
                     ("toString", bit_text, 0),
                 ],
             );
-            let bit_module = heap.alloc_handle(&scope, ObjectInit::new(proto_map));
+            let bit_module = heap.alloc_handle(&scope, ObjectInit::new(module_map));
             install_methods(
                 thread_vm,
                 heap,
@@ -893,6 +945,14 @@ impl Runtime for KetteRuntime {
                 bit_module,
                 callable_map,
                 &[("build", bit_build, 1), ("match", bit_match, 2)],
+            );
+            define_value(
+                thread_vm,
+                heap,
+                &scope,
+                bit_module,
+                "parent",
+                bit_prototype.erase(),
             );
             let bit_array_name = thread_vm.interner().intern_str(heap, &scope, "BitArray");
             Object::define_own_property_ordinary(
@@ -903,7 +963,15 @@ impl Runtime for KetteRuntime {
                 PropertyDescriptor::data(bit_module.erase()),
             );
 
-            let tuple_prototype = heap.alloc_handle(&scope, ObjectInit::new(proto_map));
+            let oddball_proto_map = heap.alloc_handle(
+                &scope,
+                MapInit::object(
+                    MapKind::OBJECT.union(MapKind::EXTENDABLE),
+                    &[],
+                    oddball_traits.erase(),
+                ),
+            );
+            let tuple_prototype = heap.alloc_handle(&scope, ObjectInit::new(oddball_proto_map));
             install_methods(
                 thread_vm,
                 heap,
@@ -930,16 +998,21 @@ impl Runtime for KetteRuntime {
                     callable_map,
                 );
             }
+            for map in [
+                heap.known().atom_map.get(heap),
+                heap.known().ref_map.get(heap),
+            ] {
+                map.set_prototype(heap, oddball_traits.get(heap).erase());
+            }
             for tuple_map in [
                 heap.known().tuple_map.get_handle(heap, &scope),
                 heap.known().tuple_shared_map.get_handle(heap, &scope),
             ] {
                 let m = tuple_map.get(heap);
-                m.prototype
-                    .set_release(heap, m, tuple_prototype.get(heap).erase());
+                m.set_prototype(heap, tuple_prototype.get(heap).erase());
                 m.mark_flags(MapKind::INDEXABLE, heap);
             }
-            let tuple_module = heap.alloc_handle(&scope, ObjectInit::new(proto_map));
+            let tuple_module = heap.alloc_handle(&scope, ObjectInit::new(module_map));
             install_methods(
                 thread_vm,
                 heap,
@@ -951,16 +1024,14 @@ impl Runtime for KetteRuntime {
                     ("fromArray", tuple_from_array, 1),
                 ],
             );
-            for name in ["prototype", "parent"] {
-                define_value(
-                    thread_vm,
-                    heap,
-                    &scope,
-                    tuple_module,
-                    name,
-                    tuple_prototype.erase(),
-                );
-            }
+            define_value(
+                thread_vm,
+                heap,
+                &scope,
+                tuple_module,
+                "parent",
+                tuple_prototype.erase(),
+            );
             define_value(
                 thread_vm,
                 heap,
@@ -1004,7 +1075,7 @@ impl Runtime for KetteRuntime {
                     ("toString", range_text, 0),
                 ],
             );
-            let range_module = heap.alloc_handle(&scope, ObjectInit::new(proto_map));
+            let range_module = heap.alloc_handle(&scope, ObjectInit::new(module_map));
             install_methods(
                 thread_vm,
                 heap,
@@ -1017,21 +1088,13 @@ impl Runtime for KetteRuntime {
                     ("exclusive", range_exclusive, 2),
                 ],
             );
-            let prototype_name = thread_vm.interner().intern_str(heap, &scope, "prototype");
-            Object::define_own_property_ordinary(
+            define_value(
+                thread_vm,
                 heap,
                 &scope,
                 range_module,
-                prototype_name.as_name(),
-                PropertyDescriptor::data(range_prototype.erase()),
-            );
-            let parent_name = thread_vm.interner().intern_str(heap, &scope, "parent");
-            Object::define_own_property_ordinary(
-                heap,
-                &scope,
-                range_module,
-                parent_name.as_name(),
-                PropertyDescriptor::data(range_prototype.erase()),
+                "parent",
+                range_prototype.erase(),
             );
 
             let range_name = thread_vm.interner().intern_str(heap, &scope, "Range");
@@ -1053,11 +1116,9 @@ impl Runtime for KetteRuntime {
                 ),
             );
             let byte_prototype = heap.alloc_handle(&scope, ObjectInit::new(byte_proto_map));
-            byte_array_map.get(heap).prototype.set_release(
-                heap,
-                byte_array_map.get(heap),
-                byte_prototype.get(heap).erase(),
-            );
+            byte_array_map
+                .get(heap)
+                .set_prototype(heap, byte_prototype.get(heap).erase());
             install_methods(
                 thread_vm,
                 heap,
@@ -1096,7 +1157,7 @@ impl Runtime for KetteRuntime {
                 byte_buffer_size,
                 callable_map,
             );
-            let byte_module = heap.alloc_handle(&scope, ObjectInit::new(byte_proto_map));
+            let byte_module = heap.alloc_handle(&scope, ObjectInit::new(module_map));
             install_methods(
                 thread_vm,
                 heap,
@@ -1104,6 +1165,14 @@ impl Runtime for KetteRuntime {
                 byte_module,
                 callable_map,
                 &[("new", byte_new, 1), ("fromText", byte_from_text, 1)],
+            );
+            define_value(
+                thread_vm,
+                heap,
+                &scope,
+                byte_module,
+                "parent",
+                byte_prototype.erase(),
             );
             let byte_name = thread_vm.interner().intern_str(heap, &scope, "ByteArray");
             Object::define_own_property_ordinary(
@@ -1157,46 +1226,31 @@ impl Runtime for KetteRuntime {
                 text_unit_size,
                 callable_map,
             );
-            let object_key = thread_vm.interner().intern_str(heap, &scope, "Object");
-            let object_key = scope.handle(object_key.get(heap).erase());
-            let object_ctor = Object::get_property(
+            install_methods(
                 thread_vm,
                 heap,
-                thread_state,
-                GetRequest::new(global.erase(), object_key.erase()),
+                &scope,
+                object_prototype,
+                callable_map,
+                &[
+                    ("isPlain", is_plain, 1),
+                    ("isIndexable", is_indexable, 1),
+                    ("isCallable", is_callable, 1),
+                    ("setIndexable", set_indexable, 2),
+                    ("getProperty", get_property, 2),
+                    ("setProperty", set_property, 3),
+                    ("keyHash", key_hash, 1),
+                    ("addParent", add_parent, 3),
+                    ("addParentUncached", add_parent_uncached, 3),
+                    ("deleteProperty", delete_property, 2),
+                    ("defineInPlace", define_in_place, 2),
+                    ("defineInPlaceFrom", define_in_place_from, 2),
+                    ("shared", object_shared_fn, 1),
+                    ("freeze", object_freeze_fn, 1),
+                    ("isFrozen", object_is_frozen_fn, 1),
+                    ("isShared", object_is_shared_fn, 1),
+                ],
             );
-            if let Ok(object_ctor) = object_ctor {
-                let object_ctor = scope.handle(object_ctor);
-                if let Some(object_ctor) = object_ctor.get(heap).as_object(heap) {
-                    let object_ctor = scope.handle(object_ctor);
-                    install_methods(
-                        thread_vm,
-                        heap,
-                        &scope,
-                        object_ctor,
-                        callable_map,
-                        &[
-                            ("isType", is_type, 2),
-                            ("isPlain", is_plain, 1),
-                            ("isIndexable", is_indexable, 1),
-                            ("isCallable", is_callable, 1),
-                            ("setIndexable", set_indexable, 2),
-                            ("getProperty", get_property, 2),
-                            ("setProperty", set_property, 3),
-                            ("keyHash", key_hash, 1),
-                            ("addParent", add_parent, 3),
-                            ("addParentUncached", add_parent_uncached, 3),
-                            ("deleteProperty", delete_property, 2),
-                            ("defineInPlace", define_in_place, 2),
-                            ("defineInPlaceFrom", define_in_place_from, 2),
-                            ("shared", object_shared_fn, 1),
-                            ("freeze", object_freeze_fn, 1),
-                            ("isFrozen", object_is_frozen_fn, 1),
-                            ("isShared", object_is_shared_fn, 1),
-                        ],
-                    );
-                }
-            }
 
             let tools_key = thread_vm.interner().intern_str(heap, &scope, "KetteTools");
             let tools_key = scope.handle(tools_key.get(heap).erase());
@@ -1243,17 +1297,6 @@ impl Runtime for KetteRuntime {
                 global,
                 scope.handle(atom_name.get(heap).as_name()),
                 PropertyDescriptor::data(atom.erase()),
-            );
-
-            let none = heap.known().null.get_handle(heap, &scope).erase();
-            Object::install_data(
-                thread_vm,
-                heap,
-                &scope,
-                global,
-                "None",
-                none,
-                SlotFlags::DATA,
             );
 
             // `os` exposes host process state; live POSIX calls live in
@@ -1639,30 +1682,35 @@ fn object_key_hash<'a>(
     Ok(Smi::new(Hash::key(heap, value) as i64).into_value())
 }
 
-/// `Object.isPlain(value)` - true for ordinary objects with the object parent.
+fn oddball_clone<'a>(
+    ctx: HostCtx<'a>,
+    call: CallInfo<'_>,
+    _args: Args,
+) -> vm_core::Result<Value<'a>> {
+    Ok(call.receiver.get(ctx.heap))
+}
+
+/// `Object.isPlain(value)` - true for ordinary objects with the default object parent.
 fn object_is_plain<'a>(
     ctx: HostCtx<'a>,
     _call: CallInfo<'_>,
     args: Args,
 ) -> vm_core::Result<Value<'a>> {
-    let HostCtx {
-        runtime,
-        vm,
-        heap,
-        state,
-    } = ctx;
-    let value = args.get_handle(heap, 0);
-    let object_prototype = runtime
-        .realm()
-        .map(|realm| realm.object_prototype.get(heap).raw());
-    let plain = value.get(heap).as_heap_object().is_some()
-        && state.handle_scope(|scope| {
-            let value = scope.handle(value.get(heap));
-            match Object::get_prototype_of(vm, heap, state, &scope, value) {
-                Ok(proto) => object_prototype == Some(proto.get(heap).raw()),
-                Err(_) => false,
-            }
-        });
+    let HostCtx { runtime, heap, .. } = ctx;
+    let value = args.get(heap, 0);
+    let default_prototype = runtime.realm().map(|realm| {
+        realm
+            .object_initial_map
+            .get(heap)
+            .prototype
+            .get_acquire(heap)
+            .raw()
+    });
+    let plain = value.as_object(heap).is_some_and(|object| {
+        let map = object.map(heap);
+        map.kind().is_plain_object()
+            && default_prototype == Some(map.prototype.get_acquire(heap).raw())
+    });
     let known = heap.known();
     if plain {
         Ok(known.true_object.get(heap).erase())
@@ -1926,7 +1974,11 @@ fn object_shared<'a>(
         }
         let map = realm.shared_object_initial_map.get_handle(heap, &scope);
         let shared = heap.alloc_handle(&scope, ObjectInit::new(map));
-        let default_proto = realm.object_prototype.get(heap).erase();
+        let default_proto = realm
+            .object_initial_map
+            .get(heap)
+            .prototype
+            .get_acquire(heap);
         let src_proto = src.get(heap).prototype(heap);
         if !src_proto.ptr_eq(default_proto) {
             let proto = if src.get(heap).map(heap).is_multi_parent()
@@ -2119,27 +2171,6 @@ fn object_set_property<'a>(
             _ => Ok(value.get(heap)),
         }
     })
-}
-
-/// `Object.isType(object, type)` - map identity, the VM's notion of type.
-fn object_is_type<'a>(
-    ctx: HostCtx<'a>,
-    _call: CallInfo<'_>,
-    args: Args,
-) -> vm_core::Result<Value<'a>> {
-    let HostCtx { heap, .. } = ctx;
-    let object = args.get(heap, 0);
-    let ty = args.get(heap, 1);
-    let same = match (object.as_heap_object(), ty.as_heap_object()) {
-        (Some(object), Some(ty)) => object.map(heap).ptr_eq(ty.map(heap)),
-        _ => false,
-    };
-    let known = heap.known();
-    if same {
-        Ok(known.true_object.get(heap).erase())
-    } else {
-        Ok(known.false_object.get(heap).erase())
-    }
 }
 
 /// `Object.addParent(object, name, parent)` - append or replace one

@@ -1295,8 +1295,8 @@ impl LocalHeap for MarkSweepLocal {
         self.state.safepoint.block(&self.node)
     }
 
-    fn unblock(&self) {
-        self.state.safepoint.unblock(&self.node);
+    fn unblock(&self) -> bool {
+        self.state.safepoint.unblock(&self.node)
     }
 
     fn cancel_executions(&self, protocol: &dyn Fn()) {

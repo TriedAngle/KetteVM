@@ -1,4 +1,5 @@
 let ErrorTraits = {
+    clonable*: Clonable
     toString: { self.name + ": " + self.message }
 
     new: |message| { self.clone({ message, }) }
@@ -15,8 +16,9 @@ let Error = {
 }
 
 let NotificationTraits = {
-    parent*: ErrorTraits
-    defaultAction: { null }
+    traits*: ErrorTraits
+    isFatal: false
+    defaultAction: || {}
 }
 
 let Notification = {
@@ -26,10 +28,9 @@ let Notification = {
 }
 
 let WarningTraits = {
-    parent*: NotificationTraits
+    traits*: NotificationTraits
     defaultAction: {
         print(self.toString())
-        null
     }
 }
 
@@ -46,7 +47,7 @@ let ElementDoesNotExist = {
 }
 
 let IndexOutOfBoundsTraits = {
-    parent*: ErrorTraits
+    traits*: ErrorTraits
 
     new: |message, index, length| {
         self.clone({ message, index, length })
@@ -64,7 +65,7 @@ let IndexOutOfBounds = {
 }
 
 let UnimplementedErrorTraits = {
-    parent*: ErrorTraits
+    traits*: ErrorTraits
 
     new: |function_name| {
         self.clone({ function: function_name, message: function_name })
@@ -100,7 +101,7 @@ let IllegalStateError = {
 }
 
 let IoErrorTraits = {
-    parent*: ErrorTraits
+    traits*: ErrorTraits
 
     of: |kind, message, detail| {
         self.clone({ kind, message, detail })

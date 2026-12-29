@@ -1,52 +1,31 @@
-// Live Kette image: LSP server + UI on the main thread.
+// Live Kette image: LSP server + actor-hosted environment UI.
 // Run: kettevm kette/tools/kettels/live.ktt -- --stdio
 
 KetteTools.evalFile("kette/tools/kettels/boot.ktt")
 
-use std { sys }
 use std.sys.socket { TcpStream }
-use std.threads { Thread }
+use std.threads { Thread, NullThread }
 use tool { kettels as kls }
-use std.main_thread { MainThread }
 
-globalThis.app = {}
-std.packages.addRoot(app, "kette/examples/ui", "app")
-std.packages.ensure("app")
-use app.ui_app { run }
+std.packages.ensure("tool.environment")
+KetteTools.evalFile("kette/tools/environment/main.ktt")
 
 let connection = kls.Connection.new(TcpStream.fromFds(0, 1, false, kls.pool.poller()), "stdio", true)
 kls.startConnection(connection)
 
-let lsp = null
+let lsp = NullThread
 
 let onReady = |api| {
     kls.hooks.onSave = |uri, text| {
         let path = kls.pathOf(uri)
-        MainThread.runSync(|| {
-            std.packages.reloadFile(path)
-        })
-        if kls.findSubstring(uri, "scene.ktt", 0) >= 0 or kls.findSubstring(uri, "app.ktt", 0) >= 0 {
-            MainThread.run(|| {
-                api.reload()
-            })
-        }
+        let rebuild = kls.findSubstring(uri, "kette/tools/environment/", 0) >= 0 or
+            kls.findSubstring(uri, "kette/tools/editor/", 0) >= 0
+        api.reloadFile(path, rebuild)
     }
-    globalThis.KetteUi = {
-        reload: {
-            MainThread.run(|| {
-                api.reload()
-            })
-        }
-        addWindow: |title| {
-            MainThread.run(|| {
-                api.addWindow(title, 420, 320, 300, 180)
-            })
-        }
-        close: {
-            MainThread.run(|| {
-                api.window.setShouldClose(true)
-            })
-        }
+    globals.KetteUi = {
+        reload: { api.reload() }
+        addWindow: |title| { api.addWindow(title, 420, 320, 300, 180) }
+        close: { api.close() }
     }
     lsp = Thread.newPlatform("kettels-lsp", {
         kls.serve(connection)
@@ -55,15 +34,13 @@ let onReady = |api| {
 }
 
 let onClose = {
-    kls.hooks.onSave = null
+    kls.hooks.reset()
     kls.inbox.close()
     connection.close()
-    if lsp != null {
-        lsp.join()
-    }
+    lsp.join()
 }
 
-run({
+tool.environment.run({
     onReady,
     onClose,
 })

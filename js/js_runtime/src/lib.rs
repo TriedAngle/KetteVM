@@ -115,7 +115,7 @@ fn install_primitive_map_prototypes(heap: &Heap) {
     let boolean = known.boolean_prototype.get(heap).erase();
     let string = known.string_prototype.get(heap).erase();
     for map in [known.smi_map.get(heap), known.float_map.get(heap)] {
-        map.prototype.set_release(heap, map, number);
+        map.set_prototype(heap, number);
     }
     for map in [
         known.dense_latin1_string_map.get(heap),
@@ -125,10 +125,9 @@ fn install_primitive_map_prototypes(heap: &Heap) {
         known.external_utf16_string_map.get(heap),
         known.external_utf8_string_map.get(heap),
     ] {
-        map.prototype.set_release(heap, map, string);
+        map.set_prototype(heap, string);
     }
-    let map = known.boolean_map.get(heap);
-    map.prototype.set_release(heap, map, boolean);
+    known.boolean_map.get(heap).set_prototype(heap, boolean);
 }
 
 pub fn register_builtin_natives(vm: &mut VM) -> BuiltinIndices {

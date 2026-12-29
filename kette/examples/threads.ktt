@@ -8,8 +8,8 @@ use std.threads { Thread }
 let rounds = 200000
 
 // Platform threads: the plain load/store increment races by design.
-let atomic_counter = AtomicI64.new(0)
-let racy_counter = AtomicI64.new(0)
+let atomic_counter = AtomicI64()
+let racy_counter = AtomicI64()
 let worker = {
     let i = 0
     while i < rounds {

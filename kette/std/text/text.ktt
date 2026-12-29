@@ -1,10 +1,12 @@
+let EMPTY_BYTES = ByteArray.new(0)
+
 // Mutable valid UTF-8 text buffer backed by the guest ByteArray type.
 let StringBufferTraits = {
     disposable*: Disposable
 
     new: |capacity| {
         let cap = if capacity == null { 64 } else { capacity }
-        self.clone({ data: ByteArray.new(cap), capacity: cap })
+        self.clone({ data: ByteArray.new(cap), capacity: cap, disposed: false })
     }
 
     ensure: |capacity| {
@@ -91,21 +93,21 @@ let StringBufferTraits = {
         self
     }
 
-    disposed>>: { self.data == null }
-
     dispose: {
-        self.data = null
+        self.data = EMPTY_BYTES
         self.length = 0
         self.capacity = 0
+        self.disposed = true
         0
     }
 }
 
 let StringBuffer = {
     traits*: StringBufferTraits
-    data: null
+    data: EMPTY_BYTES
     length: 0
     capacity: 0
+    disposed: true
 }
 
 {

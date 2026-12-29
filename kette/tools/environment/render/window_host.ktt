@@ -1,0 +1,262 @@
+// Main-thread GLFW window host: owns OS window + swapchain attachment, translates
+// OS input to frozen events, and drains frozen window commands from its mailbox.
+
+use std.ffi { NullHandle }
+use vendor { glfw, tgpu }
+use tgpu { ZeroExtent }
+use tool.environment.render {
+    KeyEvent,
+    TextEvent,
+    PointerMoveEvent,
+    PointerLeaveEvent,
+    MouseButtonEvent,
+    ScrollEvent,
+    ResizeEvent,
+    RefreshEvent,
+    SwapchainReadyEvent,
+}
+
+let IDLE_WAIT = 0.5
+let ZERO_POINTER = Object.freeze({ x: 0, y: 0, screenX: 0, screenY: 0 })
+
+let WindowHostTraits = {
+    new: |options| {
+        let window = glfw.Window.new(options.title, options.width, options.height, {
+            clientApi: glfw.ClientApi.none
+        })
+        try {
+            let fb = window.framebufferSize()
+            if fb.width <= 0 or fb.height <= 0 {
+                signal "window has no framebuffer"
+            }
+            window.focus()
+            let winSize = window.windowSize()
+            let pos = window.position()
+            let cur = window.cursor()
+            let scaleX = if winSize.width > 0 { fb.width / winSize.width } else { 1.0 }
+            let scaleY = if winSize.height > 0 { fb.height / winSize.height } else { 1.0 }
+            let pointer = {
+                x: (cur.x * scaleX).round()
+                y: (cur.y * scaleY).round()
+                screenX: pos.x + cur.x.floor()
+                screenY: pos.y + cur.y.floor()
+            }
+
+            // Create GPU and swapchain on thread 0 so AppKit attaches CAMetalLayer
+            // to NSView on the OS main thread.
+            let gpu = tgpu.GPU.new()
+            try {
+                let tgpuWindow = window.tgpuWindow()
+                let swapchain = try {
+                    gpu.swapchain({
+                        window: tgpuWindow
+                        width: fb.width
+                        height: fb.height
+                        imageCount: 3
+                        presentMode: tgpu.PresentMode.fifo
+                    })
+                } finally {
+                    tgpuWindow.free()
+                }
+                let extent = gpu.swapchainExtent(swapchain)
+
+                self.clone({
+                    window,
+                    gpu,
+                    swapchain,
+                    extent,
+                    width: fb.width
+                    height: fb.height
+                    winWidth: winSize.width
+                    winHeight: winSize.height
+                    winX: pos.x
+                    winY: pos.y
+                    scaleX,
+                    scaleY,
+                    pointer,
+                    disposed: false
+                })
+            } catch { error => {
+                gpu.dispose()
+                signal error
+            } }
+        } catch { error => {
+            window.dispose()
+            signal error
+        } }
+    }
+
+    updateScale: {
+        self.scaleX = if self.winWidth > 0 { self.width / self.winWidth } else { 1.0 }
+        self.scaleY = if self.winHeight > 0 { self.height / self.winHeight } else { 1.0 }
+    }
+
+    bindUi: |uiThread| {
+        let host = self
+        let window = self.window
+        let pointer = self.pointer
+
+        window.onKey(|key, scanCode, action, mods, text| {
+            uiThread.send(KeyEvent.clone({
+                action,
+                key,
+                text,
+                ime: tgpu.inputIsIme()
+                scanCode,
+                modifiers: mods
+                isRepeated: action == :repeat
+            }))
+        })
+
+        window.onChar(|code| {
+            let text = code.toChar()
+            if text != null and text != "" {
+                uiThread.send(TextEvent.clone({ text, }))
+            }
+        })
+
+        window.onPosition(|x, y| {
+            host.winX = x
+            host.winY = y
+        })
+
+        window.onCursor(|x, y| {
+            pointer.x = (x * host.scaleX).round()
+            pointer.y = (y * host.scaleY).round()
+            pointer.screenX = host.winX + x.floor()
+            pointer.screenY = host.winY + y.floor()
+            uiThread.send(PointerMoveEvent.clone({
+                x: pointer.x
+                y: pointer.y
+                screenX: pointer.screenX
+                screenY: pointer.screenY
+            }))
+        })
+
+        window.onCursorEnter(|entered| {
+            if entered == 0 {
+                uiThread.send(PointerLeaveEvent)
+            }
+        })
+
+        window.onScroll(|deltaX, deltaY| {
+            uiThread.send(ScrollEvent.clone({
+                deltaX,
+                deltaY,
+                x: pointer.x
+                y: pointer.y
+                screenX: pointer.screenX
+                screenY: pointer.screenY
+            }))
+        })
+
+        window.onMouseButton(|button, action, mods| {
+            uiThread.send(MouseButtonEvent.clone({
+                action,
+                button,
+                modifiers: mods
+                x: pointer.x
+                y: pointer.y
+                screenX: pointer.screenX
+                screenY: pointer.screenY
+            }))
+        })
+
+        window.onRefresh(|| {
+            uiThread.send(RefreshEvent)
+        })
+
+        window.onSize(|w, h| {
+            host.winWidth = w
+            host.winHeight = h
+            host.updateScale()
+        })
+
+        window.onFramebufferSize(|w, h| {
+            host.width = w
+            host.height = h
+            host.updateScale()
+            uiThread.send(ResizeEvent.clone({
+                width: w
+                height: h
+            }))
+        })
+        self
+    }
+
+    onResizeSwapchain: |cmd| {
+        self.gpu.deviceWaitIdle()
+        self.extent.width = cmd.width
+        self.extent.height = cmd.height
+        self.gpu.swapchainSetExtent(self.swapchain, self.extent)
+        self.gpu.swapchainRecreate({ swapchain: self.swapchain })
+        try cmd.replyTo.send(SwapchainReadyEvent.clone({
+            ref: cmd.ref
+            width: cmd.width
+            height: cmd.height
+        })) catch { _ => null }
+    }
+
+    drainCommands: |uiRef| {
+        let draining = true
+        while draining {
+            receive {
+                (:down, ^uiRef, _, reason) => {
+                    self.uiDown = true
+                    if reason != :normal {
+                        self.uiCrash = match reason {
+                            (:exception, err) => err
+                            other => other
+                        }
+                    }
+                    draining = false
+                }
+                cmd => cmd.dispatch(self)
+                after 0 => { draining = false }
+            }
+        }
+    }
+
+    runLoop: |uiRef| {
+        self.drainCommands(uiRef)
+        while self.window.isOpen() and !self.uiDown {
+            self.window.waitEventsTimeout(IDLE_WAIT)
+            self.drainCommands(uiRef)
+        }
+        self.uiCrash
+    }
+
+    dispose: {
+        if self.disposed {
+            return
+        }
+        self.disposed = true
+        self.gpu.dispose()
+        self.window.dispose()
+    }
+}
+
+let WindowHost = {
+    traits*: WindowHostTraits
+    window: glfw.Window
+    gpu: tgpu.GPU
+    swapchain: NullHandle
+    extent: ZeroExtent
+    width: 0
+    height: 0
+    winWidth: 0
+    winHeight: 0
+    winX: 0
+    winY: 0
+    scaleX: 1.0
+    scaleY: 1.0
+    pointer: ZERO_POINTER
+    uiDown: false
+    uiCrash: null
+    disposed: true
+}
+
+{
+    WindowHost,
+    WindowHostTraits,
+}

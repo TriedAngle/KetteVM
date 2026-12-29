@@ -1,5 +1,5 @@
 {
-    requires: ["std"]
+    requires: ["std", "std.sys"]
     units: [
         { file: "event.ktt", into: "std.ui" },
         { file: "font.ktt", into: "std.ui" },

@@ -1,0 +1,244 @@
+// Frozen BY_REF events/commands and condition-system effects for tool.environment.render.
+// Event/command trait methods capture zero mutable state so instances transfer by pointer.
+
+use std.error { tryRestart }
+use std.error.traits { NotificationTraits }
+
+let KeyEvent = Object.freeze({
+    traits*: { dispatch: |target| { target.onKey(self) } }
+    action: :press
+    key: :unknown
+    text: ""
+    ime: false
+    scanCode: 0
+    modifiers: 0
+    isRepeated: false
+})
+
+let TextEvent = Object.freeze({
+    traits*: { dispatch: |target| { target.onText(self) } }
+    text: ""
+})
+
+let PointerMoveEvent = Object.freeze({
+    traits*: { dispatch: |target| { target.onPointerMove(self) } }
+    x: 0
+    y: 0
+    screenX: 0
+    screenY: 0
+})
+
+let PointerLeaveEvent = Object.freeze({
+    dispatch: |target| { target.onPointerLeave() }
+})
+
+let MouseButtonEvent = Object.freeze({
+    traits*: { dispatch: |target| { target.onMouseButton(self) } }
+    action: :press
+    button: 0
+    modifiers: 0
+    x: 0
+    y: 0
+    screenX: 0
+    screenY: 0
+})
+
+let ScrollEvent = Object.freeze({
+    traits*: { dispatch: |target| { target.onScroll(self) } }
+    deltaX: 0
+    deltaY: 0
+    x: 0
+    y: 0
+    screenX: 0
+    screenY: 0
+})
+
+let ResizeEvent = Object.freeze({
+    traits*: { dispatch: |target| { target.onResize(self) } }
+    width: 0
+    height: 0
+})
+
+let RefreshEvent = Object.freeze({
+    dispatch: |target| { target.onRefresh() }
+})
+
+let WakeEvent = Object.freeze({
+    dispatch: |target| { target.onWake() }
+})
+
+let ReadyRequest = Object.freeze({
+    dispatch: |target| { target.onReadyRequest() }
+})
+
+let ReloadCommand = Object.freeze({
+    dispatch: |target| { target.onReload() }
+})
+
+let ReloadFileCommand = Object.freeze({
+    traits*: { dispatch: |target| { target.onReloadFile(self.path, self.rebuild) } }
+    path: ""
+    rebuild: false
+})
+
+let AddWindowCommand = Object.freeze({
+    traits*: { dispatch: |target| { target.onAddWindow(self) } }
+    title: ""
+    x: 0
+    y: 0
+    width: 0
+    height: 0
+})
+
+let CloseRequestCommand = Object.freeze({
+    dispatch: |target| { target.onCloseRequest() }
+})
+
+// Commands sent from UiActor to WindowHost on the OS main thread.
+let SetCursorCommand = Object.freeze({
+    traits*: { dispatch: |host| { host.window.setCursorName(self.name) } }
+    name: "arrow"
+})
+
+let SetTitleCommand = Object.freeze({
+    traits*: { dispatch: |host| { host.window.setTitle(self.title) } }
+    title: ""
+})
+
+let CloseWindowCommand = Object.freeze({
+    dispatch: |host| { host.window.setShouldClose(true) }
+})
+
+let ResizeSwapchainCommand = Object.freeze({
+    traits*: { dispatch: |host| { host.onResizeSwapchain(self) } }
+    width: 0
+    height: 0
+    replyTo: null
+    ref: null
+})
+
+let SwapchainReadyEvent = Object.freeze({
+    traits*: { dispatch: |target| {} }
+    ref: null
+    width: 0
+    height: 0
+})
+
+// Resumable effect and observability conditions (override via `try ... on { ... }`).
+let CreateRenderer = {
+    traits*: {
+        traits*: NotificationTraits
+        of: |gpu, swapchain, width, height| { self.clone({ gpu, swapchain, width, height, }) }
+        defaultAction: {
+            tool.environment.render.Renderer.new(self.gpu, self.swapchain, self.width, self.height)
+        }
+    }
+    name: "CreateRenderer"
+    gpu: null
+    swapchain: null
+    width: 0
+    height: 0
+}
+
+let HostEffect = {
+    traits*: {
+        traits*: NotificationTraits
+        of: |hostThread, command| { self.clone({ hostThread, command, }) }
+        defaultAction: {
+            self.hostThread.send(self.command)
+            vendor.glfw.raw.post_empty_event()
+            null
+        }
+    }
+    name: "HostEffect"
+    hostThread: null
+    command: WakeEvent
+}
+
+let WakeHostEffect = {
+    traits*: {
+        traits*: NotificationTraits
+        defaultAction: {
+            vendor.glfw.raw.post_empty_event()
+            null
+        }
+    }
+    name: "WakeHostEffect"
+}
+
+let ClockEffect = {
+    traits*: {
+        traits*: NotificationTraits
+        defaultAction: { vendor.glfw.raw.time() }
+    }
+    name: "ClockEffect"
+}
+
+let SceneErrorNotice = {
+    traits*: {
+        traits*: NotificationTraits
+        of: |phase, error| { self.clone({ phase, error, }) }
+        defaultAction: {
+            let message = self.error.message.orElse({ self.error })
+            std.sys.writeStderr("scene (" + self.phase + "): " + message + "\n")
+            tryRestart(:useFallback, self)
+        }
+    }
+    name: "SceneErrorNotice"
+    phase: :scene
+    error: ""
+}
+
+let FrameRendered = {
+    traits*: {
+        traits*: NotificationTraits
+        of: |version, baseChanged, resized, durationMs, instances| {
+            self.clone({ version, baseChanged, resized, durationMs, instances, })
+        }
+    }
+    name: "FrameRendered"
+    version: 0
+    baseChanged: false
+    resized: false
+    durationMs: 0.0
+    instances: 0
+}
+
+let ReloadNotice = {
+    traits*: {
+        traits*: NotificationTraits
+        of: |kind, target| { self.clone({ kind, target, }) }
+    }
+    name: "ReloadNotice"
+    kind: :package
+    target: ""
+}
+
+{
+    KeyEvent,
+    TextEvent,
+    PointerMoveEvent,
+    PointerLeaveEvent,
+    MouseButtonEvent,
+    ScrollEvent,
+    ResizeEvent,
+    RefreshEvent,
+    WakeEvent,
+    ReadyRequest,
+    ReloadCommand,
+    ReloadFileCommand,
+    AddWindowCommand,
+    CloseRequestCommand,
+    SetCursorCommand,
+    SetTitleCommand,
+    CloseWindowCommand,
+    ResizeSwapchainCommand,
+    SwapchainReadyEvent,
+    CreateRenderer,
+    HostEffect,
+    WakeHostEffect,
+    ClockEffect,
+    SceneErrorNotice,
+    FrameRendered,
+    ReloadNotice,
+}

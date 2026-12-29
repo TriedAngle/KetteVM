@@ -182,37 +182,45 @@ impl Lookup {
         key: Key<'h>,
         mode: LookupMode<'h>,
     ) -> Hit<'h> {
-        let hole = heap.known().the_hole.get(heap);
-        let (own_only, realm) = match mode {
-            LookupMode::Own => (true, None),
-            LookupMode::Chain { realm } => (false, realm),
-        };
-        let mut current = start;
-        loop {
-            if current.is_nullish(heap) || current == hole {
-                return Hit::Miss;
-            }
-            if let Some(any) = current.as_heap_object()
-                && !any.map(heap).kind().is_receiver()
-                && let Some(pairs) = any.cast::<FixedArray>(heap)
-            {
-                return if own_only {
-                    Hit::Miss
-                } else {
-                    find_in_parent_list(heap, pairs, &key, realm)
-                };
-            }
-            if let Some(hit) = probe_holder(heap, current, &key) {
-                return hit;
-            }
-            if own_only {
-                return Hit::Miss;
-            }
-            let Some(next) = next_prototype(heap, current, realm) else {
-                return Hit::Miss;
-            };
-            current = next;
+        walk_chain(heap, start, mode, |holder| probe_holder(heap, holder, &key))
+            .unwrap_or(Hit::Miss)
+    }
+}
+
+#[inline]
+fn walk_chain<'h, R>(
+    heap: &'h Heap,
+    start: Value<'h>,
+    mode: LookupMode<'h>,
+    mut visit: impl FnMut(Value<'h>) -> Option<R>,
+) -> Option<R> {
+    let hole = heap.known().the_hole.get(heap);
+    let (own_only, realm) = match mode {
+        LookupMode::Own => (true, None),
+        LookupMode::Chain { realm } => (false, realm),
+    };
+    let mut current = start;
+    loop {
+        if current.is_nullish(heap) || current == hole {
+            return None;
         }
+        if let Some(any) = current.as_heap_object()
+            && !any.map(heap).kind().is_receiver()
+            && let Some(pairs) = any.cast::<FixedArray>(heap)
+        {
+            return if own_only {
+                None
+            } else {
+                walk_parent_list(heap, pairs, realm, visit)
+            };
+        }
+        if let Some(result) = visit(current) {
+            return Some(result);
+        }
+        if own_only {
+            return None;
+        }
+        current = next_prototype(heap, current, realm)?;
     }
 }
 
@@ -224,12 +232,12 @@ enum Cursor<'h> {
     Parent(Value<'h>),
 }
 
-fn find_in_parent_list<'h>(
+fn walk_parent_list<'h, R>(
     heap: &'h Heap,
     first: HeapRef<'h, FixedArray>,
-    key: &Key<'h>,
     realm: Option<&'h Realm>,
-) -> Hit<'h> {
+    mut visit: impl FnMut(Value<'h>) -> Option<R>,
+) -> Option<R> {
     let hole = heap.known().the_hole.get(heap);
     let mut stack = vec![Cursor::List {
         pairs: first,
@@ -275,8 +283,8 @@ fn find_in_parent_list<'h>(
         stack.push(Cursor::Parent(next_parent));
         let mut current = next_parent;
         while !current.is_nullish(heap) && current != hole {
-            if let Some(hit) = probe_holder(heap, current, key) {
-                return hit;
+            if let Some(result) = visit(current) {
+                return Some(result);
             }
             let Some(next) = next_prototype(heap, current, realm) else {
                 break;
@@ -290,7 +298,7 @@ fn find_in_parent_list<'h>(
             current = next;
         }
     }
-    Hit::Miss
+    None
 }
 
 #[inline]
@@ -443,4 +451,47 @@ fn probe_holder<'h>(heap: &'h Heap, at: Value<'h>, key: &Key<'h>) -> Option<Hit<
             })
         }
     }
+}
+
+impl Value<'_> {
+    /// Checks whether `self` matches `ty` by map identity or parent inheritance.
+    #[inline]
+    pub fn is_type(self, heap: &Heap, ty: Value<'_>, realm: Option<&Realm>) -> bool {
+        if self.is_smi() && ty.is_smi() {
+            return true;
+        }
+        let Some(ty_obj) = ty.as_heap_object() else {
+            return false;
+        };
+        let ty_map = ty_obj.map(heap);
+        if let Some(v) = self.as_heap_object()
+            && v.map(heap).ptr_eq(ty_map)
+        {
+            return true;
+        }
+        if !ty_map.is_prototype() {
+            return false;
+        }
+        is_type_parent_chain(heap, self, ty, realm)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn is_type_parent_chain(
+    heap: &Heap,
+    value: Value<'_>,
+    ty: Value<'_>,
+    realm: Option<&Realm>,
+) -> bool {
+    if realm.is_none() && value.is_nullish(heap) {
+        return false;
+    }
+    let Some(start) = next_prototype(heap, value, realm) else {
+        return false;
+    };
+    walk_chain(heap, start, LookupMode::Chain { realm }, |proto| {
+        proto.ptr_eq(ty).then_some(())
+    })
+    .is_some()
 }

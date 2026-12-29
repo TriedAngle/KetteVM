@@ -80,7 +80,7 @@ pub enum ValueRead<'s> {
 }
 
 impl FfiState {
-    pub fn call_raw<'s>(
+    pub fn call_raw<'s, const BLOCKING: bool>(
         &self,
         vm: &VM,
         runtime: &dyn ErasedRuntimeState,
@@ -124,6 +124,14 @@ impl FfiState {
         let mut scratch = CallScratch::default();
         let mut encode = |index: usize, param: &ParamPlan| -> FfiResult<Arg<'static>> {
             let value = args.get_handle(heap, index).get(heap);
+            if BLOCKING
+                && let Some(cval) = value.cast::<CValue>(heap)
+                && cval.storage(heap).is_some()
+            {
+                return Err(FfiError::InvalidArgument(
+                    "blocking FFI call cannot borrow GC-managed buffer",
+                ));
+            }
             let pointer: *const u8 = match param.kind {
                 ParamKind::Aggregate(type_id) => {
                     let value = value
@@ -183,8 +191,13 @@ impl FfiState {
         drop(encode);
 
         // Safety: callee is live-checked and all argument/result pointers outlive the call.
+        // Release the GC safepoint before creating `CallbackCtx` so no `&mut Heap`
+        // remains alive on the stack while C (or a re-entrant callback) executes.
         let code = CodePtr(address.cast());
-        let mut context = CallbackCtx::new(vm, runtime, heap, state, self);
+        if BLOCKING {
+            heap.begin_syscall();
+        }
+        let mut context = CallbackCtx::new(vm, runtime, heap, state, self, BLOCKING);
         context.enter();
         unsafe {
             if plan.result_void {
@@ -193,6 +206,10 @@ impl FfiState {
                 let result = &mut buffer[plan.result_offset];
                 plan.cif.call_return_into(code, call_args, Ret::new(result));
             }
+        }
+        drop(context);
+        if BLOCKING {
+            heap.end_syscall();
         }
 
         let result_ty = {

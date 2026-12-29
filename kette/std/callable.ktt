@@ -1,6 +1,7 @@
-use globalThis { Callable }
+use globals { Callable }
 
 let Methods = {
+    parent*: null
     compose: |g| {
         |x| { self(g(x)) }
     }
@@ -33,10 +34,7 @@ let Methods = {
     constant: |x| { |y| { x } }
     composeAll: |functions| {
         |x| {
-            let count = functions.length
-            if count == null {
-                count = functions.size()
-            }
+            let count = functions.length.orElse({ functions.size() })
             let* visit = |i, result| {
                 if i >= 0 {
                     visit(i - 1, functions[i](result))
@@ -49,10 +47,7 @@ let Methods = {
     }
     pipeAll: |functions| {
         |x| {
-            let count = functions.length
-            if count == null {
-                count = functions.size()
-            }
+            let count = functions.length.orElse({ functions.size() })
             let* visit = |i, result| {
                 if i < count {
                     visit(i + 1, functions[i](result))
@@ -63,7 +58,6 @@ let Methods = {
             visit(0, x)
         }
     }
-    is: |value| { Object.isCallable(value) }
 }
 
 Object.addParent(Callable, "methods", Methods)

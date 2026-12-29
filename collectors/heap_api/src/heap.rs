@@ -155,7 +155,9 @@ pub trait LocalHeap: Send {
     /// Publish a host-blocked state: safepoint-safe, no heap access until
     /// [`Self::unblock`]. Returns whether a cancellation was pending.
     fn block(&self) -> bool;
-    fn unblock(&self);
+    /// Leave the host-blocked state and wait out any running collection.
+    /// Returns `true` if a stop-the-world safepoint occurred while blocked.
+    fn unblock(&self) -> bool;
     fn cancel_executions(&self, protocol: &dyn Fn());
     fn force_collect(&self);
     fn collect_minor(&self);

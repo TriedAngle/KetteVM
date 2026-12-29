@@ -17,7 +17,6 @@
         { file: "collections/lazy.ktt", into: "std.collections.lazy" },
         { file: "collections/channel.ktt", into: "std.collections.channel" },
         { file: "collections/queue.ktt", into: "std.collections.queue" },
-        { file: "main_thread.ktt", into: "std.main_thread" },
         { file: "test.ktt", into: "std.test" },
         { file: "text/text.ktt", into: "std.text" },
     ]

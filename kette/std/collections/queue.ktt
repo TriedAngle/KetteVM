@@ -50,33 +50,43 @@ let QueueTraits = {
             true
         })
     }
-    take: {
-        self.lock.withLock({
+    takeOrElse: |onClosed| {
+        match self.lock.withLock({
             while self.count == 0 and !self.closed {
                 self.notEmpty.await(self.lock)
             }
             if self.count == 0 {
-                return null
+                :closed
+            } else {
+                let value = self.items[self.head]
+                self.items[self.head] = null
+                self.head = (self.head + 1) % self.capacity
+                self.count = self.count - 1
+                (:ok, value)
             }
-            let value = self.items[self.head]
-            self.items[self.head] = null
-            self.head = (self.head + 1) % self.capacity
-            self.count = self.count - 1
-            value
-        })
+        }) {
+            (:ok, value) => value
+            _ => onClosed()
+        }
     }
-    tryTake: {
-        self.lock.withLock({
+    take: { self.takeOrElse({ null }) }
+    tryTakeOrElse: |onEmpty| {
+        match self.lock.withLock({
             if self.count == 0 {
-                return null
+                :empty
+            } else {
+                let value = self.items[self.head]
+                self.items[self.head] = null
+                self.head = (self.head + 1) % self.capacity
+                self.count = self.count - 1
+                (:ok, value)
             }
-            let value = self.items[self.head]
-            self.items[self.head] = null
-            self.head = (self.head + 1) % self.capacity
-            self.count = self.count - 1
-            value
-        })
+        }) {
+            (:ok, value) => value
+            _ => onEmpty()
+        }
     }
+    tryTake: { self.tryTakeOrElse({ null }) }
     close: {
         self.lock.withLock({
             if !self.closed {
@@ -93,13 +103,13 @@ let QueueTraits = {
 
 let Queue = Object.shared({
     traits*: QueueTraits
-    items: null,
-    head: 0,
-    count: 0,
-    capacity: 0,
-    lock: null,
-    notEmpty: null,
-    closed: false,
+    items: Object.freeze([])
+    head: 0
+    count: 0
+    capacity: 0
+    closed: false
+    lock: Mutex
+    notEmpty: Condition
 })
 
 

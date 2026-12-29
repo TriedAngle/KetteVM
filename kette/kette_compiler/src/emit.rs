@@ -629,6 +629,8 @@ impl<'a> FunctionGen<'a> {
                 if self.mode == SourceMode::Repl {
                     flags |= ScopeFlags::REPL;
                 }
+            } else if matches!(self.frame.kind, FrameKind::Script) {
+                flags |= ScopeFlags::MODULE;
             }
             let info = self.b.constant(Constant::ScopeInfo(ScopeLayout {
                 locals: locals.into_boxed_slice(),

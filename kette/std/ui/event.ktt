@@ -30,15 +30,12 @@ let setFields = |target, fields| {
 // Event types are base objects; each group has its own event shape.
 let EventTypeTraits = {
     new: |name, parent, base| {
-        let resolvedBase = if base == null {
-            if parent != null { parent.base } else { null }
-        } else {
-            base
-        }
-        let ancestors = if parent == null { [] } else { parent.ancestors.clone() }
-        if parent != null {
-            ancestors.push(parent)
-        }
+        let resolvedBase = base.orElse({ parent.base })
+        let ancestors = parent.ifNullOrElse({ [] }, |p| {
+            let list = p.ancestors.slice(0)
+            list.push(p)
+            list
+        })
         self.clone({
             name,
             parent,
@@ -62,13 +59,13 @@ let EventType = {
     name: "event"
     parent: null
     base: null
-    ancestors: []
-    fieldNames: []
+    ancestors: Object.freeze([])
+    fieldNames: Object.freeze([])
 }
 
 let EventTargetTraits = {
     on: |type, action| {
-        if self.handlers == null {
+        if self.handlers == null or self.handlers.length == 0 {
             self.handlers = []
         }
         self.handlers.push({ type, action })
@@ -76,7 +73,7 @@ let EventTargetTraits = {
     }
 
     filter: |type, action| {
-        if self.filters == null {
+        if self.filters == null or self.filters.length == 0 {
             self.filters = []
         }
         self.filters.push({ type, action })
@@ -154,14 +151,14 @@ let DragEventValue = defineFields(MouseEventValue, {
 
 let KeyEventValue = defineFields(UIEventValue, {
     key: 0
-    text: null
+    text: ""
     ime: false
     scanCode: 0
     isRepeated: false
 })
 
 let TextInputValue = defineFields(Event, {
-    text: null
+    text: ""
 })
 
 let SpaceEventValue = defineFields(Event, {
@@ -193,7 +190,7 @@ let SpaceRefreshEvent = EventType.new("space_refresh", SpaceEvent, SpaceEventVal
 
 let EventDispatch = {
     filters: |target, event| {
-        if target.filters != null {
+        if target.filters.length > 0 {
             let entries = []
             target.filters.forEach(|entry| {
                 entries.push(entry)
@@ -212,7 +209,7 @@ let EventDispatch = {
     }
 
     handlers: |target, event| {
-        if target.handlers != null {
+        if target.handlers.length > 0 {
             let entries = []
             target.handlers.forEach(|entry| {
                 entries.push(entry)
@@ -232,11 +229,9 @@ let EventDispatch = {
 
     node: |node, event| {
         event.target = node
-        if event.source == null {
-            event.source = node
-        }
+        event.source = event.source.orElse({ node })
         let space = node.space
-        if event.timestamp == 0 and space != null {
+        if event.timestamp == 0 {
             event.timestamp = space.time
         }
         if !event.canBePropagated {
@@ -253,9 +248,7 @@ let EventDispatch = {
             path.push(current)
             current = current.owner
         }
-        if space != null {
-            path.push(space)
-        }
+        path.push(space)
 
         let index = path.length - 1
         while index >= 0 and !event.consumed and event.canBePropagated {
@@ -277,9 +270,7 @@ let EventDispatch = {
 
     space: |space, event| {
         event.target = space
-        if event.source == null {
-            event.source = space
-        }
+        event.source = event.source.orElse({ space })
         if event.timestamp == 0 {
             event.timestamp = space.time
         }

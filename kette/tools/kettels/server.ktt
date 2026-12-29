@@ -8,14 +8,16 @@ use std.sys.file { File }
 use std.sys.socket { Bytes, TcpListener, TcpStream }
 use std.atomic { AtomicI64 }
 use vendor.kette { syntax }
-use std.threads { Thread }
+use std.threads { Thread, NullThread }
 use tool { kettels as kls }
 use std.collections.hash_map { HashMap }
 let pool = ThreadPool.new()
 let inbox = Queue.new()
 let logLock = Mutex.new()
+
 let hooks = {
-    onSave: null
+    traits*: { reset: { self.onSave = |uri, text| {} } }
+    onSave: |uri, text| {}
 }
 let POLL_MIN_NANOS = 1000000
 let POLL_MAX_NANOS = 50000000
@@ -171,13 +173,13 @@ let ConnectionTraits = {
             name,
             stdio,
             documents: HashMap.new(),
-            closed: AtomicI64.new(0),
+            closed: AtomicI64(),
             io: {
                 outbox: Queue.new()
-                reader: null
-                writer: null
+                reader: NullThread
+                writer: NullThread
                 readBuffer: Bytes.new(1)
-                done: AtomicI64.new(0)
+                done: AtomicI64()
                 idlePolls: 0
             },
             index: {
@@ -233,10 +235,7 @@ let ConnectionTraits = {
             return self
         }
         self.io.outbox.close()
-        let reader = self.io.reader
-        if reader != null {
-            reader.cancel()
-        }
+        self.io.reader.cancel()
         self
     }
     finish: {
@@ -248,14 +247,14 @@ let ConnectionTraits = {
 }
 let Connection = {
     traits*: ConnectionTraits
-    stream: null,
-    name: null,
-    stdio: null,
-    documents: null,
-    io: null,
-    index: null,
-    closed: null,
-    diagnosticsTask: null,
+    stream: TcpStream
+    name: ""
+    stdio: false
+    documents: HashMap
+    io: Object.freeze({})
+    index: Object.freeze({})
+    closed: AtomicI64()
+    diagnosticsTask: NullThread
 }
 let startConnection = |connection| {
     let writer = pool.spawn({
@@ -307,9 +306,7 @@ let startConnection = |connection| {
     connection
 }
 let scheduleDiagnostics = |connection, uri| {
-    if connection.diagnosticsTask != null {
-        connection.diagnosticsTask.cancel()
-    }
+    connection.diagnosticsTask.cancel()
     let text = connection.documents[uri]
     connection.diagnosticsTask = pool.spawn({
         Thread.sleep(120.ms)
@@ -346,34 +343,26 @@ let TranscriptEvent = {
     }
 }
 let inspect = |value| {
-    if globalThis.inspect != null {
-        globalThis.inspect(value, 4)
-    } else {
-        "" + value
-    }
+    globals.inspect.ifNullOrElse({ "" + value }, |fn| { fn(value, 4) })
 }
-globalThis.print = |value| {
+globals.print = |value| {
     signal TranscriptEvent.of(inspect(value))
 }
-if globalThis.Console != null {
-    Console.print = |value| {
+globals.Console.ifNotNull(|console| {
+    console.print = |value| {
         signal TranscriptEvent.of(inspect(value))
     }
-    Console.write = |value| {
+    console.write = |value| {
         signal TranscriptEvent.of("" + value)
     }
-}
+})
 let drainTranscript = {
     let text = pendingTranscript.join("")
     pendingTranscript.length = 0
     text
 }
 let errorText = |error| {
-    if error.message != null {
-        "" + error.message
-    } else {
-        "" + error
-    }
+    "" + error.message.orElse({ error })
 }
 let evaluate = |source, name| {
     let ok = true
@@ -491,7 +480,7 @@ let handleRequest = |connection, message| {
             if changes.length > 0 {
                 let text = kls.applyChanges(connection, uri, changes)
                 kls.invalidateResolution(connection, uri)
-                connection.index.semantic[uri] = null
+                connection.index.semantic.delete(uri)
                 connection.documents[uri] = text
                 scheduleDiagnostics(connection, uri)
             }
@@ -501,39 +490,35 @@ let handleRequest = |connection, message| {
             if params.text != null {
                 connection.documents[uri] = params.text
                 kls.invalidateResolution(connection, uri)
-                connection.index.semantic[uri] = null
+                connection.index.semantic.delete(uri)
             }
-            if connection.documents[uri] != null {
-                kls.publishDiagnostics(connection, uri, connection.documents[uri])
-            }
-            if hooks.onSave != null {
-                try {
-                    hooks.onSave(uri, connection.documents[uri])
-                } catch { error => {
-                    log("kettels: onSave failed: " + errorText(error))
-                } }
-            }
+            connection.documents.get?(uri).ifNotNull(|doc| {
+                kls.publishDiagnostics(connection, uri, doc)
+            })
+            try {
+                hooks.onSave(uri, connection.documents[uri])
+            } catch { error => {
+                log("kettels: onSave failed: " + errorText(error))
+            } }
         }
         :didClose => {
             let uri = textDocument(params).uri
             kls.invalidateResolution(connection, uri)
-            if connection.diagnosticsTask != null {
-                connection.diagnosticsTask.cancel()
-                connection.diagnosticsTask = null
-            }
-            if connection.index.parses[uri] != null {
-                connection.index.parses[uri].tree.dispose()
-                connection.index.parses[uri] = null
-            }
+            connection.diagnosticsTask.cancel()
+            connection.diagnosticsTask = NullThread
+            connection.index.parses.get?(uri).ifNotNull(|entry| {
+                entry.tree.dispose()
+                connection.index.parses.delete(uri)
+            })
             let name = kls.unitKey(connection, uri)
             kls.dropUnit(connection.index.globals, name)
             kls.dropUnit(connection.index.slots, name)
             kls.dropUnit(connection.index.names, name)
-            connection.index.indexSources[name] = null
-            connection.index.indexedDocs[uri] = null
-            connection.index.indexedUnits[name] = null
-            connection.index.semantic[uri] = null
-            connection.documents[uri] = null
+            connection.index.indexSources.delete(name)
+            connection.index.indexedDocs.delete(uri)
+            connection.index.indexedUnits.delete(name)
+            connection.index.semantic.delete(uri)
+            connection.documents.delete(uri)
             connection.notify("textDocument/publishDiagnostics", {
                 uri,
                 diagnostics: []
@@ -998,12 +983,8 @@ let serve = |connection| {
     if connection != null {
         connection.close()
         let { reader, writer, ... } = connection.io
-        if reader != null {
-            try { reader.join() } catch { _ => null }
-        }
-        if writer != null {
-            try { writer.join() } catch { _ => null }
-        }
+        try { reader.join() } catch { _ => null }
+        try { writer.join() } catch { _ => null }
     }
     inbox.close()
     log("kettels: image stopped")

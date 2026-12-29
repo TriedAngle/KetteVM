@@ -11,6 +11,7 @@ let range = |from, to| {
 let SequenceTraits = {
     indexable*: MutableIndexable
     collection*: MutableCollection
+    clonable*: Clonable
     new: {
         self.newWithSize(0)
     }
@@ -101,9 +102,9 @@ let SequenceTraits = {
         self
     }
     addAllLast: |collection| { self.addAll(collection) }
-    removeFirst: {
+    removeFirstOrElse: |block| {
         if self.count == 0 {
-            signal ElementDoesNotExist("removeFirst from empty sequence")
+            return block()
         }
         let value = self.items[self.start]
         self.items[self.start] = null
@@ -115,16 +116,13 @@ let SequenceTraits = {
         self.version = self.version + 1
         value
     }
-    removeFirst?: {
-        if self.count == 0 {
-            None
-        } else {
-            self.removeFirst()
-        }
+    removeFirst: {
+        self.removeFirstOrElse({ signal ElementDoesNotExist("removeFirst from empty sequence") })
     }
-    removeLast: {
+    removeFirst?: { self.removeFirstOrElse({ null }) }
+    removeLastOrElse: |block| {
         if self.count == 0 {
-            signal ElementDoesNotExist("removeLast from empty sequence")
+            return block()
         }
         self.count = self.count - 1
         let value = self.items[self.start + self.count]
@@ -135,13 +133,10 @@ let SequenceTraits = {
         self.version = self.version + 1
         value
     }
-    removeLast?: {
-        if self.count == 0 {
-            None
-        } else {
-            self.removeLast()
-        }
+    removeLast: {
+        self.removeLastOrElse({ signal ElementDoesNotExist("removeLast from empty sequence") })
     }
+    removeLast?: { self.removeLastOrElse({ null }) }
     insert: |index, value| {
         if index < 0 or index > self.count {
             signal IndexOutOfBounds("insert index out of range", index, self.count)
@@ -308,7 +303,7 @@ let SequenceTraits = {
 
 let Sequence = {
     traits*: SequenceTraits
-    items: null,
+    items: Object.freeze([]),
     start: 0,
     count: 0,
     // Own slot: parent writes mutate the holder.

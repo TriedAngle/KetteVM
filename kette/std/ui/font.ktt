@@ -3,6 +3,91 @@ use std.collections.hash_map { HashMap }
 let HEX = "0123456789abcdef"
 
 let Font = {
+    traits*: {
+        // JSON codepoints are Unicode scalar values; Kette indexes UTF-16 units.
+        charForCode: |code| {
+            let digit = |index| {
+                HEX.byteSlice(index, index + 1)
+            }
+            let hex = |n| {
+                "" + digit((n / 4096).floor() % 16) + digit((n / 256).floor() % 16) +
+                    digit((n / 16).floor() % 16) + digit(n % 16)
+            }
+            if code <= 65535 {
+                JSON.parse("\"\\u" + hex(code) + "\"")
+            } else {
+                let v = code - 65536
+                let hi = 55296 + (v / 1024).floor()
+                let lo = 56320 + (v % 1024)
+                JSON.parse("\"\\u" + hex(hi) + "\\u" + hex(lo) + "\"")
+            }
+        }
+
+        fromJson: |json, size| {
+            let sign = if json.atlas.yOrigin == "top" { -1 } else { 1 }
+            let f = self.clone({
+                size,
+                atlasSize: json.atlas.size,
+                atlasWidth: json.atlas.width,
+                atlasHeight: json.atlas.height,
+                lineHeight: json.metrics.lineHeight * size,
+                ascender: sign * json.metrics.ascender * size,
+                descender: sign * json.metrics.descender * size,
+                distanceRange: json.atlas.distanceRange,
+                pxRange: json.atlas.distanceRange * size / json.atlas.size,
+                fallbackAdvance: size * 0.5,
+                chars: HashMap.new(),
+            })
+            json.glyphs.forEach(|g| {
+                if g.unicode != null {
+                    let glyph = {
+                        advance: g.advance * size
+                        planeL: g.planeBounds.ifNullOrElse({ 0 }, |b| { b.left * size })
+                        planeT: g.planeBounds.ifNullOrElse({ 0 }, |b| { b.top * size })
+                        planeR: g.planeBounds.ifNullOrElse({ 0 }, |b| { b.right * size })
+                        planeB: g.planeBounds.ifNullOrElse({ 0 }, |b| { b.bottom * size })
+                        atlasL: g.atlasBounds.ifNullOrElse({ 0 }, |b| { b.left })
+                        atlasT: g.atlasBounds.ifNullOrElse({ 0 }, |b| { b.top })
+                        atlasR: g.atlasBounds.ifNullOrElse({ 0 }, |b| { b.right })
+                        atlasB: g.atlasBounds.ifNullOrElse({ 0 }, |b| { b.bottom })
+                        atlasPage: 0
+                    }
+                    f.chars.set(f.charForCode(g.unicode), glyph)
+                }
+            })
+            f
+        }
+
+        glyphForChar: |ch| {
+            self.chars.get?(ch)
+        }
+
+        atlasWidthOf: |page| {
+            self.atlasWidth
+        }
+
+        atlasHeightOf: |page| {
+            self.atlasHeight
+        }
+
+        atlasHandleOf: |page| {
+            0
+        }
+
+        advanceChar: |ch| {
+            self.chars.get?(ch).ifNullOrElse({ self.fallbackAdvance }, |g| { g.advance })
+        }
+
+        layoutRun: |t, maxWidth, layout| {
+            let res = layout.layoutFont(t.text.size(), t.advances, t.flags, maxWidth)
+            t.lines = res.lines
+            t.lineCount = res.lines.length
+            layout.ensureLineData(t)
+            res
+        }
+
+        destroy: { self }
+    }
     size: 0
     atlasSize: 0
     atlasWidth: 0
@@ -13,82 +98,7 @@ let Font = {
     distanceRange: 0
     pxRange: 0
     fallbackAdvance: 0
-    chars: null
-
-    // JSON codepoints are Unicode scalar values; Kette indexes UTF-16 units.
-    charForCode: |code| {
-        let digit = |index| {
-            HEX.byteSlice(index, index + 1)
-        }
-        let hex = |n| {
-            "" + digit((n / 4096).floor() % 16) + digit((n / 256).floor() % 16) +
-                digit((n / 16).floor() % 16) + digit(n % 16)
-        }
-        if code <= 65535 {
-            JSON.parse("\"\\u" + hex(code) + "\"")
-        } else {
-            let v = code - 65536
-            let hi = 55296 + (v / 1024).floor()
-            let lo = 56320 + (v % 1024)
-            JSON.parse("\"\\u" + hex(hi) + "\\u" + hex(lo) + "\"")
-        }
-    }
-
-    fromJson: |json, size| {
-        let sign = if json.atlas.yOrigin == "top" { -1 } else { 1 }
-        let f = self.clone({
-            size,
-            atlasSize: json.atlas.size,
-            atlasWidth: json.atlas.width,
-            atlasHeight: json.atlas.height,
-            lineHeight: json.metrics.lineHeight * size,
-            ascender: sign * json.metrics.ascender * size,
-            descender: sign * json.metrics.descender * size,
-            distanceRange: json.atlas.distanceRange,
-            pxRange: json.atlas.distanceRange * size / json.atlas.size,
-            fallbackAdvance: size * 0.5,
-            chars: HashMap.new(),
-        })
-        json.glyphs.forEach(|g| {
-            if g.unicode != null {
-                let glyph = {
-                    advance: g.advance * size
-                    planeL: if g.planeBounds == null { 0 } else { g.planeBounds.left * size }
-                    planeT: if g.planeBounds == null { 0 } else { g.planeBounds.top * size }
-                    planeR: if g.planeBounds == null { 0 } else { g.planeBounds.right * size }
-                    planeB: if g.planeBounds == null { 0 } else { g.planeBounds.bottom * size }
-                    atlasL: if g.atlasBounds == null { 0 } else { g.atlasBounds.left }
-                    atlasT: if g.atlasBounds == null { 0 } else { g.atlasBounds.top }
-                    atlasR: if g.atlasBounds == null { 0 } else { g.atlasBounds.right }
-                    atlasB: if g.atlasBounds == null { 0 } else { g.atlasBounds.bottom }
-                    atlasPage: 0
-                }
-                f.chars.set(f.charForCode(g.unicode), glyph)
-            }
-        })
-        f
-    }
-
-    glyphForChar: |ch| {
-        self.chars.lookup(ch)
-    }
-
-    atlasWidthOf: |page| {
-        self.atlasWidth
-    }
-
-    atlasHeightOf: |page| {
-        self.atlasHeight
-    }
-
-    atlasHandleOf: |page| {
-        0
-    }
-
-    advanceChar: |ch| {
-        let glyph = self.chars.lookup(ch)
-        if glyph == null { self.fallbackAdvance } else { glyph.advance }
-    }
+    chars: HashMap
 }
 
 {

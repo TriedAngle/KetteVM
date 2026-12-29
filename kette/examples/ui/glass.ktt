@@ -3,14 +3,14 @@
 
 KetteTools.evalFile("kette/std/startup.ktt")
 
-globalThis.app = {}
-std.packages.addRoot(app, "kette/examples/ui", "app")
-std.packages.ensure("app")
+globals.examples = {}
+std.packages.addRoot(examples, "kette/examples", "examples")
+std.packages.ensure("examples.ui")
 
-app.sceneName = "glass_scene"
-app.ui_app.run({
+examples.ui.runner.run({
     title: "kette liquid glass"
     width: 1000
     height: 700
-    showFps: 1
+    showFps: true
+    scene: "glass_scene"
 })

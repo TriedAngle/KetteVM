@@ -1,58 +1,59 @@
 use std.ui { OP_BACKDROP, OP_CLIP, OP_CLIP_POP, OP_GLYPH, OP_RECT, OP_ROUND_RECT, OP_ROUND_TOP, OP_SHADOW }
 
 let Expect = {
-    checks: 0
-    failures: 0
-
-    eq: |actual, expected, label| {
-        self.checks = self.checks + 1
-        if actual != expected {
-            self.failures = self.failures + 1
-            print("FAIL " + label + ": " + actual + " != " + expected)
-        }
-    }
-
-    near: |actual, expected, label| {
-        self.checks = self.checks + 1
-        if (actual - expected).abs() > 0.01 {
-            self.failures = self.failures + 1
-            print("FAIL " + label + ": " + actual + " != " + expected)
-        }
-    }
-
-    rect: |n, x, y, w, h, label| {
-        let* origin = |cur, ax, ay| {
-            if cur != null {
-                origin(cur.owner, ax + cur.x, ay + cur.y)
-            } else {
-                [ax, ay]
+    traits*: {
+        eq: |actual, expected, label| {
+            self.checks = self.checks + 1
+            if actual != expected {
+                self.failures = self.failures + 1
+                print("FAIL " + label + ": " + actual + " != " + expected)
             }
         }
-        let point = origin(n, 0, 0)
-        self.eq(point[0], x, label + ".x")
-        self.eq(point[1], y, label + ".y")
-        self.eq(n.w, w, label + ".w")
-        self.eq(n.h, h, label + ".h")
-    }
 
-    layout: |errors, label| {
-        self.eq(errors.length, 0, "layout " + label)
-        errors.forEach(|error| {
-            print("  " + error)
-        })
-    }
+        near: |actual, expected, label| {
+            self.checks = self.checks + 1
+            if (actual - expected).abs() > 0.01 {
+                self.failures = self.failures + 1
+                print("FAIL " + label + ": " + actual + " != " + expected)
+            }
+        }
 
-    paint: |errors, label| {
-        self.eq(errors.length, 0, "paint " + label)
-        errors.forEach(|error| {
-            print("  " + error)
-        })
-    }
+        rect: |n, x, y, w, h, label| {
+            let* origin = |cur, ax, ay| {
+                if cur != null {
+                    origin(cur.owner, ax + cur.x, ay + cur.y)
+                } else {
+                    [ax, ay]
+                }
+            }
+            let point = origin(n, 0, 0)
+            self.eq(point[0], x, label + ".x")
+            self.eq(point[1], y, label + ".y")
+            self.eq(n.w, w, label + ".w")
+            self.eq(n.h, h, label + ".h")
+        }
 
-    summary: {
-        print("checks " + self.checks + " failures " + self.failures)
-        if self.failures == 0 { print("PASS") } else { print("FAIL") }
+        layout: |errors, label| {
+            self.eq(errors.length, 0, "layout " + label)
+            errors.forEach(|error| {
+                print("  " + error)
+            })
+        }
+
+        paint: |errors, label| {
+            self.eq(errors.length, 0, "paint " + label)
+            errors.forEach(|error| {
+                print("  " + error)
+            })
+        }
+
+        summary: {
+            print("checks " + self.checks + " failures " + self.failures)
+            if self.failures == 0 { print("PASS") } else { print("FAIL") }
+        }
     }
+    checks: 0
+    failures: 0
 }
 
 let LayoutCheck = {

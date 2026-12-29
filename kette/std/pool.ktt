@@ -11,6 +11,15 @@ let runWorker = |port| {
     }
 }
 
+let NullWakePort = Object.freeze({
+    oddball*: Oddball
+    traits*: WakePort.parent
+    isClosed: { true }
+    close: || {}
+    push: |_| {}
+    take: || {}
+})
+
 let ThreadPoolTraits = {
     disposable*: Disposable
     new: |workers| {
@@ -30,12 +39,12 @@ let ThreadPoolTraits = {
         self.clone({
             port,
             threads: Object.freeze(threads),
-            ioPoller: AtomicRef.new(null),
+            ioPoller: AtomicRef(),
         })
     }
     size>>: { self.threads.length }
     spawn: |target, name| {
-        let thread = Thread.newVirtual(if name != null { name } else { "task" }, target, self.port)
+        let thread = Thread.newVirtual(name.orElse({ "task" }), target, self.port)
         thread.scheduler = self
         thread.start()
         self.port.push(thread)
@@ -78,11 +87,11 @@ let ThreadPoolTraits = {
     dispose: { self.shutdown() }
 }
 
-let ThreadPool = Object.freeze({
+let ThreadPool = Object.shared({
     traits*: ThreadPoolTraits
-    port: null,
-    threads: null,
-    ioPoller: null,
+    port: NullWakePort
+    threads: Object.freeze([])
+    ioPoller: AtomicRef(:closed)
 })
 
 

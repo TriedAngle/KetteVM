@@ -10,180 +10,174 @@ let IllegalLockState = {
 }
 
 // 3-state futex mutex: 0 = unlocked, 1 = locked (uncontended), 2 = locked (contended).
-let MutexTraits = {
-    new: {
-        self.clone({ state: AtomicI64.new(0) })
-    }
-    lock: {
-        if self.state.compareExchange(0, 1) == 0 {
-            return 0
+let Mutex = Object.shared({
+    traits*: {
+        new: {
+            self.clone({ state: AtomicI64() })
         }
-        while self.state.swap(2) != 0 {
-            if Thread.wait(self.state, 2) == :cancelled {
-                Thread.yield()
+        lock: {
+            if self.state.compareExchange(0, 1) == 0 {
+                return 0
             }
+            while self.state.swap(2) != 0 {
+                if Thread.wait(self.state, 2) == :cancelled {
+                    Thread.yield()
+                }
+            }
+            0
         }
-        0
-    }
-    tryLock: |timeout| {
-        Duration.check(timeout)
-        if self.state.compareExchange(0, 1) == 0 {
-            return true
-        }
-        if timeout == null {
-            return false
-        }
-        let nanos = Duration.toNanos(timeout)
-        if nanos == 0 {
-            return false
-        }
-        let deadline = Thread.nanoTime() + nanos
-        while true {
-            if self.state.swap(2) == 0 {
+        tryLock: |timeout| {
+            Duration.check(timeout)
+            if self.state.compareExchange(0, 1) == 0 {
                 return true
             }
-            let remaining = deadline - Thread.nanoTime()
-            if remaining <= 0 {
+            if timeout == null {
                 return false
             }
-            let outcome = Thread.wait(self.state, 2, remaining)
-            if outcome == :timedOut or outcome == :cancelled {
-                if self.state.compareExchange(1, 2) == 0 {
-                    Thread.wakeOne(self.state)
+            let nanos = timeout.asNanos
+            if nanos == 0 {
+                return false
+            }
+            let deadline = Thread.nanoTime() + nanos
+            while true {
+                if self.state.swap(2) == 0 {
+                    return true
                 }
-                return false
+                let remaining = deadline - Thread.nanoTime()
+                if remaining <= 0 {
+                    return false
+                }
+                let outcome = Thread.wait(self.state, 2, remaining)
+                if outcome == :timedOut or outcome == :cancelled {
+                    if self.state.compareExchange(1, 2) == 0 {
+                        Thread.wakeOne(self.state)
+                    }
+                    return false
+                }
             }
         }
-    }
-    unlock: {
-        if self.state.swap(0) == 2 {
-            Thread.wakeOne(self.state)
+        unlock: {
+            if self.state.swap(0) == 2 {
+                Thread.wakeOne(self.state)
+            }
+            0
         }
-        0
+        withLock: |block| {
+            self.lock()
+            try block() finally { self.unlock() }
+        }
+        releaseAllForAwait: {
+            self.unlock()
+            1
+        }
+        acquireForAwait: |depth| {
+            self.lock()
+        }
     }
-    withLock: |block| {
-        self.lock()
-        try block() finally { self.unlock() }
-    }
-    releaseAllForAwait: {
-        self.unlock()
-        1
-    }
-    acquireForAwait: |depth| {
-        self.lock()
-    }
-}
-
-let Mutex = Object.freeze({
-    traits*: MutexTraits
-    state: null,
+    state: AtomicI64()
 })
 
-let RecursiveMutexTraits = {
-    new: {
-        self.clone({
-            inner: Mutex.new()
-            owner: AtomicI64.new(-1)
-            recursions: AtomicI64.new(0)
-        })
-    }
-    lock: {
-        let me_id = Thread.current().threadId()
-        if self.owner.load() == me_id {
-            self.recursions.add(1)
-            return 0
+let RecursiveMutex = Object.shared({
+    traits*: {
+        new: {
+            self.clone({
+                inner: Mutex.new()
+                owner: AtomicI64(-1)
+                recursions: AtomicI64()
+            })
         }
-        self.inner.lock()
-        self.owner.store(me_id)
-        self.recursions.store(1)
-        0
-    }
-    tryLock: |timeout| {
-        Duration.check(timeout)
-        let me_id = Thread.current().threadId()
-        if self.owner.load() == me_id {
-            self.recursions.add(1)
-            return true
+        lock: {
+            let me_id = Thread.current().threadId()
+            if self.owner.load() == me_id {
+                self.recursions.add(1)
+                return 0
+            }
+            self.inner.lock()
+            self.owner.store(me_id)
+            self.recursions.store(1)
+            0
         }
-        if !self.inner.tryLock(timeout) {
-            return false
+        tryLock: |timeout| {
+            Duration.check(timeout)
+            let me_id = Thread.current().threadId()
+            if self.owner.load() == me_id {
+                self.recursions.add(1)
+                return true
+            }
+            if !self.inner.tryLock(timeout) {
+                return false
+            }
+            self.owner.store(me_id)
+            self.recursions.store(1)
+            true
         }
-        self.owner.store(me_id)
-        self.recursions.store(1)
-        true
-    }
-    unlock: {
-        let me_id = Thread.current().threadId()
-        if self.owner.load() != me_id {
-            return (signal IllegalLockState("unlock by non-owner"))
+        unlock: {
+            let me_id = Thread.current().threadId()
+            if self.owner.load() != me_id {
+                return (signal IllegalLockState("unlock by non-owner"))
+            }
+            if self.recursions.load() > 1 {
+                self.recursions.add(-1)
+                return 0
+            }
+            self.owner.store(-1)
+            self.recursions.store(0)
+            self.inner.unlock()
         }
-        if self.recursions.load() > 1 {
-            self.recursions.add(-1)
-            return 0
+        withLock: |block| {
+            self.lock()
+            try block() finally { self.unlock() }
         }
-        self.owner.store(-1)
-        self.recursions.store(0)
-        self.inner.unlock()
-    }
-    withLock: |block| {
-        self.lock()
-        try block() finally { self.unlock() }
-    }
-    releaseAllForAwait: {
-        let me_id = Thread.current().threadId()
-        if self.owner.load() != me_id {
-            return (signal IllegalLockState("await without lock"))
+        releaseAllForAwait: {
+            let me_id = Thread.current().threadId()
+            if self.owner.load() != me_id {
+                return (signal IllegalLockState("await without lock"))
+            }
+            let depth = self.recursions.load()
+            self.owner.store(-1)
+            self.recursions.store(0)
+            self.inner.unlock()
+            depth
         }
-        let depth = self.recursions.load()
-        self.owner.store(-1)
-        self.recursions.store(0)
-        self.inner.unlock()
-        depth
+        acquireForAwait: |depth| {
+            self.inner.lock()
+            self.owner.store(Thread.current().threadId())
+            self.recursions.store(depth)
+        }
     }
-    acquireForAwait: |depth| {
-        self.inner.lock()
-        self.owner.store(Thread.current().threadId())
-        self.recursions.store(depth)
-    }
-}
-
-let RecursiveMutex = Object.freeze({
-    traits*: RecursiveMutexTraits
-    inner: null,
-    owner: null,
-    recursions: null,
+    inner: Mutex
+    owner: AtomicI64(-1)
+    recursions: AtomicI64()
 })
 
-let ConditionTraits = {
-    new: {
-        self.clone({ seq: AtomicI64.new(0) })
-    }
-    signal: {
-        self.seq.add(1)
-        Thread.wakeOne(self.seq)
-    }
-    signalAll: {
-        self.seq.add(1)
-        Thread.wakeAll(self.seq)
-    }
-    await: |mutex, timeout| {
-        Duration.check(timeout)
-        let seq = self.seq.load()
-        let depth = mutex.releaseAllForAwait()
-        let outcome = try Thread.wait(self.seq, seq, timeout) finally {
-            mutex.acquireForAwait(depth)
+let Condition = Object.shared({
+    traits*: {
+        new: {
+            self.clone({ seq: AtomicI64() })
         }
-        if outcome == :cancelled {
+        signal: {
+            self.seq.add(1)
             Thread.wakeOne(self.seq)
-            return (signal :cancelled)
         }
-        outcome != :timedOut
+        signalAll: {
+            self.seq.add(1)
+            Thread.wakeAll(self.seq)
+        }
+        await: |mutex, timeout| {
+            Duration.check(timeout)
+            let seq = self.seq.load()
+            let depth = mutex.releaseAllForAwait()
+            let outcome = try Thread.wait(self.seq, seq, timeout) finally {
+                mutex.acquireForAwait(depth)
+            }
+            if outcome == :cancelled {
+                Thread.wakeOne(self.seq)
+                return (signal :cancelled)
+            }
+            outcome != :timedOut
+        }
     }
-}
-
-let Condition = Object.freeze({
-    traits*: ConditionTraits
-    seq: null,
+    seq: AtomicI64()
 })
 
 

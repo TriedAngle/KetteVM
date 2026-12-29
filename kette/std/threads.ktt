@@ -1,10 +1,21 @@
 use std.duration { Duration }
 use KetteTools.primitives { thread as Thread, wakePort as WakePort }
 
+Object.addParent(Thread.parent, "oddball", Oddball)
+Object.addParent(WakePort.parent, "oddball", Oddball)
+
+let NullThread = Object.freeze({
+    oddball*: Oddball
+    traits*: Thread.parent
+    sendAlias: |ref, msg| { false }
+    cancel: || {}
+    join: || {}
+})
+
 // One-shot reply handle backed by a VM monitor alias; late replies are dropped atomically.
 let ReplyTraits = {
     new: |owner, ref| {
-        self.clone({ owner, ref })
+        self.clone({ owner, ref, })
     }
     send: |value| {
         self.owner.sendAlias(self.ref, (:reply, self.ref, value))
@@ -13,11 +24,12 @@ let ReplyTraits = {
 
 let Reply = Object.freeze({
     traits*: ReplyTraits
-    owner: null,
-    ref: null,
+    owner: NullThread
+    ref: Thread.makeRef()
 })
 
 let ThreadTraits = {
+    parent*: null
     call: |request, timeout| {
         let me = Thread.current()
         if self == me {
@@ -68,6 +80,7 @@ Object.addParent(Thread.parent, "threads", ThreadTraits)
 {
     Thread,
     ThreadTraits,
+    NullThread,
     WakePort,
     Reply,
     ReplyTraits,

@@ -1,6 +1,11 @@
 {
-    requires: ["std", "std.ui", "tool.editor", "tool.jit"]
+    requires: ["std", "std.sys", "std.ui", "vendor.glfw", "vendor.tgpu", "tool.editor", "tool.jit"]
     units: [
+        { file: "render/events.ktt", into: "tool.environment.render" },
+        { file: "render/paint.ktt", into: "tool.environment.render" },
+        { file: "render/renderer.ktt", into: "tool.environment.render" },
+        { file: "render/window_host.ktt", into: "tool.environment.render" },
+        { file: "render/ui_actor.ktt", into: "tool.environment.render" },
         { file: "environment.ktt", into: "tool.environment" },
     ]
 }

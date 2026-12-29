@@ -113,7 +113,7 @@ let ConfigParser = {
 
     // Layer 1: validate one port; `signal ... restart` binds recovery restarts to the error.
     parsePort: |raw, lineNo| {
-        let n = Number.fromString(raw)
+        let n = NumberTraits.fromString(raw)
         if n != null and n >= 1 and n <= 65535 { return n }
         signal ConfigError.of(lineNo, :badPort, raw, "invalid port '" + raw + "'") restart {
             :useValue |port| "use a replacement port" => port

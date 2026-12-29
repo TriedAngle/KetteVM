@@ -303,6 +303,7 @@ impl FfiState {
         signature: &Handle<TypeInfo>,
         target: &Handle<CValue>,
         library: &Handle<ForeignLibrary>,
+        blocking: bool,
     ) -> FfiResult<Handle<'s, CValue>> {
         let info = signature.get(heap);
         if info.kind() != TypeKind::Function {
@@ -310,7 +311,9 @@ impl FfiState {
         }
         let params = info.params(heap).ok_or(FfiError::NotAFunction(info.id()))?;
         let arity = params.len();
-        let trampoline = if CallPlan::signature_may_reenter(heap, info) {
+        let trampoline = if blocking {
+            self.blocking_trampoline
+        } else if CallPlan::signature_may_reenter(heap, info) {
             self.trampoline
         } else {
             self.leaf_trampoline

@@ -19,11 +19,11 @@ if env.script != null {
     noteLoaded(env.script)
 }
 
-if globalThis.std == null {
+if globals.std == null {
     KetteTools.evalFile("kette/std/startup.ktt")
 }
 
-globalThis.tool = {}
+globals.tool = {}
 tool.kettels = {
     env,
     loadedFiles,
@@ -31,7 +31,7 @@ tool.kettels = {
 }
 std.packages.addRoot(tool, "kette/tools", "tool")
 
-globalThis.KETTEFMT_LIBRARY = true
+globals.KETTEFMT_LIBRARY = true
 std.packages.ensure("tool.kettefmt")
 std.packages.ensure("std.ui")
 std.packages.ensure("tool.kettels")

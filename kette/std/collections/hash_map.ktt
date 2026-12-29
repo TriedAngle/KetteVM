@@ -2,7 +2,8 @@ use std.collections.traits { Collection }
 use std.error { NoSuchElementError }
 
 let HashMapTraits = {
-    parent*: Collection
+    traits*: Collection
+    clonable*: Clonable
 
     new: {
         self.newWithCapacity(8)
@@ -21,6 +22,9 @@ let HashMapTraits = {
         self.count
     }
     drive: |sink| {
+        if self.count == 0 {
+            return self
+        }
         let slots = self.slots
         let mask = self.capacity - 1
         let* visit = |index| {
@@ -60,6 +64,9 @@ let HashMapTraits = {
         }
     }
     forEach: |block| {
+        if self.count == 0 {
+            return self
+        }
         let slots = self.slots
         let mask = self.capacity - 1
         let index = 0
@@ -73,6 +80,9 @@ let HashMapTraits = {
         self
     }
     forEachWithKey: |block| {
+        if self.count == 0 {
+            return self
+        }
         let slots = self.slots
         let mask = self.capacity - 1
         let index = 0
@@ -99,22 +109,10 @@ let HashMapTraits = {
     get?: |key| {
         self.getOrElse(key, { null })
     }
-    lookup: |key| {
-        let mask = self.capacity - 1
-        let index = Object.keyHash(key) &&& mask
-        let slots = self.slots
-        while true {
-            let base = index * 3
-            let state = slots[base]
-            if state == 0 {
-                return null
-            } else if state == 1 and slots[base + 1] == key {
-                return slots[base + 2]
-            }
-            index = (index + 1) &&& mask
-        }
-    }
     getOrElse: |key, block| {
+        if self.count == 0 {
+            return block()
+        }
         let mask = self.capacity - 1
         let index = Object.keyHash(key) &&& mask
         let slots = self.slots
@@ -130,6 +128,9 @@ let HashMapTraits = {
         }
     }
     has: |key| {
+        if self.count == 0 {
+            return false
+        }
         let mask = self.capacity - 1
         let index = Object.keyHash(key) &&& mask
         let slots = self.slots
@@ -145,7 +146,9 @@ let HashMapTraits = {
         }
     }
     set: |key, value| {
-        if (self.count + self.deleted + 1) * 4 >= self.capacity * 3 {
+        if self.capacity == 0 {
+            self.rehash(4)
+        } else if (self.count + self.deleted + 1) * 4 >= self.capacity * 3 {
             self.rehash(self.capacity * 2)
         }
         let mask = self.capacity - 1
@@ -178,6 +181,9 @@ let HashMapTraits = {
         }
     }
     delete: |key| {
+        if self.count == 0 {
+            return false
+        }
         let mask = self.capacity - 1
         let index = Object.keyHash(key) &&& mask
         let slots = self.slots
@@ -254,7 +260,7 @@ let HashMapTraits = {
 
 let HashMap = {
     traits*: HashMapTraits
-    slots: null,
+    slots: Object.freeze([]),
     capacity: 0,
     count: 0,
     deleted: 0,

@@ -1,5 +1,9 @@
 use KetteTools.primitives { ffi }
 
+Object.addParent(ffi.bufferParent, "object", Object)
+Object.addParent(ffi.typeParent, "object", Object)
+Object.addParent(ffi.libraryParent, "object", Object)
+
 use ffi { void, bool, char, char16, wchar, i8, u8, i16, u16, i32, u32, i64, u64, f32, f64, CString }
 let Ptr = ffi.pointer(ffi.void)
 
@@ -11,8 +15,8 @@ let freeAll = |values| {
     }
 }
 
-
-
+let NullHandle = Object.freeze({ traits*: Oddball })
+let NullBuffer = Object.freeze({ traits*: Oddball, free: || {} })
 
 {
     void,
@@ -47,4 +51,6 @@ let freeAll = |values| {
     array,
     buffer,
     freeAll,
+    NullHandle,
+    NullBuffer,
 }

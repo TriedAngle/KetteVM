@@ -26,11 +26,11 @@ let BufferTraits = {
     new: |name| {
         let rope = BTree.new()
         self.clone({
-            name: if name == null { "*scratch*" } else { name },
+            name: name.orElse({ "*scratch*" })
             rope,
-            undoStack: [],
-            redoStack: [],
-            savedRoot: rope.root,
+            undoStack: []
+            redoStack: []
+            savedRoot: rope.root
         })
     }
 
@@ -66,14 +66,14 @@ let BufferTraits = {
         self.rope = BTree.withRoot(state.root)
         self.anchor = state.anchor
         self.cursor = state.cursor
-        self.lastKind = null
+        self.lastKind = :none
         self.lastAfterRoot = null
         self.version = self.version + 1
         self
     }
 
     breakCoalesce: {
-        self.lastKind = null
+        self.lastKind = :none
         self.lastAfterRoot = null
         self
     }
@@ -293,7 +293,7 @@ let BufferTraits = {
     }
 
     saveChecked: |path, force| {
-        let target = if path == null { self.path } else { path }
+        let target = path.orElse({ self.path })
         if target == null {
             signal "buffer has no file path"
         }
@@ -332,14 +332,14 @@ let Buffer = {
     traits*: BufferTraits
     name: "*scratch*"
     path: null
-    rope: null
+    rope: BTree
     anchor: 0
     cursor: 0
-    undoStack: null
-    redoStack: null
+    undoStack: Object.freeze([])
+    redoStack: Object.freeze([])
     savedRoot: null
     savedText: null
-    lastKind: null
+    lastKind: :none
     lastAfterRoot: null
     lastAfterCursor: 0
     version: 0
@@ -417,7 +417,7 @@ let BufferSetTraits = {
 
 let BufferSet = {
     traits*: BufferSetTraits
-    buffers: null
+    buffers: Object.freeze([])
     current: 0
 }
 

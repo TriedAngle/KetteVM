@@ -309,7 +309,7 @@ let formatSource = |source| {
     let formatSource = formatSource
 
 
-if globalThis.KETTEFMT_LIBRARY != true {
+if globals.KETTEFMT_LIBRARY != true {
 let usage = {
     print("usage: kettefmt [--check] [--stdout] [--threads N] <path>...")
 }
@@ -469,7 +469,7 @@ let formatFile = |result| {
     result.done = true
 }
 
-let next = AtomicI64.new(0)
+let next = AtomicI64()
 let process = {
     while true {
         let index = next.add(1) - 1

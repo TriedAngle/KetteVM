@@ -147,10 +147,7 @@ pub fn op_test_type(frame: Frame) {
     } else if kind == TestTypeKind::Function as usize {
         value.is_callable(heap)
     } else if kind == TestTypeKind::User as usize {
-        match (value.as_heap_object(), ty.as_heap_object()) {
-            (Some(value), Some(ty)) => value.map(heap).ptr_eq(ty.map(heap)),
-            _ => false,
-        }
+        value.is_type(heap, ty, frame.ctx().realm())
     } else {
         false
     };

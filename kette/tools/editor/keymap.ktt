@@ -204,13 +204,10 @@ let readFileText = |path| {
 }
 
 let defaultPath = || {
-    if globalThis.KETTE_EDITOR_KEYBINDS != null {
-        return globalThis.KETTE_EDITOR_KEYBINDS
-    }
-    let home = if env != null {
-        if env.HOME != null { env.HOME } else { env.USERPROFILE }
-    }
-    (if home != null { home } else { cwd }) + "/.kette-editor-keybinds.json"
+    globals.KETTE_EDITOR_KEYBINDS.orElse({
+        let home = env.HOME.orElse({ env.USERPROFILE }).orElse({ cwd })
+        home + "/.kette-editor-keybinds.json"
+    })
 }
 
 let KeyMapTraits = {
@@ -357,8 +354,8 @@ let KeyMapTraits = {
 
 let KeyMap = {
     traits*: KeyMapTraits
-    bindings: null
-    path: null
+    bindings: Object.freeze([])
+    path: ""
 }
 
 {

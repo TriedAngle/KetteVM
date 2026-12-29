@@ -1,12 +1,12 @@
 use crate::{
     Args, AtomicI64Object, AtomicI64ObjectInit, AtomicRefObject, AtomicRefObjectInit, CallInfo,
-    CloneError, Cloner, Convert, Errors, ExecState, FloatInit, Handle, HandleScope, HandleSlice,
-    Heap, HostCtx, KetteTools, Mailbox, Map, MapInit, MapKind, MonitorEntry, MountOutcome, Name,
-    NativeIndex, Object, ObjectInit, ParkRequest, PropertyDescriptor, Ref, RefInit,
-    RegisterOutcome, Result as VmResult, RuntimeId, SetupError, SlotFlags, Smi, StringRef,
+    CloneError, Cloner, Convert, Edit, Errors, ExecState, FloatInit, Handle, HandleScope,
+    HandleSlice, Heap, HostCtx, KetteTools, Mailbox, Map, MapInit, MapKind, MonitorEntry,
+    MountOutcome, Name, NativeIndex, Object, ObjectInit, ParkRequest, PropertyDescriptor, Ref,
+    RefInit, RegisterOutcome, Result as VmResult, RuntimeId, SetupError, SlotFlags, Smi, StringRef,
     SyncState, Termination, Thread, ThreadKind, ThreadLifecycle, ThreadObject, ThreadObjectInit,
-    ThreadState, Thrown, VM, Value, VmError, WaitKind, WaitResult, WaitSource, WakePortObject,
-    WakePortObjectInit, WakePortState, bail, extend_lifetime, sync,
+    ThreadState, Thrown, Transition, VM, Value, VmError, WaitKind, WaitResult, WaitSource,
+    WakePortObject, WakePortObjectInit, WakePortState, bail, extend_lifetime, sync,
 };
 use std::{
     sync::{Arc, OnceLock, atomic::Ordering},
@@ -103,24 +103,42 @@ impl ThreadObject {
                         Object::install_methods(thread_vm, heap, &scope, proto, group);
                     }
                     let m = map.get(heap);
-                    m.prototype.set_release(heap, m, proto.get(heap).erase());
+                    m.set_prototype(heap, proto.get(heap).erase());
                     proto
                 };
-            let make_ctor =
-                |heap: &mut Heap, proto: Handle<'_, Object>, new_index: NativeIndex, arity: u32| {
-                    let ctor = make_prototype(heap);
-                    Object::install_method(thread_vm, heap, &scope, ctor, "new", new_index, arity);
-                    Object::install_data(
-                        thread_vm,
-                        heap,
-                        &scope,
-                        ctor,
-                        "prototype",
-                        proto.erase(),
-                        SlotFlags::DATA,
-                    );
-                    ctor
-                };
+            let make_ctor = |heap: &mut Heap,
+                             proto: Handle<'_, Object>,
+                             new_index: NativeIndex,
+                             arity: u32,
+                             name: &str| {
+                let fn_map = heap.known().function_map.get_handle(heap, &scope);
+                let ctor = Object::native_function(
+                    thread_vm,
+                    heap,
+                    &scope,
+                    new_index,
+                    arity,
+                    Some(name),
+                    fn_map,
+                );
+                Object::install_method(thread_vm, heap, &scope, ctor, "new", new_index, arity);
+                Object::install_data(
+                    thread_vm,
+                    heap,
+                    &scope,
+                    ctor,
+                    "parent",
+                    proto.erase(),
+                    SlotFlags::VALUE,
+                );
+                let old_map = scope.handle(ctor.get(heap).map(heap));
+                let target =
+                    Transition::install(heap, &scope, old_map, Edit::Freeze { by_ref: true })
+                        .target;
+                let raw = ctor.get(heap);
+                raw.header.set_map(heap, raw, target.get(heap));
+                ctor
+            };
 
             let thread_map = heap.known().thread_object_map.get_handle(heap, &scope);
             let thread_prototype = bind_proto(
@@ -139,15 +157,17 @@ impl ThreadObject {
                 wake_port_map,
                 &[&wake_port_leaf_methods, &wake_port_methods],
             );
-            let wake_port = make_ctor(heap, wake_port_proto, wake_port_new_index, 0);
+            let wake_port = make_ctor(heap, wake_port_proto, wake_port_new_index, 0, "WakePort");
 
             let atomic_i64_map = heap.known().atomic_i64_map.get_handle(heap, &scope);
             let atomic_i64_proto = bind_proto(heap, atomic_i64_map, &[&atomic_i64_methods]);
-            let atomic_i64 = make_ctor(heap, atomic_i64_proto, atomic_i64_new_index, 1);
+            let atomic_i64 =
+                make_ctor(heap, atomic_i64_proto, atomic_i64_new_index, 1, "AtomicI64");
 
             let atomic_ref_map = heap.known().atomic_ref_map.get_handle(heap, &scope);
             let atomic_ref_proto = bind_proto(heap, atomic_ref_map, &[&atomic_ref_methods]);
-            let atomic_ref = make_ctor(heap, atomic_ref_proto, atomic_ref_new_index, 1);
+            let atomic_ref =
+                make_ctor(heap, atomic_ref_proto, atomic_ref_new_index, 1, "AtomicRef");
 
             let main_name = thread_vm.interner().intern_str(heap, &scope, "main");
             let hole = heap.known().the_hole.get_handle(heap, &scope).erase();
@@ -165,17 +185,15 @@ impl ThreadObject {
             let main_object = scope
                 .cast::<Object>(heap, main.get(heap).erase())
                 .expect("main thread object");
-            for name in ["prototype", "parent"] {
-                Object::install_data(
-                    thread_vm,
-                    heap,
-                    &scope,
-                    main_object,
-                    name,
-                    thread_prototype.erase(),
-                    SlotFlags::DATA,
-                );
-            }
+            Object::install_data(
+                thread_vm,
+                heap,
+                &scope,
+                main_object,
+                "parent",
+                thread_prototype.erase(),
+                SlotFlags::DATA,
+            );
             state.set_thread_object(main.get(heap));
 
             let atomic_namespace = make_prototype(heap);
@@ -1439,8 +1457,13 @@ fn i64_to_value<'h>(heap: &'h mut Heap, value: i64) -> Value<'h> {
 
 fn atomic_i64_new<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
     let HostCtx { heap, state, .. } = ctx;
-    let Some(value) = number_to_i64(args.get(heap, 0), heap) else {
-        bail!(heap, state, VmError::AtomicNonInteger);
+    let value = if args.is_empty() || args.get(heap, 0).is_nullish(heap) {
+        0
+    } else {
+        let Some(value) = number_to_i64(args.get(heap, 0), heap) else {
+            bail!(heap, state, VmError::AtomicNonInteger);
+        };
+        value
     };
     Ok(heap.alloc(AtomicI64ObjectInit { value }).erase())
 }

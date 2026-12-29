@@ -160,6 +160,9 @@ impl Resolved<HeapRef<'_, Map>> {
                 array.set(heap, used - 1, heap.known().the_hole.get(heap).erase());
             }
         }
+        if old_map.is_prototype() {
+            self.target.mark_prototype(heap);
+        }
         Prototype::invalidate(heap, old_map, propagate);
         receiver.header.set_map(heap, receiver, self.target);
         true
@@ -295,6 +298,9 @@ impl Transition {
         edit: Edit<Handle<'s, SlotName>, Handle<'s, Dynamic>>,
     ) -> Resolved<Handle<'s, Map>> {
         if let Some(hit) = Self::lookup(heap, source.get(heap), edit.get(heap)) {
+            if source.get(heap).is_prototype() {
+                hit.target.mark_prototype(heap);
+            }
             return Resolved {
                 target: scope.handle(hit.target),
                 slots: hit.slots,
@@ -319,6 +325,9 @@ impl Transition {
                 }
                 count = state.count();
                 if let Some(winner) = find_in_table(heap, source_ref, table, count, anchored_edit) {
+                    if source_ref.is_prototype() {
+                        winner.mark_prototype(heap);
+                    }
                     return Resolved {
                         target: scope.handle(winner),
                         slots: candidate.slots,
@@ -415,10 +424,12 @@ impl Transition {
             value.expect("store transition needs a value").get(heap),
         );
         receiver.slots.set(heap, receiver, new);
+        let target = resolved.target.get(heap);
+        if old_map.is_prototype() {
+            target.mark_prototype(heap);
+        }
         Prototype::invalidate(heap, old_map, propagate);
-        receiver
-            .header
-            .set_map(heap, receiver, resolved.target.get(heap));
+        receiver.header.set_map(heap, receiver, target);
     }
 
     pub fn apply_edit<'s>(

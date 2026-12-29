@@ -1,5 +1,6 @@
 use std.collections.traits { Collection }
 use std { ffi }
+use ffi { NullHandle }
 use vendor { kette }
 use kette { raw }
 
@@ -82,59 +83,7 @@ let identType = match |parent| {
     _ => 1
 }
 
-let Token = {
-    tree: null
-    index: 0
-
-    kind>>: { self.tree.tokenKind(self.index) }
-    text>>: { self.tree.tokenText(self.index) }
-    start>>: { self.tree.tokenStart(self.index) }
-    end>>: { self.tree.tokenEnd(self.index) }
-    parentId>>: { self.tree.tokenParent(self.index) }
-    parent>>: { self.tree.nodeKind(self.parentId) }
-    isTrivia>>: { isTrivia(self.kind) }
-}
-
-let Tokens = {
-    collection*: Collection
-
-    tree: null
-    start: 0
-    end: 0
-    version: 0
-
-    size: { self.end - self.start }
-    tokenAt: |index| { Token.clone({ tree: self.tree, index, }) }
-    get: |index| { self.tokenAt(self.start + index) }
-    forEach: |block| {
-        let* visit = |index| {
-            if index < self.end {
-                block(self.tokenAt(index))
-                visit(index + 1)
-            }
-        }
-        visit(self.start)
-        self
-    }
-    firstWhere: |predicate| {
-        let* visit = |index| {
-            if index < self.end {
-                let token = self.tokenAt(index)
-                if predicate(token) {
-                    return token
-                }
-                visit(index + 1)
-            } else {
-                null
-            }
-        }
-        visit(self.start)
-    }
-}
-
-let Tree = {
-    ptr: null
-
+let TreeTraits = {
     root>>: { raw.root(self.ptr) }
     source>>: { ffi.string(raw.sourcePtr(self.ptr), raw.sourceLen(self.ptr)) }
     nodeCount>>: { raw.nodeCount(self.ptr) }
@@ -169,12 +118,75 @@ let Tree = {
     }
 
     dispose: {
-        if !ffi.isNull(self.ptr) {
+        if !self.disposed {
+            self.disposed = true
             raw.free(self.ptr)
-            self.ptr = null
+            self.ptr = NullHandle
         }
     }
     resolve: { resolve(self) }
+}
+
+let Tree = {
+    traits*: TreeTraits
+    ptr: NullHandle
+    disposed: true
+}
+
+let TokenTraits = {
+    kind>>: { self.tree.tokenKind(self.index) }
+    text>>: { self.tree.tokenText(self.index) }
+    start>>: { self.tree.tokenStart(self.index) }
+    end>>: { self.tree.tokenEnd(self.index) }
+    parentId>>: { self.tree.tokenParent(self.index) }
+    parent>>: { self.tree.nodeKind(self.parentId) }
+    isTrivia>>: { isTrivia(self.kind) }
+}
+
+let Token = {
+    traits*: TokenTraits
+    tree: Tree
+    index: 0
+}
+
+let TokensTraits = {
+    collection*: Collection
+
+    size: { self.end - self.start }
+    tokenAt: |index| { Token.clone({ tree: self.tree, index, }) }
+    get: |index| { self.tokenAt(self.start + index) }
+    forEach: |block| {
+        let* visit = |index| {
+            if index < self.end {
+                block(self.tokenAt(index))
+                visit(index + 1)
+            }
+        }
+        visit(self.start)
+        self
+    }
+    firstWhere: |predicate| {
+        let* visit = |index| {
+            if index < self.end {
+                let token = self.tokenAt(index)
+                if predicate(token) {
+                    return token
+                }
+                visit(index + 1)
+            } else {
+                null
+            }
+        }
+        visit(self.start)
+    }
+}
+
+let Tokens = {
+    traits*: TokensTraits
+    tree: Tree
+    start: 0
+    end: 0
+    version: 0
 }
 
 let Resolution = {
@@ -196,13 +208,12 @@ let bindingKindName = match |kind| {
     _ => "binding"
 }
 
-let Resolved = {
-    ptr: null
-
+let ResolvedTraits = {
     dispose: {
-        if !ffi.isNull(self.ptr) {
+        if !self.disposed {
+            self.disposed = true
             raw.resolveFree(self.ptr)
-            self.ptr = null
+            self.ptr = NullHandle
         }
     }
 
@@ -232,12 +243,18 @@ let Resolved = {
     }
 }
 
+let Resolved = {
+    traits*: ResolvedTraits
+    ptr: NullHandle
+    disposed: true
+}
+
 let resolve = |tree| {
     let ptr = raw.resolve(tree.ptr)
     if ffi.isNull(ptr) {
         signal "kette: cannot resolve source"
     }
-    Resolved.clone({ ptr, })
+    Resolved.clone({ ptr, disposed: false })
 }
 
 let isTokenChild = |child| {
@@ -255,7 +272,7 @@ let parse = |source| {
     if ffi.isNull(ptr) {
         signal "kette: cannot parse source"
     }
-    Tree.clone({ ptr, })
+    Tree.clone({ ptr, disposed: false })
 }
 
 let parseFile = |path| {
@@ -263,7 +280,7 @@ let parseFile = |path| {
     if ffi.isNull(ptr) {
         signal "kette: cannot read or parse " + path
     }
-    Tree.clone({ ptr, })
+    Tree.clone({ ptr, disposed: false })
 }
 
 

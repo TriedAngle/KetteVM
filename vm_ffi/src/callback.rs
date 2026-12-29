@@ -17,6 +17,7 @@ pub struct CallbackCtx {
     heap: *mut Heap,
     state: *const ThreadState,
     ffi: *const FfiState,
+    in_syscall: bool,
 }
 
 thread_local! {
@@ -30,6 +31,7 @@ impl CallbackCtx {
         heap: &mut Heap,
         state: &ThreadState,
         ffi: &FfiState,
+        in_syscall: bool,
     ) -> Self {
         CallbackCtx {
             previous: std::ptr::null(),
@@ -43,6 +45,7 @@ impl CallbackCtx {
             heap,
             state,
             ffi,
+            in_syscall,
         }
     }
 
@@ -214,7 +217,13 @@ unsafe extern "C" fn closure_trampoline(
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let Some(ctx) = CallbackCtx::try_current() {
             let (ffi, vm, state, heap) = unsafe { ctx.parts() };
-            invoke(entry, ffi, vm, ctx.runtime(), state, heap, args, result);
+            if ctx.in_syscall {
+                heap.exit_syscall(|heap| {
+                    invoke(entry, ffi, vm, ctx.runtime(), state, heap, args, result);
+                });
+            } else {
+                invoke(entry, ffi, vm, ctx.runtime(), state, heap, args, result);
+            }
             return;
         }
         // Foreign C thread: attach temporarily for this callback.
@@ -226,7 +235,7 @@ unsafe extern "C" fn closure_trampoline(
         let (vm, heap, state) = thread.split();
         let ffi = FfiState::of(&vm);
         let runtime = vm.runtime_by_id(RuntimeId(0));
-        let mut ctx = CallbackCtx::new(vm, runtime, heap, state, ffi);
+        let mut ctx = CallbackCtx::new(vm, runtime, heap, state, ffi, false);
         ctx.enter();
         invoke(entry, ffi, vm, runtime, state, heap, args, result);
         if state.callback_threw() {

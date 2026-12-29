@@ -525,6 +525,18 @@ impl EdgeVisitable for Cell<u8> {
     fn visit_edges(&self, _visitor: &mut dyn Visitor) {}
 }
 
+struct SyscallGuard<'a, const ENTER: bool>(&'a mut Heap);
+
+impl<const ENTER: bool> Drop for SyscallGuard<'_, ENTER> {
+    fn drop(&mut self) {
+        if ENTER {
+            self.0.end_syscall();
+        } else {
+            self.0.begin_syscall();
+        }
+    }
+}
+
 /// Type-erased per-thread heap.
 pub struct Heap {
     local: Option<Box<dyn LocalHeap>>,
@@ -590,23 +602,27 @@ impl Heap {
         self.local().take_cancel()
     }
 
-    pub fn enter_syscall<R>(&mut self, f: impl FnOnce() -> R) -> R {
-        struct Unblock<'a>(&'a dyn LocalHeap);
+    pub fn begin_syscall(&mut self) {
+        let _cancelled = self.local().block();
+    }
 
-        impl Drop for Unblock<'_> {
-            fn drop(&mut self) {
-                self.0.unblock();
-            }
+    pub fn end_syscall(&mut self) {
+        if self.local().unblock() {
+            self.tlab.invalidate();
+            self.gc_epoch = self.gc_epoch.wrapping_add(1);
         }
+    }
 
-        self.tlab.invalidate();
-        self.gc_epoch = self.gc_epoch.wrapping_add(1);
-        let local = self.local();
-        let _cancelled = local.block();
-        let guard = Unblock(local);
-        let result = f();
-        drop(guard);
-        result
+    pub fn enter_syscall<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        self.begin_syscall();
+        let _guard = SyscallGuard::<true>(self);
+        f()
+    }
+
+    pub fn exit_syscall<R>(&mut self, f: impl FnOnce(&mut Heap) -> R) -> R {
+        self.end_syscall();
+        let guard = SyscallGuard::<false>(self);
+        f(guard.0)
     }
 
     pub fn cancel_executions(&mut self, protocol: &dyn Fn()) {

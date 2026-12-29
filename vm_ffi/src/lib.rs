@@ -101,6 +101,7 @@ pub struct FfiState {
     accessors: (NativeIndex, NativeIndex),
     trampoline: NativeIndex,
     leaf_trampoline: NativeIndex,
+    blocking_trampoline: NativeIndex,
     enum_value: NativeIndex,
     enum_from_value: NativeIndex,
     closures: Mutex<Vec<ClosureSlot>>,
@@ -169,11 +170,13 @@ impl FfiState {
         &mut self,
         trampoline: NativeIndex,
         leaf_trampoline: NativeIndex,
+        blocking_trampoline: NativeIndex,
         field_get: NativeIndex,
         field_set: NativeIndex,
     ) {
         self.trampoline = trampoline;
         self.leaf_trampoline = leaf_trampoline;
+        self.blocking_trampoline = blocking_trampoline;
         self.accessors = (field_get, field_set);
     }
 
@@ -361,6 +364,7 @@ impl Default for FfiState {
             accessors: (NativeIndex(0), NativeIndex(0)),
             trampoline: NativeIndex(0),
             leaf_trampoline: NativeIndex(0),
+            blocking_trampoline: NativeIndex(0),
             enum_value: NativeIndex(0),
             enum_from_value: NativeIndex(0),
             closures: Mutex::new(Vec::new()),

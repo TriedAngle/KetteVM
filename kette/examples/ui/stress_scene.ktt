@@ -1,10 +1,12 @@
 // Window stress scene: every window is driven by its own platform thread.
-// Workers compute positions and post them to the main thread with MainThread.run.
+// Workers publish positions through atomics and wake the UI actor with WakeEvent.
 
 use std { ui }
 use std.threads { Thread }
-use std.main_thread { MainThread }
 use std.atomic { AtomicI64 }
+use examples.ui.runner { WakeEvent }
+
+let stressState = null
 
 let WINDOW_COUNT = 28
 let TICK_MS = 8
@@ -65,17 +67,19 @@ let makeWobbleBody = |index, font, width| {
     ui.Widgets.Col(ui.Insets.all(10), 4, [title, detail])
 }
 
+let NullControl = Object.freeze({ traits*: Oddball, tick: |frame| {}, apply: || {} })
+
 let makeSeparatorBody = |index, font, width| {
     let leftLabel = makeLabel("A" + index, ui.rgb(245, 245, 245), font, 90)
     let rightLabel = makeLabel("B" + index, ui.rgb(245, 245, 245), font, 90)
     let nestedBody = if index % 2 == 0 {
         let top = ui.Widgets.Col(ui.Insets.all(2), 0, [rightLabel])
         top.color = ui.rgb(78, 104, 86)
-        top.clip = 1
+        top.clip = true
         let bottomLabel = makeLabel("C" + index, ui.rgb(245, 245, 245), font, 90)
         let bottom = ui.Widgets.Col(ui.Insets.all(2), 0, [bottomLabel])
         bottom.color = ui.rgb(96, 72, 58)
-        bottom.clip = 1
+        bottom.clip = true
         let start = 26
         top.constraints.height = ui.Resizer.exact(start)
         top.h = start
@@ -90,7 +94,7 @@ let makeSeparatorBody = |index, font, width| {
 
     let left = ui.Widgets.Col(ui.Insets.all(8), 0, [leftLabel])
     left.color = LEFT_COLORS[index % LEFT_COLORS.length]
-    left.clip = 1
+    left.clip = true
     let rightChildren = []
     if nestedBody != null {
         rightChildren.push(nestedBody)
@@ -99,38 +103,55 @@ let makeSeparatorBody = |index, font, width| {
     }
     let right = ui.Widgets.Col(ui.Insets.all(8), 4, rightChildren)
     right.color = RIGHT_COLORS[index % RIGHT_COLORS.length]
-    right.clip = 1
+    right.clip = true
     let row = ui.Splitter.row(ui.Insets.all(8), 8, left, right, ui.rgb(183, 183, 42))
     let splitter = row.children[1]
     let start = (width * (0.28 + (index % 4) * 0.08)).floor()
     left.constraints.width = ui.Resizer.exact(start)
     left.w = start
+    let spanMin = 44
+    let spanMax = (52).max(width - 90)
+    let phase = index * 0.9
+    let splitAt = AtomicI64(-1000)
+    let vsplitAt = AtomicI64()
+    let hasVertical = vsplitter != null
     {
-        splitter: splitter
-        left: left
-        vsplitter: vsplitter
         body: row
-        spanMin: 44
-        spanMax: (52).max(width - 90)
-        phase: index * 0.9
+        tick: |frame| {
+            let wave = 0.5 + 0.5 * (frame * 0.045 + phase).sin()
+            splitAt.store(((spanMin + (spanMax - spanMin) * wave) * 1000).floor())
+            if hasVertical and frame % 2 == 0 {
+                let vwave = 0.5 + 0.5 * (frame * 0.037 + phase * 2.1).sin()
+                vsplitAt.store(((20 + 34 * vwave) * 1000).floor())
+            }
+        }
+        apply: {
+            let split = splitAt.load() / 1000.0
+            if split >= 0 and splitter.owner != null and splitter.owner.w > 0 {
+                ui.Splitter.resize(splitter, split - left.w)
+            }
+            if hasVertical and vsplitter.owner != null and vsplitter.owner.h > 0 {
+                let target = vsplitAt.load() / 1000.0
+                if target > 0 {
+                    ui.Splitter.resize(vsplitter, target - vsplitter.data.left.h)
+                }
+            }
+        }
     }
 }
 
-let launchWorker = |state, index, win, motion, control| {
+let launchWorker = |state, uiThread, index, win, motion, control| {
     let stop = state.stop
     let boundsW = state.boundsW
     let boundsH = state.boundsH
-    let posX = AtomicI64.new(0)
-    let posY = AtomicI64.new(0)
-    let splitAt = AtomicI64.new(-1000)
-    let vsplitAt = AtomicI64.new(0)
-    let pending = AtomicI64.new(0)
+    let wakePending = state.wakePending
+    let posX = AtomicI64()
+    let posY = AtomicI64()
+    let dirty = AtomicI64()
 
-    // The task is allocated once; workers only update atomics and coalesce
-    // their posts, so the main queue never fills with per-tick closures.
-    let apply = || {
-        pending.store(0)
-        if stop.load() == 0 {
+    // Runs exclusively on the UI actor thread during frame animation.
+    state.updaters.push(|| {
+        if dirty.swap(0) != 0 and stop.load() == 0 {
             let x = posX.load() / 1000.0
             let y = posY.load() / 1000.0
             win.constraints.position.x = x
@@ -138,22 +159,9 @@ let launchWorker = |state, index, win, motion, control| {
             win.x = x
             win.y = y
             win.requestPaint()
-            if control != null {
-                let split = splitAt.load() / 1000.0
-                if split >= 0 and control.splitter.owner != null and control.splitter.owner.w > 0 {
-                    ui.Splitter.resize(control.splitter, split - control.left.w)
-                }
-                if control.vsplitter != null and control.vsplitter.owner != null and
-                    control.vsplitter.owner.h > 0 {
-                    let target = vsplitAt.load() / 1000.0
-                    if target > 0 {
-                        let top = control.vsplitter.data.left
-                        ui.Splitter.resize(control.vsplitter, target - top.h)
-                    }
-                }
-            }
+            control.apply()
         }
-    }
+    })
 
     let worker = Thread.newPlatform("ui-stress-" + index, {
         let frame = 0
@@ -194,18 +202,11 @@ let launchWorker = |state, index, win, motion, control| {
 
             posX.store((x * 1000).floor())
             posY.store((y * 1000).floor())
-            if control != null {
-                frame = frame + 1
-                let wave = 0.5 + 0.5 * (frame * 0.045 + control.phase).sin()
-                let split = control.spanMin + (control.spanMax - control.spanMin) * wave
-                splitAt.store((split * 1000).floor())
-                if control.vsplitter != null and frame % 2 == 0 {
-                    let wave = 0.5 + 0.5 * (frame * 0.037 + control.phase * 2.1).sin()
-                    vsplitAt.store(((20 + 34 * wave) * 1000).floor())
-                }
-            }
-            if pending.compareExchange(0, 1) == 0 {
-                MainThread.run(apply)
+            frame = frame + 1
+            control.tick(frame)
+            dirty.store(1)
+            if wakePending.compareExchange(0, 1) == 0 {
+                try uiThread.send(WakeEvent) catch { _ => null }
             }
             Thread.sleep(TICK_MS.ms)
         }
@@ -214,7 +215,7 @@ let launchWorker = |state, index, win, motion, control| {
 }
 
 let stopWorkers = {
-    let state = app.stressState
+    let state = stressState
     if state != null {
         state.stop.store(1)
         state.workers.forEach(|worker| {
@@ -222,20 +223,23 @@ let stopWorkers = {
                 worker.join()
             }
         })
-        app.stressState = null
+        stressState = null
     }
 }
 
 let build = |width, height, font| {
     stopWorkers()
+    let uiThread = Thread.current()
     let state = {
-        stop: AtomicI64.new(0)
+        stop: AtomicI64()
+        wakePending: AtomicI64()
         workers: []
+        updaters: []
         wobbleWindows: []
-        boundsW: AtomicI64.new(width)
-        boundsH: AtomicI64.new(height)
+        boundsW: AtomicI64(width)
+        boundsH: AtomicI64(height)
     }
-    app.stressState = state
+    stressState = state
 
     let space = ui.Space.new(width, height)
     space.filter(ui.SpaceResizeEvent, |e| {
@@ -277,7 +281,7 @@ let build = |width, height, font| {
         let radiusY = cellH * (0.16 + (index % 4) * 0.06)
 
         let glassy = family == 0
-        let control = if separator { makeSeparatorBody(index, font, w) }
+        let control = if separator { makeSeparatorBody(index, font, w) } else { NullControl }
         let content = if wobble {
             makeWobbleBody(index, font, w)
         } else if separator {
@@ -339,7 +343,7 @@ let build = |width, height, font| {
         if wobble {
             state.wobbleWindows.push(win)
         }
-        launchWorker(state, index, win, motion, control)
+        launchWorker(state, uiThread, index, win, motion, control)
         index = index + 1
     }
 
@@ -380,6 +384,8 @@ let build = |width, height, font| {
 
     let circleTick = 0
     space.animate(ui.Animation.loop(|| {
+        state.wakePending.store(0)
+        state.updaters.forEach(|apply| { apply() })
         circleTick = circleTick + 1
         let time = circleTick * 0.02
         circles.forEach(|circle| {
@@ -398,6 +404,7 @@ let build = |width, height, font| {
     state.workers.forEach(|worker| {
         worker.start()
     })
+    space.onDispose = || { stopWorkers() }
     space
 }
 

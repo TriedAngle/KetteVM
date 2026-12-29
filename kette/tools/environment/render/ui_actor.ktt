@@ -1,0 +1,455 @@
+// Actor-hosted UI loop wiring OS-main WindowHost <-> UI actor.
+// std.ui remains single-threaded and actor-agnostic; side effects use resumable conditions.
+
+use std { ui }
+use std.actors { ActorTraits }
+use std.ffi { NullHandle }
+use std.threads { Thread, NullThread }
+use tool.environment.render {
+    WakeEvent,
+    SetCursorCommand,
+    CloseWindowCommand,
+    ResizeSwapchainCommand,
+    CreateRenderer,
+    NullRenderer,
+    HostEffect,
+    WakeHostEffect,
+    ClockEffect,
+    SceneErrorNotice,
+    FrameRendered,
+    ReloadNotice,
+}
+
+let MAX_EVENT_BATCH = 64
+
+let failedScene = |width, height| {
+    let space = ui.Space.new(width, height)
+    space.root.color = ui.rgb(96, 40, 40)
+    space
+}
+
+let FpsHudTraits = {
+    idleTimeout: 250.ms
+
+    place: |sceneWidth| {
+        if self.width != sceneWidth {
+            self.width = sceneWidth
+            let x = (8).max(sceneWidth - 136)
+            self.node.constraints.position.x = x
+            self.node.constraints.position.y = 10
+            self.node.x = x
+            self.node.y = 10
+            self.node.requestPaint()
+        }
+    }
+
+    install: |space, font, sceneWidth, now| {
+        let label = ui.Widgets.Text("FPS --", ui.rgb(240, 240, 244))
+        label.data.font = font
+        label.mouseEnabled = false
+        label.constraints.width = ui.Resizer.exact(116)
+        let hud = ui.Widgets.Col(ui.Insets.all(4), 0, [label])
+        hud.name = "fps"
+        hud.color = ui.rgb(16, 16, 20)
+        hud.radius = 6
+        hud.clip = true
+        hud.mouseEnabled = false
+        hud.paintBoundary = true
+        hud.constraints.width = ui.Resizer.exact(124)
+        hud.constraints.height = ui.Resizer.exact(38)
+        hud.constraints.position = { x: 12, y: 10 }
+        space.root.addChild(hud)
+        let installed = self.clone({
+            node: hud
+            text: label
+            width: 0
+            frames: 0
+            start: now
+        })
+        installed.place(sceneWidth)
+        installed
+    }
+
+    raise: |space| { ui.Windows.raise(space.root, self.node) }
+
+    update: |now, rendered| {
+        if rendered {
+            self.frames = self.frames + 1
+        }
+        let elapsed = now - self.start
+        if elapsed >= 0.5 {
+            let value = ((self.frames / elapsed) * 10).round() / 10
+            self.text.setText(if self.frames >= 4 { "FPS " + value } else { "FPS idle" })
+            self.frames = 0
+            self.start = now
+        }
+    }
+}
+
+let NullFpsHud = Object.freeze({
+    oddball*: Oddball
+    traits*: FpsHudTraits
+    idleTimeout: null
+    install: |space, font, sceneWidth, now| { self }
+    place: |sceneWidth| {}
+    raise: |space| {}
+    update: |now, rendered| {}
+})
+
+let FpsHud = {
+    traits*: FpsHudTraits
+    node: ui.Node
+    text: ui.Node
+    width: 0
+    frames: 0
+    start: 0
+}
+
+let UiActorTraits = {
+    actor*: ActorTraits
+    actorName: "ui-actor"
+
+    new: |hostThread, host, state, options| {
+        let showFps = options != null and options.showFps == true
+        self.clone({
+            hostThread,
+            gpu: host.gpu
+            swapchain: host.swapchain
+            width: host.width
+            height: host.height
+            pendingWidth: host.width
+            pendingHeight: host.height
+            state,
+            fps: if showFps { FpsHud } else { NullFpsHud }
+        })
+    }
+
+    start: |hostThread, host, state, options| {
+        self.new(hostThread, host, state, options).spawn(null)
+    }
+
+    loadScene: |phase| {
+        try tool.environment.build(self.width, self.height, self.renderer.font) catch {
+            err if err.isFatal => {
+                let fallback = if phase == :start { failedScene(self.width, self.height) } else { null }
+                signal SceneErrorNotice.of(phase, err) restart {
+                    :useFallback "use fallback scene" => fallback
+                    :useSpace |space| "supply a replacement Space" => space
+                }
+            }
+        }
+    }
+
+    attachSpace: |space| {
+        let me = Thread.current()
+        let actor = self
+        space.setWaker(|| {
+            if Thread.current() != me {
+                me.send(WakeEvent)
+            }
+        })
+        space.on(ui.KeyDownEvent, |e| {
+            if !e.isRepeated {
+                match e.key {
+                    :escape => actor.onCloseRequest()
+                    'R' => actor.onReload()
+                    'N' => actor.addWindow("Third", 420, 320, 300, 180)
+                    _ => {}
+                }
+            }
+        })
+        self.space = space
+        self.state.space = space
+        self.fps = self.fps.install(space, self.renderer.font, self.width, signal ClockEffect)
+        self.lastRenderVersion = -1
+        self.lastOverlayVersion = -1
+        self.exposed = true
+    }
+
+    addWindow: |title, x, y, width, height| {
+        let content = ui.Widgets.Box(0, 0, ui.rgb(70, 110, 90))
+        self.space.root.addChild(ui.Widgets.Window(title, x, y, width, height, content))
+    }
+
+    cleanup: {
+        self.space.clearWaker()
+        self.space.onDispose()
+        self.space = ui.NullSpace
+        self.renderer.dispose()
+        self.renderer = NullRenderer
+        signal WakeHostEffect
+    }
+
+    onStart: {
+        let started = false
+        try {
+            self.renderer = signal CreateRenderer.of(
+                self.gpu, self.swapchain, self.width, self.height
+            )
+            self.state.font = self.renderer.font
+            self.attachSpace(self.loadScene(:start))
+            self.idleTimeout = 0
+            started = true
+        } finally {
+            if !started {
+                self.cleanup()
+            }
+        }
+    }
+
+    onReadyRequest: { :ok }
+
+    onKey: |e| {
+        let type = if e.action == :release { ui.KeyUpEvent } else { ui.KeyDownEvent }
+        self.space.enqueueEvent(type.create({
+            key: e.key, text: e.text, ime: e.ime, scanCode: e.scanCode
+            modifiers: e.modifiers, isRepeated: e.isRepeated
+        }))
+    }
+
+    onText: |e| {
+        self.space.enqueueEvent(ui.TextInputEvent.create({ text: e.text }))
+    }
+
+    onPointerMove: |e| {
+        self.space.enqueueEvent(ui.MouseMoveEvent.create({
+            x: e.x, y: e.y, screenX: e.screenX, screenY: e.screenY, modifiers: 0
+        }))
+    }
+
+    onPointerLeave: { self.space.pointerLeave() }
+
+    onMouseButton: |e| {
+        let type = if e.action == :press { ui.MouseDownEvent } else { ui.MouseUpEvent }
+        self.space.enqueueEvent(type.create({
+            x: e.x, y: e.y, screenX: e.screenX, screenY: e.screenY
+            button: e.button, modifiers: e.modifiers
+        }))
+    }
+
+    onScroll: |e| {
+        self.space.enqueueEvent(ui.ScrollEvent.create({
+            x: e.x, y: e.y, screenX: e.screenX, screenY: e.screenY
+            button: 0, modifiers: 0, deltaX: e.deltaX, deltaY: e.deltaY
+        }))
+    }
+
+    onResize: |e| {
+        self.pendingWidth = e.width
+        self.pendingHeight = e.height
+        self.resized = true
+    }
+
+    onRefresh: {
+        self.exposed = true
+        self.space.enqueueEvent(ui.SpaceRefreshEvent.create({}))
+    }
+
+    onWake: || {}
+
+    rebuildScene: {
+        self.loadScene(:reload).ifNotNull(|next| {
+            self.space.onDispose()
+            self.attachSpace(next)
+        })
+    }
+
+    onReload: {
+        let reloaded = try {
+            std.packages.reload("tool.environment")
+            true
+        } catch { err if err.isFatal => {
+            signal SceneErrorNotice.of(:reload, err) restart {
+                :useFallback "keep current scene" => false
+            }
+        } }
+        if reloaded {
+            signal ReloadNotice.of(:package, "tool.environment")
+            self.rebuildScene()
+        }
+    }
+
+    onReloadFile: |path, rebuild| {
+        let outcome = try {
+            std.packages.reloadFile(path)
+            :ok
+        } catch { err if err.isFatal => {
+            signal SceneErrorNotice.of(:reloadFile, err) restart {
+                :useFallback "return reload error" => (:err, err)
+            }
+        } }
+        if outcome == :ok {
+            signal ReloadNotice.of(:file, path)
+            if rebuild {
+                self.rebuildScene()
+            }
+        }
+        outcome
+    }
+
+    onAddWindow: |cmd| {
+        self.addWindow(cmd.title, cmd.x, cmd.y, cmd.width, cmd.height)
+    }
+
+    onCloseRequest: {
+        signal HostEffect.of(self.hostThread, CloseWindowCommand)
+    }
+
+    onMessage: |msg| {
+        msg.dispatch(self)
+        self.pendingEvents = self.pendingEvents + 1
+        self.idleTimeout = 0
+        if !self.stopping and self.pendingEvents >= MAX_EVENT_BATCH {
+            self.stepFrame()
+        }
+        null
+    }
+
+    onCall: |request, reply| { request.dispatch(self) }
+
+    onIdle: {
+        if !self.stopping {
+            self.stepFrame()
+        }
+        null
+    }
+
+    recreateSwapchain: |width, height| {
+        let me = Thread.current()
+        let ref = Thread.makeRef()
+        let hostRef = self.hostThread.monitor()
+        try {
+            signal HostEffect.of(self.hostThread, ResizeSwapchainCommand.clone({
+                width, height, replyTo: me, ref,
+            }))
+            receive {
+                { ref: ^ref, ... } => true
+                (:down, ^hostRef, _, _) => {
+                    self.stopping = true
+                    false
+                }
+                (:_actorStop, reason) => {
+                    self.stopping = true
+                    me.send((:_actorStop, reason))
+                    false
+                }
+            }
+        } finally {
+            self.hostThread.demonitor(hostRef)
+        }
+    }
+
+    applyResize: {
+        if self.pendingWidth <= 0 or self.pendingHeight <= 0 {
+            self.exposed = false
+            self.idleTimeout = null
+            return (:minimized)
+        }
+        let changed = self.resized and
+            (self.pendingWidth != self.width or self.pendingHeight != self.height)
+        if !changed {
+            self.resized = false
+            return (:unchanged)
+        }
+        if !self.recreateSwapchain(self.pendingWidth, self.pendingHeight) {
+            return (:stopping)
+        }
+        self.resized = false
+        self.width = self.pendingWidth
+        self.height = self.pendingHeight
+        self.space.enqueueEvent(ui.SpaceResizeEvent.create({
+            width: self.width
+            height: self.height
+        }))
+        :resized
+    }
+
+    syncSpace: {
+        let space = self.space
+        self.fps.raise(space)
+        self.fps.place(self.width)
+        space.pulse()
+        if self.renderer.syncAtlas(self.renderer.font) {
+            space.invalidatePaint()
+            space.pulse()
+        }
+        if space.cursor != self.lastCursor {
+            self.lastCursor = space.cursor
+            signal HostEffect.of(self.hostThread, SetCursorCommand.clone({ name: space.cursor }))
+        }
+    }
+
+    presentFrame: |resized| {
+        let space = self.space
+        let baseChanged = space.renderVersion != self.lastRenderVersion or
+            resized or self.exposed or space.shaderNodes.length > 0
+        let needsDraw = baseChanged or space.overlayVersion != self.lastOverlayVersion
+        let now = signal ClockEffect
+        let rendered = false
+
+        if needsDraw {
+            self.renderer.renderFrame(space, baseChanged, resized, self.exposed, now)
+            let durationMs = ((signal ClockEffect) - now) * 1000.0
+            self.lastRenderVersion = space.renderVersion
+            self.lastOverlayVersion = space.overlayVersion
+            self.exposed = false
+            rendered = true
+            signal FrameRendered.of(
+                space.renderVersion, baseChanged, resized, durationMs, self.renderer.instanceCount
+            )
+        }
+
+        if self.lastTime > 0 {
+            space.tick(((now - self.lastTime) * 1000).floor())
+        }
+        self.lastTime = now
+        self.fps.update(now, rendered)
+        self.idleTimeout = if space.isPulseRequested() or space.shaderNodes.length > 0 or self.exposed {
+            0
+        } else {
+            self.fps.idleTimeout
+        }
+    }
+
+    stepFrame: {
+        self.pendingEvents = 0
+        match self.applyResize() {
+            :minimized | :stopping => null
+            status => {
+                self.syncSpace()
+                self.presentFrame(status == :resized)
+            }
+        }
+    }
+
+    onStop: |reason| { self.cleanup() }
+}
+
+let UiActor = {
+    traits*: UiActorTraits
+    hostThread: NullThread
+    gpu: NullHandle
+    swapchain: NullHandle
+    width: 0
+    height: 0
+    pendingWidth: 0
+    pendingHeight: 0
+    resized: false
+    exposed: false
+    stopping: false
+    pendingEvents: 0
+    lastRenderVersion: -1
+    lastOverlayVersion: -1
+    lastCursor: ""
+    lastTime: 0
+    state: Object.freeze({})
+    renderer: NullRenderer
+    space: ui.NullSpace
+    fps: NullFpsHud
+    idleTimeout: null
+}
+
+{
+    UiActor,
+    UiActorTraits,
+}

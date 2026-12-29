@@ -7,12 +7,9 @@ let DurationTraits = {
     us: |n| { self.ns(n * NS_PER_US) }
     ms: |n| { self.ns(n * NS_PER_MS) }
     s: |n| { self.ns(n * NS_PER_S) }
-    toNanos: |value| {
-        if value != null and Object.isType(value, Duration) { value.nanos } else { value }
-    }
     check: |value| {
         if value != null {
-            let nanos = self.toNanos(value)
+            let nanos = try value.asNanos catch { _ => null }
             if !(try (nanos != null and (nanos + 0) >= 0 and nanos != 1 / 0) catch { _ => false }) {
                 return (signal "invalid timeout")
             }
@@ -24,10 +21,10 @@ let DurationTraits = {
     asMillis>>: { self.nanos / NS_PER_MS }
     asSeconds>>: { self.nanos / NS_PER_S }
     add: |other| {
-        self.ns(self.nanos + self.toNanos(other))
+        self.ns(self.nanos + other.asNanos)
     }
     sub: |other| {
-        let diff = self.nanos - self.toNanos(other)
+        let diff = self.nanos - other.asNanos
         self.ns(if diff < 0 { 0 } else { diff })
     }
 }
@@ -37,7 +34,9 @@ let Duration = Object.freeze({
     nanos: 0
 })
 
-Object.addParent(Number.parent, "duration", {
+Object.addParent(NumberTraits, "duration", {
+    parent*: null
+    asNanos>>: { self }
     ns>>: { Duration.ns(self) }
     us>>: { Duration.us(self) }
     ms>>: { Duration.ms(self) }

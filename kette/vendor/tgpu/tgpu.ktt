@@ -1,6 +1,8 @@
+// Native tgpu FFI bindings, GPU resource manager, and NativeFont MSDF atlas.
+
 use std { ffi, sys }
 use std.collections.hash_map { HashMap }
-use ffi { Ptr, struct, void, bool, i32, u32, f32, u8, u64, CString }
+use ffi { Ptr, struct, void, bool, i32, u32, f32, u8, u64, CString, NullHandle, NullBuffer }
 
 let tgpu_path = match sys.name {
     "macos" => "libtgpu.dylib"
@@ -10,448 +12,362 @@ let tgpu_path = match sys.name {
 
 let lib = sys.lib(tgpu_path)
 
-let WindowKind = ffi.enum({
-    appKit: 1,
-    xlib: 2,
-    win32: 3,
-})
-let PresentMode = ffi.enum({
-    fifo: 0,
-})
+let WindowKind = ffi.enum({ appKit: 1, xlib: 2, win32: 3 })
+let PresentMode = ffi.enum({ fifo: 0 })
 let MemoryPreset = ffi.enum({
-    gpuOnly: 0,
-    upload: 1,
-    readback: 2,
-    dynamic: 3,
-    transientAttachment: 4,
+    gpuOnly: 0
+    upload: 1
+    readback: 2
+    dynamic: 3
+    transientAttachment: 4
 })
 let HostAccess = ffi.enum({
-    none: 0,
-    writeSequential: 1,
-    readRandom: 2,
-    readWriteRandom: 3,
+    none: 0
+    writeSequential: 1
+    readRandom: 2
+    readWriteRandom: 3
 })
-let BufferUsage = {
-    copySrc: 1,
-    copyDst: 2,
-    vertex: 8,
-    storage: 32,
-}
-let ImageUsage = {
-    copySrc: 1,
-    copyDst: 2,
-    sampled: 4,
-    storage: 8,
-    colorAttachment: 16,
-}
+let BufferUsage = { copySrc: 1, copyDst: 2, vertex: 8, storage: 32 }
+let ImageUsage = { copySrc: 1, copyDst: 2, sampled: 4, storage: 8, colorAttachment: 16 }
 let ImageLayout = ffi.enum({
-    null: 0,
-    general: 1,
-    compute: 2,
-    fragment: 3,
-    color: 4,
-    depthStencil: 5,
-    transferDst: 6,
-    present: 7,
+    null: 0
+    general: 1
+    compute: 2
+    fragment: 3
+    color: 4
+    depthStencil: 5
+    transferDst: 6
+    present: 7
 })
-let LoadOp = ffi.enum({
-    load: 0,
-    clear: 1,
-    dontCare: 2,
-})
-let StoreOp = ffi.enum({
-    store: 0,
-})
-let Filter = ffi.enum({
-    nearest: 0,
-    linear: 1,
-})
-let SamplerMipmapMode = ffi.enum({
-    nearest: 0,
-    linear: 1,
-})
-let SamplerAddressMode = ffi.enum({
-    clampToEdge: 2,
-})
+let LoadOp = ffi.enum({ load: 0, clear: 1, dontCare: 2 })
+let StoreOp = ffi.enum({ store: 0 })
+let Filter = ffi.enum({ nearest: 0, linear: 1 })
+let SamplerMipmapMode = ffi.enum({ nearest: 0, linear: 1 })
+let SamplerAddressMode = ffi.enum({ clampToEdge: 2 })
 let Format = ffi.enum({
-    null: 0,
-    r8Unorm: 9,
-    rg8Unorm: 16,
-    rgb8Unorm: 23,
-    rgba8Unorm: 37,
-    rgba8UnormSrgb: 43,
-    bgra8Unorm: 44,
-    bgra8UnormSrgb: 50,
+    null: 0
+    r8Unorm: 9
+    rg8Unorm: 16
+    rgb8Unorm: 23
+    rgba8Unorm: 37
+    rgba8UnormSrgb: 43
+    bgra8Unorm: 44
+    bgra8UnormSrgb: 50
 })
 let CompareOp = ffi.enum({
-    never: 0,
-    less: 1,
-    equal: 2,
-    lessOrEqual: 3,
-    greater: 4,
-    notEqual: 5,
-    greaterOrEqual: 6,
-    always: 7,
+    never: 0
+    less: 1
+    equal: 2
+    lessOrEqual: 3
+    greater: 4
+    notEqual: 5
+    greaterOrEqual: 6
+    always: 7
 })
-let CullMode = ffi.enum({
-    none: 0,
-    front: 1,
-    back: 2,
-    frontAndBack: 3,
-})
-let FrontFace = ffi.enum({
-    counterClockwise: 0,
-})
-let Topology = ffi.enum({
-    triangleList: 0,
-})
-let Blend = ffi.enum({
-    disabled: 0,
-    alpha: 1,
-})
-let VertexInputRate = ffi.enum({
-    vertex: 0,
-    instance: 1,
-})
+let CullMode = ffi.enum({ none: 0, front: 1, back: 2, frontAndBack: 3 })
+let FrontFace = ffi.enum({ counterClockwise: 0 })
+let Topology = ffi.enum({ triangleList: 0 })
+let Blend = ffi.enum({ disabled: 0, alpha: 1 })
+let VertexInputRate = ffi.enum({ vertex: 0, instance: 1 })
 
 let error_buffer = ffi.array(u8, 512).new()
-let invalid_handle = 4294967295
-let ImageView = struct({
-    handle: Ptr,
-})
-let Image = struct({
-    handle: Ptr,
-})
-let Sampler = struct({
-    handle: Ptr,
-})
+let INVALID_HANDLE = 4294967295
+
+let ImageView = struct({ handle: Ptr })
+let Image = struct({ handle: Ptr })
+let Sampler = struct({ handle: Ptr })
 let Window = struct({
-    kind: WindowKind.type,
-    display: Ptr,
-    window: Ptr,
+    kind: WindowKind.type
+    display: Ptr
+    window: Ptr
 })
 let SwapchainDesc = struct({
-    struct_size: u64,
-    window: Window,
-    width: u32,
-    height: u32,
-    image_count: u32,
-    present_mode: PresentMode.type,
+    struct_size: u64
+    window: Window
+    width: u32
+    height: u32
+    image_count: u32
+    present_mode: PresentMode.type
 })
 let BufferDesc = struct({
-    struct_size: u64,
-    label: CString,
-    size: u64,
-    usage: u32,
-    memory: MemoryPreset.type,
-    host_access: HostAccess.type,
+    struct_size: u64
+    label: CString
+    size: u64
+    usage: u32
+    memory: MemoryPreset.type
+    host_access: HostAccess.type
 })
 let SamplerDesc = struct({
-    struct_size: u64,
-    label: CString,
-    mag: Filter.type,
-    min: Filter.type,
-    mipmap: SamplerMipmapMode.type,
-    address_u: SamplerAddressMode.type,
-    address_v: SamplerAddressMode.type,
-    address_w: SamplerAddressMode.type,
-    anisotropy: f32,
-    min_lod: f32,
-    max_lod: f32,
+    struct_size: u64
+    label: CString
+    mag: Filter.type
+    min: Filter.type
+    mipmap: SamplerMipmapMode.type
+    address_u: SamplerAddressMode.type
+    address_v: SamplerAddressMode.type
+    address_w: SamplerAddressMode.type
+    anisotropy: f32
+    min_lod: f32
+    max_lod: f32
 })
 let ImageDesc = struct({
-    struct_size: u64,
-    label: CString,
-    format: Format.type,
-    width: u32,
-    height: u32,
-    depth: u32,
-    mip_levels: u32,
-    array_layers: u32,
-    usage: u32,
-    memory: MemoryPreset.type,
-    host_access: HostAccess.type,
-    initial_layout: ImageLayout.type,
+    struct_size: u64
+    label: CString
+    format: Format.type
+    width: u32
+    height: u32
+    depth: u32
+    mip_levels: u32
+    array_layers: u32
+    usage: u32
+    memory: MemoryPreset.type
+    host_access: HostAccess.type
+    initial_layout: ImageLayout.type
 })
 let ViewImageDesc = struct({
-    struct_size: u64,
-    image: ImageDesc,
-    sampler: Ptr,
+    struct_size: u64
+    image: ImageDesc
+    sampler: Ptr
 })
 let BindlessDesc = struct({
-    struct_size: u64,
-    max_read_buffers: u32,
-    max_rw_buffers: u32,
-    max_sampled_images: u32,
-    max_storage_images: u32,
-    max_samplers: u32,
-    max_uniform_buffers: u32,
+    struct_size: u64
+    max_read_buffers: u32
+    max_rw_buffers: u32
+    max_sampled_images: u32
+    max_storage_images: u32
+    max_samplers: u32
+    max_uniform_buffers: u32
 })
 let ComputePipelineDesc = struct({
-    struct_size: u64,
-    label: CString,
-    shader: Ptr,
-    entry: CString,
-    bindless: Ptr,
-    push_constant_size: u32,
+    struct_size: u64
+    label: CString
+    shader: Ptr
+    entry: CString
+    bindless: Ptr
+    push_constant_size: u32
 })
 let VertexAttribute = struct({
-    location: u32,
-    binding: u32,
-    format: Format.type,
-    offset: u32,
+    location: u32
+    binding: u32
+    format: Format.type
+    offset: u32
 })
 let VertexBufferLayout = struct({
-    binding: u32,
-    stride: u32,
-    input_rate: VertexInputRate.type,
-    attributes: Ptr,
-    attribute_count: u64,
+    binding: u32
+    stride: u32
+    input_rate: VertexInputRate.type
+    attributes: Ptr
+    attribute_count: u64
 })
 let BufferImageCopy = struct({
-    buffer_offset: u64,
-    buffer_row_length: u32,
-    buffer_image_height: u32,
-    x: i32,
-    y: i32,
-    z: i32,
-    width: u32,
-    height: u32,
-    depth: u32,
+    buffer_offset: u64
+    buffer_row_length: u32
+    buffer_image_height: u32
+    x: i32
+    y: i32
+    z: i32
+    width: u32
+    height: u32
+    depth: u32
 })
 let RenderPipelineDesc = struct({
-    struct_size: u64,
-    label: CString,
-    vertex_shader: Ptr,
-    vertex_entry: CString,
-    fragment_shader: Ptr,
-    fragment_entry: CString,
-    color_formats: Ptr,
-    color_format_count: u64,
-    depth_format: Format.type,
-    depth_test: bool,
-    depth_write: bool,
-    depth_compare: CompareOp.type,
-    bindless: Ptr,
-    push_constant_size: u32,
-    cull: CullMode.type,
-    front_face: FrontFace.type,
-    topology: Topology.type,
-    blend: Blend.type,
-    vertex_buffers: Ptr,
-    vertex_buffer_count: u64,
-    sample_count: u32,
+    struct_size: u64
+    label: CString
+    vertex_shader: Ptr
+    vertex_entry: CString
+    fragment_shader: Ptr
+    fragment_entry: CString
+    color_formats: Ptr
+    color_format_count: u64
+    depth_format: Format.type
+    depth_test: bool
+    depth_write: bool
+    depth_compare: CompareOp.type
+    bindless: Ptr
+    push_constant_size: u32
+    cull: CullMode.type
+    front_face: FrontFace.type
+    topology: Topology.type
+    blend: Blend.type
+    vertex_buffers: Ptr
+    vertex_buffer_count: u64
+    sample_count: u32
 })
 let ColorAttachment = struct({
-    view: ImageView,
-    layout: ImageLayout.type,
-    load: LoadOp.type,
-    store: StoreOp.type,
-    clear_color: ffi.array(f32, 4),
+    view: ImageView
+    layout: ImageLayout.type
+    load: LoadOp.type
+    store: StoreOp.type
+    clear_color: ffi.array(f32, 4)
 })
 let RenderDesc = struct({
-    struct_size: u64,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-    colors: Ptr,
-    color_count: u64,
-    depth: Ptr,
-    stencil: Ptr,
+    struct_size: u64
+    x: i32
+    y: i32
+    width: u32
+    height: u32
+    colors: Ptr
+    color_count: u64
+    depth: Ptr
+    stencil: Ptr
 })
 let Frame = struct({
-    index: u32,
-    flight_index: u64,
-    suboptimal: bool,
-    out_of_date: bool,
+    index: u32
+    flight_index: u64
+    suboptimal: bool
+    out_of_date: bool
 })
-let Extent2D = struct({
-    width: u32,
-    height: u32,
-})
-let Point2 = struct({
-    x: f32,
-    y: f32,
-})
-// Must match the Slang PushData layout.
+let Extent2D = struct({ width: u32, height: u32 })
+let Point2 = struct({ x: f32, y: f32 })
+// Must match the Slang PushData layout used by the particles example.
 let PushConstants = struct({
-    output_image: u32,
-    particles: u32,
-    present_texture: u32,
-    present_sampler: u32,
-    window: Extent2D,
-    mouse: Point2,
-    dt: f32,
-    pad: f32,
+    output_image: u32
+    particles: u32
+    present_texture: u32
+    present_sampler: u32
+    window: Extent2D
+    mouse: Point2
+    dt: f32
+    pad: f32
 })
-
 let FontMetrics = struct({
-    em_size: f32,
-    ascender: f32,
-    descender: f32,
-    line_height: f32,
+    em_size: f32
+    ascender: f32
+    descender: f32
+    line_height: f32
 })
-
 let GlyphMetrics = struct({
-    width: u32,
-    height: u32,
-    advance: f32,
-    plane_left: f32,
-    plane_top: f32,
-    plane_right: f32,
-    plane_bottom: f32,
-    px_range: f32,
+    width: u32
+    height: u32
+    advance: f32
+    plane_left: f32
+    plane_top: f32
+    plane_right: f32
+    plane_bottom: f32
+    px_range: f32
 })
-
 let AtlasGlyph = struct({
-    page: u32,
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-    advance: f32,
-    plane_left: f32,
-    plane_top: f32,
-    plane_right: f32,
-    plane_bottom: f32,
-    px_range: f32,
-    generation: u32,
+    page: u32
+    x: u32
+    y: u32
+    width: u32
+    height: u32
+    advance: f32
+    plane_left: f32
+    plane_top: f32
+    plane_right: f32
+    plane_bottom: f32
+    px_range: f32
+    generation: u32
 })
 
 let raw = {
     lib,
-    instance_create: lib.fn("tgpu_instance_create", [Ptr], Ptr),
-    instance_destroy: lib.fn("tgpu_instance_destroy", [Ptr], void),
-    device_create: lib.fn("tgpu_device_create", [Ptr, Ptr, Ptr, u64], Ptr),
-    device_destroy: lib.fn("tgpu_device_destroy", [Ptr], void),
-    device_wait_idle: lib.fn("tgpu_device_wait_idle", [Ptr], void),
-    queue_destroy: lib.fn("tgpu_queue_destroy", [Ptr], void),
-    swapchain_create: lib.fn("tgpu_device_create_swapchain", [Ptr, Ptr], Ptr),
-    swapchain_destroy: lib.fn("tgpu_swapchain_destroy", [Ptr], void),
-    swapchain_extent: lib.fn("tgpu_swapchain_extent", [Ptr, Ptr], i32),
-    swapchain_format: lib.fn("tgpu_swapchain_format", [Ptr], i32),
-    swapchain_begin_frame: lib.fn("tgpu_swapchain_begin_frame", [Ptr, Ptr, Ptr], i32),
-    swapchain_end_frame: lib.fn("tgpu_swapchain_end_frame", [Ptr, Ptr, Frame, Ptr, u64], i32),
-    swapchain_view: lib.fn("tgpu_swapchain_view", [Ptr, Frame], ImageView),
-    swapchain_set_extent: lib.fn("tgpu_swapchain_set_extent", [Ptr, Extent2D], void),
-    swapchain_recreate: lib.fn("tgpu_swapchain_recreate", [Ptr], i32),
-    buffer_create: lib.fn("tgpu_device_create_buffer", [Ptr, Ptr, Ptr, u64], Ptr),
-    buffer_destroy: lib.fn("tgpu_buffer_destroy", [Ptr], void),
-    view_image_create: lib.fn("tgpu_device_create_view_image", [Ptr, Ptr], Ptr),
-    view_image_destroy: lib.fn("tgpu_view_image_destroy", [Ptr], void),
-    view_image_image: lib.fn("tgpu_view_image_image", [Ptr], Image),
-    view_image_view: lib.fn("tgpu_view_image_view", [Ptr], ImageView),
-    view_image_sampler: lib.fn("tgpu_view_image_sampler", [Ptr], Sampler),
-    bindless_create: lib.fn("tgpu_device_create_bindless", [Ptr, Ptr], Ptr),
-    bindless_destroy: lib.fn("tgpu_bindless_destroy", [Ptr], void),
-    bindless_add_rw_buffer: lib.fn("tgpu_bindless_add_rw_buffer", [Ptr, Ptr], u32),
-    bindless_add_storage_image: lib.fn("tgpu_bindless_add_storage_image", [Ptr, ImageView, ImageLayout.type], u32),
-    bindless_add_sampled_image: lib.fn("tgpu_bindless_add_sampled_image", [Ptr, ImageView, ImageLayout.type], u32),
-    bindless_add_sampler: lib.fn("tgpu_bindless_add_sampler", [Ptr, Sampler], u32),
-    bindless_update_storage_image: lib.fn("tgpu_bindless_update_storage_image", [Ptr, u32, ImageView, ImageLayout.type], i32),
-    bindless_update_sampled_image: lib.fn("tgpu_bindless_update_sampled_image", [Ptr, u32, ImageView, ImageLayout.type], i32),
-    bindless_update_sampler: lib.fn("tgpu_bindless_update_sampler", [Ptr, u32, Sampler], i32),
-    shader_create: lib.fn("tgpu_device_create_shader", [Ptr, CString, Ptr, u64], Ptr),
-    shader_create_slang: lib.fn("tgpu_device_create_shader_slang", [Ptr, CString, Ptr, u64], Ptr),
-    shader_destroy: lib.fn("tgpu_shader_destroy", [Ptr], void),
-    compute_pipeline_create: lib.fn("tgpu_device_create_compute_pipeline", [Ptr, Ptr], Ptr),
-    compute_pipeline_destroy: lib.fn("tgpu_compute_pipeline_destroy", [Ptr], void),
-    render_pipeline_create: lib.fn("tgpu_device_create_render_pipeline", [Ptr, Ptr], Ptr),
-    render_pipeline_destroy: lib.fn("tgpu_render_pipeline_destroy", [Ptr], void),
-    recorder_begin: lib.fn("tgpu_queue_begin_commands", [Ptr], Ptr),
-    recorder_transition_image: lib.fn("tgpu_recorder_transition_image", [Ptr, Image, ImageLayout.type], i32),
-    recorder_transition_frame: lib.fn("tgpu_recorder_transition_frame", [Ptr, Ptr, Frame, ImageLayout.type], i32),
-    recorder_bind_compute: lib.fn("tgpu_recorder_bind_compute", [Ptr, Ptr, Ptr, Ptr, u64], i32),
-    recorder_dispatch: lib.fn("tgpu_recorder_dispatch", [Ptr, u32, u32, u32], i32),
-    recorder_bind_render: lib.fn("tgpu_recorder_bind_render", [Ptr, Ptr, Ptr, Ptr, u64], i32),
-    recorder_begin_render: lib.fn("tgpu_recorder_begin_render", [Ptr, Ptr], i32),
-    recorder_draw: lib.fn("tgpu_recorder_draw", [Ptr, u32, u32, u32, u32], i32),
-    recorder_draw_indexed: lib.fn("tgpu_recorder_draw_indexed", [Ptr, u32, u32, i32, u32, u32], i32),
-    recorder_bind_vertex: lib.fn("tgpu_recorder_bind_vertex_buffer", [Ptr, u32, Ptr, u64], i32),
-    recorder_update_buffer: lib.fn("tgpu_recorder_update_buffer", [Ptr, Ptr, u64, Ptr, u64], i32),
-    recorder_buffer_transition: lib.fn("tgpu_recorder_buffer_transition", [Ptr, Ptr, i32, i32], i32),
-    recorder_copy_buffer_to_image: lib.fn("tgpu_recorder_copy_buffer_to_image", [Ptr, Ptr, Image, ImageLayout.type, Ptr], i32),
-    recorder_copy_image_to_buffer: lib.fn("tgpu_recorder_copy_image_to_buffer", [Ptr, Image, ImageLayout.type, Ptr, Ptr], i32),
-    buffer_write: lib.fn("tgpu_buffer_write", [Ptr, u64, Ptr, u64], i32),
-    buffer_read: lib.fn("tgpu_buffer_read", [Ptr, u64, Ptr, u64], i32),
-    texture_create: lib.fn("tgpu_queue_create_texture_2d", [Ptr, Ptr, Ptr, Ptr, u64], Ptr),
-    bindless_add_read: lib.fn("tgpu_bindless_add_read_buffer", [Ptr, Ptr], u32),
-    bindless_add_uniform: lib.fn("tgpu_bindless_add_uniform_buffer", [Ptr, Ptr, u64], u32),
-    swapchain_set_present: lib.fn("tgpu_swapchain_set_present_mode", [Ptr, PresentMode.type], void),
-    queue_submit: lib.fn("tgpu_queue_submit", [Ptr, Ptr, u64, Ptr], i32),
-    queue_wait: lib.fn("tgpu_queue_wait", [Ptr, u64], i32),
-    recorder_end_render: lib.fn("tgpu_recorder_end_render", [Ptr], i32),
-    recorder_scissor: lib.fn("tgpu_recorder_scissor", [Ptr, i32, i32, u32, u32], i32),
-    input_is_ime: lib.fn("tgpu_input_is_ime", [], u32),
-    recorder_finish: lib.fn("tgpu_recorder_finish", [Ptr], Ptr),
-    font_create: lib.fn("tgpu_font_create", [CString, u32], Ptr),
-    font_destroy: lib.fn("tgpu_font_destroy", [Ptr], void),
-    font_metrics: lib.fn("tgpu_font_metrics", [Ptr, Ptr], i32),
-    font_advance_utf8: lib.fn("tgpu_font_advance_utf8", [Ptr, CString, f32], f32),
-    font_glyph: lib.fn("tgpu_font_glyph", [Ptr, u32, f32, f32, Ptr, u64, Ptr, Ptr], i32),
-    atlas_create: lib.fn("tgpu_atlas_create", [u32, u32], Ptr),
-    atlas_destroy: lib.fn("tgpu_atlas_destroy", [Ptr], void),
-    atlas_glyph: lib.fn("tgpu_atlas_glyph", [Ptr, Ptr, CString, f32, f32, Ptr], i32),
-    atlas_page_count: lib.fn("tgpu_atlas_page_count", [Ptr], u32),
-    atlas_width: lib.fn("tgpu_atlas_width", [Ptr, u32], u32),
-    atlas_height: lib.fn("tgpu_atlas_height", [Ptr, u32], u32),
-    atlas_generation: lib.fn("tgpu_atlas_generation", [Ptr, u32], u32),
-    atlas_data: lib.fn("tgpu_atlas_data", [Ptr, u32], Ptr),
-    text_instances: lib.fn("tgpu_text_instances", [Ptr, Ptr, u32, Ptr, u32, Ptr, u32, f32, f32, f32, f32, f32, u32, u32, u32, f32, f32, f32, f32, Ptr, u32, u32], u32),
-    text_segment_instances: lib.fn("tgpu_text_segment_instances", [Ptr, Ptr, u32, u32, Ptr, u32, f32, f32, f32, f32, u32, u32, u32, f32, f32, f32, f32, Ptr, u32, u32], u32),
-    text_layout: lib.fn("tgpu_text_layout", [Ptr, Ptr, u32, f32, Ptr, u32, Ptr], u32),
-    command_buffer_destroy: lib.fn("tgpu_command_buffer_destroy", [Ptr], void),
-    last_error: lib.fn("tgpu_last_error", [Ptr, u64], i32),
+    instance_create: lib.fn("tgpu_instance_create", [Ptr], Ptr)
+    instance_destroy: lib.fn("tgpu_instance_destroy", [Ptr], void)
+    device_create: lib.fn("tgpu_device_create", [Ptr, Ptr, Ptr, u64], Ptr)
+    device_destroy: lib.fn("tgpu_device_destroy", [Ptr], void)
+    device_wait_idle: lib.blockingFn("tgpu_device_wait_idle", [Ptr], void)
+    queue_destroy: lib.fn("tgpu_queue_destroy", [Ptr], void)
+    swapchain_create: lib.fn("tgpu_device_create_swapchain", [Ptr, Ptr], Ptr)
+    swapchain_destroy: lib.fn("tgpu_swapchain_destroy", [Ptr], void)
+    swapchain_extent: lib.fn("tgpu_swapchain_extent", [Ptr, Ptr], i32)
+    swapchain_format: lib.fn("tgpu_swapchain_format", [Ptr], i32)
+    swapchain_begin_frame: lib.blockingFn("tgpu_swapchain_begin_frame", [Ptr, Ptr, Ptr], i32)
+    swapchain_end_frame: lib.blockingFn("tgpu_swapchain_end_frame", [Ptr, Ptr, Frame, Ptr, u64], i32)
+    swapchain_view: lib.fn("tgpu_swapchain_view", [Ptr, Frame], ImageView)
+    swapchain_set_extent: lib.fn("tgpu_swapchain_set_extent", [Ptr, Extent2D], void)
+    swapchain_recreate: lib.blockingFn("tgpu_swapchain_recreate", [Ptr], i32)
+    buffer_create: lib.fn("tgpu_device_create_buffer", [Ptr, Ptr, Ptr, u64], Ptr)
+    buffer_destroy: lib.fn("tgpu_buffer_destroy", [Ptr], void)
+    view_image_create: lib.fn("tgpu_device_create_view_image", [Ptr, Ptr], Ptr)
+    view_image_destroy: lib.fn("tgpu_view_image_destroy", [Ptr], void)
+    view_image_image: lib.fn("tgpu_view_image_image", [Ptr], Image)
+    view_image_view: lib.fn("tgpu_view_image_view", [Ptr], ImageView)
+    view_image_sampler: lib.fn("tgpu_view_image_sampler", [Ptr], Sampler)
+    bindless_create: lib.fn("tgpu_device_create_bindless", [Ptr, Ptr], Ptr)
+    bindless_destroy: lib.fn("tgpu_bindless_destroy", [Ptr], void)
+    bindless_add_rw_buffer: lib.fn("tgpu_bindless_add_rw_buffer", [Ptr, Ptr], u32)
+    bindless_add_storage_image: lib.fn("tgpu_bindless_add_storage_image", [Ptr, ImageView, ImageLayout.type], u32)
+    bindless_add_sampled_image: lib.fn("tgpu_bindless_add_sampled_image", [Ptr, ImageView, ImageLayout.type], u32)
+    bindless_add_sampler: lib.fn("tgpu_bindless_add_sampler", [Ptr, Sampler], u32)
+    bindless_update_storage_image: lib.fn("tgpu_bindless_update_storage_image", [Ptr, u32, ImageView, ImageLayout.type], i32)
+    bindless_update_sampled_image: lib.fn("tgpu_bindless_update_sampled_image", [Ptr, u32, ImageView, ImageLayout.type], i32)
+    bindless_update_sampler: lib.fn("tgpu_bindless_update_sampler", [Ptr, u32, Sampler], i32)
+    shader_create: lib.fn("tgpu_device_create_shader", [Ptr, CString, Ptr, u64], Ptr)
+    shader_create_slang: lib.fn("tgpu_device_create_shader_slang", [Ptr, CString, Ptr, u64], Ptr)
+    shader_destroy: lib.fn("tgpu_shader_destroy", [Ptr], void)
+    compute_pipeline_create: lib.fn("tgpu_device_create_compute_pipeline", [Ptr, Ptr], Ptr)
+    compute_pipeline_destroy: lib.fn("tgpu_compute_pipeline_destroy", [Ptr], void)
+    render_pipeline_create: lib.fn("tgpu_device_create_render_pipeline", [Ptr, Ptr], Ptr)
+    render_pipeline_destroy: lib.fn("tgpu_render_pipeline_destroy", [Ptr], void)
+    recorder_begin: lib.fn("tgpu_queue_begin_commands", [Ptr], Ptr)
+    recorder_transition_image: lib.fn("tgpu_recorder_transition_image", [Ptr, Image, ImageLayout.type], i32)
+    recorder_transition_frame: lib.fn("tgpu_recorder_transition_frame", [Ptr, Ptr, Frame, ImageLayout.type], i32)
+    recorder_bind_compute: lib.fn("tgpu_recorder_bind_compute", [Ptr, Ptr, Ptr, Ptr, u64], i32)
+    recorder_dispatch: lib.fn("tgpu_recorder_dispatch", [Ptr, u32, u32, u32], i32)
+    recorder_bind_render: lib.fn("tgpu_recorder_bind_render", [Ptr, Ptr, Ptr, Ptr, u64], i32)
+    recorder_begin_render: lib.fn("tgpu_recorder_begin_render", [Ptr, Ptr], i32)
+    recorder_draw: lib.fn("tgpu_recorder_draw", [Ptr, u32, u32, u32, u32], i32)
+    recorder_draw_indexed: lib.fn("tgpu_recorder_draw_indexed", [Ptr, u32, u32, i32, u32, u32], i32)
+    recorder_bind_vertex: lib.fn("tgpu_recorder_bind_vertex_buffer", [Ptr, u32, Ptr, u64], i32)
+    recorder_update_buffer: lib.fn("tgpu_recorder_update_buffer", [Ptr, Ptr, u64, Ptr, u64], i32)
+    recorder_buffer_transition: lib.fn("tgpu_recorder_buffer_transition", [Ptr, Ptr, i32, i32], i32)
+    recorder_copy_buffer_to_image: lib.fn("tgpu_recorder_copy_buffer_to_image", [Ptr, Ptr, Image, ImageLayout.type, Ptr], i32)
+    recorder_copy_image_to_buffer: lib.fn("tgpu_recorder_copy_image_to_buffer", [Ptr, Image, ImageLayout.type, Ptr, Ptr], i32)
+    buffer_write: lib.fn("tgpu_buffer_write", [Ptr, u64, Ptr, u64], i32)
+    buffer_read: lib.fn("tgpu_buffer_read", [Ptr, u64, Ptr, u64], i32)
+    texture_create: lib.fn("tgpu_queue_create_texture_2d", [Ptr, Ptr, Ptr, Ptr, u64], Ptr)
+    bindless_add_read: lib.fn("tgpu_bindless_add_read_buffer", [Ptr, Ptr], u32)
+    bindless_add_uniform: lib.fn("tgpu_bindless_add_uniform_buffer", [Ptr, Ptr, u64], u32)
+    swapchain_set_present: lib.fn("tgpu_swapchain_set_present_mode", [Ptr, PresentMode.type], void)
+    queue_submit: lib.fn("tgpu_queue_submit", [Ptr, Ptr, u64, Ptr], i32)
+    queue_wait: lib.blockingFn("tgpu_queue_wait", [Ptr, u64], i32)
+    recorder_end_render: lib.fn("tgpu_recorder_end_render", [Ptr], i32)
+    recorder_scissor: lib.fn("tgpu_recorder_scissor", [Ptr, i32, i32, u32, u32], i32)
+    input_is_ime: lib.fn("tgpu_input_is_ime", [], u32)
+    recorder_finish: lib.fn("tgpu_recorder_finish", [Ptr], Ptr)
+    font_create: lib.fn("tgpu_font_create", [CString, u32], Ptr)
+    font_destroy: lib.fn("tgpu_font_destroy", [Ptr], void)
+    font_metrics: lib.fn("tgpu_font_metrics", [Ptr, Ptr], i32)
+    font_advance_utf8: lib.fn("tgpu_font_advance_utf8", [Ptr, CString, f32], f32)
+    font_glyph: lib.fn("tgpu_font_glyph", [Ptr, u32, f32, f32, Ptr, u64, Ptr, Ptr], i32)
+    atlas_create: lib.fn("tgpu_atlas_create", [u32, u32], Ptr)
+    atlas_destroy: lib.fn("tgpu_atlas_destroy", [Ptr], void)
+    atlas_glyph: lib.fn("tgpu_atlas_glyph", [Ptr, Ptr, CString, f32, f32, Ptr], i32)
+    atlas_page_count: lib.fn("tgpu_atlas_page_count", [Ptr], u32)
+    atlas_width: lib.fn("tgpu_atlas_width", [Ptr, u32], u32)
+    atlas_height: lib.fn("tgpu_atlas_height", [Ptr, u32], u32)
+    atlas_generation: lib.fn("tgpu_atlas_generation", [Ptr, u32], u32)
+    atlas_data: lib.fn("tgpu_atlas_data", [Ptr, u32], Ptr)
+    text_instances: lib.fn("tgpu_text_instances", [Ptr, Ptr, u32, Ptr, u32, Ptr, u32, f32, f32, f32, f32, f32, u32, u32, u32, f32, f32, f32, f32, Ptr, u32, u32], u32)
+    text_segment_instances: lib.fn("tgpu_text_segment_instances", [Ptr, Ptr, u32, u32, Ptr, u32, f32, f32, f32, f32, u32, u32, u32, f32, f32, f32, f32, Ptr, u32, u32], u32)
+    text_layout: lib.fn("tgpu_text_layout", [Ptr, Ptr, u32, f32, Ptr, u32, Ptr], u32)
+    command_buffer_destroy: lib.fn("tgpu_command_buffer_destroy", [Ptr], void)
+    last_error: lib.fn("tgpu_last_error", [Ptr, u64], i32)
 }
 
-let fail = { |what|
-    signal what + ": " + ffi.string_at(error_buffer)
-}
-let ensureStatus = { |status, what|
+let ensureStatus = |status, what| {
     if status != 0 {
         raw.last_error(error_buffer, 512)
-        fail(what)
+        signal what + ": " + ffi.string_at(error_buffer)
     }
 }
-let ensureLast = { |what|
+
+let ensureLast = |what| {
     if raw.last_error(error_buffer, 512) != 0 {
-        fail(what)
+        signal what + ": " + ffi.string_at(error_buffer)
     }
 }
-let ensureHandle = { |value, what|
-    if value == invalid_handle {
+
+let ensureHandle = |value, what| {
+    if value == INVALID_HANDLE {
         ensureLast(what)
     }
     value
 }
 
-let loadSpirv = { |path|
-    if sys.raw.access(path, 0) != 0 {
-        signal "cannot open shader: " + path
-    }
-    let file = sys.raw.fopen(path, "rb")
-    if ffi.isNull(file) {
-        signal "cannot open shader: " + path
-    }
-    sys.raw.fseek(file, 0, 2)
-    let size = sys.raw.ftell(file)
-    sys.raw.fseek(file, 0, 0)
-    if size <= 0 or size % 4 != 0 {
-        sys.raw.fclose(file)
-        signal "not a SPIR-V file: " + path
-    }
-    let bytes = ffi.array(u8, size).new()
-    let read = sys.raw.fread(bytes, 1, size, file)
-    sys.raw.fclose(file)
-    if read != size {
-        bytes.free()
-        signal "cannot read shader: " + path
-    }
-    { data: bytes, size: size }
-}
-
-let loadSlang = { |device, path|
+let readShaderBytes = |path, extraBytes| {
     if sys.raw.access(path, 0) != 0 {
         signal "cannot open shader: " + path
     }
@@ -466,164 +382,257 @@ let loadSlang = { |device, path|
         sys.raw.fclose(file)
         signal "empty shader: " + path
     }
-    let bytes = ffi.array(u8, size + 1).new()
+    let bytes = ffi.array(u8, size + extraBytes).new()
     let read = sys.raw.fread(bytes, 1, size, file)
     sys.raw.fclose(file)
     if read != size {
         bytes.free()
         signal "cannot read shader: " + path
     }
-    bytes.set(size, 0)
-    let value = raw.shader_create_slang(device, path, bytes, size)
-    bytes.free()
+    { data: bytes, size, }
+}
+
+let loadSpirv = |path| {
+    let loaded = readShaderBytes(path, 0)
+    if loaded.size % 4 != 0 {
+        loaded.data.free()
+        signal "not a SPIR-V file: " + path
+    }
+    loaded
+}
+
+let loadSlang = |device, path| {
+    let loaded = readShaderBytes(path, 1)
+    loaded.data.set(loaded.size, 0)
+    let value = try {
+        raw.shader_create_slang(device, path, loaded.data, loaded.size)
+    } finally {
+        loaded.data.free()
+    }
     ensureLast("tgpu_device_create_shader_slang")
     value
 }
 
-let option = { |value, fallback|
-    if value == null {
-        fallback
-    } else {
-        value
-    }
+let ZERO_CLEAR = Object.freeze([0.0, 0.0, 0.0, 0.0])
+
+let DefaultSwapchainOptions = {
+    window: null
+    width: 0
+    height: 0
+    imageCount: 3
+    presentMode: PresentMode.fifo
 }
-let optionAtom = { |value, fallback|
-    if value {
-        value
-    } else {
-        fallback
-    }
+
+let DefaultBufferOptions = {
+    label: null
+    size: 0
+    usage: 0
+    memory: MemoryPreset.gpuOnly
+    hostAccess: HostAccess.none
+    data: null
+    dataLength: 0
 }
-let sized = { |ty|
+
+let DefaultSamplerOptions = {
+    mag: Filter.linear
+    min: Filter.linear
+    mipmap: SamplerMipmapMode.linear
+    addressU: SamplerAddressMode.clampToEdge
+    addressV: SamplerAddressMode.clampToEdge
+    addressW: SamplerAddressMode.clampToEdge
+    anisotropy: 0.0
+    minLod: 0.0
+    maxLod: 0.0
+}
+
+let DefaultImageOptions = {
+    label: null
+    format: Format.null
+    width: 0
+    height: 0
+    depth: 1
+    mipLevels: 1
+    arrayLayers: 1
+    usage: 0
+    memory: MemoryPreset.gpuOnly
+    hostAccess: HostAccess.none
+    initialLayout: ImageLayout.null
+}
+
+let DefaultBindlessOptions = {
+    maxReadBuffers: 0
+    maxRwBuffers: 0
+    maxSampledImages: 0
+    maxStorageImages: 0
+    maxSamplers: 0
+    maxUniformBuffers: 0
+}
+
+let DefaultComputePipelineOptions = {
+    label: null
+    shader: null
+    entry: null
+    bindless: null
+    pushConstants: null
+    pushConstantSize: 0
+}
+
+let DefaultRenderOptions = {
+    x: 0
+    y: 0
+    width: 0
+    height: 0
+    colors: null
+    colorCount: 0
+    depth: null
+    stencil: null
+}
+
+let DefaultRenderPipelineOptions = {
+    label: null
+    shader: null
+    vertexEntry: ""
+    fragmentShader: null
+    fragmentEntry: ""
+    colorFormats: Object.freeze([])
+    depthFormat: Format.null
+    depthTest: false
+    depthWrite: false
+    depthCompare: CompareOp.less
+    bindless: null
+    pushConstants: null
+    pushConstantSize: 0
+    cull: CullMode.back
+    frontFace: FrontFace.counterClockwise
+    topology: Topology.triangleList
+    blend: Blend.disabled
+    sampleCount: 1
+}
+
+let sized = |ty| {
     let value = ty.new()
     value.struct_size = ty.size()
     value
 }
-let swapchainDesc = { |options|
-    let options = option(options, {})
+
+let swapchainDesc = |options| {
+    let opts = DefaultSwapchainOptions.clone(options)
     let desc = sized(SwapchainDesc)
-    if options.window != null {
-        desc.window = options.window
-    }
-    desc.width = option(options.width, 0)
-    desc.height = option(options.height, 0)
-    desc.image_count = option(options.imageCount, 3)
-    desc.present_mode = optionAtom(options.presentMode, PresentMode.fifo)
+    if opts.window != null { desc.window = opts.window }
+    desc.width = opts.width
+    desc.height = opts.height
+    desc.image_count = opts.imageCount
+    desc.present_mode = opts.presentMode
     desc
 }
-let bufferDesc = { |options|
-    let options = option(options, {})
+
+let bufferDesc = |options| {
+    let opts = DefaultBufferOptions.clone(options)
     let desc = sized(BufferDesc)
-    if options.label != null {
-        desc.label = options.label
-    }
-    desc.size = option(options.size, 0)
-    desc.usage = option(options.usage, 0)
-    desc.memory = optionAtom(options.memory, MemoryPreset.gpuOnly)
-    desc.host_access = optionAtom(options.hostAccess, HostAccess.none)
+    if opts.label != null { desc.label = opts.label }
+    desc.size = opts.size
+    desc.usage = opts.usage
+    desc.memory = opts.memory
+    desc.host_access = opts.hostAccess
     desc
 }
-let samplerDesc = { |options|
-    let options = option(options, {})
+
+let samplerDesc = |options| {
+    let opts = DefaultSamplerOptions.clone(options)
     let desc = sized(SamplerDesc)
-    desc.mag = optionAtom(options.mag, Filter.linear)
-    desc.min = optionAtom(options.min, Filter.linear)
-    desc.mipmap = optionAtom(options.mipmap, SamplerMipmapMode.linear)
-    desc.address_u = optionAtom(options.addressU, SamplerAddressMode.clampToEdge)
-    desc.address_v = optionAtom(options.addressV, SamplerAddressMode.clampToEdge)
-    desc.address_w = optionAtom(options.addressW, SamplerAddressMode.clampToEdge)
-    desc.anisotropy = option(options.anisotropy, 0.0)
-    desc.min_lod = option(options.minLod, 0.0)
-    desc.max_lod = option(options.maxLod, 0.0)
+    desc.mag = opts.mag
+    desc.min = opts.min
+    desc.mipmap = opts.mipmap
+    desc.address_u = opts.addressU
+    desc.address_v = opts.addressV
+    desc.address_w = opts.addressW
+    desc.anisotropy = opts.anisotropy
+    desc.min_lod = opts.minLod
+    desc.max_lod = opts.maxLod
     desc
 }
-let imageDesc = { |options|
-    let options = option(options, {})
+
+let imageDesc = |options| {
+    let opts = DefaultImageOptions.clone(options)
     let desc = sized(ImageDesc)
-    if options.label != null {
-        desc.label = options.label
-    }
-    desc.format = optionAtom(options.format, Format.null)
-    desc.width = option(options.width, 0)
-    desc.height = option(options.height, 0)
-    desc.depth = option(options.depth, 1)
-    desc.mip_levels = option(options.mipLevels, 1)
-    desc.array_layers = option(options.arrayLayers, 1)
-    desc.usage = option(options.usage, 0)
-    desc.memory = optionAtom(options.memory, MemoryPreset.gpuOnly)
-    desc.host_access = optionAtom(options.hostAccess, HostAccess.none)
-    desc.initial_layout = optionAtom(options.initialLayout, ImageLayout.null)
+    if opts.label != null { desc.label = opts.label }
+    desc.format = opts.format
+    desc.width = opts.width
+    desc.height = opts.height
+    desc.depth = opts.depth
+    desc.mip_levels = opts.mipLevels
+    desc.array_layers = opts.arrayLayers
+    desc.usage = opts.usage
+    desc.memory = opts.memory
+    desc.host_access = opts.hostAccess
+    desc.initial_layout = opts.initialLayout
     desc
 }
-let viewImageDesc = { |options|
-    let options = option(options, {})
+
+let viewImageDesc = |options| {
     let desc = sized(ViewImageDesc)
-    if options.image != null {
-        desc.image = options.image
-    }
-    if options.sampler != null {
-        desc.sampler = options.sampler
-    }
-    desc
-}
-let bindlessDesc = { |options|
-    let options = option(options, {})
-    let desc = sized(BindlessDesc)
-    desc.max_read_buffers = option(options.maxReadBuffers, 0)
-    desc.max_rw_buffers = option(options.maxRwBuffers, 0)
-    desc.max_sampled_images = option(options.maxSampledImages, 0)
-    desc.max_storage_images = option(options.maxStorageImages, 0)
-    desc.max_samplers = option(options.maxSamplers, 0)
-    desc.max_uniform_buffers = option(options.maxUniformBuffers, 0)
-    desc
-}
-let computePipelineDesc = { |options|
-    let options = option(options, {})
-    let desc = sized(ComputePipelineDesc)
-    if options.label != null {
-        desc.label = options.label
-    }
-    desc.shader = option(options.shader, null)
-    desc.entry = option(options.entry, null)
-    desc.bindless = option(options.bindless, null)
-    desc.push_constant_size = option(options.pushConstantSize, 0)
-    desc
-}
-let renderPipelineDesc = { sized(RenderPipelineDesc) }
-let renderDesc = { |options|
-    let options = option(options, {})
-    let desc = sized(RenderDesc)
-    desc.x = option(options.x, 0)
-    desc.y = option(options.y, 0)
-    desc.width = option(options.width, 0)
-    desc.height = option(options.height, 0)
-    if options.colors != null {
-        desc.colors = options.colors
-    }
-    desc.color_count = option(options.colorCount, 0)
-    if options.depth != null {
-        desc.depth = options.depth
-    }
-    if options.stencil != null {
-        desc.stencil = options.stencil
+    if options != null {
+        if options.image != null { desc.image = options.image }
+        if options.sampler != null { desc.sampler = options.sampler }
     }
     desc
 }
 
-let pushConstantSize = { |options|
+let bindlessDesc = |options| {
+    let opts = DefaultBindlessOptions.clone(options)
+    let desc = sized(BindlessDesc)
+    desc.max_read_buffers = opts.maxReadBuffers
+    desc.max_rw_buffers = opts.maxRwBuffers
+    desc.max_sampled_images = opts.maxSampledImages
+    desc.max_storage_images = opts.maxStorageImages
+    desc.max_samplers = opts.maxSamplers
+    desc.max_uniform_buffers = opts.maxUniformBuffers
+    desc
+}
+
+let computePipelineDesc = |options| {
+    let opts = DefaultComputePipelineOptions.clone(options)
+    let desc = sized(ComputePipelineDesc)
+    if opts.label != null { desc.label = opts.label }
+    desc.shader = opts.shader
+    if opts.entry != null { desc.entry = opts.entry }
+    desc.bindless = opts.bindless
+    desc.push_constant_size = opts.pushConstantSize
+    desc
+}
+
+let renderPipelineDesc = { sized(RenderPipelineDesc) }
+
+let renderDesc = |options| {
+    let opts = DefaultRenderOptions.clone(options)
+    let desc = sized(RenderDesc)
+    desc.x = opts.x
+    desc.y = opts.y
+    desc.width = opts.width
+    desc.height = opts.height
+    if opts.colors != null { desc.colors = opts.colors }
+    desc.color_count = opts.colorCount
+    if opts.depth != null { desc.depth = opts.depth }
+    if opts.stencil != null { desc.stencil = opts.stencil }
+    desc
+}
+
+let pushConstantSize = |options| {
     if options.pushConstants != null {
         options.pushConstants.size()
     } else {
-        option(options.pushConstantSize, 0)
+        options.pushConstantSize
     }
 }
-let createComputePipeline = { |device, options|
-    with(ffi.cstring(options.entry), |entry| {
+
+let createComputePipeline = |device, options| {
+    let opts = DefaultComputePipelineOptions.clone(options)
+    with(ffi.cstring(opts.entry), |entry| {
         with(computePipelineDesc({
-            shader: options.shader
-            bindless: options.bindless
-            label: options.label
-            pushConstantSize: pushConstantSize(options)
+            shader: opts.shader
+            bindless: opts.bindless
+            label: opts.label
+            pushConstantSize: pushConstantSize(opts)
         }), |desc| {
             desc.entry = entry
             let value = raw.compute_pipeline_create(device, desc)
@@ -632,861 +641,575 @@ let createComputePipeline = { |device, options|
         })
     })
 }
-let createRenderPipeline = { |device, options|
-    let create = { |vertexEntry, fragmentEntry|
-        let colorFormats = option(options.colorFormats, [])
-        with(ffi.array(i32, colorFormats.length).new(), |formats| {
-            let i = 0
-            while i < colorFormats.length {
-                formats.set(i, colorFormats[i])
-                i = i + 1
-            }
-            with(renderPipelineDesc(), |desc| {
-                desc.vertex_shader = options.shader
-                desc.vertex_entry = vertexEntry
-                desc.fragment_shader = option(options.fragmentShader, options.shader)
-                desc.fragment_entry = fragmentEntry
-                desc.color_formats = formats
-                desc.color_format_count = colorFormats.length
-                desc.depth_format = optionAtom(options.depthFormat, Format.null)
-                desc.depth_test = option(options.depthTest, false)
-                desc.depth_write = option(options.depthWrite, false)
-                desc.depth_compare = optionAtom(options.depthCompare, CompareOp.less)
-                desc.bindless = options.bindless
-                desc.push_constant_size = pushConstantSize(options)
-                desc.cull = optionAtom(options.cull, CullMode.back)
-                desc.front_face = optionAtom(options.frontFace, FrontFace.counterClockwise)
-                desc.topology = optionAtom(options.topology, Topology.triangleList)
-                desc.blend = optionAtom(options.blend, Blend.disabled)
-                desc.sample_count = option(options.sampleCount, 1)
-                let value = raw.render_pipeline_create(device, desc)
-                ensureLast("tgpu_device_create_render_pipeline")
-                value
+
+let createRenderPipeline = |device, options| {
+    let opts = DefaultRenderPipelineOptions.clone(options)
+    let colorFormats = opts.colorFormats
+    with(ffi.cstring(opts.vertexEntry), |vertexEntry| {
+        with(ffi.cstring(opts.fragmentEntry), |fragmentEntry| {
+            with(ffi.array(i32, colorFormats.length).new(), |formats| {
+                let i = 0
+                while i < colorFormats.length {
+                    formats.set(i, colorFormats[i])
+                    i = i + 1
+                }
+                with(renderPipelineDesc(), |desc| {
+                    desc.vertex_shader = opts.shader
+                    desc.vertex_entry = vertexEntry
+                    desc.fragment_shader = if opts.fragmentShader != null { opts.fragmentShader } else { opts.shader }
+                    desc.fragment_entry = fragmentEntry
+                    desc.color_formats = formats
+                    desc.color_format_count = colorFormats.length
+                    desc.depth_format = opts.depthFormat
+                    desc.depth_test = opts.depthTest
+                    desc.depth_write = opts.depthWrite
+                    desc.depth_compare = opts.depthCompare
+                    desc.bindless = opts.bindless
+                    desc.push_constant_size = pushConstantSize(opts)
+                    desc.cull = opts.cull
+                    desc.front_face = opts.frontFace
+                    desc.topology = opts.topology
+                    desc.blend = opts.blend
+                    desc.sample_count = opts.sampleCount
+                    let value = raw.render_pipeline_create(device, desc)
+                    ensureLast("tgpu_device_create_render_pipeline")
+                    value
+                })
             })
-        })
-    }
-    with(ffi.cstring(options.vertexEntry), |vertexEntry| {
-        with(ffi.cstring(options.fragmentEntry), |fragmentEntry| {
-            create(vertexEntry, fragmentEntry)
         })
     })
 }
 
-    let INVALID_HANDLE = invalid_handle
-    let instanceCreate = { |desc|
-        let value = raw.instance_create(desc)
-        ensureLast("tgpu_instance_create")
-        value
-    }
-    let instanceDestroy = raw.instance_destroy
-    let deviceCreate = { |instance, desc, queues, capacity|
-        let value = raw.device_create(instance, desc, queues, capacity)
-        ensureLast("tgpu_device_create")
-        value
-    }
-    let deviceDestroy = raw.device_destroy
-    let deviceWaitIdle = raw.device_wait_idle
-    let queueDestroy = raw.queue_destroy
-    let swapchainCreate = { |device, desc|
-        let value = raw.swapchain_create(device, desc)
-        ensureLast("tgpu_device_create_swapchain")
-        value
-    }
-    let swapchainDestroy = raw.swapchain_destroy
-    let swapchainExtent = { |swapchain, out|
-        ensureStatus(raw.swapchain_extent(swapchain, out), "tgpu_swapchain_extent")
-    }
-    let swapchainFormat = raw.swapchain_format
-    let swapchainBeginFrame = { |queue, swapchain, out|
-        ensureStatus(
-            raw.swapchain_begin_frame(queue, swapchain, out),
-            "tgpu_swapchain_begin_frame"
-        )
-    }
-    let swapchainEndFrame = { |queue, swapchain, frame, records, count|
-        ensureStatus(
-            raw.swapchain_end_frame(queue, swapchain, frame, records, count),
-            "tgpu_swapchain_end_frame"
-        )
-    }
-    let swapchainView = raw.swapchain_view
-    let swapchainSetExtent = raw.swapchain_set_extent
-    let swapchainRecreate = { |swapchain|
-        ensureStatus(raw.swapchain_recreate(swapchain), "tgpu_swapchain_recreate")
-    }
-    let bufferCreate = { |device, desc, data, len|
-        let value = raw.buffer_create(device, desc, data, len)
-        ensureLast("tgpu_device_create_buffer")
-        value
-    }
-    let bufferDestroy = raw.buffer_destroy
-    let viewImageCreate = { |device, desc|
-        let value = raw.view_image_create(device, desc)
-        ensureLast("tgpu_device_create_view_image")
-        value
-    }
-    let viewImageDestroy = raw.view_image_destroy
-    let viewImageImage = raw.view_image_image
-    let viewImageView = raw.view_image_view
-    let viewImageSampler = raw.view_image_sampler
-    let bindlessCreate = { |device, desc|
-        let value = raw.bindless_create(device, desc)
-        ensureLast("tgpu_device_create_bindless")
-        value
-    }
-    let bindlessDestroy = raw.bindless_destroy
-    let bindlessAddRwBuffer = { |heap, buffer|
-        ensureHandle(
-            raw.bindless_add_rw_buffer(heap, buffer),
-            "tgpu_bindless_add_rw_buffer"
-        )
-    }
-    let bindlessAddStorageImage = { |heap, view, layout|
-        ensureHandle(
-            raw.bindless_add_storage_image(heap, view, layout),
-            "tgpu_bindless_add_storage_image"
-        )
-    }
-    let bindlessAddSampledImage = { |heap, view, layout|
-        ensureHandle(
-            raw.bindless_add_sampled_image(heap, view, layout),
-            "tgpu_bindless_add_sampled_image"
-        )
-    }
-    let bindlessAddSampler = { |heap, sampler_value|
-        ensureHandle(
-            raw.bindless_add_sampler(heap, sampler_value),
-            "tgpu_bindless_add_sampler"
-        )
-    }
-    let bindlessUpdateStorageImage = { |heap, handle, view, layout|
-        ensureStatus(
-            raw.bindless_update_storage_image(heap, handle, view, layout),
-            "tgpu_bindless_update_storage_image"
-        )
-    }
-    let bindlessUpdateSampledImage = { |heap, handle, view, layout|
-        ensureStatus(
-            raw.bindless_update_sampled_image(heap, handle, view, layout),
-            "tgpu_bindless_update_sampled_image"
-        )
-    }
-    let bindlessUpdateSampler = { |heap, handle, sampler_value|
-        ensureStatus(
-            raw.bindless_update_sampler(heap, handle, sampler_value),
-            "tgpu_bindless_update_sampler"
-        )
-    }
-    let shaderCreate = { |device, label, words, count|
-        let value = raw.shader_create(device, label, words, count)
-        ensureLast("tgpu_device_create_shader")
-        value
-    }
-    let shaderCreateSlang = { |device, label, source, len|
-        let value = raw.shader_create_slang(device, label, source, len)
-        ensureLast("tgpu_device_create_shader_slang")
-        value
-    }
-    let shaderDestroy = raw.shader_destroy
-    let computePipelineCreate = { |device, desc|
-        let value = raw.compute_pipeline_create(device, desc)
-        ensureLast("tgpu_device_create_compute_pipeline")
-        value
-    }
-    let computePipelineDestroy = raw.compute_pipeline_destroy
-    let renderPipelineCreate = { |device, desc|
-        let value = raw.render_pipeline_create(device, desc)
-        ensureLast("tgpu_device_create_render_pipeline")
-        value
-    }
-    let renderPipelineDestroy = raw.render_pipeline_destroy
-    let recorderBegin = { |queue|
-        let value = raw.recorder_begin(queue)
-        ensureLast("tgpu_queue_begin_commands")
-        value
-    }
-    let recorderTransitionImage = { |recorder, image, layout|
-        ensureStatus(
-            raw.recorder_transition_image(recorder, image, layout),
-            "tgpu_recorder_transition_image"
-        )
-    }
-    let recorderTransitionFrame = { |recorder, swapchain, frame, layout|
-        ensureStatus(
-            raw.recorder_transition_frame(recorder, swapchain, frame, layout),
-            "tgpu_recorder_transition_frame"
-        )
-    }
-    let recorderBindCompute = { |recorder, pipeline, heap, push, len|
-        ensureStatus(
-            raw.recorder_bind_compute(recorder, pipeline, heap, push, len),
-            "tgpu_recorder_bind_compute"
-        )
-    }
-    let recorderDispatch = { |recorder, x, y, z|
-        ensureStatus(
-            raw.recorder_dispatch(recorder, x, y, z),
-            "tgpu_recorder_dispatch"
-        )
-    }
-    let recorderBindRender = { |recorder, pipeline, heap, push, len|
-        ensureStatus(
-            raw.recorder_bind_render(recorder, pipeline, heap, push, len),
-            "tgpu_recorder_bind_render"
-        )
-    }
-    let recorderBeginRender = { |recorder, desc|
-        ensureStatus(
-            raw.recorder_begin_render(recorder, desc),
-            "tgpu_recorder_begin_render"
-        )
-    }
-    let recorderDraw = { |recorder, first_vertex, vertex_count, first_instance, instance_count|
-        ensureStatus(
-            raw.recorder_draw(
-                recorder,
-                first_vertex,
-                vertex_count,
-                first_instance,
-                instance_count
-            ),
-            "tgpu_recorder_draw"
-        )
-    }
-    let recorderDrawIndexed = { |recorder, first_index, index_count, vertex_offset, first_instance, instance_count|
-        ensureStatus(
-            raw.recorder_draw_indexed(
-                recorder,
-                first_index,
-                index_count,
-                vertex_offset,
-                first_instance,
-                instance_count
-            ),
-            "tgpu_recorder_draw_indexed"
-        )
-    }
-    let recorderBindVertexBuffer = { |recorder, slot, buffer, offset|
-        ensureStatus(
-            raw.recorder_bind_vertex(recorder, slot, buffer, offset),
-            "tgpu_recorder_bind_vertex_buffer"
-        )
-    }
-    let recorderUpdateBuffer = { |recorder, buffer, offset, data, len|
-        ensureStatus(
-            raw.recorder_update_buffer(recorder, buffer, offset, data, len),
-            "tgpu_recorder_update_buffer"
-        )
-    }
-    let recorderBufferTransition = { |recorder, buffer, from, to|
-        ensureStatus(
-            raw.recorder_buffer_transition(recorder, buffer, from, to),
-            "tgpu_recorder_buffer_transition"
-        )
-    }
-    let recorderCopyBufferToImage = { |recorder, buffer, image, layout, region|
-        ensureStatus(
-            raw.recorder_copy_buffer_to_image(recorder, buffer, image, layout, region),
-            "tgpu_recorder_copy_buffer_to_image"
-        )
-    }
-    let recorderCopyImageToBuffer = { |recorder, image, layout, buffer, region|
-        ensureStatus(
-            raw.recorder_copy_image_to_buffer(recorder, image, layout, buffer, region),
-            "tgpu_recorder_copy_image_to_buffer"
-        )
-    }
-    let inputIsIme = { ||
-        raw.input_is_ime() != 0
-    }
-    let bufferWrite = { |buffer, offset, data, len|
-        ensureStatus(raw.buffer_write(buffer, offset, data, len), "tgpu_buffer_write")
-    }
-    let bufferRead = { |buffer, offset, data, len|
-        ensureStatus(raw.buffer_read(buffer, offset, data, len), "tgpu_buffer_read")
-    }
-    let textureCreate = { |queue, device, desc, data, len|
-        let value = raw.texture_create(queue, device, desc, data, len)
-        ensureLast("tgpu_queue_create_texture_2d")
-        value
-    }
-    let bindlessAddReadBuffer = { |heap, buffer|
-        raw.bindless_add_read(heap, buffer)
-    }
-    let bindlessAddUniformBuffer = { |heap, buffer, range|
-        raw.bindless_add_uniform(heap, buffer, range)
-    }
-    let swapchainSetPresentMode = { |swapchain, mode|
-        raw.swapchain_set_present(swapchain, mode)
-    }
-    let queueSubmit = { |queue, commands, count, out_value|
-        ensureStatus(
-            raw.queue_submit(queue, commands, count, out_value),
-            "tgpu_queue_submit"
-        )
-    }
-    let queueWait = { |queue, value|
-        ensureStatus(raw.queue_wait(queue, value), "tgpu_queue_wait")
-    }
-    let recorderScissor = { |recorder, x, y, width, height|
-        ensureStatus(
-            raw.recorder_scissor(recorder, x, y, width, height),
-            "tgpu_recorder_scissor"
-        )
-    }
-    let recorderEndRender = { |recorder|
-        ensureStatus(raw.recorder_end_render(recorder), "tgpu_recorder_end_render")
-    }
-    let recorderFinish = { |recorder|
-        let value = raw.recorder_finish(recorder)
-        ensureLast("tgpu_recorder_finish")
-        value
-    }
-    let commandBufferDestroy = raw.command_buffer_destroy
-    let GPU = {
-        instance: null
-        device: null
-        queue: null
-        present: null
-        frame: null
-        lastExtent: null
-        resources: []
+let instanceCreate = |desc| {
+    let value = raw.instance_create(desc)
+    ensureLast("tgpu_instance_create")
+    value
+}
+let deviceCreate = |instance, desc, queues, capacity| {
+    let value = raw.device_create(instance, desc, queues, capacity)
+    ensureLast("tgpu_device_create")
+    value
+}
+let swapchainCreate = |device, desc| {
+    let value = raw.swapchain_create(device, desc)
+    ensureLast("tgpu_device_create_swapchain")
+    value
+}
+let swapchainExtent = |swapchain, out| {
+    ensureStatus(raw.swapchain_extent(swapchain, out), "tgpu_swapchain_extent")
+}
+let swapchainBeginFrame = |queue, swapchain, out| {
+    ensureStatus(raw.swapchain_begin_frame(queue, swapchain, out), "tgpu_swapchain_begin_frame")
+}
+let swapchainEndFrame = |queue, swapchain, frame, records, count| {
+    ensureStatus(raw.swapchain_end_frame(queue, swapchain, frame, records, count), "tgpu_swapchain_end_frame")
+}
+let swapchainRecreate = |swapchain| {
+    ensureStatus(raw.swapchain_recreate(swapchain), "tgpu_swapchain_recreate")
+}
+let bufferCreate = |device, desc, data, len| {
+    let value = raw.buffer_create(device, desc, data, len)
+    ensureLast("tgpu_device_create_buffer")
+    value
+}
+let viewImageCreate = |device, desc| {
+    let value = raw.view_image_create(device, desc)
+    ensureLast("tgpu_device_create_view_image")
+    value
+}
+let bindlessCreate = |device, desc| {
+    let value = raw.bindless_create(device, desc)
+    ensureLast("tgpu_device_create_bindless")
+    value
+}
+let bindlessAddRwBuffer = |heap, buffer| {
+    ensureHandle(raw.bindless_add_rw_buffer(heap, buffer), "tgpu_bindless_add_rw_buffer")
+}
+let bindlessAddStorageImage = |heap, view, layout| {
+    ensureHandle(raw.bindless_add_storage_image(heap, view, layout), "tgpu_bindless_add_storage_image")
+}
+let bindlessAddSampledImage = |heap, view, layout| {
+    ensureHandle(raw.bindless_add_sampled_image(heap, view, layout), "tgpu_bindless_add_sampled_image")
+}
+let bindlessAddSampler = |heap, samplerValue| {
+    ensureHandle(raw.bindless_add_sampler(heap, samplerValue), "tgpu_bindless_add_sampler")
+}
+let bindlessUpdateStorageImage = |heap, handle, view, layout| {
+    ensureStatus(raw.bindless_update_storage_image(heap, handle, view, layout), "tgpu_bindless_update_storage_image")
+}
+let bindlessUpdateSampledImage = |heap, handle, view, layout| {
+    ensureStatus(raw.bindless_update_sampled_image(heap, handle, view, layout), "tgpu_bindless_update_sampled_image")
+}
+let bindlessUpdateSampler = |heap, handle, samplerValue| {
+    ensureStatus(raw.bindless_update_sampler(heap, handle, samplerValue), "tgpu_bindless_update_sampler")
+}
+let shaderCreate = |device, label, words, count| {
+    let value = raw.shader_create(device, label, words, count)
+    ensureLast("tgpu_device_create_shader")
+    value
+}
+let shaderCreateSlang = |device, label, source, len| {
+    let value = raw.shader_create_slang(device, label, source, len)
+    ensureLast("tgpu_device_create_shader_slang")
+    value
+}
+let computePipelineCreate = |device, desc| {
+    let value = raw.compute_pipeline_create(device, desc)
+    ensureLast("tgpu_device_create_compute_pipeline")
+    value
+}
+let renderPipelineCreate = |device, desc| {
+    let value = raw.render_pipeline_create(device, desc)
+    ensureLast("tgpu_device_create_render_pipeline")
+    value
+}
+let recorderBegin = |queue| {
+    let value = raw.recorder_begin(queue)
+    ensureLast("tgpu_queue_begin_commands")
+    value
+}
+let recorderTransitionImage = |recorder, image, layout| {
+    ensureStatus(raw.recorder_transition_image(recorder, image, layout), "tgpu_recorder_transition_image")
+}
+let recorderTransitionFrame = |recorder, swapchain, frame, layout| {
+    ensureStatus(raw.recorder_transition_frame(recorder, swapchain, frame, layout), "tgpu_recorder_transition_frame")
+}
+let recorderBindCompute = |recorder, pipeline, heap, push, len| {
+    ensureStatus(raw.recorder_bind_compute(recorder, pipeline, heap, push, len), "tgpu_recorder_bind_compute")
+}
+let recorderDispatch = |recorder, x, y, z| {
+    ensureStatus(raw.recorder_dispatch(recorder, x, y, z), "tgpu_recorder_dispatch")
+}
+let recorderBindRender = |recorder, pipeline, heap, push, len| {
+    ensureStatus(raw.recorder_bind_render(recorder, pipeline, heap, push, len), "tgpu_recorder_bind_render")
+}
+let recorderBeginRender = |recorder, desc| {
+    ensureStatus(raw.recorder_begin_render(recorder, desc), "tgpu_recorder_begin_render")
+}
+let recorderDraw = |recorder, firstVertex, vertexCount, firstInstance, instanceCount| {
+    ensureStatus(
+        raw.recorder_draw(recorder, firstVertex, vertexCount, firstInstance, instanceCount),
+        "tgpu_recorder_draw"
+    )
+}
+let recorderDrawIndexed = |recorder, firstIndex, indexCount, vertexOffset, firstInstance, instanceCount| {
+    ensureStatus(
+        raw.recorder_draw_indexed(recorder, firstIndex, indexCount, vertexOffset, firstInstance, instanceCount),
+        "tgpu_recorder_draw_indexed"
+    )
+}
+let recorderBindVertexBuffer = |recorder, slot, buffer, offset| {
+    ensureStatus(raw.recorder_bind_vertex(recorder, slot, buffer, offset), "tgpu_recorder_bind_vertex_buffer")
+}
+let recorderUpdateBuffer = |recorder, buffer, offset, data, len| {
+    ensureStatus(raw.recorder_update_buffer(recorder, buffer, offset, data, len), "tgpu_recorder_update_buffer")
+}
+let recorderBufferTransition = |recorder, buffer, from, to| {
+    ensureStatus(raw.recorder_buffer_transition(recorder, buffer, from, to), "tgpu_recorder_buffer_transition")
+}
+let recorderCopyBufferToImage = |recorder, buffer, image, layout, region| {
+    ensureStatus(raw.recorder_copy_buffer_to_image(recorder, buffer, image, layout, region), "tgpu_recorder_copy_buffer_to_image")
+}
+let recorderCopyImageToBuffer = |recorder, image, layout, buffer, region| {
+    ensureStatus(raw.recorder_copy_image_to_buffer(recorder, image, layout, buffer, region), "tgpu_recorder_copy_image_to_buffer")
+}
+let inputIsIme = || { raw.input_is_ime() != 0 }
+let bufferWrite = |buffer, offset, data, len| {
+    ensureStatus(raw.buffer_write(buffer, offset, data, len), "tgpu_buffer_write")
+}
+let bufferRead = |buffer, offset, data, len| {
+    ensureStatus(raw.buffer_read(buffer, offset, data, len), "tgpu_buffer_read")
+}
+let textureCreate = |queue, device, desc, data, len| {
+    let value = raw.texture_create(queue, device, desc, data, len)
+    ensureLast("tgpu_queue_create_texture_2d")
+    value
+}
+let queueSubmit = |queue, commands, count, outValue| {
+    ensureStatus(raw.queue_submit(queue, commands, count, outValue), "tgpu_queue_submit")
+}
+let queueWait = |queue, value| {
+    ensureStatus(raw.queue_wait(queue, value), "tgpu_queue_wait")
+}
+let recorderScissor = |recorder, x, y, width, height| {
+    ensureStatus(raw.recorder_scissor(recorder, x, y, width, height), "tgpu_recorder_scissor")
+}
+let recorderEndRender = |recorder| {
+    ensureStatus(raw.recorder_end_render(recorder), "tgpu_recorder_end_render")
+}
+let recorderFinish = |recorder| {
+    let value = raw.recorder_finish(recorder)
+    ensureLast("tgpu_recorder_finish")
+    value
+}
 
-        new: {
-            let gpu = self.clone({ resources: [] })
-            try {
-                with(ffi.array(Ptr, 1).new(), |queues| {
-                    let instance = raw.instance_create(null)
-                    ensureLast("tgpu_instance_create")
-                    gpu.instance = instance
-                    gpu.resources.push({ dispose: { raw.instance_destroy(instance) } })
-                    let device = raw.device_create(instance, null, queues, 1)
-                    ensureLast("tgpu_device_create")
-                    gpu.device = device
-                    gpu.resources.push({ dispose: { raw.device_destroy(device) } })
-                    let queue = queues.get(0)
-                    gpu.queue = queue
-                    gpu.resources.push({ dispose: { raw.queue_destroy(queue) } })
-                })
-            } catch { e => {
-                gpu.dispose()
-                signal e
-            } }
-            gpu
-        }
-        track: |dispose| {
-            self.resources.push(dispose)
-            dispose
-        }
-        swapchain: |options| {
-            with(swapchainDesc(options), |desc| {
-                let value = raw.swapchain_create(self.device, desc)
-                ensureLast("tgpu_device_create_swapchain")
-                self.resources.push({ dispose: { raw.swapchain_destroy(value) } })
-                self.lastExtent = self.swapchainExtent(value)
-                value
+let ZeroExtent = Object.freeze({ traits*: Oddball, width: 0, height: 0 })
+
+let GPUTraits = {
+    new: {
+        let gpu = self.clone({ resources: [] })
+        try {
+            with(ffi.array(Ptr, 1).new(), |queues| {
+                let instance = instanceCreate(null)
+                gpu.instance = instance
+                gpu.resources.push({ dispose: { raw.instance_destroy(instance) } })
+                let device = deviceCreate(instance, null, queues, 1)
+                gpu.device = device
+                gpu.resources.push({ dispose: { raw.device_destroy(device) } })
+                let queue = queues.get(0)
+                gpu.queue = queue
+                gpu.resources.push({ dispose: { raw.queue_destroy(queue) } })
             })
-        }
-        buffer: |options, data, len| {
-            let data = option(data, options.data)
-            let length = option(len, options.dataLength)
-            if length == null {
-                length = 0
-            }
-            if data != null and length == 0 {
-                length = data.size()
-            }
-            with(bufferDesc(options), |desc| {
-                let value = raw.buffer_create(self.device, desc, data, length)
-                ensureLast("tgpu_device_create_buffer")
-                self.resources.push({ dispose: { raw.buffer_destroy(value) } })
-                value
-            })
-        }
-        bindless: |options| {
-            with(bindlessDesc(options), |desc| {
-                let value = raw.bindless_create(self.device, desc)
-                ensureLast("tgpu_device_create_bindless")
-                self.resources.push({ dispose: { raw.bindless_destroy(value) } })
-                value
-            })
-        }
-        viewImage: |options| {
-            let create = { |image, sampler|
-                with(viewImageDesc({ image, sampler }), |desc| {
-                    let value = raw.view_image_create(self.device, desc)
-                    ensureLast("tgpu_device_create_view_image")
-                    value
-                })
-            }
-            with(imageDesc(options.image), |image| {
-                if options.sampler == null {
-                    create(image, null)
-                } else {
-                    with(samplerDesc(options.sampler), |sampler| {
-                        create(image, sampler)
-                    })
-                }
-            })
-        }
-        shaderSlang: |path| {
-            let value = loadSlang(self.device, path)
-            self.resources.push({ dispose: { raw.shader_destroy(value) } })
+            gpu.frame = gpu.own(Frame.new())
+            gpu.extentBuf = gpu.own(Extent2D.new())
+            gpu.submitBuf = gpu.own(ffi.array(Ptr, 1).new())
+            gpu.colorAttachment = gpu.own(ColorAttachment.new())
+        } catch { e => {
+            gpu.dispose()
+            signal e
+        } }
+        gpu
+    }
+
+    track: |dispose| {
+        self.resources.push(dispose)
+        dispose
+    }
+
+    own: |value| {
+        self.resources.push({ dispose: { value.free() } })
+        value
+    }
+
+    array: |ty, count| { self.own(ffi.array(ty, count).new()) }
+    pushConstants: |ty| { self.own(ty.new()) }
+
+    swapchain: |options| {
+        with(swapchainDesc(options), |desc| {
+            let value = swapchainCreate(self.device, desc)
+            self.resources.push({ dispose: { raw.swapchain_destroy(value) } })
+            self.lastExtent = self.swapchainExtent(value)
             value
-        }
-        computePipeline: |options| {
-            let value = createComputePipeline(self.device, options)
-            self.resources.push({ dispose: { raw.compute_pipeline_destroy(value) } })
+        })
+    }
+
+    buffer: |options, data, len| {
+        let opts = DefaultBufferOptions.clone(options)
+        let data = if data != null { data } else { opts.data }
+        let length = if len != null { len } else { opts.dataLength }
+        if data != null and length == 0 { length = data.size() }
+        with(bufferDesc(opts), |desc| {
+            let value = bufferCreate(self.device, desc, data, length)
+            self.resources.push({ dispose: { raw.buffer_destroy(value) } })
             value
-        }
-        renderPipeline: |options| {
-            let value = createRenderPipeline(self.device, options)
-            self.resources.push({ dispose: { raw.render_pipeline_destroy(value) } })
+        })
+    }
+
+    bindless: |options| {
+        with(bindlessDesc(options), |desc| {
+            let value = bindlessCreate(self.device, desc)
+            self.resources.push({ dispose: { raw.bindless_destroy(value) } })
             value
-        }
-        deviceWaitIdle: {
-            if self.device != null {
-                raw.device_wait_idle(self.device)
-            }
-        }
-        presentImage: |options| {
-            self.deviceWaitIdle()
-            if self.present != null {
-                raw.view_image_destroy(self.present)
-                self.present = null
-            }
-            let value = self.viewImage(options)
-            self.present = value
-            value
-        }
-        own: |value| {
-            self.resources.push({ dispose: { value.free() } })
-            value
-        }
-        array: |ty, count| { self.own(ffi.array(ty, count).new()) }
-        pushConstants: |ty| {
-            let value = ty.new()
-            self.resources.push({ dispose: { value.free() } })
-            value
-        }
-        acquireFrame: |swapchain| {
-            if self.frame == null {
-                self.frame = self.own(Frame.new())
-            }
-            self.swapchainBeginFrame({
-                queue: self.queue
-                swapchain,
-                frame: self.frame
-            })
-            let extent = self.swapchainExtent(swapchain)
-            let resized = self.lastExtent != null and (
-                extent.width != self.lastExtent.width or
-                    extent.height != self.lastExtent.height
-            )
-            self.lastExtent = extent
-            { frame: self.frame, extent: extent, resized: resized }
-        }
-        swapchainBeginFrame: |options| {
-            ensureStatus(
-                raw.swapchain_begin_frame(
-                    options.queue,
-                    options.swapchain,
-                    options.frame
-                ),
-                "tgpu_swapchain_begin_frame"
-            )
-        }
-        swapchainRecreate: |options| {
-            ensureStatus(
-                raw.swapchain_recreate(options.swapchain),
-                "tgpu_swapchain_recreate"
-            )
-        }
-        swapchainEndFrame: |options| {
-            with(ffi.array(Ptr, 1).new(), |commands| {
-                commands.set(0, options.command)
-                try {
-                    ensureStatus(
-                        raw.swapchain_end_frame(
-                            options.queue,
-                            options.swapchain,
-                            options.frame,
-                            commands,
-                            1
-                        ),
-                        "tgpu_swapchain_end_frame"
-                    )
-                } finally {
-                    raw.command_buffer_destroy(options.command)
-                }
+        })
+    }
+
+    viewImage: |options| {
+        let create = |image, sampler| {
+            with(viewImageDesc({ image, sampler, }), |desc| {
+                viewImageCreate(self.device, desc)
             })
         }
-        swapchainExtent: |swapchain| {
-            with(Extent2D.new(), |extent| {
-                ensureStatus(
-                    raw.swapchain_extent(swapchain, extent),
-                    "tgpu_swapchain_extent"
-                )
-                { width: extent.width, height: extent.height }
-            })
-        }
-        swapchainSetExtent: |swapchain, extent| {
-            with(Extent2D.new(), |size| {
-                size.width = extent.width
-                size.height = extent.height
-                raw.swapchain_set_extent(swapchain, size)
-            })
-        }
-        bindlessAddReadBuffer: |options| {
-            ensureHandle(
-                raw.bindless_add_read(options.bindless, options.buffer),
-                "tgpu_bindless_add_read_buffer"
-            )
-        }
-        bindlessAddRwBuffer: |options| {
-            ensureHandle(
-                raw.bindless_add_rw_buffer(options.bindless, options.buffer),
-                "tgpu_bindless_add_rw_buffer"
-            )
-        }
-        bindlessAddUniformBuffer: |options| {
-            ensureHandle(
-                raw.bindless_add_uniform(
-                    options.bindless,
-                    options.buffer,
-                    options.range
-                ),
-                "tgpu_bindless_add_uniform_buffer"
-            )
-        }
-        bindlessAddStorageImage: |options| {
-            let view = if options.view != null {
-                options.view
+        with(imageDesc(options.image), |image| {
+            if options.sampler == null {
+                create(image, null)
             } else {
-                raw.view_image_view(options.image)
+                with(samplerDesc(options.sampler), |sampler| { create(image, sampler) })
             }
-            ensureHandle(
-                raw.bindless_add_storage_image(
-                    options.bindless,
-                    view,
-                    options.layout
-                ),
-                "tgpu_bindless_add_storage_image"
-            )
-        }
-        bindlessAddSampledImage: |options| {
-            let view = if options.view != null {
-                options.view
-            } else {
-                raw.view_image_view(options.image)
-            }
-            ensureHandle(
-                raw.bindless_add_sampled_image(
-                    options.bindless,
-                    view,
-                    options.layout
-                ),
-                "tgpu_bindless_add_sampled_image"
-            )
-        }
-        bindlessAddSampler: |options| {
-            let sampler = if options.sampler != null {
-                options.sampler
-            } else {
-                raw.view_image_sampler(options.image)
-            }
-            ensureHandle(
-                raw.bindless_add_sampler(options.bindless, sampler),
-                "tgpu_bindless_add_sampler"
-            )
-        }
-        bindlessUpdateStorageImage: |options| {
-            let view = if options.view != null {
-                options.view
-            } else {
-                raw.view_image_view(options.image)
-            }
-            ensureStatus(
-                raw.bindless_update_storage_image(
-                    options.bindless,
-                    options.handle,
-                    view,
-                    options.layout
-                ),
-                "tgpu_bindless_update_storage_image"
-            )
-        }
-        bindlessUpdateSampledImage: |options| {
-            let view = if options.view != null {
-                options.view
-            } else {
-                raw.view_image_view(options.image)
-            }
-            ensureStatus(
-                raw.bindless_update_sampled_image(
-                    options.bindless,
-                    options.handle,
-                    view,
-                    options.layout
-                ),
-                "tgpu_bindless_update_sampled_image"
-            )
-        }
-        bindlessUpdateSampler: |options| {
-            let sampler = if options.sampler != null {
-                options.sampler
-            } else {
-                raw.view_image_sampler(options.image)
-            }
-            ensureStatus(
-                raw.bindless_update_sampler(options.bindless, options.handle, sampler),
-                "tgpu_bindless_update_sampler"
-            )
-        }
-        recorderBegin: |options| {
-            let value = raw.recorder_begin(options.queue)
-            ensureLast("tgpu_queue_begin_commands")
-            value
-        }
-        recorderBindCompute: |options| {
-            ensureStatus(
-                raw.recorder_bind_compute(
-                    options.recorder,
-                    options.pipeline,
-                    options.bindless,
-                    options.pushConstants,
-                    options.pushConstants.size()
-                ),
-                "tgpu_recorder_bind_compute"
-            )
-        }
-        recorderBindRender: |options| {
-            ensureStatus(
-                raw.recorder_bind_render(
-                    options.recorder,
-                    options.pipeline,
-                    options.bindless,
-                    options.pushConstants,
-                    options.pushConstants.size()
-                ),
-                "tgpu_recorder_bind_render"
-            )
-        }
-        recorderTransitionImage: |options| {
-            ensureStatus(
-                raw.recorder_transition_image(
-                    options.recorder,
-                    raw.view_image_image(options.image),
-                    options.layout
-                ),
-                "tgpu_recorder_transition_image"
-            )
-        }
-        recorderTransitionFrame: |options| {
-            ensureStatus(
-                raw.recorder_transition_frame(
-                    options.recorder,
-                    options.swapchain,
-                    options.frame,
-                    options.layout
-                ),
-                "tgpu_recorder_transition_frame"
-            )
-        }
-        recorderDispatch: |options| {
-            ensureStatus(
-                raw.recorder_dispatch(
-                    options.recorder,
-                    options.x,
-                    options.y,
-                    options.z
-                ),
-                "tgpu_recorder_dispatch"
-            )
-        }
-        render: |options, block| {
-            if options.pipeline != null {
-                self.recorderBindRender({
-                    recorder: options.recorder
-                    pipeline: options.pipeline
-                    bindless: options.bindless
-                    pushConstants: options.pushConstants
-                })
-            }
-            self.recorderBeginRender({
-                recorder: options.recorder
-                desc: options.desc
-            })
-            try {
-                let result = block(options.recorder)
-                self.recorderEndRender({ recorder: options.recorder })
-                result
-            } catch { e => {
-                try self.recorderEndRender({ recorder: options.recorder }) catch { _ => {} }
-                signal e
-            } }
-        }
-        recorderBeginRender: |options| {
-            ensureStatus(
-                raw.recorder_begin_render(options.recorder, options.desc),
-                "tgpu_recorder_begin_render"
-            )
-        }
-        recorderScissor: |options| {
-            ensureStatus(
-                raw.recorder_scissor(
-                    options.recorder,
-                    options.x,
-                    options.y,
-                    options.width,
-                    options.height
-                ),
-                "tgpu_recorder_scissor"
-            )
-        }
-        recorderEndRender: |options| {
-            ensureStatus(
-                raw.recorder_end_render(options.recorder),
-                "tgpu_recorder_end_render"
-            )
-        }
-        recorderDraw: |options| {
-            ensureStatus(
-                raw.recorder_draw(
-                    options.recorder,
-                    options.firstVertex,
-                    options.vertexCount,
-                    options.firstInstance,
-                    options.instanceCount
-                ),
-                "tgpu_recorder_draw"
-            )
-        }
-        recorderFinish: |options| {
-            let value = raw.recorder_finish(options.recorder)
-            ensureLast("tgpu_recorder_finish")
-            value
-        }
-        swapchainView: |options| {
-            raw.swapchain_view(options.swapchain, options.frame)
-        }
-        writeColorAttachment: |options| {
-            with(ColorAttachment.new(), |attachment| {
-                attachment.view = options.view
-                attachment.layout = options.layout
-                attachment.load = options.load
-                attachment.store = options.store
-                let clear = option(options.clearColor, [0.0, 0.0, 0.0, 0.0])
-                attachment.clear_color.set(0, clear[0])
-                attachment.clear_color.set(1, clear[1])
-                attachment.clear_color.set(2, clear[2])
-                attachment.clear_color.set(3, clear[3])
-                options.attachments.set(options.index, attachment)
-            })
-        }
-        dispose: {
-            self.deviceWaitIdle()
-            if self.present != null {
-                raw.view_image_destroy(self.present)
-                self.present = null
-            }
-            let i = self.resources.length - 1
-            while i >= 0 {
-                self.resources[i].dispose()
-                i = i - 1
-            }
-            self.resources = []
+        })
+    }
+
+    shaderSlang: |path| {
+        let value = loadSlang(self.device, path)
+        self.resources.push({ dispose: { raw.shader_destroy(value) } })
+        value
+    }
+
+    computePipeline: |options| {
+        let value = createComputePipeline(self.device, options)
+        self.resources.push({ dispose: { raw.compute_pipeline_destroy(value) } })
+        value
+    }
+
+    renderPipeline: |options| {
+        let value = createRenderPipeline(self.device, options)
+        self.resources.push({ dispose: { raw.render_pipeline_destroy(value) } })
+        value
+    }
+
+    deviceWaitIdle: {
+        if self.device != NullHandle {
+            raw.device_wait_idle(self.device)
         }
     }
+
+    presentImage: |options| {
+        self.deviceWaitIdle()
+        if self.present != NullHandle {
+            raw.view_image_destroy(self.present)
+            self.present = NullHandle
+        }
+        let value = self.viewImage(options)
+        self.present = value
+        value
+    }
+
+    acquireFrame: |swapchain| {
+        swapchainBeginFrame(self.queue, swapchain, self.frame)
+        let extent = self.swapchainExtent(swapchain)
+        let resized = self.lastExtent != ZeroExtent and (
+            extent.width != self.lastExtent.width or extent.height != self.lastExtent.height
+        )
+        self.lastExtent = extent
+        { frame: self.frame, extent, resized, }
+    }
+
+    swapchainBeginFrame: |options| {
+        swapchainBeginFrame(options.queue, options.swapchain, options.frame)
+    }
+
+    swapchainRecreate: |options| {
+        swapchainRecreate(options.swapchain)
+    }
+
+    swapchainEndFrame: |options| {
+        self.submitBuf.set(0, options.command)
+        try {
+            swapchainEndFrame(options.queue, options.swapchain, options.frame, self.submitBuf, 1)
+        } finally {
+            raw.command_buffer_destroy(options.command)
+        }
+    }
+
+    swapchainExtent: |swapchain| {
+        swapchainExtent(swapchain, self.extentBuf)
+        { width: self.extentBuf.width, height: self.extentBuf.height }
+    }
+
+    swapchainSetExtent: |swapchain, extent| {
+        self.extentBuf.width = extent.width
+        self.extentBuf.height = extent.height
+        raw.swapchain_set_extent(swapchain, self.extentBuf)
+    }
+
+    bindlessAddReadBuffer: |options| {
+        ensureHandle(raw.bindless_add_read(options.bindless, options.buffer), "tgpu_bindless_add_read_buffer")
+    }
+
+    bindlessAddRwBuffer: |options| {
+        bindlessAddRwBuffer(options.bindless, options.buffer)
+    }
+
+    bindlessAddUniformBuffer: |options| {
+        ensureHandle(
+            raw.bindless_add_uniform(options.bindless, options.buffer, options.range),
+            "tgpu_bindless_add_uniform_buffer"
+        )
+    }
+
+    bindlessAddStorageImage: |options| {
+        let view = if options.view != null { options.view } else { raw.view_image_view(options.image) }
+        bindlessAddStorageImage(options.bindless, view, options.layout)
+    }
+
+    bindlessAddSampledImage: |options| {
+        let view = if options.view != null { options.view } else { raw.view_image_view(options.image) }
+        bindlessAddSampledImage(options.bindless, view, options.layout)
+    }
+
+    bindlessAddSampler: |options| {
+        let sampler = if options.sampler != null { options.sampler } else { raw.view_image_sampler(options.image) }
+        bindlessAddSampler(options.bindless, sampler)
+    }
+
+    bindlessUpdateStorageImage: |options| {
+        let view = if options.view != null { options.view } else { raw.view_image_view(options.image) }
+        bindlessUpdateStorageImage(options.bindless, options.handle, view, options.layout)
+    }
+
+    bindlessUpdateSampledImage: |options| {
+        let view = if options.view != null { options.view } else { raw.view_image_view(options.image) }
+        bindlessUpdateSampledImage(options.bindless, options.handle, view, options.layout)
+    }
+
+    bindlessUpdateSampler: |options| {
+        let sampler = if options.sampler != null { options.sampler } else { raw.view_image_sampler(options.image) }
+        bindlessUpdateSampler(options.bindless, options.handle, sampler)
+    }
+
+    recorderBegin: |options| { recorderBegin(options.queue) }
+
+    recorderBindCompute: |options| {
+        recorderBindCompute(
+            options.recorder, options.pipeline, options.bindless,
+            options.pushConstants, options.pushConstants.size()
+        )
+    }
+
+    recorderBindRender: |options| {
+        recorderBindRender(
+            options.recorder, options.pipeline, options.bindless,
+            options.pushConstants, options.pushConstants.size()
+        )
+    }
+
+    recorderTransitionImage: |options| {
+        recorderTransitionImage(options.recorder, raw.view_image_image(options.image), options.layout)
+    }
+
+    recorderTransitionFrame: |options| {
+        recorderTransitionFrame(options.recorder, options.swapchain, options.frame, options.layout)
+    }
+
+    recorderDispatch: |options| {
+        recorderDispatch(options.recorder, options.x, options.y, options.z)
+    }
+
+    render: |options, block| {
+        if options.pipeline != null {
+            self.recorderBindRender(options)
+        }
+        recorderBeginRender(options.recorder, options.desc)
+        try {
+            let result = block(options.recorder)
+            recorderEndRender(options.recorder)
+            result
+        } catch { e => {
+            try recorderEndRender(options.recorder) catch { _ => {} }
+            signal e
+        } }
+    }
+
+    recorderBeginRender: |options| { recorderBeginRender(options.recorder, options.desc) }
+
+    recorderScissor: |options| {
+        recorderScissor(options.recorder, options.x, options.y, options.width, options.height)
+    }
+
+    recorderEndRender: |options| { recorderEndRender(options.recorder) }
+
+    recorderDraw: |options| {
+        recorderDraw(
+            options.recorder, options.firstVertex, options.vertexCount,
+            options.firstInstance, options.instanceCount
+        )
+    }
+
+    recorderFinish: |options| { recorderFinish(options.recorder) }
+
+    swapchainView: |options| { raw.swapchain_view(options.swapchain, options.frame) }
+
+    writeColorAttachment: |options| {
+        let att = self.colorAttachment
+        att.view = options.view
+        att.layout = options.layout
+        att.load = options.load
+        att.store = options.store
+        let clear = if options.clearColor != null { options.clearColor } else { ZERO_CLEAR }
+        att.clear_color.set(0, clear[0])
+        att.clear_color.set(1, clear[1])
+        att.clear_color.set(2, clear[2])
+        att.clear_color.set(3, clear[3])
+        options.attachments.set(options.index, att)
+    }
+
+    dispose: {
+        self.deviceWaitIdle()
+        if self.present != NullHandle {
+            raw.view_image_destroy(self.present)
+            self.present = NullHandle
+        }
+        let i = self.resources.length - 1
+        while i >= 0 {
+            self.resources[i].dispose()
+            i = i - 1
+        }
+        self.resources = []
+    }
+}
+
+let GPU = {
+    traits*: GPUTraits
+    instance: NullHandle
+    device: NullHandle
+    queue: NullHandle
+    present: NullHandle
+    frame: NullBuffer
+    extentBuf: NullBuffer
+    submitBuf: NullBuffer
+    colorAttachment: NullBuffer
+    lastExtent: ZeroExtent
+    resources: Object.freeze([])
+}
 
 // Native OpenType + MSDF font with a lazily-growing RGBA8 atlas.
-let NativeFont = {
-    handle: null
-    atlas: null
-    size: 0.0
-    pxRange: 0.0
-    lineHeight: 0.0
-    ascender: 0.0
-    descender: 0.0
-    fallbackAdvance: 0.0
-    atlasWidth: 0
-    atlasHeight: 0
-    atlasPageCount: 0
-    generation: 0
-    version: 0
-    chars: null
-    advances: null
-    pageWidths: null
-    pageHeights: null
-    atlasHandles: null
-    handleData: null
-    handleCapacity: 0
-    handleCount: 0
-
+let NativeFontTraits = {
     load: |path, faceIndex, size, pxRange, initialSize, maxSize| {
-        let handle = with(ffi.cstring(path), |value| {
-            raw.font_create(value, faceIndex)
-        })
+        let handle = raw.font_create(path, faceIndex)
         if handle == null {
             ensureLast("tgpu_font_create")
         }
-        let metrics = FontMetrics.new()
-        ensureStatus(raw.font_metrics(handle, metrics), "tgpu_font_metrics")
+        let metrics = with(FontMetrics.new(), |m| {
+            ensureStatus(raw.font_metrics(handle, m), "tgpu_font_metrics")
+            { lineHeight: m.line_height * size, ascender: m.ascender * size, descender: m.descender * size }
+        })
         let atlas = raw.atlas_create(initialSize, maxSize)
         if atlas == null {
+            raw.font_destroy(handle)
             ensureLast("tgpu_atlas_create")
         }
         let atlasWidth = raw.atlas_width(atlas, 0)
         let atlasHeight = raw.atlas_height(atlas, 0)
         self.clone({
             handle,
+            atlas,
             size,
             pxRange,
-            lineHeight: metrics.line_height * size,
-            ascender: metrics.ascender * size,
-            descender: metrics.descender * size,
-            fallbackAdvance: size * 0.5,
-            atlas,
+            lineHeight: metrics.lineHeight
+            ascender: metrics.ascender
+            descender: metrics.descender
+            fallbackAdvance: size * 0.5
             atlasWidth,
             atlasHeight,
-            atlasPageCount: raw.atlas_page_count(atlas),
-            generation: raw.atlas_generation(atlas, 0),
-            chars: HashMap.new(),
-            advances: HashMap.new(),
-            pageWidths: [atlasWidth],
-            pageHeights: [atlasHeight],
-            atlasHandles: [],
-            handleData: ffi.array(ffi.u32, 8).new(),
-            handleCapacity: 8,
+            atlasPageCount: raw.atlas_page_count(atlas)
+            generation: raw.atlas_generation(atlas, 0)
+            chars: HashMap.new()
+            advances: HashMap.new()
+            pageWidths: [atlasWidth]
+            pageHeights: [atlasHeight]
+            atlasHandles: []
+            handleData: ffi.array(ffi.u32, 8).new()
+            handleCapacity: 8
+            glyphBuf: AtlasGlyph.new()
+            disposed: false
         })
     }
 
     advanceChar: |ch| {
-        let cached = self.advances.lookup(ch)
-        if cached != null {
-            cached
-        } else {
-            let advance = with(ffi.cstring(ch), |value| {
-                raw.font_advance_utf8(self.handle, value, self.size)
-            })
+        self.advances.getOrElse(ch, {
+            let advance = raw.font_advance_utf8(self.handle, ch, self.size)
             self.advances.set(ch, advance)
             advance
-        }
+        })
     }
 
     ensureGlyph: |ch| {
-        let cached = self.chars.lookup(ch)
-        if cached != null {
-            cached
-        } else {
+        self.chars.getOrElse(ch, {
             let result = try {
-                let glyph = AtlasGlyph.new()
-                with(ffi.cstring(ch), |value| {
-                    ensureStatus(
-                        raw.atlas_glyph(self.atlas, self.handle, value, self.size, self.pxRange, glyph),
-                        "tgpu_atlas_glyph"
-                    )
-                })
+                let glyph = self.glyphBuf
+                ensureStatus(
+                    raw.atlas_glyph(self.atlas, self.handle, ch, self.size, self.pxRange, glyph),
+                    "tgpu_atlas_glyph"
+                )
                 let page = glyph.page
                 let entry = {
                     advance: glyph.advance
@@ -1515,23 +1238,18 @@ let NativeFont = {
                 self.generation = raw.atlas_generation(self.atlas, page)
                 self.version = self.version + 1
                 entry
-            } catch { _ => false }
+            } catch { _ => null }
             self.chars.set(ch, result)
             result
-        }
+        })
     }
 
     glyphForChar: |ch| {
-        let glyph = self.ensureGlyph(ch)
-        if glyph == false { null } else { glyph }
+        self.ensureGlyph(ch)
     }
 
     atlasHandleOf: |page| {
-        if page < self.atlasHandles.length {
-            self.atlasHandles[page]
-        } else {
-            page
-        }
+        if page < self.atlasHandles.length { self.atlasHandles[page] } else { page }
     }
 
     setAtlasHandle: |page, handle| {
@@ -1541,9 +1259,7 @@ let NativeFont = {
         self.atlasHandles[page] = handle
         if page >= self.handleCapacity {
             let next = if self.handleCapacity > 0 { self.handleCapacity } else { 8 }
-            while page >= next {
-                next = next * 2
-            }
+            while page >= next { next = next * 2 }
             let data = ffi.array(ffi.u32, next).new()
             let i = 0
             while i < self.handleCount {
@@ -1562,105 +1278,98 @@ let NativeFont = {
     }
 
     atlasWidthOf: |page| {
-        if page < self.pageWidths.length {
-            self.pageWidths[page]
-        } else {
-            raw.atlas_width(self.atlas, page)
-        }
+        if page < self.pageWidths.length { self.pageWidths[page] } else { raw.atlas_width(self.atlas, page) }
     }
 
     atlasHeightOf: |page| {
-        if page < self.pageHeights.length {
-            self.pageHeights[page]
-        } else {
-            raw.atlas_height(self.atlas, page)
-        }
+        if page < self.pageHeights.length { self.pageHeights[page] } else { raw.atlas_height(self.atlas, page) }
     }
 
-    atlasGenerationOf: |page| {
-        raw.atlas_generation(self.atlas, page)
-    }
-
-    atlasData: |page| {
-        raw.atlas_data(self.atlas, page)
-    }
+    atlasGenerationOf: |page| { raw.atlas_generation(self.atlas, page) }
+    atlasData: |page| { raw.atlas_data(self.atlas, page) }
 
     layoutText: |glyphs, flags, count, maxWidth, lines, capacity, metrics| {
         raw.text_layout(
-            glyphs.cast(ffi.f32),
-            flags.cast(ffi.u8),
-            count,
-            maxWidth,
-            lines.cast(ffi.u32),
-            capacity,
-            metrics.cast(ffi.f32)
+            glyphs.cast(ffi.f32), flags.cast(ffi.u8), count, maxWidth,
+            lines.cast(ffi.u32), capacity, metrics.cast(ffi.f32)
         )
     }
 
+    layoutRun: |t, maxWidth, layout| {
+        let res = layout.layoutNative(t, maxWidth)
+        t.lines = res.lines
+        t.lineCount = res.lines.length
+        res
+    }
+
     destroy: {
+        if self.disposed {
+            return self
+        }
+        self.disposed = true
         raw.atlas_destroy(self.atlas)
         raw.font_destroy(self.handle)
-        if self.handleData != null {
-            self.handleData.free()
-            self.handleData = null
-        }
+        self.handleData.free()
+        self.handleData = NullBuffer
+        self.glyphBuf.free()
+        self.glyphBuf = NullBuffer
         self
     }
 }
 
-// Expands a laid-out text run into UI instance floats in one native call.
+let NativeFont = {
+    traits*: NativeFontTraits
+    handle: NullHandle
+    atlas: NullHandle
+    size: 0.0
+    pxRange: 0.0
+    lineHeight: 0.0
+    ascender: 0.0
+    descender: 0.0
+    fallbackAdvance: 0.0
+    atlasWidth: 0
+    atlasHeight: 0
+    atlasPageCount: 0
+    generation: 0
+    version: 0
+    chars: HashMap
+    advances: HashMap
+    pageWidths: Object.freeze([])
+    pageHeights: Object.freeze([])
+    atlasHandles: Object.freeze([])
+    handleData: NullBuffer
+    handleCapacity: 0
+    handleCount: 0
+    glyphBuf: NullBuffer
+    disposed: true
+}
+
 let textInstances = |font, glyphs, glyphCount, lines, lineCount, originX, originY, color, wobble, group,
      clipX0, clipY0, clipX1, clipY1, out, start, capacity| {
     raw.text_instances(
         font.atlas,
-        glyphs.cast(ffi.f32),
-        glyphCount,
-        lines.cast(ffi.u32),
-        lineCount,
-        font.handleData.cast(ffi.u32),
-        font.handleCount,
-        originX,
-        originY,
-        font.ascender,
-        font.lineHeight,
-        font.pxRange,
-        color,
-        wobble,
-        group,
-        clipX0,
-        clipY0,
-        clipX1,
-        clipY1,
-        out.cast(ffi.f32),
-        start,
-        capacity
+        glyphs.cast(ffi.f32), glyphCount,
+        lines.cast(ffi.u32), lineCount,
+        font.handleData.cast(ffi.u32), font.handleCount,
+        originX, originY,
+        font.ascender, font.lineHeight, font.pxRange,
+        color, wobble, group,
+        clipX0, clipY0, clipX1, clipY1,
+        out.cast(ffi.f32), start, capacity
     )
 }
 
-// Expands a range of a laid-out text run into UI instances.
 let textSegmentInstances = |font, glyphs, start, end, originX, originY, color, wobble, group,
      clipX0, clipY0, clipX1, clipY1, out, outStart, capacity| {
     raw.text_segment_instances(
         font.atlas,
-        glyphs.cast(ffi.f32),
-        start,
-        end,
-        font.handleData.cast(ffi.u32),
-        font.handleCount,
-        originX,
-        originY,
-        font.ascender,
-        font.pxRange,
-        color,
-        wobble,
-        group,
-        clipX0,
-        clipY0,
-        clipX1,
-        clipY1,
-        out.cast(ffi.f32),
-        outStart,
-        capacity
+        glyphs.cast(ffi.f32), start, end,
+        font.handleData.cast(ffi.u32), font.handleCount,
+        originX, originY,
+        font.ascender, font.pxRange,
+        color, wobble, group,
+        clipX0, clipY0, clipX1, clipY1,
+        out.cast(ffi.f32), outStart, capacity
     )
 }
 
@@ -1721,48 +1430,49 @@ let textSegmentInstances = |font, glyphs, start, end, originX, originY, color, w
     Extent2D,
     PushConstants,
     NativeFont,
+    NativeFontTraits,
     textInstances,
     textSegmentInstances,
     FontMetrics,
     GlyphMetrics,
     AtlasGlyph,
-    fontCreate: raw.font_create,
-    fontDestroy: raw.font_destroy,
-    fontMetrics: raw.font_metrics,
-    fontAdvanceUtf8: raw.font_advance_utf8,
-    fontGlyph: raw.font_glyph,
-    atlasCreate: raw.atlas_create,
-    atlasDestroy: raw.atlas_destroy,
-    atlasGlyph: raw.atlas_glyph,
-    atlasPageCount: raw.atlas_page_count,
-    atlasWidth: raw.atlas_width,
-    atlasHeight: raw.atlas_height,
-    atlasGeneration: raw.atlas_generation,
-    atlasData: raw.atlas_data,
+    fontCreate: raw.font_create
+    fontDestroy: raw.font_destroy
+    fontMetrics: raw.font_metrics
+    fontAdvanceUtf8: raw.font_advance_utf8
+    fontGlyph: raw.font_glyph
+    atlasCreate: raw.atlas_create
+    atlasDestroy: raw.atlas_destroy
+    atlasGlyph: raw.atlas_glyph
+    atlasPageCount: raw.atlas_page_count
+    atlasWidth: raw.atlas_width
+    atlasHeight: raw.atlas_height
+    atlasGeneration: raw.atlas_generation
+    atlasData: raw.atlas_data
     instanceCreate,
-    instanceDestroy,
+    instanceDestroy: raw.instance_destroy
     deviceCreate,
-    deviceDestroy,
-    deviceWaitIdle,
-    queueDestroy,
+    deviceDestroy: raw.device_destroy
+    deviceWaitIdle: raw.device_wait_idle
+    queueDestroy: raw.queue_destroy
     swapchainCreate,
-    swapchainDestroy,
+    swapchainDestroy: raw.swapchain_destroy
     swapchainExtent,
-    swapchainFormat,
+    swapchainFormat: raw.swapchain_format
     swapchainBeginFrame,
     swapchainEndFrame,
-    swapchainView,
-    swapchainSetExtent,
+    swapchainView: raw.swapchain_view
+    swapchainSetExtent: raw.swapchain_set_extent
     swapchainRecreate,
     bufferCreate,
-    bufferDestroy,
+    bufferDestroy: raw.buffer_destroy
     viewImageCreate,
-    viewImageDestroy,
-    viewImageImage,
-    viewImageView,
-    viewImageSampler,
+    viewImageDestroy: raw.view_image_destroy
+    viewImageImage: raw.view_image_image
+    viewImageView: raw.view_image_view
+    viewImageSampler: raw.view_image_sampler
     bindlessCreate,
-    bindlessDestroy,
+    bindlessDestroy: raw.bindless_destroy
     bindlessAddRwBuffer,
     bindlessAddStorageImage,
     bindlessAddSampledImage,
@@ -1772,11 +1482,11 @@ let textSegmentInstances = |font, glyphs, start, end, originX, originY, color, w
     bindlessUpdateSampler,
     shaderCreate,
     shaderCreateSlang,
-    shaderDestroy,
+    shaderDestroy: raw.shader_destroy
     computePipelineCreate,
-    computePipelineDestroy,
+    computePipelineDestroy: raw.compute_pipeline_destroy
     renderPipelineCreate,
-    renderPipelineDestroy,
+    renderPipelineDestroy: raw.render_pipeline_destroy
     recorderBegin,
     recorderTransitionImage,
     recorderTransitionFrame,
@@ -1794,15 +1504,24 @@ let textSegmentInstances = |font, glyphs, start, end, originX, originY, color, w
     bufferWrite,
     bufferRead,
     textureCreate,
-    bindlessAddReadBuffer,
-    bindlessAddUniformBuffer,
-    swapchainSetPresentMode,
+    bindlessAddReadBuffer: |bindless, buffer| {
+        ensureHandle(raw.bindless_add_read(bindless, buffer), "tgpu_bindless_add_read_buffer")
+    }
+    bindlessAddUniformBuffer: |bindless, buffer, range| {
+        ensureHandle(
+            raw.bindless_add_uniform(bindless, buffer, range),
+            "tgpu_bindless_add_uniform_buffer"
+        )
+    }
+    swapchainSetPresentMode: raw.swapchain_set_present
     queueSubmit,
     queueWait,
     recorderEndRender,
     recorderScissor,
     inputIsIme,
     recorderFinish,
-    commandBufferDestroy,
+    commandBufferDestroy: raw.command_buffer_destroy
     GPU,
+    GPUTraits,
+    ZeroExtent,
 }

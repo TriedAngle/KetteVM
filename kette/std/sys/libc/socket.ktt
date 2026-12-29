@@ -80,6 +80,9 @@ let makeAddress = |host, port| {
     address
 }
 
+let NullPoller = poller.NullPoller
+let NullWaiter = poller.NullWaiter
+
 let TcpStreamTraits = {
     disposable*: Disposable
 
@@ -93,7 +96,7 @@ let TcpStreamTraits = {
         if writeFd >= 0 and writeFd != readFd {
             native.setNonBlocking(writeFd)
         }
-        let activePoller = if ownerPoller == null { poller.current() } else { ownerPoller }
+        let activePoller = ownerPoller.orElse({ poller.current() })
         let readWaiter = activePoller.open(
             readFd,
             if readFd == writeFd { READABLE ||| WRITABLE } else { READABLE }
@@ -107,6 +110,7 @@ let TcpStreamTraits = {
             readFd,
             writeFd,
             owned,
+            disposed: false
             poller: activePoller,
             readWaiter,
             writeWaiter,
@@ -167,12 +171,12 @@ let TcpStreamTraits = {
         }
         self.disposed = true
         let { readWaiter, writeWaiter, ... } = self
-        self.readWaiter = null
-        self.writeWaiter = null
-        if readWaiter != null {
+        self.readWaiter = NullWaiter
+        self.writeWaiter = NullWaiter
+        if readWaiter != NullWaiter {
             self.poller.release(readWaiter)
         }
-        if writeWaiter != null and writeWaiter != readWaiter {
+        if writeWaiter != NullWaiter and writeWaiter != readWaiter {
             self.poller.release(writeWaiter)
         }
         if self.owned {
@@ -192,10 +196,10 @@ let TcpStream = {
     readFd: -1
     writeFd: -1
     owned: false
-    disposed: false
-    poller: null
-    readWaiter: null
-    writeWaiter: null
+    disposed: true
+    poller: NullPoller
+    readWaiter: NullWaiter
+    writeWaiter: NullWaiter
 }
 
 let TcpListenerTraits = {
@@ -207,9 +211,10 @@ let TcpListenerTraits = {
             signal IoError.of(:socket, "socket creation failed", null)
         }
         native.setNonBlocking(fd)
-        let activePoller = if ownerPoller == null { poller.current() } else { ownerPoller }
+        let activePoller = ownerPoller.orElse({ poller.current() })
         let listener = self.clone({
             fd,
+            disposed: false
             poller: activePoller,
             waiter: activePoller.open(fd, READABLE),
         })
@@ -252,9 +257,9 @@ let TcpListenerTraits = {
             return 0
         }
         self.disposed = true
-        if self.waiter != null {
+        if self.waiter != NullWaiter {
             self.poller.release(self.waiter)
-            self.waiter = null
+            self.waiter = NullWaiter
         }
         let status = raw.close(self.fd)
         self.fd = -1
@@ -268,9 +273,9 @@ let TcpListenerTraits = {
 let TcpListener = {
     traits*: TcpListenerTraits
     fd: -1
-    disposed: false
-    poller: null
-    waiter: null
+    disposed: true
+    poller: NullPoller
+    waiter: NullWaiter
 }
 
 

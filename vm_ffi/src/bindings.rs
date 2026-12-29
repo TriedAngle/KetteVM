@@ -11,8 +11,9 @@ use vm_core::{
 
 impl FfiState {
     pub fn install_bindings(&mut self, vm: &mut VM) -> Result<(), SetupError> {
-        let ffi_call = vm.register_native(ffi_trampoline);
-        let ffi_call_leaf = vm.register_leaf_native(ffi_trampoline);
+        let ffi_call = vm.register_native(ffi_trampoline::<false>);
+        let ffi_call_leaf = vm.register_leaf_native(ffi_trampoline::<false>);
+        let ffi_call_blocking = vm.register_native(ffi_trampoline::<true>);
         let field_get = vm.register_native(c_value_field_get);
         let field_set = vm.register_native(c_value_field_set);
         let enum_value = vm.register_native(ffi_enum_value);
@@ -21,7 +22,8 @@ impl FfiState {
         let buffer_set = vm.register_native(c_value_set);
 
         let library_methods = vm.register_methods([
-            ("fn", library_fn, 3),
+            ("fn", library_fn::<false>, 3),
+            ("blockingFn", library_fn::<true>, 3),
             ("symbol", library_symbol, 2),
             ("close", library_close, 0),
             ("path", library_path, 0),
@@ -64,7 +66,13 @@ impl FfiState {
             .map(|&(name, read, write)| (name, vm.register_native(read), vm.register_native(write)))
             .collect();
 
-        self.set_natives(ffi_call, ffi_call_leaf, field_get, field_set);
+        self.set_natives(
+            ffi_call,
+            ffi_call_leaf,
+            ffi_call_blocking,
+            field_get,
+            field_set,
+        );
         self.set_enum_natives(enum_value, enum_from_value);
         let ffi: &FfiState = self;
         let mut thread = vm.attach();
@@ -91,14 +99,12 @@ impl FfiState {
             let library_prototype = make_object(heap);
             Object::install_methods(thread_vm, heap, &scope, library_prototype, &library_methods);
             let map = ffi.foreign_library_map(heap);
-            map.prototype
-                .set(heap, map, library_prototype.get(heap).erase());
+            map.set_prototype(heap, library_prototype.get(heap).erase());
 
             let type_prototype = make_object(heap);
             Object::install_methods(thread_vm, heap, &scope, type_prototype, &type_methods);
             let map = ffi.c_type_map(heap);
-            map.prototype
-                .set(heap, map, type_prototype.get(heap).erase());
+            map.set_prototype(heap, type_prototype.get(heap).erase());
 
             let buffer_prototype = make_object(heap);
             Object::install_methods(thread_vm, heap, &scope, buffer_prototype, &buffer_methods);
@@ -115,8 +121,7 @@ impl FfiState {
                 ],
             );
             let map = ffi.c_value_map(heap);
-            map.prototype
-                .set(heap, map, buffer_prototype.get(heap).erase());
+            map.set_prototype(heap, buffer_prototype.get(heap).erase());
 
             for &(name, read, write) in &scalars {
                 Object::install_methods(
@@ -133,6 +138,21 @@ impl FfiState {
 
             let namespace = make_object(heap);
             Object::install_methods(thread_vm, heap, &scope, namespace, &namespace_methods);
+            for (name, proto) in [
+                ("bufferParent", buffer_prototype),
+                ("typeParent", type_prototype),
+                ("libraryParent", library_prototype),
+            ] {
+                Object::install_data(
+                    thread_vm,
+                    heap,
+                    &scope,
+                    namespace,
+                    name,
+                    proto.erase(),
+                    SlotFlags::DATA,
+                );
+            }
 
             for (name, id) in [
                 ("void", TypeId::VOID),
@@ -480,8 +500,12 @@ fn ffi_callback<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResu
     })
 }
 
-/// `library.fn(name, [params], result)` -> callable C value.
-fn library_fn<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
+/// `library.fn` / `library.blockingFn(name, [params], result)` -> callable C value.
+fn library_fn<'h, const BLOCKING: bool>(
+    ctx: HostCtx<'h>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> VmResult<Value<'h>> {
     let HostCtx {
         vm, heap, state, ..
     } = ctx;
@@ -527,7 +551,7 @@ fn library_fn<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult<
             Ok(target) => target,
             Err(error) => return raise_ffi(vm, heap, state, error),
         };
-        match ffi.function(heap, &scope, &signature, &target, &library) {
+        match ffi.function(heap, &scope, &signature, &target, &library, BLOCKING) {
             Ok(function) => Ok(function.get(heap).erase()),
             Err(error) => raise_ffi(vm, heap, state, error),
         }
@@ -1169,7 +1193,11 @@ fn ffi_array<'h>(ctx: HostCtx<'h>, _call: CallInfo<'_>, args: Args) -> VmResult<
     })
 }
 
-fn ffi_trampoline<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmResult<Value<'h>> {
+fn ffi_trampoline<'h, const BLOCKING: bool>(
+    ctx: HostCtx<'h>,
+    call: CallInfo<'_>,
+    args: Args,
+) -> VmResult<Value<'h>> {
     let HostCtx {
         vm,
         runtime,
@@ -1182,7 +1210,7 @@ fn ffi_trampoline<'h>(ctx: HostCtx<'h>, call: CallInfo<'_>, args: Args) -> VmRes
     };
     let ffi = FfiState::of(vm);
     state.handle_scope(|scope| {
-        let raw = match ffi.call_raw(vm, runtime, heap, state, &scope, &callee, args) {
+        let raw = match ffi.call_raw::<BLOCKING>(vm, runtime, heap, state, &scope, &callee, args) {
             Ok(raw) => raw,
             Err(error) => return raise_ffi(vm, heap, state, error),
         };

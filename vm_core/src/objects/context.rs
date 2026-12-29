@@ -15,6 +15,8 @@ bitflags! {
         const SCRIPT = 1 << 1;
         /// REPL entry context.
         const REPL = 1 << 2;
+        /// Module top-level context (e.g. `evalFile` package units).
+        const MODULE = 1 << 3;
     }
 }
 
@@ -99,6 +101,10 @@ impl ScopeInfo {
 
     pub fn is_repl_context(&self) -> bool {
         self.flags().contains(ScopeFlags::REPL)
+    }
+
+    pub fn is_module_context(&self) -> bool {
+        self.flags().contains(ScopeFlags::MODULE)
     }
 
     pub fn local_count(&self) -> usize {

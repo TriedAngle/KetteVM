@@ -35,28 +35,26 @@ let build = |font| {
         embedViews: []
     }
 
-    let rich = ui.RichText.new([], 1)
+    let rich = ui.RichText.new([], true)
     rich.constraints.width = ui.Resizer.matchParent
     rich.constraints.padding = ui.Insets.all(16)
-    rich.data.showCaret = 1
+    rich.data.showCaret = true
     rich.data.caretColor = ui.rgb(30, 34, 42)
     rich.data.emptyLineHeight = font.lineHeight.floor()
     state.rich = rich
 
-    let scroll = ui.Scroll.new(rich, 0)
+    let scroll = ui.Scroll.new(rich, false)
     scroll.constraints.width = ui.Resizer.matchParent
     scroll.constraints.height = ui.Resizer.matchParent
     scroll.constraints.linear.weight = 1
     scroll.on(ui.MouseDownEvent, |e| {
-        if rich.space != null {
-            rich.space.keyboard.focus(rich)
-        }
+        rich.space.keyboard.focus(rich)
     })
 
     let status = ui.Widgets.Text("", ui.rgb(58, 62, 74))
     status.data.font = font
     status.constraints.width = ui.Resizer.matchParent
-    status.mouseEnabled = 0
+    status.mouseEnabled = false
     state.status = status
 
     let updateStatus = || {
@@ -83,7 +81,7 @@ let build = |font| {
         node.radius = 10
         node.constraints.width = ui.Resizer.exact(20)
         node.constraints.height = ui.Resizer.exact(20)
-        node.mouseEnabled = 0
+        node.mouseEnabled = false
         state.embedViews.push({ id: embed.id, node, })
         state.rich.addChild(node)
         node
@@ -109,14 +107,14 @@ let build = |font| {
                 items.push(ui.Flow.text(piece.text.text(0, piece.units), color, font, 0))
             } else {
                 let node = embedNode(piece.embed)
-                node.setVisible(1)
+                node.setVisible(true)
                 activeEmbeds.push(node)
                 items.push(ui.Flow.embed(node))
             }
         })
         state.embedViews.forEach(|view| {
             if !activeEmbeds.includes(view.node) {
-                view.node.setVisible(0)
+                view.node.setVisible(false)
             }
         })
         state.rich.setItems(items)
@@ -127,27 +125,23 @@ let build = |font| {
     }
 
     let hidePrompt = || {
-        state.prompt.setVisible(0)
+        state.prompt.setVisible(false)
         state.prompt.constraintsDo(|c| {
             c.height = ui.Resizer.exact(0)
         })
         state.rich.invalidate()
-        if state.rich.space != null {
-            state.rich.space.keyboard.focus(state.rich)
-        }
+        state.rich.space.keyboard.focus(state.rich)
     }
 
     let showPrompt = |mode, initial| {
         state.promptMode = mode
         state.prompt.data.setValue(initial)
-        state.prompt.setVisible(1)
+        state.prompt.setVisible(true)
         state.prompt.constraintsDo(|c| {
             c.height = ui.Resizer.exact(state.promptHeight)
         })
         state.rich.invalidate()
-        if state.rich.space != null {
-            state.rich.space.keyboard.focus(state.prompt)
-        }
+        state.rich.space.keyboard.focus(state.prompt)
     }
 
     let submitPrompt = |value| {
@@ -171,7 +165,7 @@ let build = |font| {
     prompt.name = "path-prompt"
     prompt.constraints.width = ui.Resizer.matchParent
     prompt.constraints.height = ui.Resizer.exact(0)
-    prompt.setVisible(0)
+    prompt.setVisible(false)
     prompt.on(ui.KeyDownEvent, |e| {
         if e.key == :escape {
             hidePrompt()
@@ -241,7 +235,7 @@ let build = |font| {
 
     let configContent = ui.Widgets.Col(ui.Insets.all(10), 4, configChildren)
     configContent.constraints.width = ui.Resizer.matchParent
-    let configScroll = ui.Scroll.new(configContent, 0)
+    let configScroll = ui.Scroll.new(configContent, false)
     configScroll.constraints.width = ui.Resizer.matchParent
     configScroll.constraints.height = ui.Resizer.matchParent
     let configWindow = ui.Widgets.Window(
@@ -257,37 +251,29 @@ let build = |font| {
     configWindow.setBackdrop(ui.Glass.new(ui.rgb(230, 242, 255), 0.18, 24))
     configWindow.children[0].children[0].roundTop = 14
     configWindow.children[0].children[0].color = ui.rgb(38, 56, 88)
-    configWindow.setVisible(0)
+    configWindow.setVisible(false)
     state.configWindow = configWindow
 
     let closeConfig = || {
-        state.configWindow.setVisible(0)
+        state.configWindow.setVisible(false)
         state.capturing = null
-        if state.rich.space != null {
-            state.rich.space.keyboard.focus(state.rich)
-            state.rich.invalidate()
-        }
+        state.rich.space.keyboard.focus(state.rich)
+        state.rich.invalidate()
     }
 
     let openConfig = || {
         let space = state.rich.space
-        if space != null {
-            if state.configWindow.owner == null {
-                space.root.addChild(state.configWindow)
-            }
-            state.capturing = null
-            state.configMessage = "Click a shortcut, then press " + commandName + " + key. Esc closes."
-            refreshConfig()
-            state.configWindow.setVisible(1)
-            space.keyboard.focus(state.configWindow)
-            ui.Windows.raise(space.root, state.configWindow)
-        }
+        space.attachWindow(state.configWindow)
+        state.capturing = null
+        state.configMessage = "Click a shortcut, then press " + commandName + " + key. Esc closes."
+        refreshConfig()
+        state.configWindow.setVisible(true)
+        space.keyboard.focus(state.configWindow)
+        space.raiseWindow(state.configWindow)
     }
 
     configWindow.on(ui.MouseDownEvent, |e| {
-        if state.rich.space != null {
-            state.rich.space.keyboard.focus(state.configWindow)
-        }
+        state.rich.space.keyboard.focus(state.configWindow)
     })
     configWindow.on(ui.KeyDownEvent, |e| {
         if state.capturing != null {
@@ -334,7 +320,7 @@ let build = |font| {
         } else if state.overwritePath == buffer.path {
             state.message = ""
             try {
-                buffer.saveForce(null)
+                buffer.saveForce()
             } catch { e => {
                 state.message = "error: " + e
             } }
@@ -347,7 +333,7 @@ let build = |font| {
         } else {
             state.message = ""
             try {
-                buffer.save(null)
+                buffer.save()
             } catch { e => {
                 state.message = "error: " + e
             } }
@@ -357,7 +343,7 @@ let build = |font| {
 
     let saveAs = || {
         let buffer = state.set.currentBuffer
-        let initial = if buffer.path != null { buffer.path } else { std.sys.cwd + "/untitled.txt" }
+        let initial = buffer.path.orElse({ std.sys.cwd + "/untitled.txt" })
         state.overwritePath = null
         showPrompt(:saveAs, initial)
     }
@@ -517,9 +503,7 @@ let build = |font| {
         buffer.insertEmbed({ id: state.nextEmbed, kind: :redCircle })
         state.nextEmbed = state.nextEmbed + 1
         render()
-        if state.rich.space != null {
-            state.rich.space.keyboard.focus(state.rich)
-        }
+        state.rich.space.keyboard.focus(state.rich)
     })
     let toolbar = ui.Widgets.Row(ui.Insets.all(0), 6, [addCircle])
 

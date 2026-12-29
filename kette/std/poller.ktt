@@ -1,6 +1,6 @@
 use std.atomic { AtomicI64, AtomicRef }
 use std.sync.Mutex
-use std.threads { Thread }
+use std.threads { Thread, NullThread }
 
 use KetteTools.primitives { poller as native }
 use native { readable as READABLE, writable as WRITABLE }
@@ -15,9 +15,9 @@ let PollWaiterTraits = {
             tag,
             fd,
             events,
-            readReady: AtomicI64.new(0),
-            writeReady: AtomicI64.new(0),
-            released: AtomicI64.new(0),
+            readReady: AtomicI64(),
+            writeReady: AtomicI64(),
+            released: AtomicI64(),
         })
     }
 
@@ -65,16 +65,32 @@ let PollWaiterTraits = {
     }
 }
 
-let PollWaiter = Object.freeze({
+let NullWaiter = Object.freeze({
+    oddball*: Oddball
     traits*: PollWaiterTraits
-    id: null,
-    generation: null,
-    tag: null,
-    fd: null,
-    events: null,
-    readReady: null,
-    writeReady: null,
-    released: null,
+    id: 0
+    generation: 0
+    tag: 0
+    fd: -1
+    events: 0
+    readReady: AtomicI64()
+    writeReady: AtomicI64()
+    released: AtomicI64(1)
+    wait: |_| { false }
+    waitRead: { false }
+    waitWrite: { false }
+})
+
+let PollWaiter = Object.shared({
+    traits*: PollWaiterTraits
+    id: 0
+    generation: 0
+    tag: 0
+    fd: -1
+    events: 0
+    readReady: AtomicI64()
+    writeReady: AtomicI64()
+    released: AtomicI64()
 })
 
 let PollerTraits = {
@@ -83,13 +99,13 @@ let PollerTraits = {
         let poller = self.clone({
             fd: created[0]
             wakeFd: created[1]
-            blocks: AtomicRef.new([])
-            next: AtomicI64.new(1)
-            generation: AtomicI64.new(0)
+            blocks: AtomicRef([])
+            next: AtomicI64(1)
+            generation: AtomicI64()
             free: []
             openLock: Mutex.new()
-            closed: AtomicI64.new(0)
-            failed: AtomicI64.new(0)
+            closed: AtomicI64()
+            failed: AtomicI64()
         })
         poller.thread = Thread.newPlatform("kette-poller", {
             poller.run()
@@ -133,7 +149,7 @@ let PollerTraits = {
                     }
                     let index = 0
                     while index < SLOT_BLOCK {
-                        block.slots.push(AtomicRef.new(null))
+                        block.slots.push(AtomicRef())
                         index = index + 1
                     }
                     grown.push(block)
@@ -203,10 +219,7 @@ let PollerTraits = {
     fail: |error| {
         if self.failed.compareExchange(0, 1) == 0 {
             self.openLock.withLock({ self.closeWaiters() })
-            if std.sys != null and std.sys.writeStderr != null {
-                let message = if error != null and error.message != null { error.message } else { error }
-                std.sys.writeStderr("poller: " + message + "\n")
-            }
+            print("poller: " + error.message.orElse({ error }))
         }
     }
 
@@ -250,10 +263,8 @@ let PollerTraits = {
     close: {
         if self.closed.compareExchange(0, 1) == 0 {
             native.wake(self.fd, self.wakeFd)
-            if self.thread != null {
-                try self.thread.join() catch { _ => null }
-                self.thread = null
-            }
+            try self.thread.join() catch { _ => null }
+            self.thread = NullThread
             self.openLock.withLock({
                 self.closeWaiters()
                 native.close(self.fd, self.wakeFd)
@@ -262,21 +273,28 @@ let PollerTraits = {
     }
 }
 
-let Poller = Object.shared({
+let NullPoller = Object.freeze({
+    oddball*: Oddball
     traits*: PollerTraits
-    fd: null,
-    wakeFd: null,
-    blocks: null,
-    next: null,
-    generation: null,
-    free: null,
-    openLock: null,
-    closed: null,
-    failed: null,
-    thread: null,
+    release: |_| { 0 }
+    close: || {}
 })
 
-let sharedPoller = AtomicRef.new(null)
+let Poller = Object.shared({
+    traits*: PollerTraits
+    fd: -1
+    wakeFd: -1
+    blocks: AtomicRef(Object.freeze([]))
+    next: AtomicI64(1)
+    generation: AtomicI64()
+    free: Object.freeze([])
+    openLock: Mutex
+    closed: AtomicI64()
+    failed: AtomicI64()
+    thread: NullThread
+})
+
+let sharedPoller = AtomicRef()
 let shared = {
     while true {
         let cur = sharedPoller.load()
@@ -292,12 +310,7 @@ let shared = {
 }
 
 let current = {
-    let scheduler = Thread.current().scheduler
-    if scheduler != null and scheduler.poller != null {
-        scheduler.poller()
-    } else {
-        shared()
-    }
+    Thread.current().scheduler.ifNullOrElse({ shared() }, |s| { s.poller() })
 }
 
 
@@ -305,8 +318,10 @@ let current = {
 {
     Poller,
     PollerTraits,
+    NullPoller,
     PollWaiter,
     PollWaiterTraits,
+    NullWaiter,
     READABLE,
     WRITABLE,
     current,

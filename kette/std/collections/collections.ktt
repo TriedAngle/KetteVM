@@ -4,9 +4,10 @@ use std.error {
 }
 
 let Collection = {
+    parent*: null
     size: { signal UnimplementedError("size") }
     iterator: { Iter.newWithSource(self) }
-    asLazy: { std.collections.lazy.Lazy.from(self) }
+    asLazy: { std.collections.lazy.Lazy.clone({ source: self, steps: [] }) }
     // Push driver used by lazy terminals. Collections with early exit
     // override this; the fallback is correct but scans everything.
     drive: |sink| {
@@ -22,6 +23,7 @@ let Collection = {
     nonEmpty: { self.size() > 0 }
     emptyCopy: { signal UnimplementedError("emptyCopy") }
     collector: { self.emptyCopy() }
+    finish: { self }
     collect: { self.asLazy().collect() }
     collectInto: |target| { self.asLazy().collectInto(target) }
     contains: |value| {
@@ -65,7 +67,7 @@ let Collection = {
         self.forEach(|item| { total = total * item })
         total
     }
-    min: {
+    minOrElse: |block| {
         let found = false
         let result = 0
         self.forEach(|item| {
@@ -76,12 +78,12 @@ let Collection = {
                 result = item
             }
         })
-        if !found {
-            signal ElementDoesNotExist("min of empty collection")
-        }
-        result
+        if found { result } else { block() }
     }
-    max: {
+    min: {
+        self.minOrElse({ signal ElementDoesNotExist("min of empty collection") })
+    }
+    maxOrElse: |block| {
         let found = false
         let result = 0
         self.forEach(|item| {
@@ -92,25 +94,13 @@ let Collection = {
                 result = item
             }
         })
-        if !found {
-            signal ElementDoesNotExist("max of empty collection")
-        }
-        result
+        if found { result } else { block() }
     }
-    min?: {
-        if self.isEmpty() {
-            None
-        } else {
-            self.min()
-        }
+    max: {
+        self.maxOrElse({ signal ElementDoesNotExist("max of empty collection") })
     }
-    max?: {
-        if self.isEmpty() {
-            None
-        } else {
-            self.max()
-        }
-    }
+    min?: { self.minOrElse({ null }) }
+    max?: { self.maxOrElse({ null }) }
     copy: {
         let result = self.emptyCopy()
         self.forEach(|item| { result.add(item) })
@@ -151,7 +141,7 @@ let Collection = {
 }
 
 let MutableCollection = {
-    parent*: Collection
+    traits*: Collection
     add: |value| { signal UnimplementedError("add") }
     addWithKey: |value, key| { self.add(value) }
     remove: |value| { signal UnimplementedError("remove") }
@@ -192,20 +182,14 @@ let MutableCollection = {
 }
 
 let Indexable = {
-    parent*: Collection
+    traits*: Collection
     get: |index| { signal UnimplementedError("get") }
     `[]`: |index| { self.get(index) }
     first: {
-        if self.size() == 0 {
-            signal ElementDoesNotExist("first of empty collection")
-        }
-        self.get(0)
+        self.firstOrElse({ signal ElementDoesNotExist("first of empty collection") })
     }
     last: {
-        if self.size() == 0 {
-            signal ElementDoesNotExist("last of empty collection")
-        }
-        self.get(self.size() - 1)
+        self.lastOrElse({ signal ElementDoesNotExist("last of empty collection") })
     }
     getOrElse: |index, block| {
         if index < 0 or index >= self.size() {
@@ -214,7 +198,7 @@ let Indexable = {
         self.get(index)
     }
     get?: |index| {
-        self.getOrElse(index, { None })
+        self.getOrElse(index, { null })
     }
     firstOrElse: |block| {
         if self.size() == 0 {
@@ -223,7 +207,7 @@ let Indexable = {
         self.get(0)
     }
     first?: {
-        self.firstOrElse({ None })
+        self.firstOrElse({ null })
     }
     lastOrElse: |block| {
         if self.size() == 0 {
@@ -232,41 +216,20 @@ let Indexable = {
         self.get(self.size() - 1)
     }
     last?: {
-        self.lastOrElse({ None })
+        self.lastOrElse({ null })
+    }
+    lastIndexOrElse: |block| {
+        if self.size() == 0 { block() } else { self.size() - 1 }
     }
     lastIndex: {
-        if self.size() == 0 {
-            signal ElementDoesNotExist("lastIndex of empty collection")
-        }
-        self.size() - 1
+        self.lastIndexOrElse({ signal ElementDoesNotExist("lastIndex of empty collection") })
     }
     lastIndex?: {
-        if self.size() == 0 {
-            None
-        } else {
-            self.size() - 1
-        }
+        self.lastIndexOrElse({ null })
     }
     keys: { self.mapInto(self.emptyCopy(), |value, key| { key }) }
     indexOf: |value| {
-        let iterator = self.iterator()
-        let* visit = {
-            if iterator.hasNext() {
-                let pair = iterator.nextKeyed()
-                if pair[1] == value {
-                    pair[0]
-                } else {
-                    visit()
-                }
-            } else {
-                -1
-            }
-        }
-        let index = visit()
-        if index < 0 {
-            signal ElementDoesNotExist("element not found")
-        }
-        index
+        self.indexOfOrElse(value, { signal ElementDoesNotExist("element not found") })
     }
     indexOfOrElse: |value, block| {
         let iterator = self.iterator()
@@ -290,20 +253,18 @@ let Indexable = {
         }
     }
     indexOf?: |value| {
-        self.indexOfOrElse(value, { None })
+        self.indexOfOrElse(value, { null })
+    }
+    soleElementOrElse: |block| {
+        if self.size() != 1 { block() } else { self.get(0) }
     }
     soleElement: {
-        if self.size() != 1 {
+        self.soleElementOrElse({
             signal ElementDoesNotExist("collection does not have exactly one element")
-        }
-        self.get(0)
+        })
     }
     soleElement?: {
-        if self.size() != 1 {
-            None
-        } else {
-            self.get(0)
-        }
+        self.soleElementOrElse({ null })
     }
     forEach: |block| {
         let expected = self.version
@@ -378,7 +339,7 @@ let Indexable = {
 }
 
 let MutableIndexable = {
-    parent*: Indexable
+    traits*: Indexable
     version>>: { signal UnimplementedError("version") }
     setAt: |index, value| { signal UnimplementedError("setAt") }
     `[]=`: |index, value| { self.setAt(index, value) }
@@ -393,14 +354,13 @@ let MutableIndexable = {
         self
     }
     removeAt: |index| { signal UnimplementedError("removeAt") }
-    removeAt?: |index| {
-        if index < 0 or index >= self.size() {
-            None
-        } else {
-            self.removeAt(index)
-        }
+    removeAtOrElse: |index, block| {
+        if index < 0 or index >= self.size() { block() } else { self.removeAt(index) }
     }
-    remove?: |value| {
+    removeAt?: |index| {
+        self.removeAtOrElse(index, { null })
+    }
+    removeOrElse: |value, block| {
         let* find = |i| {
             if i < self.size() {
                 if self.get(i) == value {
@@ -413,11 +373,10 @@ let MutableIndexable = {
             }
         }
         let index = find(0)
-        if index < 0 {
-            None
-        } else {
-            self.removeAt(index)
-        }
+        if index < 0 { block() } else { self.removeAt(index) }
+    }
+    remove?: |value| {
+        self.removeOrElse(value, { null })
     }
     removeIfPresent: |value| {
         let* find = |i| {
@@ -531,10 +490,10 @@ let IteratorTraits = {
 
 let Iter = {
     traits*: IteratorTraits
-    source: null,
-    index: 0,
-    lastRet: -1,
-    version: 0,
+    source: Object.freeze([])
+    index: 0
+    lastRet: -1
+    version: 0
     newWithSource: |source| {
         self.clone({ source, version: source.version })
     }

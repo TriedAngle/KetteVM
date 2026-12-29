@@ -1,6 +1,6 @@
 use std { ffi }
 use std.error { IoError }
-use std.ffi { u8 }
+use std.ffi { u8, NullHandle }
 use std.sys { name, raw }
 
 let Seek = {
@@ -9,16 +9,17 @@ let Seek = {
     END: 2,
 }
 
-let FileTraits = {
-    disposable*: Disposable
+let File = {
+    traits*: {
+        disposable*: Disposable
 
     open: |path, mode| {
-        let mode = if mode == null { "rb" } else { mode }
+        let mode = mode.orElse({ "rb" })
         let handle = raw.fopen(path, mode)
         if ffi.isNull(handle) {
             signal IoError.of(:open, "cannot open file: " + path, path)
         }
-        self.clone({ handle, })
+        self.clone({ handle, disposed: false })
     }
 
     temp: {
@@ -26,7 +27,7 @@ let FileTraits = {
         if ffi.isNull(handle) {
             signal IoError.of(:open, "cannot create temporary file", null)
         }
-        self.clone({ handle, })
+        self.clone({ handle, disposed: false })
     }
 
     tell: {
@@ -117,18 +118,15 @@ let FileTraits = {
         }
         self.disposed = true
         let status = raw.fclose(self.handle)
-        self.handle = null
+        self.handle = NullHandle
         if status != 0 {
             signal IoError.of(:close, "fclose failed", status)
         }
         0
     }
-}
-
-let File = {
-    traits*: FileTraits
-    handle: null
-    disposed: false
+    }
+    handle: NullHandle
+    disposed: true
 }
 
 let readDir = |path| {

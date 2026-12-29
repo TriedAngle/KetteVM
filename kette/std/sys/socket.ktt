@@ -29,7 +29,9 @@ let ByteBufferTraits = {
     new: |capacity| {
         self.clone({
             data: ffi.array(u8, capacity + 1).new()
+            length: 0
             capacity: capacity + 1
+            disposed: false
         })
     }
     ensure: |capacity| {
@@ -60,23 +62,30 @@ let ByteBufferTraits = {
         self
     }
     free: {
-        if self.data != null {
+        if !self.disposed {
             self.data.free()
-            self.data = null
+            self.data = NullBuffer
             self.length = 0
             self.capacity = 0
+            self.disposed = true
         }
         self
     }
-    disposed>>: { self.data == null }
     dispose: { self.free() }
 }
 
+let NullBuffer = Object.freeze({
+    oddball*: Oddball
+    traits*: ByteBufferTraits
+    free: || {}
+})
+
 let Bytes = {
     traits*: ByteBufferTraits
-    data: null
+    data: NullBuffer
     length: 0
     capacity: 0
+    disposed: true
 }
 
 let TcpStreamTraits = {
@@ -96,19 +105,20 @@ let TcpStreamTraits = {
         self.inner.writeSome(text, offset, count)
     }
 
-    dispose: {
-        if self.inner == null {
-            return 0
-        }
-        let inner = self.inner
-        self.inner = null
-        inner.dispose()
-    }
+    dispose: { self.inner.dispose() }
 }
+
+let NullStream = Object.freeze({
+    oddball*: Oddball
+    traits*: TcpStreamTraits
+    readInto: |buffer, max| { signal IoError.of(:closed, "socket is closed", null) }
+    writeSome: |text, offset, count| { signal IoError.of(:closed, "socket is closed", null) }
+    dispose: { 0 }
+})
 
 let TcpStream = {
     traits*: TcpStreamTraits
-    inner: null
+    inner: NullStream
 }
 
 let TcpListenerTraits = {
@@ -126,19 +136,19 @@ let TcpListenerTraits = {
         TcpStream.clone({ inner, })
     }
 
-    dispose: {
-        if self.inner == null {
-            return 0
-        }
-        let inner = self.inner
-        self.inner = null
-        inner.dispose()
-    }
+    dispose: { self.inner.dispose() }
 }
+
+let NullListener = Object.freeze({
+    oddball*: Oddball
+    traits*: TcpListenerTraits
+    tryAccept: { signal IoError.of(:closed, "socket is closed", null) }
+    dispose: { 0 }
+})
 
 let TcpListener = {
     traits*: TcpListenerTraits
-    inner: null
+    inner: NullListener
 }
 
 

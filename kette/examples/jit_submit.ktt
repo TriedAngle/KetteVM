@@ -3,8 +3,8 @@
 // JIT worker print the submitted function's name (or <anonymous>).
 KetteTools.evalFile("kette/std/startup.ktt")
 
-if globalThis.tool == null {
-    globalThis.tool = {}
+if globals.tool == null {
+    globals.tool = {}
 }
 std.packages.addRoot(tool, "kette/tools", "tool")
 std.packages.ensure("tool.jit")

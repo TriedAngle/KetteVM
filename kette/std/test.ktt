@@ -40,20 +40,13 @@ let* deepEqual = |a, b| {
     false
 }
 
-let Test = {
-    enabled: false
-    count: 0
-    failures: 0
-    cases: 0
-    failedCases: 0
-    caseName: null
-
+let TestTraits = {
     reset: {
         self.count = 0
         self.failures = 0
         self.cases = 0
         self.failedCases = 0
-        self.caseName = null
+        self.caseName = ""
         self
     }
 
@@ -143,7 +136,7 @@ let Test = {
                 print("FAIL " + name)
             }
         }
-        self.caseName = null
+        self.caseName = ""
         self
     }
 
@@ -175,12 +168,23 @@ let Test = {
     }
 }
 
+let Test = {
+    traits*: TestTraits
+    enabled: false
+    count: 0
+    failures: 0
+    cases: 0
+    failedCases: 0
+    caseName: ""
+}
+
 let test = |name, block| {
     Test.test(name, block)
 }
 
 {
     Test,
+    TestTraits,
     test,
     deepEqual,
 }

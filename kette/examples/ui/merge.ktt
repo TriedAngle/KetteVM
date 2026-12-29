@@ -3,13 +3,13 @@
 
 KetteTools.evalFile("kette/std/startup.ktt")
 
-globalThis.app = {}
-std.packages.addRoot(app, "kette/examples/ui", "app")
-std.packages.ensure("app")
+globals.examples = {}
+std.packages.addRoot(examples, "kette/examples", "examples")
+std.packages.ensure("examples.ui")
 
-app.sceneName = "merge_scene"
-app.ui_app.run({
+examples.ui.runner.run({
     title: "kette SDF merge"
     width: 900
     height: 600
+    scene: "merge_scene"
 })

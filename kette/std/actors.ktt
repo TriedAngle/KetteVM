@@ -1,18 +1,19 @@
 use std.duration { Duration }
-use std.threads { Thread }
+use std.threads { Thread, NullThread, Reply }
 
 let spawnThread = |pool, name, body| {
-    let target = if pool != null { pool } else { Thread.current().scheduler }
-    if target == null {
+    let target = pool.orElse({ Thread.current().scheduler })
+    target.ifNullOrElse({
         let thread = Thread.newPlatform(name, body)
         thread.start()
         thread
-    } else {
-        target.spawn(body, name)
-    }
+    }, |sched| {
+        sched.spawn(body, name)
+    })
 }
 
 let ActorThreadTraits = {
+    parent*: null
     stop: |timeout, reason| {
         let me = Thread.current()
         if self == me {
@@ -22,7 +23,7 @@ let ActorThreadTraits = {
             return (signal :cancelled)
         }
         Duration.check(timeout)
-        let stopReason = if reason == null { :normal } else { reason }
+        let stopReason = reason.orElse({ :normal })
         let ref = self.monitor()
         try self.send((:_actorStop, stopReason)) catch { err => {
             self.demonitor(ref)
@@ -48,23 +49,26 @@ let ActorTraits = {
     actorName: "actor"
     idleTimeout: null
     defer: :_actorDefer
-    stop: |reason| { (:_actorStop, if reason == null { :normal } else { reason }) }
+    stop: |reason| { (:_actorStop, reason.orElse({ :normal })) }
     stopReply: |reason, value| {
-        (:_actorStopReply, if reason == null { :normal } else { reason }, value)
+        (:_actorStopReply, reason.orElse({ :normal }), value)
     }
-    onStart: { null }
+    onStart: || {}
     onCall: |request, reply| { signal (:unhandledCall, request) }
-    onMessage: |message| { null }
-    onDown: |ref, peer, reason| { null }
-    onIdle: { null }
-    onStop: |reason| { null }
+    onMessage: |message| {}
+    onDown: |ref, peer, reason| {}
+    onIdle: || {}
+    onStop: |reason| {}
+    stopChild: |thread, timeout| {
+        try { thread.stop(timeout); true } catch { _ => false }
+    }
     runLoop: {
         let me = Thread.current()
         let stopping = false
         let exitStop = |reason, reply, value| {
             stopping = true
             self.onStop(reason)
-            if reply != null { reply.send(value) }
+            reply.send(value)
             if reason == :cancelled {
                 me.cancel()
             } else if reason != :normal {
@@ -73,13 +77,13 @@ let ActorTraits = {
         }
         let* loop = {
             if me.isCancelled() {
-                return exitStop(:cancelled, null, null)
+                return exitStop(:cancelled, Reply, null)
             }
             receive {
-                (:_actorStop, reason) => exitStop(reason, null, null)
+                (:_actorStop, reason) => exitStop(reason, Reply, null)
                 (:call, reply, request) => match self.onCall(request, reply) {
                     :_actorDefer => loop()
-                    (:_actorStop, reason) => exitStop(reason, null, null)
+                    (:_actorStop, reason) => exitStop(reason, Reply, null)
                     (:_actorStopReply, reason, value) => exitStop(reason, reply, value)
                     result => {
                         reply.send(result)
@@ -87,19 +91,19 @@ let ActorTraits = {
                     }
                 }
                 (:down, ref, peer, reason) => match self.onDown(ref, peer, reason) {
-                    (:_actorStop, stopReason) => exitStop(stopReason, null, null)
+                    (:_actorStop, stopReason) => exitStop(stopReason, Reply, null)
                     _ => loop()
                 }
                 message => match self.onMessage(message) {
-                    (:_actorStop, stopReason) => exitStop(stopReason, null, null)
+                    (:_actorStop, stopReason) => exitStop(stopReason, Reply, null)
                     _ => loop()
                 }
                 after self.idleTimeout => {
                     if me.isCancelled() {
-                        exitStop(:cancelled, null, null)
+                        exitStop(:cancelled, Reply, null)
                     } else {
                         match self.onIdle() {
-                            (:_actorStop, stopReason) => exitStop(stopReason, null, null)
+                            (:_actorStop, stopReason) => exitStop(stopReason, Reply, null)
                             _ => loop()
                         }
                     }
@@ -109,7 +113,7 @@ let ActorTraits = {
         let crashReason = null
         try {
             try loop() on { err => {
-                if err == null or err.defaultAction == null {
+                if err.isFatal {
                     crashReason = err
                 }
             } }
@@ -122,9 +126,8 @@ let ActorTraits = {
     }
     spawn: |pool, init| {
         let instance = self.clone()
-        let name = if self.actorName != null { self.actorName } else { "actor" }
-        spawnThread(pool, name, {
-            if init != null { init(instance) }
+        spawnThread(pool, self.actorName, {
+            init.ifNotNull(|fn| { fn(instance) })
             instance.onStart()
             instance.runLoop()
         })
@@ -164,7 +167,7 @@ let TaskTraits = {
 
 let Task = Object.freeze({
     traits*: TaskTraits
-    thread: null,
+    thread: NullThread
 })
 
 let SupervisorHandleTraits = {
@@ -181,7 +184,7 @@ let SupervisorHandleTraits = {
 
 let SupervisorHandle = Object.freeze({
     traits*: SupervisorHandleTraits
-    thread: null,
+    thread: NullThread
 })
 
 let SupervisorTraits = {
@@ -191,26 +194,24 @@ let SupervisorTraits = {
     shutdownTimeout: 1.s
     onStart: { self.entries = [] }
     spawnChild: |actor, init| {
-        let pool = if self.pool != null { self.pool } else { Thread.current().scheduler }
-        if actor.spawn != null { actor.spawn(pool, init) } else { actor(pool) }
+        actor.spawn(self.pool.orElse({ Thread.current().scheduler }), init)
     }
     addChild: |actor, init| {
         let thread = self.spawnChild(actor, init)
         self.entries.push({
             actor, init, thread, ref: thread.monitor(),
-            isActor: actor.spawn != null,
             restarts: 0, history: [], waiters: [],
         })
         thread
     }
-    findEntry: |child| {
+    findEntryOrElse: |child, onAbsent| {
         let i = 0
         while i < self.entries.length {
             let entry = self.entries[i]
             if entry.thread == child or entry.history.includes(child) { return entry }
             i = i + 1
         }
-        null
+        onAbsent()
     }
     onCall: |request, reply| {
         match request {
@@ -221,26 +222,26 @@ let SupervisorTraits = {
                     try {
                         reply.send((:err, err))
                     } catch { _ => {
-                        let msg = if err != null and err.message != null { err.message } else { :spawnFailed }
+                        let msg = err.ifNullOrElse({ :spawnFailed }, |e| {
+                            e.message.orElse({ :spawnFailed })
+                        })
                         reply.send((:err, msg))
                     } }
                     self.defer
                 } }
             }
             (:restarts, child) => {
-                let entry = self.findEntry(child)
-                if entry != null { entry.restarts } else { 0 }
+                self.findEntryOrElse(child, { null }).ifNullOrElse({ 0 }, |e| { e.restarts })
             }
             (:awaitRestart, child) => {
-                let entry = self.findEntry(child)
-                if entry == null {
-                    null
-                } else if entry.thread != child {
-                    entry.thread
-                } else {
-                    entry.waiters.push(reply)
-                    self.defer
-                }
+                self.findEntryOrElse(child, { null }).ifNotNull(|entry| {
+                    if entry.thread != child {
+                        entry.thread
+                    } else {
+                        entry.waiters.push(reply)
+                        self.defer
+                    }
+                })
             }
             _ => signal (:unhandledCall, request)
         }
@@ -276,8 +277,7 @@ let SupervisorTraits = {
             let entry = self.entries[i]
             entry.thread.demonitor(entry.ref)
             if entry.thread.isAlive() {
-                let stopped = entry.isActor and (try { entry.thread.stop(self.shutdownTimeout); true } catch { _ => false })
-                if !stopped {
+                if !entry.actor.stopChild(entry.thread, self.shutdownTimeout) {
                     entry.thread.cancel()
                     try entry.thread.join() catch { _ => null }
                 }
@@ -289,7 +289,7 @@ let SupervisorTraits = {
         SupervisorHandle.clone({
             thread: self.spawn(pool, |sup| {
                 sup.pool = pool
-                if maxRestarts != null { sup.maxRestarts = maxRestarts }
+                maxRestarts.ifNotNull(|limit| { sup.maxRestarts = limit })
             })
         })
     }
@@ -298,12 +298,17 @@ let SupervisorTraits = {
 let Supervisor = {
     traits*: SupervisorTraits
     pool: null,
-    entries: null,
+    entries: Object.freeze([]),
 }
 
 
 
 Object.addParent(Thread.parent, "actors", ActorThreadTraits)
+Object.addParent(Callable, "actors", {
+    parent*: null
+    spawn: |pool, init| { self(pool) }
+    stopChild: |thread, timeout| { false }
+})
 
 {
     ActorTraits,

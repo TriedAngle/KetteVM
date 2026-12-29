@@ -2,26 +2,16 @@ use std.collections.traits { Indexable }
 use std.collections.hash_map { HashMap }
 use std.error { ElementDoesNotExist }
 
-let Lazy = {
-    parent*: Indexable
-    isLazy: true
-    source: null
-    steps: null
-    stopped: false
-    snapshot: null
+let LazyTraits = {
+    traits*: Indexable
+    clonable*: Clonable
 
-    from: |source| {
-        if source.isLazy == true {
-            source
-        } else {
-            self.clone({ source, steps: [] })
-        }
-    }
+    from: |source| { source.asLazy() }
 
     asLazy: { self }
 
     append: |step| {
-        let steps = self.steps.clone()
+        let steps = self.steps.slice(0)
         steps.push(step)
         self.clone({ steps, snapshot: null })
     }
@@ -119,7 +109,7 @@ let Lazy = {
     get: |index| {
         let pairs = self.materialize()
         if index < 0 or index >= pairs.length {
-            return None
+            return null
         }
         pairs[index][1]
     }
@@ -166,12 +156,7 @@ let Lazy = {
 
     collect: {
         let target = self.source.collector()
-        self.collectInto(target)
-        if target.finish != null {
-            target.finish()
-        } else {
-            target
-        }
+        self.collectInto(target).finish()
     }
 
     collectInto: |target| {
@@ -189,14 +174,14 @@ let Lazy = {
         let counts = []
         self.forEach(|value| {
             let item = key(value)
-            let found = positions.lookup(item)
-            if found == null {
-                positions.set(item, keys.length)
+            let idx = positions.getOrElse(item, {
+                let next = keys.length
+                positions.set(item, next)
                 keys.push(item)
-                counts.push(1)
-            } else {
-                counts[found] = counts[found] + 1
-            }
+                counts.push(0)
+                next
+            })
+            counts[idx] = counts[idx] + 1
         })
         let result = self.source.emptyCopy()
         let index = 0
@@ -230,21 +215,7 @@ let Lazy = {
     }
 
     findFirst: |predicate| {
-        let found = false
-        let result = 0
-        self.run(|value, key| {
-            if !found and predicate(value, key) {
-                found = true
-                result = value
-                false
-            } else {
-                true
-            }
-        })
-        if !found {
-            signal ElementDoesNotExist("element not found")
-        }
-        result
+        self.findFirstOrElse(predicate, { signal ElementDoesNotExist("element not found") })
     }
 
     findFirstOrElse: |predicate, block| {
@@ -267,7 +238,7 @@ let Lazy = {
     }
 
     findFirst?: |predicate| {
-        self.findFirstOrElse(predicate, { None })
+        self.findFirstOrElse(predicate, { null })
     }
 
     anySatisfy: |predicate| {
@@ -297,6 +268,15 @@ let Lazy = {
     }
 }
 
+let Lazy = {
+    traits*: LazyTraits
+    source: Object.freeze([])
+    steps: Object.freeze([])
+    stopped: false
+    snapshot: null
+}
+
 {
     Lazy,
+    LazyTraits,
 }

@@ -1,0 +1,799 @@
+// Pure tgpu renderer owned by the UI actor thread (swapchain lifecycle stays on WindowHost).
+
+use std { ffi, sys }
+use vendor { tgpu }
+use ffi { struct, u32, f32, NullHandle, NullBuffer }
+use tgpu { ZeroExtent }
+use tool.environment.render {
+    CAPACITY,
+    FLOATS,
+    INSTANCE_BYTES,
+    GROUP_CAPACITY,
+    GROUP_FLOATS,
+    GROUP_BYTES,
+    MERGE_CAPACITY,
+    MERGE_FLOATS,
+    MERGE_BYTES,
+    Rect,
+    applySegments,
+    uploadGroups,
+    collectMerges,
+    collectShaderDirty,
+    collectEffects,
+    computeDirty,
+}
+
+let BG_CLEAR = [0.05, 0.05, 0.06, 1.0]
+let TRANSPARENT_CLEAR = [0.0, 0.0, 0.0, 0.0]
+let OPAQUE_BLACK = [0.0, 0.0, 0.0, 1.0]
+
+let UiPush = struct({
+    instances: u32
+    instance_base: u32
+    screen_width: f32
+    screen_height: f32
+    sampler: u32
+    backdrop: u32
+    pad3: f32
+    pad4: f32
+    groups: u32
+    time: f32
+})
+
+let BlurPush = struct({
+    source: u32
+    sampler: u32
+    texel_x: f32
+    texel_y: f32
+    dir_x: f32
+    dir_y: f32
+    sigma: f32
+    pad: f32
+})
+
+let LayerPush = struct({
+    image: u32
+    sampler: u32
+    screen_x: f32
+    screen_y: f32
+    x: f32
+    y: f32
+    width: f32
+    height: f32
+    radius: f32
+    pad0: f32
+})
+
+let MergePush = struct({
+    shapes: u32
+    count: u32
+    screen_width: f32
+    screen_height: f32
+    merge_radius: f32
+    glass: u32
+    backdrop: u32
+    sampler: u32
+    tint: f32
+    tint_alpha: f32
+    pad0: f32
+    pad1: f32
+})
+
+let CompositePush = struct({
+    image: u32
+    sampler: u32
+    pad0: f32
+    pad1: f32
+})
+
+let loadDefaultFont = {
+    let paths = match sys.name {
+        "macos" => [
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        ]
+        "windows" => [
+            "C:/Windows/Fonts/msyh.ttc",
+            "C:/Windows/Fonts/simsun.ttc",
+            "C:/Windows/Fonts/arial.ttf",
+        ]
+        _ => [
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ]
+    }
+    let font = null
+    let i = 0
+    while i < paths.length and font == null {
+        font = try tgpu.NativeFont.load(paths[i], 0, 24, 4, 256, 4096) catch { _ => null }
+        i = i + 1
+    }
+    if font == null {
+        signal "no usable font found"
+    }
+    font
+}
+
+let NullFont = Object.freeze({
+    oddball*: Oddball
+    traits*: tgpu.NativeFontTraits
+    destroy: || {}
+})
+
+let RendererTraits = {
+    new: |gpu, swapchain, width, height| {
+        let queue = gpu.queue
+        let extent = gpu.swapchainExtent(swapchain)
+        let colorFormat = tgpu.swapchainFormat(swapchain)
+
+        let makeStorage = |size| {
+            gpu.buffer({
+                size,
+                usage: tgpu.BufferUsage.storage
+                memory: tgpu.MemoryPreset.dynamic
+                hostAccess: tgpu.HostAccess.readWriteRandom
+            })
+        }
+        let instanceBuffer = makeStorage(CAPACITY * INSTANCE_BYTES)
+        let groupBuffer = makeStorage(GROUP_CAPACITY * GROUP_BYTES)
+        let mergeBuffer = makeStorage(MERGE_CAPACITY * MERGE_BYTES)
+        let mergeGlassBuffer = makeStorage(MERGE_CAPACITY * MERGE_BYTES)
+
+        let bindless = gpu.bindless({
+            maxReadBuffers: 3
+            maxRwBuffers: 1
+            maxSampledImages: 16
+            maxSamplers: 1
+        })
+        let instanceIndex = tgpu.bindlessAddReadBuffer(bindless, instanceBuffer)
+        let mergeIndex = tgpu.bindlessAddReadBuffer(bindless, mergeBuffer)
+        let mergeGlassIndex = tgpu.bindlessAddReadBuffer(bindless, mergeGlassBuffer)
+        let groupIndex = tgpu.bindlessAddRwBuffer(bindless, groupBuffer)
+
+        let shader = gpu.shaderSlang("kette/std/ui/shaders/ui.slang")
+        let makePass = |vertexEntry, fragmentEntry, pushStruct, blend| {
+            let push = gpu.pushConstants(pushStruct)
+            let pipeline = gpu.renderPipeline({
+                shader,
+                vertexEntry,
+                fragmentEntry,
+                colorFormats: [colorFormat]
+                bindless,
+                pushConstants: push
+                cull: tgpu.CullMode.none
+                blend,
+            })
+            { push, pipeline, }
+        }
+
+        let uiPass = makePass("uiVertex", "uiFragment", UiPush, tgpu.Blend.alpha)
+        uiPass.push.instances = instanceIndex
+        uiPass.push.groups = groupIndex
+
+        let compositePass = makePass("fullscreenVertex", "compositeFragment", CompositePush, tgpu.Blend.disabled)
+        let blurPass = makePass("fullscreenVertex", "blurFragment", BlurPush, tgpu.Blend.disabled)
+        let layerPass = makePass("fullscreenVertex", "layerFragment", LayerPush, tgpu.Blend.alpha)
+        let mergePass = makePass("fullscreenVertex", "mergeFragment", MergePush, tgpu.Blend.alpha)
+        mergePass.push.shapes = mergeIndex
+
+        let attachments = gpu.array(tgpu.ColorAttachment, 1)
+        let renderInfo = gpu.own(tgpu.renderDesc({ colorCount: 1, colors: attachments }))
+
+        let renderer = self.clone({
+            gpu,
+            queue,
+            swapchain,
+            extent,
+            colorFormat,
+            bindless,
+            instanceBuffer,
+            groupBuffer,
+            mergeBuffer,
+            mergeGlassBuffer,
+            mergeIndex,
+            mergeGlassIndex,
+            uiPass,
+            compositePass,
+            blurPass,
+            layerPass,
+            mergePass,
+            attachments,
+            renderInfo,
+            font: loadDefaultFont()
+            atlasPages: []
+            instanceData: ffi.array(ffi.f32, CAPACITY * FLOATS).new()
+            groupData: ffi.array(ffi.f32, GROUP_CAPACITY * GROUP_FLOATS).new()
+            mergeData: ffi.array(ffi.f32, MERGE_CAPACITY * MERGE_FLOATS).new()
+            emptyData: ffi.array(ffi.u8, 4).new()
+            targetImages: []
+            disposed: false
+        })
+        try {
+            renderer.resizeTargets(width, height)
+        } catch { error => {
+            renderer.dispose()
+            signal error
+        } }
+        renderer
+    }
+
+    createTexture: |format, width, height, usage, data, byteSize| {
+        tgpu.textureCreate(
+            self.queue,
+            self.gpu.device,
+            tgpu.viewImageDesc({
+                image: tgpu.imageDesc({
+                    format,
+                    width,
+                    height,
+                    usage,
+                    memory: tgpu.MemoryPreset.gpuOnly
+                    hostAccess: tgpu.HostAccess.none
+                    initialLayout: tgpu.ImageLayout.null
+                })
+                sampler: tgpu.samplerDesc({
+                    mag: tgpu.Filter.linear
+                    min: tgpu.Filter.linear
+                    mipmap: tgpu.SamplerMipmapMode.nearest
+                    addressU: tgpu.SamplerAddressMode.clampToEdge
+                    addressV: tgpu.SamplerAddressMode.clampToEdge
+                    addressW: tgpu.SamplerAddressMode.clampToEdge
+                })
+            }),
+            data,
+            byteSize
+        )
+    }
+
+    bindSampledImage: |handle, image| {
+        if handle < 0 {
+            self.gpu.bindlessAddSampledImage({
+                bindless: self.bindless
+                image,
+                layout: tgpu.ImageLayout.fragment
+            })
+        } else {
+            self.gpu.bindlessUpdateSampledImage({
+                bindless: self.bindless
+                handle,
+                image,
+                layout: tgpu.ImageLayout.fragment
+            })
+            handle
+        }
+    }
+
+    destroyTargets: {
+        if self.targetImages.length == 0 {
+            return
+        }
+        self.gpu.deviceWaitIdle()
+        self.targetImages.forEach(|image| { tgpu.viewImageDestroy(image) })
+        self.targetImages = []
+    }
+
+    resizeTargets: |width, height| {
+        self.destroyTargets()
+        let usage = tgpu.ImageUsage.sampled ||| tgpu.ImageUsage.colorAttachment
+        let makeTarget = || {
+            self.createTexture(self.colorFormat, width, height, usage, self.emptyData, 0)
+        }
+        self.offscreen = makeTarget()
+        self.scratchH = makeTarget()
+        self.scratchV = makeTarget()
+        self.layerImage = makeTarget()
+        self.targetImages = [self.scratchH, self.scratchV, self.layerImage, self.offscreen]
+        self.offscreenView = tgpu.viewImageView(self.offscreen)
+        self.scratchHView = tgpu.viewImageView(self.scratchH)
+        self.scratchVView = tgpu.viewImageView(self.scratchV)
+        self.layerView = tgpu.viewImageView(self.layerImage)
+        self.offscreenSampled = self.bindSampledImage(self.offscreenSampled, self.offscreen)
+        self.scratchHSampled = self.bindSampledImage(self.scratchHSampled, self.scratchH)
+        self.scratchVSampled = self.bindSampledImage(self.scratchVSampled, self.scratchV)
+        self.layerSampled = self.bindSampledImage(self.layerSampled, self.layerImage)
+        if !self.samplerBound {
+            self.uiPass.push.sampler = self.gpu.bindlessAddSampler({
+                bindless: self.bindless
+                image: self.offscreen
+            })
+            self.samplerBound = true
+        }
+        self.uiPass.push.backdrop = self.scratchVSampled
+        self.targetWidth = width
+        self.targetHeight = height
+    }
+
+    syncAtlas: |font| {
+        if font == null or font.atlas == null or font.version == self.atlasVersion {
+            return false
+        }
+        let pageCount = font.atlasPageCount
+        let changed = pageCount != self.atlasPages.length
+        let usage = tgpu.ImageUsage.sampled ||| tgpu.ImageUsage.copyDst
+        let i = 0
+        while i < pageCount {
+            let generation = font.atlasGenerationOf(i)
+            let width = font.atlasWidthOf(i)
+            let height = font.atlasHeightOf(i)
+            let existing = if i < self.atlasPages.length { self.atlasPages[i] } else { null }
+            if existing == null or existing.generation != generation or
+                existing.width != width or existing.height != height {
+                let image = self.createTexture(
+                    tgpu.Format.rgba8Unorm, width, height, usage,
+                    font.atlasData(i), width * height * 4
+                )
+                let handle = self.bindSampledImage(
+                    if existing != null { existing.handle } else { -1 },
+                    image
+                )
+                font.setAtlasHandle(i, handle)
+                if existing != null {
+                    self.gpu.deviceWaitIdle()
+                    tgpu.viewImageDestroy(existing.image)
+                    existing.image = image
+                    existing.generation = generation
+                    existing.width = width
+                    existing.height = height
+                } else {
+                    self.atlasPages.push({ image, handle, generation, width, height, })
+                }
+                changed = true
+            }
+            i = i + 1
+        }
+        self.atlasVersion = font.version
+        changed
+    }
+
+    beginPass: |recorder, view, loadOp, clearColor, pass, drawFn| {
+        self.gpu.writeColorAttachment({
+            attachments: self.attachments
+            index: 0
+            view,
+            layout: tgpu.ImageLayout.color
+            load: loadOp
+            store: tgpu.StoreOp.store
+            clearColor,
+        })
+        self.renderInfo.width = self.extent.width
+        self.renderInfo.height = self.extent.height
+        self.gpu.render({
+            recorder,
+            desc: self.renderInfo
+            pipeline: pass.pipeline
+            bindless: self.bindless
+            pushConstants: pass.push
+        }, drawFn)
+    }
+
+    drawFullscreen: |recorder, view, loadOp, clearColor, pass, scissor| {
+        let gpu = self.gpu
+        self.beginPass(recorder, view, loadOp, clearColor, pass, |r| {
+            gpu.recorderScissor({
+                recorder: r
+                x: scissor.x
+                y: scissor.y
+                width: scissor.width
+                height: scissor.height
+            })
+            gpu.recorderDraw({
+                recorder: r
+                firstVertex: 0
+                vertexCount: 3
+                firstInstance: 0
+                instanceCount: 1
+            })
+        })
+    }
+
+    drawInstances: |recorder, view, first, count, loadOp, clip, clearColor| {
+        let gpu = self.gpu
+        let extentW = self.extent.width
+        let extentH = self.extent.height
+        self.uiPass.push.instance_base = first
+        self.beginPass(recorder, view, loadOp, clearColor, self.uiPass, |r| {
+            let x = (0).max(clip.x0.floor())
+            let y = (0).max(clip.y0.floor())
+            let width = (0).max(extentW.min(clip.x1.ceil()) - x)
+            let height = (0).max(extentH.min(clip.y1.ceil()) - y)
+            gpu.recorderScissor({ recorder: r, x, y, width, height, })
+            if count > 0 {
+                gpu.recorderDraw({
+                    recorder: r
+                    firstVertex: 0
+                    vertexCount: 6
+                    firstInstance: 0
+                    instanceCount: count
+                })
+            }
+        })
+    }
+
+    drawUi: |recorder, first, count, loadOp, clip| {
+        self.drawInstances(recorder, self.offscreenView, first, count, loadOp, clip, BG_CLEAR)
+    }
+
+    // Two-pass separable Gaussian blur: source -> scratchH -> scratchV.
+    runBlur: |recorder, sourceSampled, sigma, scissor, clearColor| {
+        let gpu = self.gpu
+        let push = self.blurPass.push
+        push.source = sourceSampled
+        push.sampler = self.uiPass.push.sampler
+        push.texel_x = 1.0 / self.extent.width
+        push.texel_y = 1.0 / self.extent.height
+        push.dir_x = 1.0
+        push.dir_y = 0.0
+        push.sigma = sigma
+
+        gpu.recorderTransitionImage({
+            recorder,
+            image: self.scratchH
+            layout: tgpu.ImageLayout.color
+        })
+        self.drawFullscreen(
+            recorder, self.scratchHView, tgpu.LoadOp.dontCare, clearColor, self.blurPass, scissor
+        )
+
+        gpu.recorderTransitionImage({
+            recorder,
+            image: self.scratchH
+            layout: tgpu.ImageLayout.fragment
+        })
+        gpu.recorderTransitionImage({
+            recorder,
+            image: self.scratchV
+            layout: tgpu.ImageLayout.color
+        })
+        push.source = self.scratchHSampled
+        push.dir_x = 0.0
+        push.dir_y = 1.0
+        self.drawFullscreen(
+            recorder, self.scratchVView, tgpu.LoadOp.dontCare, clearColor, self.blurPass, scissor
+        )
+        gpu.recorderTransitionImage({
+            recorder,
+            image: self.scratchV
+            layout: tgpu.ImageLayout.fragment
+        })
+    }
+
+    blurOffscreen: |recorder, sigma, scissor| {
+        let gpu = self.gpu
+        gpu.recorderTransitionImage({
+            recorder,
+            image: self.offscreen
+            layout: tgpu.ImageLayout.fragment
+        })
+        self.runBlur(recorder, self.offscreenSampled, sigma, scissor, OPAQUE_BLACK)
+        gpu.recorderTransitionImage({
+            recorder,
+            image: self.offscreen
+            layout: tgpu.ImageLayout.color
+        })
+    }
+
+    fillMerge: |group, targetBuffer| {
+        let data = self.mergeData
+        let count = 0
+        group.nodes.forEach(|node| {
+            if count < MERGE_CAPACITY {
+                node.ensureSpatial()
+                let base = count * MERGE_FLOATS
+                data[base + 0] = node.worldX
+                data[base + 1] = node.worldY
+                data[base + 2] = node.w
+                data[base + 3] = node.h
+                data[base + 4] = node.radius
+                data[base + 5] = node.color
+                data[base + 6] = 0.0
+                data[base + 7] = 0.0
+                count = count + 1
+            }
+        })
+        if count > 0 {
+            tgpu.bufferWrite(targetBuffer, 0, data.cast(ffi.u8), count * MERGE_BYTES)
+            let push = self.mergePass.push
+            push.count = count
+            push.screen_width = self.extent.width
+            push.screen_height = self.extent.height
+            push.merge_radius = group.radius
+        }
+        count
+    }
+
+    drawMerge: |recorder, group, targetView, loadOp, clip| {
+        if self.fillMerge(group, self.mergeBuffer) == 0 {
+            return false
+        }
+        let scissor = group.bounds.scissor(clip, self.extent.width, self.extent.height)
+        if scissor == null {
+            return false
+        }
+        let push = self.mergePass.push
+        push.shapes = self.mergeIndex
+        push.glass = 0
+        self.drawFullscreen(recorder, targetView, loadOp, TRANSPARENT_CLEAR, self.mergePass, scissor)
+        true
+    }
+
+    drawMergeGlass: |recorder, group, material, targetView, loadOp, clip| {
+        if self.fillMerge(group, self.mergeGlassBuffer) == 0 {
+            return false
+        }
+        let margin = (material.blur * 1.5 + 1).max(group.radius)
+        let capture = group.bounds.scissorExpanded(clip, self.extent.width, self.extent.height, margin)
+        let scissor = group.bounds.scissor(clip, self.extent.width, self.extent.height)
+        if capture == null or scissor == null {
+            return false
+        }
+        self.blurOffscreen(recorder, material.blur * 0.5, capture)
+
+        let push = self.mergePass.push
+        push.shapes = self.mergeGlassIndex
+        push.glass = 1
+        push.backdrop = self.scratchVSampled
+        push.sampler = self.uiPass.push.sampler
+        push.tint = material.tint
+        push.tint_alpha = material.tintAlpha
+        self.drawFullscreen(recorder, targetView, loadOp, TRANSPARENT_CLEAR, self.mergePass, scissor)
+        true
+    }
+
+    blurCapture: |recorder, barrier, dirty| {
+        let scissor = barrier.nodeBounds.scissorExpanded(
+            dirty, self.extent.width, self.extent.height, barrier.margin
+        )
+        if scissor != null {
+            self.blurOffscreen(recorder, barrier.sigma, scissor)
+        }
+    }
+
+    renderLayer: |recorder, layer, clip| {
+        let scissor = layer.bounds.scissor(clip, self.extent.width, self.extent.height)
+        if scissor == null {
+            return
+        }
+        let composite = layer.nodeBounds.scissor(clip, self.extent.width, self.extent.height)
+        let gpu = self.gpu
+
+        gpu.recorderTransitionImage({
+            recorder,
+            image: self.layerImage
+            layout: tgpu.ImageLayout.color
+        })
+        self.drawInstances(
+            recorder,
+            self.layerView,
+            layer.start,
+            layer.end - layer.start,
+            tgpu.LoadOp.clear,
+            scissor,
+            TRANSPARENT_CLEAR
+        )
+        gpu.recorderTransitionImage({
+            recorder,
+            image: self.layerImage
+            layout: tgpu.ImageLayout.fragment
+        })
+
+        let sigma = layer.node.effects.blur.radius * 0.5
+        self.runBlur(recorder, self.layerSampled, sigma, scissor, TRANSPARENT_CLEAR)
+
+        if composite != null {
+            let push = self.layerPass.push
+            push.image = self.scratchVSampled
+            push.sampler = self.uiPass.push.sampler
+            push.screen_x = self.extent.width
+            push.screen_y = self.extent.height
+            push.x = layer.nodeBounds.x0
+            push.y = layer.nodeBounds.y0
+            push.width = layer.nodeBounds.x1 - layer.nodeBounds.x0
+            push.height = layer.nodeBounds.y1 - layer.nodeBounds.y0
+            push.radius = layer.node.radius
+            self.drawFullscreen(
+                recorder, self.offscreenView, tgpu.LoadOp.load, BG_CLEAR, self.layerPass, composite
+            )
+        }
+    }
+
+    renderFrame: |space, baseChanged, resized, exposed, now| {
+        let gpu = self.gpu
+        let acquired = gpu.acquireFrame(self.swapchain)
+        let frame = acquired.frame
+        self.extent = acquired.extent
+
+        if self.targetImages.length == 0 or
+            self.targetWidth != self.extent.width or
+            self.targetHeight != self.extent.height {
+            self.resizeTargets(self.extent.width, self.extent.height)
+            space.invalidatePaint()
+            space.pulse()
+            if self.syncAtlas(self.font) {
+                space.invalidatePaint()
+                space.pulse()
+            }
+            baseChanged = true
+            resized = true
+        }
+
+        let merges = collectMerges(space)
+        let viewport = Rect.viewport(self.extent.width, self.extent.height)
+        let recorder = gpu.recorderBegin({ queue: self.queue })
+
+        if baseChanged {
+            self.instanceCount = applySegments(
+                space,
+                self.instanceData,
+                self.instanceBuffer,
+                self.extent.width,
+                self.extent.height,
+                self.instanceCount
+            )
+            uploadGroups(space, self.groupBuffer, self.groupData)
+
+            let uiPush = self.uiPass.push
+            uiPush.screen_width = self.extent.width
+            uiPush.screen_height = self.extent.height
+            uiPush.time = now
+            uiPush.backdrop = self.scratchVSampled
+
+            let shaderDirty = collectShaderDirty(space)
+            let effects = collectEffects(space, self.instanceData, self.groupData, merges)
+            let full = space.damageFull or resized or exposed or
+                (space.damage == null and shaderDirty == null)
+            let dirty = computeDirty(space, shaderDirty, effects, full, viewport)
+
+            gpu.recorderTransitionImage({
+                recorder,
+                image: self.offscreen
+                layout: tgpu.ImageLayout.color
+            })
+
+            let firstLoad = if full { tgpu.LoadOp.clear } else { tgpu.LoadOp.load }
+            let cleared = false
+            let cursor = 0
+            effects.forEach(|effect| {
+                let count = (effect.position - cursor).max(0)
+                if !cleared or count > 0 {
+                    let loadOp = if !cleared {
+                        cleared = true
+                        firstLoad
+                    } else {
+                        tgpu.LoadOp.load
+                    }
+                    self.drawUi(recorder, cursor, count, loadOp, dirty)
+                }
+                let next = effect.render(self, recorder, dirty)
+                cursor = cursor.max(next)
+            })
+            let remaining = (self.instanceCount - cursor).max(0)
+            let tailLoad = if !cleared { firstLoad } else { tgpu.LoadOp.load }
+            self.drawUi(recorder, cursor, remaining, tailLoad, dirty)
+        }
+
+        gpu.recorderTransitionImage({
+            recorder,
+            image: self.offscreen
+            layout: tgpu.ImageLayout.fragment
+        })
+        gpu.recorderTransitionFrame({
+            recorder,
+            swapchain: self.swapchain
+            frame,
+            layout: tgpu.ImageLayout.color
+        })
+
+        let frameView = gpu.swapchainView({ swapchain: self.swapchain, frame, })
+        self.compositePass.push.image = self.offscreenSampled
+        self.compositePass.push.sampler = self.uiPass.push.sampler
+        self.drawFullscreen(
+            recorder, frameView, tgpu.LoadOp.dontCare, BG_CLEAR, self.compositePass, viewport
+        )
+
+        if merges.solidAbove != null {
+            self.drawMerge(recorder, merges.solidAbove, frameView, tgpu.LoadOp.load, viewport)
+        }
+        if merges.glassAbove != null {
+            self.drawMergeGlass(
+                recorder, merges.glassAbove, merges.materialAbove, frameView, tgpu.LoadOp.load, viewport
+            )
+        }
+
+        gpu.recorderTransitionFrame({
+            recorder,
+            swapchain: self.swapchain
+            frame,
+            layout: tgpu.ImageLayout.present
+        })
+
+        let command = gpu.recorderFinish({ recorder, })
+        gpu.swapchainEndFrame({
+            queue: self.queue
+            swapchain: self.swapchain
+            frame,
+            command,
+        })
+        space.clearDamage()
+    }
+
+    dispose: {
+        if self.disposed {
+            return
+        }
+        self.disposed = true
+        self.font.destroy()
+        self.destroyTargets()
+        if self.atlasPages.length > 0 {
+            self.gpu.deviceWaitIdle()
+            self.atlasPages.forEach(|page| {
+                tgpu.viewImageDestroy(page.image)
+            })
+            self.atlasPages = []
+        }
+        self.instanceData.free()
+        self.groupData.free()
+        self.mergeData.free()
+        self.emptyData.free()
+    }
+}
+
+let Renderer = {
+    traits*: RendererTraits
+    gpu: tgpu.GPU
+    queue: NullHandle
+    swapchain: NullHandle
+    extent: ZeroExtent
+    colorFormat: tgpu.Format.null
+    bindless: NullHandle
+    instanceBuffer: NullHandle
+    groupBuffer: NullHandle
+    mergeBuffer: NullHandle
+    mergeGlassBuffer: NullHandle
+    mergeIndex: 0
+    mergeGlassIndex: 0
+    uiPass: Object.freeze({})
+    compositePass: Object.freeze({})
+    blurPass: Object.freeze({})
+    layerPass: Object.freeze({})
+    mergePass: Object.freeze({})
+    attachments: NullBuffer
+    renderInfo: NullBuffer
+    font: NullFont
+    atlasPages: Object.freeze([])
+    atlasVersion: 0
+    samplerBound: false
+    instanceData: NullBuffer
+    groupData: NullBuffer
+    mergeData: NullBuffer
+    emptyData: NullBuffer
+    targetImages: Object.freeze([])
+    offscreen: NullHandle
+    offscreenView: NullHandle
+    offscreenSampled: -1
+    scratchH: NullHandle
+    scratchHView: NullHandle
+    scratchHSampled: -1
+    scratchV: NullHandle
+    scratchVView: NullHandle
+    scratchVSampled: -1
+    layerImage: NullHandle
+    layerView: NullHandle
+    layerSampled: -1
+    targetWidth: 0
+    targetHeight: 0
+    instanceCount: 0
+    disposed: true
+}
+
+let NullRenderer = Object.freeze({
+    oddball*: Oddball
+    traits*: RendererTraits
+    dispose: || {}
+})
+
+{
+    Renderer,
+    RendererTraits,
+    NullRenderer,
+}

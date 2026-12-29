@@ -389,9 +389,9 @@ impl Object {
                             .get(heap)
                             .cast::<FixedArray>(heap)
                             .expect("parent hit implies a parent list");
-                        pairs
-                            .element_slot(slot)
-                            .set(heap, pairs, req.value.get(heap));
+                        let value = req.value.get(heap);
+                        pairs.element_slot(slot).set(heap, pairs, value);
+                        Map::mark_prototype_value(heap, value);
                         slow(SetApplied::Done)
                     }
                 } else if receiver_is_object {
