@@ -1,5 +1,5 @@
 use heap_tests::for_each_backend;
-use vm::{DenseString, FixedArrayInit, HeapBackend, Smi};
+use vm::{DenseString, FixedArrayInit, HeapBackend, JSRuntime, Smi};
 
 fn well_known_survive_cycles<B: HeapBackend>()
 where
@@ -13,6 +13,7 @@ where
 
     let heap = thread.heap();
     let known = vm.known();
+    let js_realm = &vm.runtime::<JSRuntime>().realm;
     let values = [
         known.map_map.get(heap).raw(),
         known.the_hole.get(heap).raw(),
@@ -25,8 +26,8 @@ where
         known.code_map.get(heap).raw(),
         known.dense_latin1_string_map.get(heap).raw(),
         known.dense_utf16_string_map.get(heap).raw(),
-        known.object_prototype.get(heap).raw(),
-        known.object_initial_map.get(heap).raw(),
+        js_realm.object_prototype.get(heap).raw(),
+        js_realm.object_initial_map.get(heap).raw(),
         known.empty_fixed_array.get(heap).raw(),
         known.empty_context.get(heap).raw(),
         known.strings.length.get(heap).raw(),
