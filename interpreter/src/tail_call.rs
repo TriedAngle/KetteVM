@@ -349,6 +349,8 @@ pub extern "rust-preserve-none" fn throw_dispatch<'h, const STRIDE: usize>(
     roots: RootsArg<'h>,
     float: FloatReg,
 ) -> Acc {
+    // The throw may have collected and moved the code object; derive the
+    // offset from the code pointer the faulting ip came from first.
     let pc = ip as usize - ctx.code_ptr() as usize;
     ctx.reload_code();
     match Unwind::from_fault(ctx, pc) {
